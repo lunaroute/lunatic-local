@@ -1254,3 +1254,332 @@ fn glimmer_profile_breakdown() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tree_attention_op3_and_op17_match_fp32_ref() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let (heads, kv) = (32usize, 2usize);
+    let tree_n = 16usize;
+    // Branching Tree-16 including sibling branches and an unused -2 tail slot.
+    let parents: [i32; 16] = [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -2];
+    let mut depths = [0u32; 16];
+    let mut anc_masks = [0u32; 16];
+    anc_masks[0] = 1;
+    for r in 1..tree_n {
+        let par = parents[r];
+        if par == -2 {
+            depths[r] = 1;
+            anc_masks[r] = 1u32 | (1u32 << r);
+        } else {
+            let pu = par as usize;
+            depths[r] = depths[pu] + 1;
+            anc_masks[r] = anc_masks[pu] | (1u32 << r);
+        }
+    }
+
+    for &(ring, window, pos0) in &[(24usize, 3usize, 20usize), (64usize, 0usize, 19usize)] {
+        let total = pos0 + tree_n;
+        let mut k_all = vec![0f32; total * kv * 128];
+        let mut v_all = vec![0f32; total * kv * 128];
+        for t in 0..total {
+            for h in 0..kv {
+                for d in 0..128 {
+                    k_all[(t * kv + h) * 128 + d] =
+                        ((t * 17 + h * 31 + d * 3) as f32 * 0.13).sin() * 1.4;
+                    v_all[(t * kv + h) * 128 + d] =
+                        ((t * 23 + h * 11 + d * 5) as f32 * 0.19).cos() * 1.2;
+                }
+            }
+        }
+        let mut q_tree = vec![0f32; tree_n * heads * 128];
+        let mut gate_tree = vec![0f32; tree_n * heads * 128];
+        for t in 0..tree_n {
+            for h in 0..heads {
+                for d in 0..128 {
+                    q_tree[(t * heads + h) * 128 + d] =
+                        ((t * 13 + h * 7 + d) as f32 * 0.11).sin();
+                    gate_tree[(t * heads + h) * 128 + d] =
+                        ((t * 5 + h * 3 + d) as f32 * 0.07).cos();
+                }
+            }
+        }
+
+        // Dense FP32 reference using exact logical depth & ancestor bitmask.
+        let mut ref_out = vec![0f32; tree_n * heads * 128];
+        let rsq = 128f32.sqrt().recip();
+        for r in 0..tree_n {
+            let q_pos = pos0 + depths[r] as usize;
+            let begin = if window > 0 && q_pos + 1 > window {
+                q_pos + 1 - window
+            } else {
+                0
+            };
+            for h in 0..heads {
+                let kvh = h / (heads / kv);
+                let q_row = &q_tree[(r * heads + h) * 128..(r * heads + h + 1) * 128];
+                let mut scores = Vec::<(usize, f32)>::new();
+                for j in begin..pos0 {
+                    let k_row = &k_all[(j * kv + kvh) * 128..(j * kv + kvh + 1) * 128];
+                    let s: f32 = q_row.iter().zip(k_row).map(|(a, b)| a * rsq * b).sum();
+                    scores.push((j, s));
+                }
+                for c in 0..tree_n {
+                    let k_pos = pos0 + depths[c] as usize;
+                    if ((anc_masks[r] >> c) & 1) != 0 && k_pos >= begin {
+                        let phys = pos0 + c;
+                        let k_row = &k_all[(phys * kv + kvh) * 128..(phys * kv + kvh + 1) * 128];
+                        let s: f32 = q_row.iter().zip(k_row).map(|(a, b)| a * rsq * b).sum();
+                        scores.push((phys, s));
+                    }
+                }
+                let mx = scores.iter().map(|&(_, s)| s).fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                let mut acc = [0.0f32; 128];
+                for (phys, s) in scores {
+                    let w = (s - mx).exp();
+                    sum += w;
+                    let v_row = &v_all[(phys * kv + kvh) * 128..(phys * kv + kvh + 1) * 128];
+                    for d in 0..128 {
+                        acc[d] += w * v_row[d];
+                    }
+                }
+                let g_row = &gate_tree[(r * heads + h) * 128..(r * heads + h + 1) * 128];
+                let o_row = &mut ref_out[(r * heads + h) * 128..(r * heads + h + 1) * 128];
+                for d in 0..128 {
+                    o_row[d] = (acc[d] / sum) / (1.0 + (-g_row[d]).exp());
+                }
+            }
+        }
+
+        let mut frame_words = vec![0u32; FRAME_WORDS as usize];
+        frame_words[0] = pos0 as u32;
+        frame_words[1] = tree_n as u32;
+        frame_words[2] = 2; // tree mode
+        for r in 0..tree_n {
+            frame_words[8 + r] = pos0 as u32 + depths[r];
+            frame_words[264 + r] = anc_masks[r];
+        }
+        let frame = upload(&gpu, &frame_words)?;
+        let q_buf = upload(&gpu, &q_tree)?;
+        let gate_buf = upload(&gpu, &gate_tree)?;
+        let params = [
+            heads as u32,
+            kv as u32,
+            ring as u32,
+            window as u32,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        for kv_q8 in [false, true] {
+            let cache_buf = if kv_q8 {
+                // Populate Q8_0 KV cache via OP 2 (linear writes of all `total` physical slots, win=0).
+                let cache = gpu.alloc((ring * kv * 68 * 4) as u64)?;
+                let ones = upload(&gpu, &vec![1f32; 128])?;
+                let inv_f = upload(&gpu, &vec![0f32; 64])?;
+                let q_dummy = gpu.alloc((total * heads * 128 * 4) as u64)?;
+                // Normalize k_all to unit RMS so OP 2 RMSNorm (eps=0) is exact identity on k_all?
+                // Instead, write quantized Q8_0 slots directly in the exact OP 2 layout!
+                let mut raw = vec![0u32; ring * kv * 68];
+                for phys in (total.saturating_sub(ring))..total {
+                    for h in 0..kv {
+                        let base = ((phys % ring) * kv + h) * 68;
+                        let k_row = &k_all[(phys * kv + h) * 128..(phys * kv + h + 1) * 128];
+                        let v_row = &v_all[(phys * kv + h) * 128..(phys * kv + h + 1) * 128];
+                        for blk in 0..4 {
+                            let ks = &k_row[blk * 32..(blk + 1) * 32];
+                            let vs = &v_row[blk * 32..(blk + 1) * 32];
+                            let ka = ks.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                            let va = vs.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                            let kd = f16::from_f32((ka / 127.0).min(65504.0));
+                            let vd = f16::from_f32((va / 127.0).min(65504.0));
+                            let k_inv = if kd.to_f32() > 0.0 { 1.0 / kd.to_f32() } else { 0.0 };
+                            let v_inv = if vd.to_f32() > 0.0 { 1.0 / vd.to_f32() } else { 0.0 };
+                            for j in 0..8 {
+                                let mut kb = [0u8; 4];
+                                let mut vb = [0u8; 4];
+                                for c in 0..4 {
+                                    kb[c] = (ks[j * 4 + c] * k_inv).clamp(-127.0, 127.0).round() as i8 as u8;
+                                    vb[c] = (vs[j * 4 + c] * v_inv).clamp(-127.0, 127.0).round() as i8 as u8;
+                                }
+                                raw[base + blk * 8 + j] = u32::from_le_bytes(kb);
+                                raw[base + 34 + blk * 8 + j] = u32::from_le_bytes(vb);
+                            }
+                            let kd_bits = kd.to_bits() as u32;
+                            let vd_bits = vd.to_bits() as u32;
+                            let kw_i = base + 32 + blk / 2;
+                            let vw_i = base + 66 + blk / 2;
+                            if blk % 2 == 0 {
+                                raw[kw_i] = (raw[kw_i] & 0xffff_0000) | kd_bits;
+                                raw[vw_i] = (raw[vw_i] & 0xffff_0000) | vd_bits;
+                            } else {
+                                raw[kw_i] = (raw[kw_i] & 0x0000_ffff) | (kd_bits << 16);
+                                raw[vw_i] = (raw[vw_i] & 0x0000_ffff) | (vd_bits << 16);
+                            }
+                        }
+                    }
+                }
+                let _ = (ones, inv_f, q_dummy);
+                gpu.write_buf(&cache, bytemuck::cast_slice(&raw))?;
+                cache
+            } else {
+                let mut raw = vec![0u16; ring * kv * 256];
+                for phys in (total.saturating_sub(ring))..total {
+                    for h in 0..kv {
+                        let base = ((phys % ring) * kv + h) * 256;
+                        for d in 0..128 {
+                            raw[base + d] =
+                                f16::from_f32(k_all[(phys * kv + h) * 128 + d]).to_bits();
+                            raw[base + 128 + d] =
+                                f16::from_f32(v_all[(phys * kv + h) * 128 + d]).to_bits();
+                        }
+                    }
+                }
+                upload(&gpu, &raw)?
+            };
+
+            let out3 = gpu.alloc((ref_out.len() * 4) as u64)?;
+            let out17 = gpu.alloc((ref_out.len() * 4) as u64)?;
+            let p3 = pipeline_with_kv(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out3, &frame], kv_q8)?;
+            let p17 = pipeline_with_kv(&gpu, 17, 0, &[&q_buf, &cache_buf, &gate_buf, &out17, &frame], kv_q8)?;
+            gpu.run_items(
+                &[
+                    Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, tree_n as u32, true),
+                    Item::Dispatch2(&p17, bytemuck::cast_slice(&params), (heads / 4) as u32, tree_n as u32, true),
+                ],
+                1,
+            )?;
+            let mut got3 = vec![0f32; ref_out.len()];
+            let mut got17 = vec![0f32; ref_out.len()];
+            gpu.read_buf(&out3, bytemuck::cast_slice_mut(&mut got3))?;
+            gpu.read_buf(&out17, bytemuck::cast_slice_mut(&mut got17))?;
+
+            let max_3_vs_17 = got3
+                .iter()
+                .zip(&got17)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_3_vs_17 < 1e-5,
+                "ring={ring} win={window} q8={kv_q8}: OP 3 vs OP 17 max diff {max_3_vs_17}"
+            );
+            let tol = if kv_q8 { 3e-2 } else { 2e-3 };
+            let max_err = got17
+                .iter()
+                .zip(&ref_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < tol,
+                "ring={ring} win={window} q8={kv_q8}: tree attn max err {max_err} >= {tol}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_op0_head_ignores_segmented_table_when_flags_is_2() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let (k, m, n) = (256usize, 16usize, 4usize);
+    let w: Vec<f32> = (0..m * k).map(|i| ((i * 13) as f32 * 0.03).sin()).collect();
+    let x: Vec<f32> = (0..n * k).map(|i| ((i * 7 + 3) as f32 * 0.05).cos()).collect();
+    let w_buf = upload(&gpu, &w)?;
+    let x_buf = upload(&gpu, &x)?;
+    let out_lin = gpu.alloc((n * m * 4) as u64)?;
+    let out_tree = gpu.alloc((n * m * 4) as u64)?;
+    let mut f_lin = vec![0u32; FRAME_WORDS as usize];
+    f_lin[1] = n as u32;
+    let mut f_tree = f_lin.clone();
+    f_tree[2] = 2; // tree mode
+    // Put deliberate garbage in f_ext[520..524] so a buggy `f.flags != 0` reads wrong rows.
+    for i in 0..n {
+        f_tree[520 + i] = (n - 1 - i) as u32;
+    }
+    let fb_lin = upload(&gpu, &f_lin)?;
+    let fb_tree = upload(&gpu, &f_tree)?;
+    let p_lin = pipeline(&gpu, 0, 0, &[&w_buf, &x_buf, &out_lin, &fb_lin])?;
+    let p_tree = pipeline(&gpu, 0, 0, &[&w_buf, &x_buf, &out_tree, &fb_tree])?;
+    let params = [k as u32, m as u32, 1, 0, 0, 0, 0.5f32.to_bits(), 20.0f32.to_bits()];
+    gpu.run_items(
+        &[
+            Item::Dispatch2(&p_lin, bytemuck::cast_slice(&params), (m as u32).div_ceil(8), n as u32, true),
+            Item::Dispatch2(&p_tree, bytemuck::cast_slice(&params), (m as u32).div_ceil(8), n as u32, true),
+        ],
+        1,
+    )?;
+    let mut got_lin = vec![0f32; n * m];
+    let mut got_tree = vec![0f32; n * m];
+    gpu.read_buf(&out_lin, bytemuck::cast_slice_mut(&mut got_lin))?;
+    gpu.read_buf(&out_tree, bytemuck::cast_slice_mut(&mut got_tree))?;
+    assert_eq!(got_tree, got_lin, "OP 0 with f.flags==2 must score row group.y, not f_ext[520+group.y]");
+    Ok(())
+}
+
+#[test]
+fn tree_draft_rope_op9_uses_logical_depth() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let (kv, ring, pos0, n) = (8usize, 32usize, 17usize, 4usize);
+    let depths = [0u32, 1, 1, 2];
+    let k_in: Vec<f32> = (0..n * kv * 128).map(|i| ((i * 19 + 5) as f32 * 0.07).sin()).collect();
+    let v_in: Vec<f32> = (0..n * kv * 128).map(|i| ((i * 11 + 3) as f32 * 0.09).cos()).collect();
+    let kw: Vec<f32> = (0..128).map(|i| 0.8 + (i as f32 * 0.01)).collect();
+    let inv_freq: Vec<f32> = (0..64)
+        .map(|i| 500000.0f32.powf(-(i as f32) / 64.0))
+        .collect();
+
+    let q_dummy = gpu.alloc(16)?;
+    let k_buf = upload(&gpu, &k_in)?;
+    let v_buf = upload(&gpu, &v_in)?;
+    let kw_buf = upload(&gpu, &kw)?;
+    let inv_buf = upload(&gpu, &inv_freq)?;
+    let cache_tree = gpu.alloc((ring * kv * 256 * 2) as u64)?;
+    let mut frame_tree = vec![0u32; FRAME_WORDS as usize];
+    frame_tree[0] = pos0 as u32;
+    frame_tree[1] = n as u32;
+    frame_tree[2] = 2; // tree mode
+    for c in 0..n {
+        frame_tree[8 + c] = pos0 as u32 + depths[c];
+    }
+    let fb_tree = upload(&gpu, &frame_tree)?;
+    let p_tree = pipeline(&gpu, 9, 0, &[&q_dummy, &k_buf, &v_buf, &kw_buf, &kw_buf, &cache_tree, &inv_buf, &fb_tree])?;
+    let params = [0u32, kv as u32, ring as u32, WINDOW, 1e-5f32.to_bits(), 500000f32.to_bits(), 1f32.to_bits(), 0];
+    gpu.run_items(
+        &[Item::Dispatch2(&p_tree, bytemuck::cast_slice(&params), kv as u32, n as u32, true)],
+        1,
+    )?;
+    let mut tree_raw = vec![0u16; ring * kv * 256];
+    gpu.read_buf(&cache_tree, bytemuck::cast_slice_mut(&mut tree_raw))?;
+
+    // Compare each physical slot (pos0 + c) % ring against a standalone f.flags == 0 call at pos0 + depths[c].
+    for c in 0..n {
+        let kc = upload(&gpu, &k_in[c * kv * 128..(c + 1) * kv * 128])?;
+        let vc = upload(&gpu, &v_in[c * kv * 128..(c + 1) * kv * 128])?;
+        let cache_ref = gpu.alloc((ring * kv * 256 * 2) as u64)?;
+        let fb_ref = upload(&gpu, &[pos0 as u32 + depths[c], 1u32, 0, 0])?;
+        let p_ref = pipeline(&gpu, 9, 0, &[&q_dummy, &kc, &vc, &kw_buf, &kw_buf, &cache_ref, &inv_buf, &fb_ref])?;
+        gpu.run_items(
+            &[Item::Dispatch2(&p_ref, bytemuck::cast_slice(&params), kv as u32, 1, true)],
+            1,
+        )?;
+        let mut ref_raw = vec![0u16; ring * kv * 256];
+        gpu.read_buf(&cache_ref, bytemuck::cast_slice_mut(&mut ref_raw))?;
+        let tree_slot = ((pos0 + c) % ring) * kv * 256;
+        let ref_slot = ((pos0 + depths[c] as usize) % ring) * kv * 256;
+        assert_eq!(
+            &tree_raw[tree_slot..tree_slot + kv * 256],
+            &ref_raw[ref_slot..ref_slot + kv * 256],
+            "OP 9 tree slot {c} (logical pos {}) mismatch",
+            pos0 + depths[c] as usize
+        );
+    }
+    Ok(())
+}

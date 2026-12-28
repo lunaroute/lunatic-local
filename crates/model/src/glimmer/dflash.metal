@@ -80,14 +80,18 @@ kernel void main0(device float2 *q [[buffer(0)]], device const float2 *k [[buffe
                   constant Frame &f [[buffer(7)]], constant Params &p [[buffer(8)]],
                   uint2 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_simdgroup]]) {
     bool key=g.x>=p.k;
-    uint h=key?g.x-p.k:g.x, pos=f.pos+g.y, j=(g.y*(key?p.m:p.k)+h)*64+i;
+    constant uint *f_ext = reinterpret_cast<constant uint *>(&f);
+    uint h=key?g.x-p.k:g.x;
+    uint pos=(f.flags == 2u) ? f_ext[8u + g.y] : (f.pos+g.y);
+    uint phys=f.pos+g.y;
+    uint j=(g.y*(key?p.m:p.k)+h)*64+i;
     float2 a=key?k[j]:q[j], b=key?k[j+32]:q[j+32];
     float inv=rsqrt(simd_sum(dot(a,a)+dot(b,b))/128.f+p.eps);
     a*=inv*(key?kw[i]:qw[i]); b*=inv*(key?kw[i+32]:qw[i+32]);
     float2 angle=float(pos)*inv_freq[i];
     float2 u=a*cos(angle)-b*sin(angle), z=b*cos(angle)+a*sin(angle);
     if(key) {
-        uint s=((pos%p.ring)*p.m+h)*128+i;
+        uint s=((phys%p.ring)*p.m+h)*128+i;
         cache[s]=half2(u); cache[s+32]=half2(z);
         cache[s+64]=half2(v[j]); cache[s+96]=half2(v[j+32]);
     } else { q[j]=u; q[j+32]=z; }

@@ -217,7 +217,7 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
     constant uint *f_ext = reinterpret_cast<constant uint *>(&f);
     // The target head scores the final row for prefill, segment ends for
     // decisions, or every row for decode-equivalent sampled verification.
-    uint t = (p.ring && f.flags) ? f_ext[520u + group.y] : (p.ring && grid.y == 1u ? f.n - 1u : group.y);
+    uint t = (p.ring && f.flags == 1u) ? f_ext[520u + group.y] : (p.ring && grid.y == 1u ? f.n - 1u : group.y);
     if (row >= p.m) return;
     float sums[rows] = {};
     uint pair = lane/2 % 4, j = (lane%2)*16, a = pair*2;
@@ -680,26 +680,68 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     uint begin=p.window && pos+1>p.window ? pos+1-p.window : 0;
     float4 query=q[idx]*rsqrt(128.f), acc=0;
     float hi=-1e30f, sum=0;
-    // DFlash queries see the complete noise block; target queries stay causal.
-    uint end=p.scale!=0.f ? f.pos+f.n-1 : pos;
-    for (uint j=begin+sg;j<=end;j+=8) {
-        uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
+    if (f.flags == 2u) {
+        uint anc = f_ext[264u + g.y];
+        for (uint j=begin+sg;j<f.pos;j+=8u) {
 #if KV_Q8
-        uint slot=((phys%p.ring)*p.m+kvh)*68u;
-        uint blk=i>>3u;
-        float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
-        float vd=float(reinterpret_cast<device const half *>(cache+slot+66u)[blk]);
-        float4 kk=float4(as_type<char4>(cache[slot+i]))*kd;
-        float4 vv=float4(as_type<char4>(cache[slot+34u+i]))*vd;
-        float score=simd_sum(dot(query,kk));
-        float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
-        acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+            uint slot=((j%p.ring)*p.m+kvh)*68u;
+            uint blk=i>>3u;
+            float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
+            float vd=float(reinterpret_cast<device const half *>(cache+slot+66u)[blk]);
+            float4 kk=float4(as_type<char4>(cache[slot+i]))*kd;
+            float4 vv=float4(as_type<char4>(cache[slot+34u+i]))*vd;
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
 #else
-        uint slot=((phys%p.ring)*p.m+kvh)*64+i;
-        float score=simd_sum(dot(query,float4(cache[slot])));
-        float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
-        acc=acc*old+float4(cache[slot+32])*a; sum=sum*old+a; hi=next;
+            uint slot=((j%p.ring)*p.m+kvh)*64+i;
+            float score=simd_sum(dot(query,float4(cache[slot])));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+float4(cache[slot+32])*a; sum=sum*old+a; hi=next;
 #endif
+        }
+        for (uint c=sg;c<f.n;c+=8u) {
+            if (((anc >> c) & 1u) == 0u || f_ext[8u + c] < begin) continue;
+            uint phys = f.pos + c;
+#if KV_Q8
+            uint slot=((phys%p.ring)*p.m+kvh)*68u;
+            uint blk=i>>3u;
+            float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
+            float vd=float(reinterpret_cast<device const half *>(cache+slot+66u)[blk]);
+            float4 kk=float4(as_type<char4>(cache[slot+i]))*kd;
+            float4 vv=float4(as_type<char4>(cache[slot+34u+i]))*vd;
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#else
+            uint slot=((phys%p.ring)*p.m+kvh)*64+i;
+            float score=simd_sum(dot(query,float4(cache[slot])));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+float4(cache[slot+32])*a; sum=sum*old+a; hi=next;
+#endif
+        }
+    } else {
+        // DFlash queries see the complete noise block; target queries stay causal.
+        uint end=p.scale!=0.f ? f.pos+f.n-1 : pos;
+        for (uint j=begin+sg;j<=end;j+=8) {
+            uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
+#if KV_Q8
+            uint slot=((phys%p.ring)*p.m+kvh)*68u;
+            uint blk=i>>3u;
+            float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
+            float vd=float(reinterpret_cast<device const half *>(cache+slot+66u)[blk]);
+            float4 kk=float4(as_type<char4>(cache[slot+i]))*kd;
+            float4 vv=float4(as_type<char4>(cache[slot+34u+i]))*vd;
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#else
+            uint slot=((phys%p.ring)*p.m+kvh)*64+i;
+            float score=simd_sum(dot(query,float4(cache[slot])));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+float4(cache[slot+32])*a; sum=sum*old+a; hi=next;
+#endif
+        }
     }
     threadgroup float4 partial[256];
     threadgroup float2 stats[8];
@@ -709,7 +751,9 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     if (sg) return;
     hi=simd_max(i<8 ? stats[i].x : -1e30f); sum=0; acc=0;
     for (uint j=0;j<8;++j) {
-        float a=exp(stats[j].x-hi); sum+=stats[j].y*a; acc+=partial[j*32+i]*a;
+        if (stats[j].y > 0.f) {
+            float a=exp(stats[j].x-hi); sum+=stats[j].y*a; acc+=partial[j*32+i]*a;
+        }
     }
     out[idx]=p.scale!=0.f ? acc/sum : acc/sum/(1.f+exp(-gate[idx]));
 }
@@ -850,27 +894,77 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         hi[hl] = -1e30f;
         sum[hl] = 0.f;
     }
-    for (uint j = begin + sg; j <= pos; j += 8u) {
-        uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
+    if (f.flags == 2u) {
+        uint anc = f_ext[264u + g.y];
+        for (uint j = begin + sg; j < f.pos; j += 8u) {
 #if KV_Q8
-        uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
-        uint blk = i >> 3u;
-        float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
-        float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
-        float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
-        float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+            uint slot = ((j % p.ring) * p.m + kvh) * 68u;
+            uint blk = i >> 3u;
+            float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
+            float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
+            float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
+            float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
 #else
-        uint slot = ((phys % p.ring) * p.m + kvh) * 64u + i;
-        float4 kk = float4(cache[slot]);
-        float4 vv = float4(cache[slot + 32u]);
+            uint slot = ((j % p.ring) * p.m + kvh) * 64u + i;
+            float4 kk = float4(cache[slot]);
+            float4 vv = float4(cache[slot + 32u]);
 #endif
-        #pragma unroll
-        for (uint hl = 0; hl < 4u; ++hl) {
-            float score = simd_sum(dot(qv[hl], kk));
-            float next = max(score, hi[hl]), old = exp(hi[hl] - next), a = exp(score - next);
-            acc[hl] = acc[hl] * old + vv * a;
-            sum[hl] = sum[hl] * old + a;
-            hi[hl] = next;
+            #pragma unroll
+            for (uint hl = 0; hl < 4u; ++hl) {
+                float score = simd_sum(dot(qv[hl], kk));
+                float next = max(score, hi[hl]), old = exp(hi[hl] - next), a = exp(score - next);
+                acc[hl] = acc[hl] * old + vv * a;
+                sum[hl] = sum[hl] * old + a;
+                hi[hl] = next;
+            }
+        }
+        for (uint c = sg; c < f.n; c += 8u) {
+            if (((anc >> c) & 1u) == 0u || f_ext[8u + c] < begin) continue;
+            uint phys = f.pos + c;
+#if KV_Q8
+            uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
+            uint blk = i >> 3u;
+            float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
+            float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
+            float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
+            float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#else
+            uint slot = ((phys % p.ring) * p.m + kvh) * 64u + i;
+            float4 kk = float4(cache[slot]);
+            float4 vv = float4(cache[slot + 32u]);
+#endif
+            #pragma unroll
+            for (uint hl = 0; hl < 4u; ++hl) {
+                float score = simd_sum(dot(qv[hl], kk));
+                float next = max(score, hi[hl]), old = exp(hi[hl] - next), a = exp(score - next);
+                acc[hl] = acc[hl] * old + vv * a;
+                sum[hl] = sum[hl] * old + a;
+                hi[hl] = next;
+            }
+        }
+    } else {
+        for (uint j = begin + sg; j <= pos; j += 8u) {
+            uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
+#if KV_Q8
+            uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
+            uint blk = i >> 3u;
+            float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
+            float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
+            float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
+            float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#else
+            uint slot = ((phys % p.ring) * p.m + kvh) * 64u + i;
+            float4 kk = float4(cache[slot]);
+            float4 vv = float4(cache[slot + 32u]);
+#endif
+            #pragma unroll
+            for (uint hl = 0; hl < 4u; ++hl) {
+                float score = simd_sum(dot(qv[hl], kk));
+                float next = max(score, hi[hl]), old = exp(hi[hl] - next), a = exp(score - next);
+                acc[hl] = acc[hl] * old + vv * a;
+                sum[hl] = sum[hl] * old + a;
+                hi[hl] = next;
+            }
         }
     }
     threadgroup float4 partial[256];
