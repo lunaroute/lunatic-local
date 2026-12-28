@@ -15,9 +15,226 @@ const MASK: u32 = 201818;
 const RANK: usize = 256;
 const TOP_K: usize = 16;
 const MAX_STEPS: usize = 15;
+pub(super) const MAX_TREE_NODES: usize = 32;
+pub(super) const UNUSED_TREE_PARENT: i32 = -2;
 #[cfg(test)]
 const PAIRS_PER_ROW_FULL: usize = V.div_ceil(512) as usize * 16;
 const EPS: f32 = 1e-5;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TreeConfig {
+    pub(super) enabled: bool,
+    pub(super) fixed_size: Option<usize>,
+    pub(super) inv_temp: f32,
+    pub(super) beta0: f32,
+    pub(super) beta_deep: f32,
+    pub(super) gamma: f32,
+}
+
+impl TreeConfig {
+    pub(super) fn from_env() -> Self {
+        let mut enabled = true;
+        let mut fixed_size = None;
+        if let Ok(raw) = std::env::var("LUNATIC_GLIMMER_TREE") {
+            let s = raw.trim();
+            if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
+                enabled = false;
+            } else if let Ok(v) = s.parse::<usize>() {
+                if matches!(v, 8 | 16 | 32) {
+                    fixed_size = Some(v);
+                }
+            }
+        }
+        let inv_temp = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                std::env::var("LUNATIC_GLIMMER_TREE_TAU")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|tau| 1.0 / tau.clamp(0.1, 10.0))
+            })
+            .unwrap_or(0.65)
+            .clamp(0.1, 10.0);
+        let beta0 = std::env::var("LUNATIC_GLIMMER_TREE_BETA0")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 10.0);
+        let beta_deep = std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 10.0);
+        let gamma = std::env::var("LUNATIC_GLIMMER_TREE_GAMMA")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.1, 1.0);
+        Self {
+            enabled,
+            fixed_size,
+            inv_temp,
+            beta0,
+            beta_deep,
+            gamma,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DraftTree {
+    pub(super) tokens: Vec<u32>,
+    pub(super) parents: Vec<i32>,
+    pub(super) depths: Vec<u32>,
+    pub(super) anc_masks: Vec<u32>,
+    pub(super) node_probs: Vec<f32>,
+}
+
+impl DraftTree {
+    pub(super) fn truncate(&mut self, new_len: usize) {
+        self.tokens.truncate(new_len);
+        self.parents.truncate(new_len);
+        self.depths.truncate(new_len);
+        self.anc_masks.truncate(new_len);
+        self.node_probs.truncate(new_len);
+    }
+}
+
+/// Calibrated best-first draft tree expansion (matching vLLM PR #78331 `build_calibrated_tree_cpu`).
+/// Builds up to 32 nodes using `u32` ancestor bitmasks and calibrated FP32 transition scoring.
+fn build_calibrated_tree(
+    anchor: u32,
+    tree_size: usize,
+    vocab: u32,
+    cand_ids: &[[u32; TOP_K]],
+    unary_vals: &[[f32; TOP_K]],
+    trans_edges: &[[[f32; TOP_K]; TOP_K]],
+    cfg: &TreeConfig,
+) -> DraftTree {
+    let n = tree_size.clamp(1, MAX_TREE_NODES);
+    let eff_steps = cand_ids.len().min(MAX_STEPS);
+    let safe_anchor = if anchor < vocab { anchor } else { 0 };
+    let inv_temp = cfg.inv_temp.clamp(0.1, 10.0);
+    let gamma = cfg.gamma.clamp(0.1, 1.0);
+
+    let mut probs = [[[ -1.0f32; TOP_K]; TOP_K]; MAX_STEPS];
+    for step in 0..eff_steps {
+        let num_preds = if step == 0 { 1 } else { TOP_K };
+        let beta = if step == 0 { cfg.beta0 } else { cfg.beta_deep };
+        for p in 0..num_preds {
+            let mut raw = [f32::NEG_INFINITY; TOP_K];
+            let mut valid = [false; TOP_K];
+            let mut mx = f32::NEG_INFINITY;
+            for c in 0..TOP_K {
+                let cid = cand_ids[step][c];
+                let sc = unary_vals[step][c] + beta * trans_edges[step][p][c];
+                if cid < vocab && sc.is_finite() {
+                    valid[c] = true;
+                    let z = sc * inv_temp;
+                    raw[c] = z;
+                    if z > mx {
+                        mx = z;
+                    }
+                }
+            }
+            if !mx.is_finite() {
+                continue;
+            }
+            let mut exps = [0.0f32; TOP_K];
+            let mut sum = 0.0f32;
+            for c in 0..TOP_K {
+                if valid[c] {
+                    let e = (raw[c] - mx).exp();
+                    exps[c] = e;
+                    sum += e;
+                }
+            }
+            let inv_s = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for c in 0..TOP_K {
+                if valid[c] {
+                    probs[step][p][c] = exps[c] * inv_s;
+                }
+            }
+        }
+    }
+
+    let mut tokens = vec![safe_anchor; n];
+    let mut parents = vec![UNUSED_TREE_PARENT; n];
+    let mut depths = vec![1u32; n];
+    let mut anc_masks = Vec::with_capacity(n);
+    for s in 0..n {
+        anc_masks.push(1u32 | (1u32 << s));
+    }
+    let mut node_probs = vec![0.0f32; n];
+    let mut cand_idx = [-1i32; MAX_TREE_NODES];
+    let mut expanded = [0u32; MAX_TREE_NODES];
+
+    parents[0] = -1;
+    depths[0] = 0;
+    anc_masks[0] = 1;
+    node_probs[0] = 1.0;
+
+    for slot in 1..n {
+        let mut best_found = false;
+        let mut best_score = -1.0f32;
+        let mut best_u = 0usize;
+        let mut best_c = 0usize;
+        let mut best_id = 0u32;
+        for u in 0..slot {
+            if parents[u] == UNUSED_TREE_PARENT || depths[u] as usize >= eff_steps {
+                continue;
+            }
+            let d = depths[u] as usize;
+            let pred_row = if d == 0 { 0 } else { cand_idx[u] as usize };
+            for c in 0..TOP_K {
+                if (expanded[u] >> c) & 1 != 0 {
+                    continue;
+                }
+                let tr = probs[d][pred_row][c];
+                let cid = cand_ids[d][c];
+                if tr < 0.0 || cid >= vocab {
+                    continue;
+                }
+                let sc = node_probs[u] * tr * gamma;
+                if !best_found
+                    || sc > best_score
+                    || (sc == best_score
+                        && (u < best_u || (u == best_u && cid < best_id)))
+                {
+                    best_found = true;
+                    best_score = sc;
+                    best_u = u;
+                    best_c = c;
+                    best_id = cid;
+                }
+            }
+        }
+        if !best_found {
+            break;
+        }
+        tokens[slot] = best_id;
+        parents[slot] = best_u as i32;
+        depths[slot] = depths[best_u] + 1;
+        anc_masks[slot] = anc_masks[best_u] | (1u32 << slot);
+        node_probs[slot] = best_score;
+        cand_idx[slot] = best_c as i32;
+        expanded[best_u] |= 1u32 << best_c;
+    }
+
+    DraftTree {
+        tokens,
+        parents,
+        depths,
+        anc_masks,
+        node_probs,
+    }
+}
 
 struct DraftShortlist {
     buf_idx: usize,
@@ -724,6 +941,99 @@ impl Draft {
 
         out_block
     }
+
+    pub(super) fn tree_select(
+        &self,
+        anchor: u32,
+        draft_n: usize,
+        tree_size: usize,
+        gates: &[f32],
+        pairs: &[[f32; 2]],
+        cfg: &TreeConfig,
+    ) -> DraftTree {
+        let eff_steps = draft_n.saturating_sub(1).min(MAX_STEPS);
+        let mut cand_ids = [[u32::MAX; TOP_K]; MAX_STEPS];
+        let mut unary_vals = [[f32::NEG_INFINITY; TOP_K]; MAX_STEPS];
+        for (step, row) in pairs.chunks_exact(self.pairs_per_row).take(eff_steps).enumerate() {
+            let top = top16(row);
+            for (k, &idx) in top.iter().enumerate() {
+                let [val, raw_tok] = row[idx];
+                unary_vals[step][k] = val;
+                cand_ids[step][k] = if val.is_finite() {
+                    self.map_shortlist_id(raw_tok as u32)
+                } else {
+                    u32::MAX
+                };
+            }
+        }
+
+        let mut trans_edges = [[[0.0f32; TOP_K]; TOP_K]; MAX_STEPS];
+        let mut pred_vec = [0.0f32; RANK];
+        let mut succ_vec = [0.0f32; RANK];
+        let mut q_mat = [[0.0f32; RANK]; TOP_K];
+
+        if eff_steps > 0 {
+            self.decode_sel_row(self.prev, anchor.min(V - 1), &mut pred_vec);
+            let g0 = &gates[RANK..2 * RANK];
+            for r in 0..RANK {
+                q_mat[0][r] = pred_vec[r] * g0[r];
+            }
+            for k in 0..TOP_K {
+                let cid = cand_ids[0][k];
+                if cid >= V {
+                    continue;
+                }
+                self.decode_sel_row(self.next, cid, &mut succ_vec);
+                let mut dot = 0.0f32;
+                for r in 0..RANK {
+                    dot = q_mat[0][r].mul_add(succ_vec[r], dot);
+                }
+                trans_edges[0][0][k] = dot;
+            }
+        }
+
+        for step in 1..eff_steps {
+            let g_row = &gates[(1 + step) * RANK..(2 + step) * RANK];
+            for p in 0..TOP_K {
+                let pid = cand_ids[step - 1][p];
+                if pid >= V {
+                    q_mat[p].fill(0.0);
+                    continue;
+                }
+                self.decode_sel_row(self.prev, pid, &mut pred_vec);
+                for r in 0..RANK {
+                    q_mat[p][r] = pred_vec[r] * g_row[r];
+                }
+            }
+            for k in 0..TOP_K {
+                let cid = cand_ids[step][k];
+                if cid >= V {
+                    continue;
+                }
+                self.decode_sel_row(self.next, cid, &mut succ_vec);
+                for p in 0..TOP_K {
+                    if cand_ids[step - 1][p] >= V {
+                        continue;
+                    }
+                    let mut dot = 0.0f32;
+                    for r in 0..RANK {
+                        dot = q_mat[p][r].mul_add(succ_vec[r], dot);
+                    }
+                    trans_edges[step][p][k] = dot;
+                }
+            }
+        }
+
+        build_calibrated_tree(
+            anchor,
+            tree_size,
+            V,
+            &cand_ids[..eff_steps],
+            &unary_vals[..eff_steps],
+            &trans_edges[..eff_steps],
+            cfg,
+        )
+    }
 }
 
 // Merge the sorted partition winners, keeping earlier IDs on ties.
@@ -972,6 +1282,82 @@ fn verify_prefix(
     anyhow::bail!("empty verification block")
 }
 
+pub(super) fn verify_tree_greedy(
+    tree: &DraftTree,
+    mut target: impl FnMut(usize) -> Result<u32>,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(Vec<usize>, usize, usize, u32, bool)> {
+    anyhow::ensure!(!tree.tokens.is_empty(), "empty verification tree");
+    let mut cur = 0usize;
+    let mut path = Vec::with_capacity(tree.tokens.len());
+    path.push(0);
+    let mut accepted = 0usize;
+    loop {
+        let token = target(cur)?;
+        let next_child = (1..tree.tokens.len())
+            .find(|&c| tree.parents[c] == cur as i32 && tree.tokens[c] == token);
+        let stop = !sink(token);
+        if let Some(child) = next_child {
+            accepted += 1;
+            if stop {
+                let emitted = path.len();
+                return Ok((path, emitted, accepted, token, true));
+            }
+            path.push(child);
+            cur = child;
+        } else {
+            let emitted = path.len();
+            return Ok((path, emitted, accepted, token, stop));
+        }
+    }
+}
+
+pub(super) fn verify_tree_sampled(
+    tree: &DraftTree,
+    logits_buf: &mut [f32],
+    vocab: usize,
+    scale: f32,
+    cap: f32,
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(Vec<usize>, usize, usize, u32, bool)> {
+    anyhow::ensure!(!tree.tokens.is_empty(), "empty verification tree");
+    let mut cur = 0usize;
+    let mut path = Vec::with_capacity(tree.tokens.len());
+    path.push(0);
+    let mut accepted = 0usize;
+    loop {
+        let row = &mut logits_buf[cur * vocab..(cur + 1) * vocab];
+        if scale != 1.0 || cap > 0.0 {
+            for x in row.iter_mut() {
+                let mut v = *x * scale;
+                if cap > 0.0 {
+                    v = cap * (v / cap).clamp(-10.0, 10.0).tanh();
+                }
+                *x = v;
+            }
+        }
+        // Sample only along the accepted path for exact RNG-for-RNG parity with plain decode.
+        let token = sample::sample(row, cfg, rng);
+        let next_child = (1..tree.tokens.len())
+            .find(|&c| tree.parents[c] == cur as i32 && tree.tokens[c] == token);
+        let stop = !sink(token);
+        if let Some(child) = next_child {
+            accepted += 1;
+            if stop {
+                let emitted = path.len();
+                return Ok((path, emitted, accepted, token, true));
+            }
+            path.push(child);
+            cur = child;
+        } else {
+            let emitted = path.len();
+            return Ok((path, emitted, accepted, token, stop));
+        }
+    }
+}
+
 #[test]
 fn verifies_only_the_matching_prefix() -> Result<()> {
     for (target, limit, expected, accepted) in [
@@ -995,6 +1381,222 @@ fn verifies_only_the_matching_prefix() -> Result<()> {
             )
         );
         assert_eq!(seen, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn calibrated_tree_matches_pr78331_and_respects_beta_zero() {
+    let mut cand_ids = vec![[0u32; TOP_K]; 4];
+    let mut unary = vec![[f32::NEG_INFINITY; TOP_K]; 4];
+    let mut trans = vec![[[0.0f32; TOP_K]; TOP_K]; 4];
+    for step in 0..4 {
+        for c in 0..TOP_K {
+            cand_ids[step][c] = (100 + step * 32 + c) as u32;
+            unary[step][c] = -10.0 - c as f32;
+        }
+    }
+    // Step 0: two nearly tied candidates (0 and 1) so tree branches at root.
+    unary[0][0] = 4.0;
+    unary[0][1] = 3.9;
+    // Strong negative transition on cand 0 and strong positive on cand 2 to test beta0=0 vs beta0=1.
+    trans[0][0][0] = -8.0;
+    trans[0][0][2] = 20.0;
+    // Step 1: high-confidence continuations from p=0 and p=1.
+    unary[1][0] = 5.0;
+    unary[1][1] = 4.5;
+    trans[1][0][0] = 2.0;
+    trans[1][1][1] = 2.0;
+    // Exact tie at step 0 with beta0 = 0.0 -> lower cand_id wins!
+    unary[0][0] = 4.0;
+    unary[0][1] = 4.0;
+    cand_ids[0][0] = 50;
+    cand_ids[0][1] = 40; // smaller token ID must win exact score tie
+
+    let cfg_beta0_zero = TreeConfig {
+        enabled: true,
+        fixed_size: None,
+        inv_temp: 1.0 / 1.5,
+        beta0: 0.0,
+        beta_deep: 0.5,
+        gamma: 1.0,
+    };
+    let t16 = build_calibrated_tree(7, 16, 1000, &cand_ids, &unary, &trans, &cfg_beta0_zero);
+    assert_eq!(t16.tokens.len(), 16);
+    assert_eq!(t16.tokens[0], 7);
+    assert_eq!(t16.parents[0], -1);
+    assert_eq!(t16.depths[0], 0);
+    assert_eq!(t16.anc_masks[0], 1);
+    // With beta0 = 0.0, trans[0][0][2]=+8 is ignored, and exact tie between 50 and 40 picks 40 first!
+    assert_eq!(t16.tokens[1], 40);
+    assert_eq!(t16.parents[1], 0);
+    // Both root children (40 and 50) appear at depth 1 before low-prob deeper nodes.
+    assert!(t16.tokens[1..=3].contains(&50));
+    assert_eq!(t16.parents[t16.tokens.iter().position(|&x| x == 50).unwrap()], 0);
+
+    // With beta0 = 1.0, trans[0][0][2]=+8 makes cand_ids[0][2]=102 win step 1!
+    let cfg_beta0_one = TreeConfig { beta0: 1.0, ..cfg_beta0_zero };
+    let t_b1 = build_calibrated_tree(7, 8, 1000, &cand_ids, &unary, &trans, &cfg_beta0_one);
+    assert_eq!(t_b1.tokens[1], cand_ids[0][2]);
+
+    // Prefix optimality: truncating Tree-16 to 8 nodes matches building Tree-8 directly!
+    let mut t16_trunc = t16.clone();
+    t16_trunc.truncate(8);
+    let t8 = build_calibrated_tree(7, 8, 1000, &cand_ids, &unary, &trans, &cfg_beta0_zero);
+    assert_eq!(t16_trunc.tokens, t8.tokens);
+    assert_eq!(t16_trunc.parents, t8.parents);
+    assert_eq!(t16_trunc.depths, t8.depths);
+    assert_eq!(t16_trunc.anc_masks, t8.anc_masks);
+
+    // Gamma < 1.0 favors shallower depth-1 expansion over deeper chain.
+    let mut u_chain = vec![[-100.0f32; TOP_K]; 3];
+    u_chain[0][0] = 2.0;
+    u_chain[0][1] = 1.2;
+    u_chain[1][0] = 10.0; // almost 1.0 transition prob from child 0
+    let zero_tr = vec![[[0.0f32; TOP_K]; TOP_K]; 3];
+    let cfg_deep = TreeConfig { inv_temp: 1.0, gamma: 1.0, ..cfg_beta0_zero };
+    let cfg_wide = TreeConfig { inv_temp: 1.0, gamma: 0.4, ..cfg_beta0_zero };
+    let t_deep = build_calibrated_tree(7, 3, 1000, &cand_ids[..3], &u_chain, &zero_tr, &cfg_deep);
+    let t_wide = build_calibrated_tree(7, 3, 1000, &cand_ids[..3], &u_chain, &zero_tr, &cfg_wide);
+    assert_eq!(t_deep.parents[2], 1, "gamma=1 expands depth 2 first");
+    assert_eq!(t_wide.parents[2], 0, "gamma=0.4 favors depth-1 sibling");
+
+    // Tree-32 sets bit 31 cleanly in u32 anc_masks.
+    let t32 = build_calibrated_tree(7, 32, 1000, &cand_ids, &unary, &trans, &cfg_beta0_zero);
+    assert_eq!(t32.tokens.len(), 32);
+    assert_ne!(t32.anc_masks[31] & (1u32 << 31), 0);
+    assert_ne!(t32.anc_masks[31] & 1u32, 0);
+}
+
+#[test]
+fn calibrated_tree_handles_unused_slots_safely() -> Result<()> {
+    let mut cand_ids = vec![[u32::MAX; TOP_K]; 2];
+    let mut unary = vec![[f32::NAN; TOP_K]; 2];
+    let trans = vec![[[0.0f32; TOP_K]; TOP_K]; 2];
+    // Only 2 valid candidates at step 0, 1 valid candidate at step 1 -> at most 3 edges.
+    cand_ids[0][0] = 10;
+    cand_ids[0][1] = 11;
+    unary[0][0] = 2.0;
+    unary[0][1] = 1.0;
+    cand_ids[1][0] = 12;
+    unary[1][0] = 3.0;
+    let cfg = TreeConfig {
+        enabled: true,
+        fixed_size: None,
+        inv_temp: 0.65,
+        beta0: 1.0,
+        beta_deep: 1.0,
+        gamma: 1.0,
+    };
+    let anchor = 7u32;
+    let tree = build_calibrated_tree(anchor, 8, 100, &cand_ids, &unary, &trans, &cfg);
+    assert_eq!(tree.tokens.len(), 8);
+    // Slots 5..8 (only 4 valid edges: 2 at depth 1 + 2 at depth 2) must be unused sentinels.
+    for s in 5..8 {
+        assert_eq!(tree.parents[s], UNUSED_TREE_PARENT);
+        assert_eq!(tree.depths[s], 1);
+        assert_eq!(tree.tokens[s], anchor);
+        assert_eq!(tree.anc_masks[s], 1u32 | (1u32 << s));
+        assert_eq!(tree.node_probs[s], 0.0);
+    }
+    // Even if target predicts `anchor`, unused slots must NEVER be accepted as children of root.
+    let mut seen = Vec::new();
+    let (path, emitted, accepted, last, stop) =
+        verify_tree_greedy(&tree, |_| Ok(anchor), &mut |tok| {
+            seen.push(tok);
+            true
+        })?;
+    assert_eq!(path, vec![0]);
+    assert_eq!((emitted, accepted, last, stop), (1, 0, anchor, false));
+    assert_eq!(seen, vec![anchor]);
+    Ok(())
+}
+
+#[test]
+fn verify_tree_greedy_walks_branch_and_stops_cleanly() -> Result<()> {
+    let tree = DraftTree {
+        tokens: vec![1, 10, 20, 11, 21],
+        parents: vec![-1, 0, 0, 1, 2],
+        depths: vec![0, 1, 1, 2, 2],
+        anc_masks: vec![1, 3, 5, 11, 21],
+        node_probs: vec![1.0, 0.5, 0.4, 0.3, 0.2],
+    };
+    // Target predicts 20 at root 0 -> follows child 2; predicts 21 at node 2 -> follows child 4; predicts 99 at node 4.
+    let targets = [20u32, 999, 21, 999, 99];
+    let mut seen = Vec::new();
+    let (path, emitted, accepted, last, stop) =
+        verify_tree_greedy(&tree, |row| Ok(targets[row]), &mut |tok| {
+            seen.push(tok);
+            true
+        })?;
+    assert_eq!(path, vec![0, 2, 4]);
+    assert_eq!((emitted, accepted, last, stop), (3, 2, 99, false));
+    assert_eq!(seen, vec![20, 21, 99]);
+
+    // Early stop after 2 emitted tokens keeps path [0, 2] and stop = true.
+    let mut seen2 = Vec::new();
+    let (path2, emitted2, accepted2, last2, stop2) =
+        verify_tree_greedy(&tree, |row| Ok(targets[row]), &mut |tok| {
+            seen2.push(tok);
+            seen2.len() < 2
+        })?;
+    assert_eq!(path2, vec![0, 2]);
+    assert_eq!((emitted2, accepted2, last2, stop2), (2, 2, 21, true));
+    assert_eq!(seen2, vec![20, 21]);
+    Ok(())
+}
+
+#[test]
+fn verify_tree_sampled_matches_plain_rng_for_rng() -> Result<()> {
+    let vocab = 8usize;
+    let cfg = SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
+    let (scale, cap) = (0.8f32, 20.0f32);
+    let rows = [
+        [2.5f32, 2.3, 1.9, 1.2, 0.4, -0.5, -1.0, -2.0], // root 0
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],       // child 1 (unvisited)
+        [1.1, 2.6, 2.2, 1.4, 0.3, -0.2, -1.1, -1.8],    // child 2
+        [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2],       // child 3 (unvisited)
+        [-0.5, 1.5, 2.1, 2.4, 0.7, 0.1, -0.8, -1.5],    // child 4 (child of 2)
+    ];
+    let scale_row = |r: &[f32; 8]| -> [f32; 8] {
+        r.map(|x| {
+            let v = x * scale;
+            cap * (v / cap).clamp(-10.0, 10.0).tanh()
+        })
+    };
+    for seed in [42u64, 1337, 9999] {
+        // Compute what plain sequential sampling would draw along path 0 -> child 2 -> child 4.
+        let mut rng_ref = Rng::new(seed);
+        let t0 = sample::sample(&scale_row(&rows[0]), &cfg, &mut rng_ref);
+        let t1 = sample::sample(&scale_row(&rows[2]), &cfg, &mut rng_ref);
+        let t2 = sample::sample(&scale_row(&rows[4]), &cfg, &mut rng_ref);
+        let tree = DraftTree {
+            tokens: vec![0, (t0 + 1) % vocab as u32, t0, (t1 + 1) % vocab as u32, t1],
+            parents: vec![-1, 0, 0, 1, 2],
+            depths: vec![0, 1, 1, 2, 2],
+            anc_masks: vec![1, 3, 5, 11, 21],
+            node_probs: vec![1.0, 0.5, 0.4, 0.3, 0.2],
+        };
+        let mut flat: Vec<f32> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+        let mut rng_tree = Rng::new(seed);
+        let mut got = Vec::new();
+        let (path, emitted, accepted, last, stop) = verify_tree_sampled(
+            &tree,
+            &mut flat,
+            vocab,
+            scale,
+            cap,
+            &cfg,
+            &mut rng_tree,
+            &mut |tok| {
+                got.push(tok);
+                true
+            },
+        )?;
+        assert_eq!(path, vec![0, 2, 4]);
+        assert_eq!((emitted, accepted, last, stop), (3, 2, t2, false));
+        assert_eq!(got, vec![t0, t1, t2]);
+        assert_eq!(rng_tree.next_f64().to_bits(), rng_ref.next_f64().to_bits());
     }
     Ok(())
 }
