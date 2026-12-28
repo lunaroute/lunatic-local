@@ -104,6 +104,19 @@ impl DraftTree {
     }
 }
 
+#[cfg(test)]
+pub(super) fn build_calibrated_tree_pub(
+    anchor: u32,
+    tree_size: usize,
+    vocab: u32,
+    cand_ids: &[[u32; TOP_K]],
+    unary_vals: &[[f32; TOP_K]],
+    trans_edges: &[[[f32; TOP_K]; TOP_K]],
+    cfg: &TreeConfig,
+) -> DraftTree {
+    build_calibrated_tree(anchor, tree_size, vocab, cand_ids, unary_vals, trans_edges, cfg)
+}
+
 /// Calibrated best-first draft tree expansion (matching vLLM PR #78331 `build_calibrated_tree_cpu`).
 /// Builds up to 32 nodes using `u32` ancestor bitmasks and calibrated FP32 transition scoring.
 fn build_calibrated_tree(

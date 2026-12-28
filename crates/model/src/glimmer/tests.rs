@@ -1623,3 +1623,145 @@ fn compact_tree_kv_ascending_ring_wrap() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "Metal tree overhead microbenchmark; run on an idle Mac"]
+fn tree_micro_bench() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    // 1. CPU calibrated tree builder latency (15x16x16 lattice -> Tree-8 / Tree-16 / Tree-32).
+    let mut cand_ids = vec![[0u32; 16]; 15];
+    let mut unary = vec![[0.0f32; 16]; 15];
+    let mut trans = vec![[[0.0f32; 16]; 16]; 15];
+    for s in 0..15 {
+        for c in 0..16 {
+            cand_ids[s][c] = (1000 + s * 32 + c) as u32;
+            unary[s][c] = 4.0 - 0.35 * c as f32;
+            for p in 0..16 {
+                trans[s][p][c] = ((s * 7 + p * 3 + c) as f32 * 0.2).sin();
+            }
+        }
+    }
+    let cfg = dflash::TreeConfig {
+        enabled: true,
+        fixed_size: None,
+        inv_temp: 0.65,
+        beta0: 1.0,
+        beta_deep: 1.0,
+        gamma: 1.0,
+    };
+    eprintln!("=== Glimmer Metal Tree Microbenchmark (real 30B shapes, pos0=2048) ===");
+    for sz in [8usize, 16, 32] {
+        let mut us = [0f64; 9];
+        for sample in &mut us {
+            let t0 = Instant::now();
+            for _ in 0..100 {
+                let t = dflash::build_calibrated_tree_pub(42, sz, 202048, &cand_ids, &unary, &trans, &cfg);
+                std::hint::black_box(t);
+            }
+            *sample = t0.elapsed().as_secs_f64() * 1e6 / 100.0;
+        }
+        us.sort_by(f64::total_cmp);
+        eprintln!("  cpu build_calibrated_tree N={sz:2}: {:6.2} us", us[4]);
+    }
+
+    fn med5(mut f: impl FnMut() -> Result<f64>) -> Result<f64> {
+        let mut ts = [0f64; 5];
+        for t in &mut ts {
+            *t = f()?;
+        }
+        ts.sort_by(f64::total_cmp);
+        Ok(ts[2])
+    }
+    // 2. Metal OP 17 tree vs linear vs OP 18 attention (32H / 2KV / D=128, pos0=2048, window=2048, 52 dispatches in 1 recorded cmd).
+    let (heads, kv, ring, window, pos0) = (32usize, 2usize, 2112usize, 2048usize, 2048usize);
+    let q_buf = gpu.alloc((32 * heads * 128 * 4) as u64)?;
+    let gate_buf = gpu.alloc((32 * heads * 128 * 4) as u64)?;
+    let out_buf = gpu.alloc((32 * heads * 128 * 4) as u64)?;
+    let frame_buf = gpu.alloc((FRAME_WORDS * 4) as u64)?;
+    for kv_q8 in [false, true] {
+        let cache_words = if kv_q8 { kv * 68 } else { kv * 128 };
+        let cache_buf = gpu.alloc((ring * cache_words * 4) as u64)?;
+        let p17 = pipeline_with_kv(&gpu, 17, 0, &[&q_buf, &cache_buf, &gate_buf, &out_buf, &frame_buf], kv_q8)?;
+        let p18 = pipeline_with_kv(&gpu, 18, 0, &[&q_buf, &cache_buf, &gate_buf, &out_buf, &frame_buf], kv_q8)?;
+        let params = [heads as u32, kv as u32, ring as u32, window as u32, 0, 0, 0, 0];
+        for n in [8usize, 16, 32] {
+            let tree = dflash::build_calibrated_tree_pub(42, n, 202048, &cand_ids, &unary, &trans, &cfg);
+            let mut f_tree = vec![0u32; FRAME_WORDS as usize];
+            f_tree[0] = pos0 as u32;
+            f_tree[1] = n as u32;
+            f_tree[2] = 2;
+            for i in 0..n {
+                f_tree[8 + i] = pos0 as u32 + tree.depths[i];
+                f_tree[264 + i] = tree.anc_masks[i];
+            }
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&f_tree))?;
+            let it17: Vec<_> = (0..52)
+                .map(|_| Item::Dispatch2(&p17, bytemuck::cast_slice(&params), (heads / 4) as u32, n as u32, true))
+                .collect();
+            let rec17 = gpu.record_items(&it17)?;
+            for _ in 0..3 { gpu.submit_recorded(&rec17)?; }
+            let t_tree = med5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(&rec17)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?;
+
+            f_tree[2] = 0;
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&f_tree))?;
+            for _ in 0..3 { gpu.submit_recorded(&rec17)?; }
+            let t_lin17 = med5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(&rec17)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?;
+
+            let it18: Vec<_> = (0..52)
+                .map(|_| Item::Dispatch2(&p18, bytemuck::cast_slice(&params), (heads / 4) as u32, (n as u32).div_ceil(2), true))
+                .collect();
+            let rec18 = gpu.record_items(&it18)?;
+            for _ in 0..3 { gpu.submit_recorded(&rec18)?; }
+            let t_lin18 = med5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(&rec18)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?;
+            eprintln!(
+                "  52L attn kv={} N={n:2}: OP17_tree={t_tree:6.2}ms  OP17_lin={t_lin17:6.2}ms  OP18_lin={t_lin18:6.2}ms",
+                if kv_q8 { "Q8_0" } else { "FP16" }
+            );
+        }
+    }
+
+    // 3. Full 52 target + 5 draft KV ascending compaction latency (worst-case non-identity path).
+    let mut tgt_bufs = Vec::with_capacity(52);
+    for _ in 0..52 {
+        tgt_bufs.push(gpu.alloc((ring * kv * 128 * 4) as u64)?);
+    }
+    let mut dft_bufs = Vec::with_capacity(5);
+    for _ in 0..5 {
+        dft_bufs.push(gpu.alloc((ring * 8 * 128 * 4) as u64)?);
+    }
+    for (label, path) in [
+        ("emitted=4 (3 copies/layer)", vec![0usize, 2, 4, 7]),
+        ("emitted=8 (7 copies/layer)", vec![0usize, 2, 4, 6, 8, 10, 12, 15]),
+        ("emitted=16 (15 copies/layer)", vec![0usize, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 19, 21, 23, 25]),
+    ] {
+        let mut copies = Vec::new();
+        for b in &tgt_bufs {
+            compact_ring_kv_items(b, ring, kv * 128 * 4, 2040, &path, path.len(), &mut copies);
+        }
+        for b in &dft_bufs {
+            compact_ring_kv_items(b, ring, 8 * 128 * 4, 2040, &path, path.len(), &mut copies);
+        }
+        for _ in 0..3 { gpu.run_items(&copies, 1)?; }
+        let ms = med5(|| {
+            let s = Instant::now();
+            gpu.run_items(&copies, 1)?;
+            Ok(s.elapsed().as_secs_f64() * 1e3)
+        })?;
+        eprintln!("  52L+5L KV compact {label} ({} copies): {ms:6.3} ms", copies.len());
+    }
+    Ok(())
+}
