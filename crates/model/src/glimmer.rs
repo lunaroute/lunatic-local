@@ -1365,8 +1365,8 @@ impl Glimmer {
             frame[8 + i] = pos as u32 + tree.depths[i];
             frame[264 + i] = tree.anc_masks[i];
         }
-        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
         let resident = self.decode.len() == 1;
         let result = if resident && (n == 8 || n == 16) && self.verify_cmds.is_some() {
             let cmds = self.verify_cmds.as_ref().unwrap();

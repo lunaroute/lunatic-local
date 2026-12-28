@@ -131,7 +131,11 @@ fn build_calibrated_tree(
             let mut mx = f32::NEG_INFINITY;
             for c in 0..TOP_K {
                 let cid = cand_ids[step][c];
-                let sc = unary_vals[step][c] + beta * trans_edges[step][p][c];
+                let sc = if beta == 0.0 {
+                    unary_vals[step][c]
+                } else {
+                    unary_vals[step][c] + beta * trans_edges[step][p][c]
+                };
                 if cid < vocab && sc.is_finite() {
                     valid[c] = true;
                     let z = sc * inv_temp;
@@ -954,15 +958,14 @@ impl Draft {
         let mut cand_ids = [[u32::MAX; TOP_K]; MAX_STEPS];
         let mut unary_vals = [[f32::NEG_INFINITY; TOP_K]; MAX_STEPS];
         for (step, row) in pairs.chunks_exact(self.pairs_per_row).take(eff_steps).enumerate() {
-            let top = top16(row);
-            for (k, &idx) in top.iter().enumerate() {
+            let top = top16_checked(row);
+            for (k, slot) in top.iter().enumerate() {
+                let Some(idx) = *slot else {
+                    continue;
+                };
                 let [val, raw_tok] = row[idx];
                 unary_vals[step][k] = val;
-                cand_ids[step][k] = if val.is_finite() {
-                    self.map_shortlist_id(raw_tok as u32)
-                } else {
-                    u32::MAX
-                };
+                cand_ids[step][k] = self.map_shortlist_id(raw_tok as u32);
             }
         }
 
@@ -1038,21 +1041,51 @@ impl Draft {
 // Merge the sorted partition winners, keeping earlier IDs on ties.
 fn top16(pairs: &[[f32; 2]]) -> [usize; 16] {
     let mut ids = [0; 16];
-    let mut values = [f32::NEG_INFINITY; 16];
+    for (dst, src) in ids.iter_mut().zip(top16_checked(pairs)) {
+        if let Some(i) = src {
+            *dst = i;
+        }
+    }
+    ids
+}
+
+fn top16_checked(pairs: &[[f32; 2]]) -> [Option<usize>; TOP_K] {
+    let mut ids = [None; TOP_K];
+    let mut values = [f32::NEG_INFINITY; TOP_K];
     for (id, &[score, _]) in pairs.iter().enumerate() {
-        if !score.is_finite() || score <= values[15] {
+        if !score.is_finite() || score <= values[TOP_K - 1] {
             continue;
         }
-        let mut j = 15;
+        let mut j = TOP_K - 1;
         while j > 0 && score > values[j - 1] {
             values[j] = values[j - 1];
             ids[j] = ids[j - 1];
             j -= 1;
         }
         values[j] = score;
-        ids[j] = id;
+        ids[j] = Some(id);
     }
     ids
+}
+
+fn tree_round_sizes(
+    fixed_size: Option<usize>,
+    width: usize,
+    left: usize,
+    max_ver_rows: usize,
+    max_ctx_n: usize,
+) -> (usize, usize) {
+    // Cap req_tree to `left` (not `left + 1`) because a depth-(n-1) chain emits up to `n` tokens.
+    let req_tree = fixed_size
+        .unwrap_or(width + 1)
+        .min(left)
+        .min(max_ver_rows)
+        .min(MAX_TREE_NODES)
+        .min(max_ctx_n)
+        .max(2);
+    // Cap draft_n to `max_ctx_n` so OP 9 never wraps the draft KV ring onto live prefix slot 0.
+    let draft_n = if req_tree <= 8 { 8 } else { 16 }.min(max_ctx_n).max(2);
+    (req_tree, draft_n)
 }
 
 #[test]
@@ -1402,6 +1435,66 @@ fn tree_config_parses_gb10_and_pr78331_knobs() {
     // TREE_TEMP takes precedence over TREE_TAU when both are set.
     let both = TreeConfig::parse(Some("16"), Some("0.5"), Some("1.5"), None, None, None);
     assert!((both.inv_temp - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn tree_round_sizes_never_exceed_left_or_remaining_ctx() {
+    // Finding 1: fixed_size=16 with left=2 must cap req_tree to left (2), never left+1 (3),
+    // otherwise a full chain match emits 3 tokens and underflows `left -= emitted`.
+    let (req_tree, draft_n) = tree_round_sizes(Some(16), 15, 2, 64, 100);
+    assert_eq!(req_tree, 2);
+    assert_eq!(draft_n, 8);
+
+    // Finding 2: near ctx boundary (max_ctx_n=4), draft_n must ALSO be <= max_ctx_n
+    // so OP 9 never wraps the draft KV ring onto live prefix slot 0.
+    let (req_tree2, draft_n2) = tree_round_sizes(Some(16), 15, 20, 64, 4);
+    assert_eq!(req_tree2, 4);
+    assert_eq!(draft_n2, 4);
+
+    // Normal Tree-32 room uses draft_n=16, req_tree=32.
+    let (req_tree3, draft_n3) = tree_round_sizes(Some(32), 7, 100, 64, 500);
+    assert_eq!(req_tree3, 32);
+    assert_eq!(draft_n3, 16);
+}
+
+#[test]
+fn top16_checked_does_not_duplicate_slot_zero_when_sparse() {
+    let mut row = [[f32::NEG_INFINITY, 0.0]; 32];
+    row[0] = [5.0, 42.0];
+    row[1] = [4.0, 43.0];
+    row[2] = [3.0, 44.0];
+    let top = top16_checked(&row);
+    assert_eq!(top[0], Some(0));
+    assert_eq!(top[1], Some(1));
+    assert_eq!(top[2], Some(2));
+    for slot in &top[3..] {
+        assert_eq!(*slot, None, "unfilled top16 slot must be None, not duplicate slot 0");
+    }
+}
+
+#[test]
+fn beta_zero_ignores_nonfinite_transition_edges() {
+    let mut cand_ids = vec![[u32::MAX; TOP_K]; 1];
+    let mut unary = vec![[f32::NEG_INFINITY; TOP_K]; 1];
+    let mut trans = vec![[[f32::INFINITY; TOP_K]; TOP_K]; 1];
+    cand_ids[0][0] = 10;
+    cand_ids[0][1] = 11;
+    unary[0][0] = 3.0;
+    unary[0][1] = 2.0;
+    trans[0][0][1] = f32::NAN;
+    let cfg = TreeConfig {
+        enabled: true,
+        fixed_size: None,
+        inv_temp: 1.0,
+        beta0: 0.0,
+        beta_deep: 0.0,
+        gamma: 1.0,
+    };
+    let tree = build_calibrated_tree(7, 3, 100, &cand_ids, &unary, &trans, &cfg);
+    assert_eq!(tree.tokens[1], 10);
+    assert_eq!(tree.tokens[2], 11);
+    assert_eq!(tree.parents[1], 0);
+    assert_eq!(tree.parents[2], 0);
 }
 
 #[test]
@@ -2052,18 +2145,13 @@ impl Glimmer {
 
             let (n, draft_time, emitted, accepted, last, stop, used_bp, tree_round) =
                 if !copying && tree_cfg.enabled {
-                    let req_tree = match tree_cfg.fixed_size {
-                        Some(sz) => sz.min(max_ver_rows).min(MAX_TREE_NODES).min(left + 1),
-                        None => left.min(width + 1).min(max_ver_rows).min(MAX_TREE_NODES),
-                    }
-                    .min(max_ctx_n)
-                    .max(2);
-                    let draft_n = if req_tree <= 8 {
-                        8.min(self.ctx)
-                    } else {
-                        16.min(self.ctx)
-                    }
-                    .max(2);
+                    let (req_tree, draft_n) = tree_round_sizes(
+                        tree_cfg.fixed_size,
+                        width,
+                        left,
+                        max_ver_rows,
+                        max_ctx_n,
+                    );
                     let mut tree = self.propose_tree(gpu, anchor, draft_n, req_tree, &tree_cfg)?;
                     // Best-first prefix optimality: truncating Tree-16 to 8 yields the exact Tree-8.
                     if sampled_cfg.is_none()
@@ -2266,15 +2354,20 @@ impl Glimmer {
                     );
                 }
             } else {
-                if low_acceptance(previous, accepted, n - 1) {
+                let eff_prop = if tree_round {
+                    (n - 1).min(MAX_STEPS)
+                } else {
+                    n - 1
+                };
+                if low_acceptance(previous, accepted, eff_prop) {
                     // Pause for 16 tokens and retry at N=8 rather than disabling DFlash permanently!
                     draft_pause = 16;
                     previous = None;
                     width = 7.min(limit);
                 } else {
-                    previous = Some((accepted, n - 1));
+                    previous = Some((accepted, eff_prop));
                     if adaptive {
-                        width = if accepted >= (n - 1).saturating_sub(1) { 15 } else { 7 };
+                        width = if accepted >= eff_prop.saturating_sub(1) { 15 } else { 7 };
                     } else if accepted < 3 && limit > 7 {
                         width = 7;
                     } else {
