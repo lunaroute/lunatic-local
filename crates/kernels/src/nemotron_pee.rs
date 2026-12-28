@@ -10,6 +10,7 @@ use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
 pub const NEMOTRON_PEE_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_pee_ops.spv"));
+pub const PEE_MM_GENERIC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pee_mm_generic.spv"));
 pub const PEE_ATTN_D128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pee_attn_d128.spv"));
 /// AMD RDNA 3/3.5 Wave32 (`16x16x16`) variant of the PEE attention; `PEE_ATTN_D128_SPV` is the
 /// generic threadwise kernel on Linux and the native Metal blob on macOS.
@@ -90,6 +91,30 @@ pub fn pipe_pee_op(
     )
 }
 
+/// `LUNATIC_PEE_MM`: unset / `auto` -> the device default (Intel XMX `qwen4_mm`, RDNA WMMA);
+/// `generic` -> the threadwise `pee_mm_generic` shader. Anything else is an error.
+pub fn pee_mm_use_generic(v: Option<&str>) -> Result<bool> {
+    match v {
+        None | Some("" | "auto") => Ok(false),
+        Some("generic") => Ok(true),
+        Some(other) => anyhow::bail!("LUNATIC_PEE_MM={other}: expected `auto` or `generic`"),
+    }
+}
+
+/// Generic threadwise F16 GEMM (`pee_mm_generic.comp`, wg 128, 64x64 tile); `LUNATIC_PEE_MM=generic`.
+pub fn pipe_pee_mm_generic(gpu: &Gpu, l: DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf) -> Result<Pipe> {
+    use crate::qwen4::PcQ4Mm;
+    let _ = (l.wg, l.sg_m, l.swap);
+    gpu.new_pipe_sg(
+        PEE_MM_GENERIC_SPV,
+        &[w, dummy, x, y, dummy, dummy],
+        std::mem::size_of::<PcQ4Mm>() as u32,
+        128,
+        &[],
+        0,
+    )
+}
+
 /// F16 GEMM with RNE F16 output (matching CUDA/torch), used by the PEE encoder.
 pub fn pipe_pee_mm(gpu: &Gpu, l: DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf) -> Result<Pipe> {
     #[cfg(target_os = "macos")]
@@ -101,6 +126,9 @@ pub fn pipe_pee_mm(gpu: &Gpu, l: DiarMmL, w: &Buf, x: &Buf, y: &Buf, dummy: &Buf
     #[cfg(not(target_os = "macos"))]
     {
         use crate::qwen4::Q4_MM_F16;
+        if pee_mm_use_generic(std::env::var("LUNATIC_PEE_MM").ok().as_deref())? {
+            return pipe_pee_mm_generic(gpu, l, w, x, y, dummy);
+        }
         if gpu.coopmat.f16_m == 16 {
             use crate::qwen4::PcQ4Mm;
             gpu.new_pipe_sg(
@@ -154,5 +182,19 @@ pub fn pipe_pee_attn(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, y: &Buf) -> Result<Pi
             &[(2, 64)],
             32,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pee_mm_use_generic;
+
+    #[test]
+    fn pee_mm_use_generic_parses_env() {
+        assert!(!pee_mm_use_generic(None).unwrap());
+        assert!(!pee_mm_use_generic(Some("auto")).unwrap());
+        assert!(!pee_mm_use_generic(Some("")).unwrap());
+        assert!(pee_mm_use_generic(Some("generic")).unwrap());
+        assert!(pee_mm_use_generic(Some("bogus")).is_err());
     }
 }

@@ -7,7 +7,7 @@ const OWNED: &[&str] = &[
     "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
     "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
     "nemotron_decision_ops", "nemotron_decision_attn",
-    "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk",
+    "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk", "pee_mm_generic",
     "voice_id_ops", "voice_id_fbank",
 ];
 

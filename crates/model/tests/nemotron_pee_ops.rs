@@ -311,6 +311,39 @@ fn pee_attn_d128_f16_weights_match_emulation() {
     assert!(cos > 0.9999 && err < 4e-3, "err={err} cos={cos}");
 }
 
+/// Generic threadwise F16 GEMM (`pipe_pee_mm_generic`, the `LUNATIC_PEE_MM=generic` fallback)
+/// matches an F32 CPU matmul rounded to F16, including token and row tails.
+#[test]
+fn pee_mm_generic_matches_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+    let mut rng = Rng(67);
+    let lay = pee_mm_layout(&gpu);
+    let dm = buf_zero(&gpu, 16);
+    for (m, n, k) in [(1280usize, 64usize, 5120usize), (192, 17, 1280), (64, 1, 512)] {
+        let (bw, w) = buf_f16(&gpu, &rng.vec(m * k, -0.5, 0.5));
+        let (bx, x) = buf_f16(&gpu, &rng.vec(n * k, -1.5, 1.5));
+        let by = buf_zero(&gpu, n * m * 2);
+        let pipe = pipe_pee_mm_generic(&gpu, lay, &bw, &bx, &by, &dm).unwrap();
+        let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+        run(&gpu, &pipe, bytemuck::bytes_of(&pc), pee_mm_grid(lay, m as u32, n as u32));
+        let got = read_f16(&gpu, &by, n * m);
+        let mut want = vec![0f32; n * m];
+        for t in 0..n {
+            for r in 0..m {
+                let mut acc = 0f32;
+                for kk in 0..k {
+                    acc += x[t * k + kk] * w[r * k + kk];
+                }
+                want[t * m + r] = f16::from_f32(acc).to_f32();
+            }
+        }
+        let err = max_abs(&got, &want);
+        let cos = cosine(&got, &want);
+        println!("pee_mm_generic ({m}x{n}x{k}) max abs err {err:.3e} cos {cos:.6}");
+        assert!(cos > 0.99999 && err <= 1e-2, "pee_mm_generic ({m}x{n}x{k}) err={err} cos={cos}");
+    }
+}
+
 /// Speaker fusion: 8-frame sigmoid pool + threshold + LN(8) + LN(D) + diar kernel injection.
 #[test]
 fn pee_fuse_inplace_matches_cpu() {

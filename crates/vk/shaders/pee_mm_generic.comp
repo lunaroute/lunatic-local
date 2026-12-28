@@ -1,0 +1,85 @@
+#version 450
+// Generic threadwise F16 GEMM for the Nemotron 3.5 Transcribe PEE encoder: no cooperative matrix,
+// no subgroup shuffles. 64 (M) x 64 (N) output tile, wg 128 (16 x 8 threads, 4 rows x 8 tokens
+// per thread), F32 accumulate, F16 round-to-nearest-even store.
+// b0 = weights f16 [M, K] (packed pairs), b2 = x f16 [N, K] (packed pairs), b3 = y f16 [N, M].
+// Push: pc.m = M (even), pc.n = N, pc.k = K (K % 32 == 0); split_k / hc unused.
+// Grid: (ceil(M/64), ceil(N/64), 1), same as the tile kernels (`pee_mm_grid`).
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Cd { uint codes[]; } c;
+layout(binding = 2) readonly buffer Xu { uint u[]; } xu;
+layout(binding = 3) buffer Yu { uint u[]; } yu;
+
+layout(push_constant) uniform Pc {
+    uint m;
+    uint n;
+    uint k;
+    uint split_k;
+    uint hc;
+} pc;
+
+const uint BK = 32u;
+shared float sw[64u * BK];
+shared float sx[64u * BK];
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * 64u;
+    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint M = pc.m, N = pc.n, K = pc.k;
+    uint tid = gl_LocalInvocationIndex;
+    uint tx = tid & 15u; // rows: tx*4 .. tx*4+3
+    uint ty = tid >> 4u; // tokens: ty*8 .. ty*8+7
+    float acc[4][8];
+    for (uint i = 0u; i < 4u; ++i)
+        for (uint j = 0u; j < 8u; ++j) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        // 64 rows (or tokens) x 16 words = 1024 words, 128 threads -> 8 words each.
+        for (uint t = 0u; t < 8u; ++t) {
+            uint wi = tid + t * 128u;
+            uint row = wi >> 4u;
+            uint kw = wi & 15u;
+            uint kk = kw * 2u;
+            float lo = 0.0, hi = 0.0;
+            uint gr = row0 + row;
+            if (gr < M) {
+                vec2 v = unpackHalf2x16(c.codes[((gr * K + k0) >> 1u) + kw]);
+                lo = v.x;
+                hi = v.y;
+            }
+            sw[row * BK + kk] = lo;
+            sw[row * BK + kk + 1u] = hi;
+            lo = 0.0;
+            hi = 0.0;
+            uint gtok = tok0 + row;
+            if (gtok < N) {
+                // Word index for half offset (gtok*K + k0 + 2*kw).
+                vec2 v = unpackHalf2x16(xu.u[((gtok * K + k0) >> 1u) + kw]);
+                lo = v.x;
+                hi = v.y;
+            }
+            sx[row * BK + kk] = lo;
+            sx[row * BK + kk + 1u] = hi;
+        }
+        barrier();
+        for (uint kk = 0u; kk < BK; ++kk) {
+            float a[4], b[8];
+            for (uint i = 0u; i < 4u; ++i) a[i] = sw[(tx * 4u + i) * BK + kk];
+            for (uint j = 0u; j < 8u; ++j) b[j] = sx[(ty * 8u + j) * BK + kk];
+            for (uint i = 0u; i < 4u; ++i)
+                for (uint j = 0u; j < 8u; ++j) acc[i][j] += a[i] * b[j];
+        }
+        barrier();
+    }
+    for (uint j = 0u; j < 8u; ++j) {
+        uint tok = tok0 + ty * 8u + j;
+        if (tok >= N) continue;
+        for (uint i = 0u; i < 4u; i += 2u) {
+            uint row = row0 + tx * 4u + i;
+            if (row >= M) continue;
+            // M is even, so row < M implies row + 1 < M and the pair is one aligned word.
+            yu.u[(tok * M + row) >> 1u] = packHalf2x16(vec2(acc[i][j], acc[i + 1u][j]));
+        }
+    }
+}
