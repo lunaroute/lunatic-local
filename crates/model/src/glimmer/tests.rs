@@ -1583,3 +1583,43 @@ fn tree_draft_rope_op9_uses_logical_depth() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn compact_tree_kv_ascending_ring_wrap() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let (ring, row_words, start) = (12usize, 64usize, 9usize);
+    let row_bytes = row_words * 4;
+    let init: Vec<u32> = (0..ring)
+        .flat_map(|slot| (0..row_words).map(move |w| (slot as u32) * 1000 + w as u32))
+        .collect();
+    let buf = upload(&gpu, &init)?;
+
+    // Identity path must emit zero copies.
+    let mut id_items = Vec::new();
+    compact_ring_kv_items(&buf, ring, row_bytes, start, &[0, 1, 2, 3], 4, &mut id_items);
+    assert!(id_items.is_empty(), "identity path should emit zero copies");
+
+    // Non-identity path straddling wrap boundary (9, 10, 11, 0, 1, 2, 3, 4).
+    let path = [0usize, 2, 5, 7];
+    let mut items = Vec::new();
+    compact_ring_kv_items(&buf, ring, row_bytes, start, &path, path.len(), &mut items);
+    assert_eq!(items.len(), 3);
+    gpu.run_items(&items, 1)?;
+    let mut got = vec![0u32; ring * row_words];
+    gpu.read_buf(&buf, bytemuck::cast_slice_mut(&mut got))?;
+    for (r, &src) in path.iter().enumerate() {
+        let dst_slot = (start + r) % ring;
+        let orig_slot = (start + src) % ring;
+        let expected: Vec<u32> = (0..row_words)
+            .map(|w| (orig_slot as u32) * 1000 + w as u32)
+            .collect();
+        assert_eq!(
+            &got[dst_slot * row_words..(dst_slot + 1) * row_words],
+            expected.as_slice(),
+            "compacted slot r={r} (phys {dst_slot}) did not match original src={src} (phys {orig_slot})"
+        );
+    }
+    Ok(())
+}

@@ -33,9 +33,27 @@ pub(super) struct TreeConfig {
 
 impl TreeConfig {
     pub(super) fn from_env() -> Self {
+        Self::parse(
+            std::env::var("LUNATIC_GLIMMER_TREE").ok().as_deref(),
+            std::env::var("LUNATIC_GLIMMER_TREE_TEMP").ok().as_deref(),
+            std::env::var("LUNATIC_GLIMMER_TREE_TAU").ok().as_deref(),
+            std::env::var("LUNATIC_GLIMMER_TREE_BETA0").ok().as_deref(),
+            std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP").ok().as_deref(),
+            std::env::var("LUNATIC_GLIMMER_TREE_GAMMA").ok().as_deref(),
+        )
+    }
+
+    fn parse(
+        tree: Option<&str>,
+        temp: Option<&str>,
+        tau: Option<&str>,
+        beta0: Option<&str>,
+        beta_deep: Option<&str>,
+        gamma: Option<&str>,
+    ) -> Self {
         let mut enabled = true;
         let mut fixed_size = None;
-        if let Ok(raw) = std::env::var("LUNATIC_GLIMMER_TREE") {
+        if let Some(raw) = tree {
             let s = raw.trim();
             if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
                 enabled = false;
@@ -45,37 +63,17 @@ impl TreeConfig {
                 }
             }
         }
-        let inv_temp = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .or_else(|| {
-                std::env::var("LUNATIC_GLIMMER_TREE_TAU")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .map(|tau| 1.0 / tau.clamp(0.1, 10.0))
-            })
+        let parse_f = |o: Option<&str>| {
+            o.and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let inv_temp = parse_f(temp)
+            .or_else(|| parse_f(tau).map(|t| 1.0 / t.clamp(0.1, 10.0)))
             .unwrap_or(0.65)
             .clamp(0.1, 10.0);
-        let beta0 = std::env::var("LUNATIC_GLIMMER_TREE_BETA0")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 10.0);
-        let beta_deep = std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 10.0);
-        let gamma = std::env::var("LUNATIC_GLIMMER_TREE_GAMMA")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.1, 1.0);
+        let beta0 = parse_f(beta0).unwrap_or(1.0).clamp(0.0, 10.0);
+        let beta_deep = parse_f(beta_deep).unwrap_or(1.0).clamp(0.0, 10.0);
+        let gamma = parse_f(gamma).unwrap_or(1.0).clamp(0.1, 1.0);
         Self {
             enabled,
             fixed_size,
@@ -419,10 +417,11 @@ impl VerifyMode {
         step: &'a Step,
         n: u32,
         projection: Projection,
+        tree_safe: bool,
         items: &mut Vec<Item<'a>>,
     ) {
         if self != Self::SampledDecode {
-            step.push_items(n, Some(projection), false, false, items);
+            step.push_items(n, Some(projection), tree_safe, false, items);
             return;
         }
         // A tiled reduction can change a Q8 rounding decision, then alter
@@ -1386,6 +1385,26 @@ fn verifies_only_the_matching_prefix() -> Result<()> {
 }
 
 #[test]
+fn tree_config_parses_gb10_and_pr78331_knobs() {
+    let def = TreeConfig::parse(None, None, None, None, None, None);
+    assert!(def.enabled && def.fixed_size.is_none());
+    assert!((def.inv_temp - 0.65).abs() < 1e-6);
+    assert_eq!((def.beta0, def.beta_deep, def.gamma), (1.0, 1.0, 1.0));
+
+    let off = TreeConfig::parse(Some("0"), None, None, None, None, None);
+    assert!(!off.enabled);
+
+    let pr = TreeConfig::parse(Some("32"), None, Some("1.5"), Some("0.0"), Some("0.5"), Some("0.9"));
+    assert!(pr.enabled && pr.fixed_size == Some(32));
+    assert!((pr.inv_temp - 1.0 / 1.5).abs() < 1e-6);
+    assert_eq!((pr.beta0, pr.beta_deep, pr.gamma), (0.0, 0.5, 0.9));
+
+    // TREE_TEMP takes precedence over TREE_TAU when both are set.
+    let both = TreeConfig::parse(Some("16"), Some("0.5"), Some("1.5"), None, None, None);
+    assert!((both.inv_temp - 0.5).abs() < 1e-6);
+}
+
+#[test]
 fn calibrated_tree_matches_pr78331_and_respects_beta_zero() {
     let mut cand_ids = vec![[0u32; TOP_K]; 4];
     let mut unary = vec![[f32::NEG_INFINITY; TOP_K]; 4];
@@ -1802,8 +1821,17 @@ impl Glimmer {
             Some(sl) => format!("shortlist={}", sl.s2t.len()),
             None => format!("vocab={V}"),
         };
+        let tree_cfg = TreeConfig::from_env();
+        let mode_note = if tree_cfg.enabled {
+            match tree_cfg.fixed_size {
+                Some(sz) => format!("calibrated Tree-{sz}"),
+                None => "calibrated tree".to_owned(),
+            }
+        } else {
+            "Viterbi DP".to_owned()
+        };
         eprintln!(
-            "Glimmer DFlash-2: {width} proposals ({sl_note}, Viterbi DP), {} MiB assistant, greedy & sampled",
+            "Glimmer DFlash-2: {width} proposals ({sl_note}, {mode_note}), {} MiB assistant, greedy & sampled",
             bytes >> 20
         );
         Ok((gpu, model))
@@ -1826,13 +1854,12 @@ impl Glimmer {
         Ok(())
     }
 
-    fn propose_viterbi(
+    fn run_draft_propose_gpu(
         &mut self,
         gpu: &Gpu,
         anchor: u32,
         n: usize,
-        out_probs: Option<&mut Vec<f32>>,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<(Vec<f32>, Vec<[f32; 2]>)> {
         if let Some(ref mut d) = self.draft {
             d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
         }
@@ -1897,7 +1924,32 @@ impl Glimmer {
         gpu.read_buf(&self.buffers[d.gate], bytemuck::cast_slice_mut(&mut gates))?;
         let mut pairs = vec![[0f32; 2]; (n - 1) * ppr];
         gpu.read_buf(&self.buffers[d.pairs], bytemuck::cast_slice_mut(&mut pairs))?;
+        Ok((gates, pairs))
+    }
+
+    fn propose_viterbi(
+        &mut self,
+        gpu: &Gpu,
+        anchor: u32,
+        n: usize,
+        out_probs: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<u32>> {
+        let (gates, pairs) = self.run_draft_propose_gpu(gpu, anchor, n)?;
+        let d = self.draft.as_ref().unwrap();
         Ok(d.viterbi_select(anchor, n, &gates, &pairs, out_probs))
+    }
+
+    fn propose_tree(
+        &mut self,
+        gpu: &Gpu,
+        anchor: u32,
+        draft_n: usize,
+        tree_size: usize,
+        cfg: &TreeConfig,
+    ) -> Result<DraftTree> {
+        let (gates, pairs) = self.run_draft_propose_gpu(gpu, anchor, draft_n)?;
+        let d = self.draft.as_ref().unwrap();
+        Ok(d.tree_select(anchor, draft_n, tree_size, &gates, &pairs, cfg))
     }
 
     pub(super) fn speculate(
@@ -1942,6 +1994,7 @@ impl Glimmer {
         let mut ewma_emp_acc = 4.0f32;
         let mut ewma_pred_acc = 4.0f32;
         let dyn_verify = std::env::var("LUNATIC_GLIMMER_DYN_VERIFY").as_deref() != Ok("0");
+        let tree_cfg = TreeConfig::from_env();
 
         while left > 0 {
             let start = self.history.len();
@@ -1967,7 +2020,8 @@ impl Glimmer {
                 None => !is_rep && (draft_pause > 0 || (adaptive && previous.is_none())),
             };
 
-            if !copying && (wait || left == 1) {
+            let max_ctx_n = self.ctx.saturating_sub(start);
+            if !copying && (wait || left == 1 || max_ctx_n < 2) {
                 if let Some(bd) = &mut burst {
                     bd.push_committed(&[anchor]);
                 }
@@ -1990,115 +2044,203 @@ impl Glimmer {
             }
 
             let mut pred_acc_this_round = 0.0f32;
-            let (block, used_bp) = match copy_prop {
-                Some(bp) => {
-                    let cap = if (33..=48).contains(&left) { 32 } else { left };
-                    let d = bp.tokens.len().min(cap.min(copy_width).saturating_sub(1));
-                    let mut b = Vec::with_capacity(1 + d);
-                    b.push(anchor);
-                    b.extend_from_slice(&bp.tokens[..d]);
-                    (b, Some(bp))
-                }
-                None => {
-                    let req_n = left.min(width + 1);
-                    let mut b = self.propose_viterbi(
-                        gpu,
-                        anchor,
-                        req_n,
-                        if sampled_cfg.is_none() && dyn_verify {
-                            Some(&mut step_probs)
-                        } else {
-                            None
-                        },
-                    )?;
-                    // Calibrated M4/M5 post-draft cost-line gating (`N = 16 -> N = 8` pre-recorded verify!):
-                    // Verifying 16 rows costs `458 ms` (`4.06x` M=1) vs `269 ms` (`2.38x` M=1) for 8 rows (`+189 ms`!).
-                    // Truncate to `N = 8` whenever expected tokens/cost at `k = 7` beats `k = 15`.
-                    if sampled_cfg.is_none() && dyn_verify && b.len() == 16 && step_probs.len() == 15 {
-                        let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.35)).clamp(0.65, 2.0);
-                        let mut surv = 1.0f32;
-                        let mut exp7 = 0.0f32;
-                        let mut exp15 = 0.0f32;
-                        for (s, &p) in step_probs.iter().enumerate() {
-                            surv *= (p * alpha).clamp(0.02, 0.995);
-                            if s < 7 {
-                                exp7 += surv;
-                            }
-                            exp15 += surv;
-                        }
-                        if (1.0 + exp7) / 2.38 >= (1.0 + exp15) / 4.06 {
-                            b.truncate(8);
-                            pred_acc_this_round = exp7 / alpha.max(0.25);
-                        } else {
-                            pred_acc_this_round = exp15 / alpha.max(0.25);
-                        }
-                    } else if !step_probs.is_empty() {
-                        let mut surv = 1.0f32;
-                        for &p in &step_probs[..b.len().saturating_sub(1).min(step_probs.len())] {
-                            surv *= p.clamp(0.02, 0.995);
-                            pred_acc_this_round += surv;
-                        }
-                    }
-                    (b, None)
-                }
-            };
-
-            let n = block.len();
-            let draft_time = begin.elapsed();
             let mode = if sampled_cfg.is_some() {
                 VerifyMode::sampled(self.kv_q8)
             } else {
                 VerifyMode::Greedy
             };
-            self.run_inner(gpu, &block, true, mode)?;
-            let (winners_buf, scale, cap) = {
-                let d = self.draft.as_mut().unwrap();
-                if !copying {
-                    d.rounds += 1;
-                    d.proposed += n - 1;
-                }
-                if mode == VerifyMode::SampledDecode {
-                    (d.winners, 1.0, 0.0)
+
+            let (n, draft_time, emitted, accepted, last, stop, used_bp, tree_round) =
+                if !copying && tree_cfg.enabled {
+                    let req_tree = match tree_cfg.fixed_size {
+                        Some(sz) => sz.min(max_ver_rows).min(MAX_TREE_NODES).min(left + 1),
+                        None => left.min(width + 1).min(max_ver_rows).min(MAX_TREE_NODES),
+                    }
+                    .min(max_ctx_n)
+                    .max(2);
+                    let draft_n = if req_tree <= 8 {
+                        8.min(self.ctx)
+                    } else {
+                        16.min(self.ctx)
+                    }
+                    .max(2);
+                    let mut tree = self.propose_tree(gpu, anchor, draft_n, req_tree, &tree_cfg)?;
+                    // Best-first prefix optimality: truncating Tree-16 to 8 yields the exact Tree-8.
+                    if sampled_cfg.is_none()
+                        && dyn_verify
+                        && tree_cfg.fixed_size.is_none()
+                        && tree.tokens.len() == 16
+                    {
+                        let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.35)).clamp(0.65, 2.0);
+                        let exp7: f32 = tree.node_probs[1..8].iter().sum();
+                        let exp15: f32 = tree.node_probs[1..16].iter().sum();
+                        if (1.0 + exp7 * alpha) / 2.38 >= (1.0 + exp15 * alpha) / 4.06 {
+                            tree.truncate(8);
+                            pred_acc_this_round = exp7;
+                        } else {
+                            pred_acc_this_round = exp15;
+                        }
+                    } else if tree.tokens.len() > 1 {
+                        pred_acc_this_round = tree.node_probs[1..].iter().sum();
+                    }
+                    let n = tree.tokens.len();
+                    let draft_time = begin.elapsed();
+                    self.run_tree_verify(gpu, &tree, mode)?;
+                    let (winners_buf, scale, cap) = {
+                        let d = self.draft.as_mut().unwrap();
+                        d.rounds += 1;
+                        d.proposed += n - 1;
+                        if mode == VerifyMode::SampledDecode {
+                            (d.winners, 1.0, 0.0)
+                        } else {
+                            let hp = d.verify[1].params;
+                            (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
+                        }
+                    };
+                    let (path, emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
+                        raw_logits.resize(n * V as usize, 0.0);
+                        gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
+                        verify_tree_sampled(
+                            &tree,
+                            &mut raw_logits,
+                            V as usize,
+                            scale,
+                            cap,
+                            cfg,
+                            &mut rng,
+                            sink,
+                        )?
+                    } else {
+                        let mut winners = [0u32; MAX_TREE_NODES];
+                        gpu.read_buf(
+                            &self.buffers[winners_buf],
+                            bytemuck::cast_slice_mut(&mut winners[..n]),
+                        )?;
+                        verify_tree_greedy(&tree, |i| Ok(winners[i]), sink)?
+                    };
+                    self.compact_tree_kv(gpu, start, &path, emitted)?;
+                    for &p in &path[..emitted] {
+                        self.history.push(tree.tokens[p]);
+                    }
+                    if let Some(bd) = &mut burst {
+                        let acc_toks: Vec<u32> =
+                            path[..emitted].iter().map(|&p| tree.tokens[p]).collect();
+                        bd.push_committed(&acc_toks);
+                    }
+                    (n, draft_time, emitted, accepted, last, stop, None, true)
                 } else {
-                    let hp = d.verify[1].params;
-                    (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
-                }
-            };
-            let (emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
-                raw_logits.resize(n * V as usize, 0.0);
-                gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
-                verify_prefix_sampled(
-                    &block,
-                    &mut raw_logits,
-                    V as usize,
-                    scale,
-                    cap,
-                    cfg,
-                    &mut rng,
-                    sink,
-                )?
-            } else {
-                let mut winners = [0u32; MAX_CHUNK as usize];
-                gpu.read_buf(
-                    &self.buffers[winners_buf],
-                    bytemuck::cast_slice_mut(&mut winners[..n]),
-                )?;
-                verify_prefix(&block, |i| Ok(winners[i]), sink)?
-            };
+                    let (block, used_bp) = match copy_prop {
+                        Some(bp) => {
+                            let cap = if (33..=48).contains(&left) { 32 } else { left };
+                            let d = bp.tokens.len().min(cap.min(copy_width).saturating_sub(1));
+                            let mut b = Vec::with_capacity(1 + d);
+                            b.push(anchor);
+                            b.extend_from_slice(&bp.tokens[..d]);
+                            (b, Some(bp))
+                        }
+                        None => {
+                            let req_n = left.min(width + 1).min(max_ctx_n);
+                            let mut b = self.propose_viterbi(
+                                gpu,
+                                anchor,
+                                req_n,
+                                if sampled_cfg.is_none() && dyn_verify {
+                                    Some(&mut step_probs)
+                                } else {
+                                    None
+                                },
+                            )?;
+                            // Calibrated M4/M5 post-draft cost-line gating (`N = 16 -> N = 8` pre-recorded verify!):
+                            // Verifying 16 rows costs `458 ms` (`4.06x` M=1) vs `269 ms` (`2.38x` M=1) for 8 rows (`+189 ms`!).
+                            // Truncate to `N = 8` whenever expected tokens/cost at `k = 7` beats `k = 15`.
+                            if sampled_cfg.is_none()
+                                && dyn_verify
+                                && b.len() == 16
+                                && step_probs.len() == 15
+                            {
+                                let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.35)).clamp(0.65, 2.0);
+                                let mut surv = 1.0f32;
+                                let mut exp7 = 0.0f32;
+                                let mut exp15 = 0.0f32;
+                                for (s, &p) in step_probs.iter().enumerate() {
+                                    surv *= (p * alpha).clamp(0.02, 0.995);
+                                    if s < 7 {
+                                        exp7 += surv;
+                                    }
+                                    exp15 += surv;
+                                }
+                                if (1.0 + exp7) / 2.38 >= (1.0 + exp15) / 4.06 {
+                                    b.truncate(8);
+                                    pred_acc_this_round = exp7 / alpha.max(0.25);
+                                } else {
+                                    pred_acc_this_round = exp15 / alpha.max(0.25);
+                                }
+                            } else if !step_probs.is_empty() {
+                                let mut surv = 1.0f32;
+                                for &p in
+                                    &step_probs[..b.len().saturating_sub(1).min(step_probs.len())]
+                                {
+                                    surv *= p.clamp(0.02, 0.995);
+                                    pred_acc_this_round += surv;
+                                }
+                            }
+                            (b, None)
+                        }
+                    };
+                    let n = block.len();
+                    let draft_time = begin.elapsed();
+                    self.run_inner(gpu, &block, true, mode)?;
+                    let (winners_buf, scale, cap) = {
+                        let d = self.draft.as_mut().unwrap();
+                        if !copying {
+                            d.rounds += 1;
+                            d.proposed += n - 1;
+                        }
+                        if mode == VerifyMode::SampledDecode {
+                            (d.winners, 1.0, 0.0)
+                        } else {
+                            let hp = d.verify[1].params;
+                            (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
+                        }
+                    };
+                    let (emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
+                        raw_logits.resize(n * V as usize, 0.0);
+                        gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
+                        verify_prefix_sampled(
+                            &block,
+                            &mut raw_logits,
+                            V as usize,
+                            scale,
+                            cap,
+                            cfg,
+                            &mut rng,
+                            sink,
+                        )?
+                    } else {
+                        let mut winners = [0u32; MAX_CHUNK as usize];
+                        gpu.read_buf(
+                            &self.buffers[winners_buf],
+                            bytemuck::cast_slice_mut(&mut winners[..n]),
+                        )?;
+                        verify_prefix(&block, |i| Ok(winners[i]), sink)?
+                    };
+                    self.history.truncate(start + emitted);
+                    if let Some(bd) = &mut burst {
+                        if let Some(ref bp) = used_bp {
+                            bd.record_outcome(bp, accepted, last);
+                        }
+                        bd.push_committed(&block[..emitted]);
+                    }
+                    (n, draft_time, emitted, accepted, last, stop, used_bp, false)
+                };
+            let _ = used_bp;
             let round_time = begin.elapsed();
-            self.history.truncate(start + emitted);
             if !copying {
                 self.draft.as_mut().unwrap().accepted += accepted;
                 if pred_acc_this_round > 0.0 {
                     ewma_emp_acc = 0.75 * ewma_emp_acc + 0.25 * (accepted as f32);
                     ewma_pred_acc = 0.75 * ewma_pred_acc + 0.25 * pred_acc_this_round;
                 }
-            }
-            if let Some(bd) = &mut burst {
-                if let Some(ref bp) = used_bp {
-                    bd.record_outcome(bp, accepted, last);
-                }
-                bd.push_committed(&block[..emitted]);
             }
             // Keep novel emitted tokens in the dynamic shortlist ring too!
             if !stop {
@@ -2147,6 +2289,8 @@ impl Glimmer {
                     "{}: draft {:.3}s verify {:.3}s accepted {accepted}/{}",
                     if copying {
                         "Glimmer ShadowBurst"
+                    } else if tree_round {
+                        "DFlash-2 Tree"
                     } else {
                         "DFlash-2 Viterbi"
                     },

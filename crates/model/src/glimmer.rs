@@ -18,6 +18,27 @@ fn common_prefix_len_gl(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+fn compact_ring_kv_items<'a>(
+    buf: &'a Buf,
+    ring: usize,
+    row_bytes: usize,
+    start: usize,
+    path: &[usize],
+    emitted: usize,
+    out: &mut Vec<Item<'a>>,
+) {
+    let len = emitted.min(path.len());
+    for r in 1..len {
+        let src = path[r];
+        if src == r {
+            continue;
+        }
+        let src_off = (((start + src) % ring) * row_bytes) as u64;
+        let dst_off = (((start + r) % ring) * row_bytes) as u64;
+        out.push(Item::Copy(buf, src_off, buf, dst_off, row_bytes as u64));
+    }
+}
+
 fn advise_gguf_willneed(g: &Gguf, budget: u64) {
     #[cfg(unix)]
     {
@@ -88,7 +109,7 @@ fn reusable(history: &[u32], ids: &[u32], oldest: usize, head: bool) -> usize {
     }
 }
 mod dflash;
-use dflash::{Draft, VerifyMode};
+use dflash::{Draft, DraftTree, TreeConfig, VerifyMode, MAX_TREE_NODES};
 const MSL: &str = concat!(
     include_str!("glimmer.metal"),
     "\n",
@@ -750,6 +771,7 @@ pub struct Glimmer {
     decode_greedy: Option<(RecordedCmd, RecordedCmd, Buf)>,
     prefill_chunk: Option<RecordedCmd>,
     verify_cmds: Option<[RecordedCmd; 4]>,
+    verify_cmds_32: Option<[RecordedCmd; 2]>,
     burst_verify: Option<(Step, Step, usize)>,
     submission_steps: usize,
     steps: Vec<Step>,
@@ -1095,29 +1117,35 @@ impl Glimmer {
         } else {
             None
         };
-        let verify_cmds = if resident {
+        let (verify_cmds, verify_cmds_32) = if resident {
             if let Some(d) = draft.as_mut() {
                 d.record_propose(gpu)?;
                 let rec = |n: u32, mode: VerifyMode| -> Result<RecordedCmd> {
                     let end = p.steps.len() - usize::from(mode.uses_verify_head());
                     let mut items = Vec::with_capacity(end + 64);
                     for s in &p.steps[..end] {
-                        mode.push_target_items(s, n, Projection::for_rows(n), &mut items);
+                        mode.push_target_items(s, n, Projection::for_rows(n), true, &mut items);
                     }
                     items.extend(d.tail(mode).map(|s| s.item(n)));
                     gpu.record_items(&items)
                 };
-                Some([
+                let cmds = [
                     rec(8, VerifyMode::Greedy)?,
                     rec(16, VerifyMode::Greedy)?,
                     rec(8, VerifyMode::sampled(kv_q8))?,
                     rec(16, VerifyMode::sampled(kv_q8))?,
-                ])
+                ];
+                let cmds_32 = if TreeConfig::from_env().fixed_size == Some(32) && logits_rows >= 32 {
+                    Some([rec(32, VerifyMode::Greedy)?, rec(32, VerifyMode::sampled(kv_q8))?])
+                } else {
+                    None
+                };
+                (Some(cmds), cmds_32)
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
         let decode_greedy = if resident && draft.is_none() && vocab % 4 == 0 {
             let winner = gpu.alloc(4)?;
@@ -1148,6 +1176,7 @@ impl Glimmer {
             decode_greedy,
             prefill_chunk,
             verify_cmds,
+            verify_cmds_32,
             burst_verify,
             submission_steps,
             steps: p.steps,
@@ -1287,7 +1316,7 @@ impl Glimmer {
                 .try_for_each(|batch| {
                     let mut items = Vec::with_capacity(batch.len() + 64);
                     for s in batch {
-                        verify.push_target_items(s, n, projection, &mut items);
+                        verify.push_target_items(s, n, projection, false, &mut items);
                     }
                     if let Some(d) = self.draft.as_ref().filter(|_| resident) {
                         items.extend(d.tail(verify).map(|s| s.item(n)));
@@ -1311,6 +1340,112 @@ impl Glimmer {
             .max(self.history.len().saturating_sub((WINDOW + self.chunk) as usize));
         if head && !is_verify {
             gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut self.logits))?;
+        }
+        Ok(())
+    }
+
+    fn run_tree_verify(
+        &mut self,
+        gpu: &Gpu,
+        tree: &DraftTree,
+        verify: VerifyMode,
+    ) -> Result<()> {
+        let pos = self.history.len();
+        let n = tree.tokens.len();
+        ensure!(
+            n > 0 && n <= MAX_TREE_NODES && n <= self.chunk as usize && pos + n <= self.ctx,
+            "Glimmer tree context exceeded"
+        );
+        let inputs = self.embed_tokens(&tree.tokens)?;
+        let mut frame = vec![0u32; FRAME_WORDS as usize];
+        frame[0] = pos as u32;
+        frame[1] = n as u32;
+        frame[2] = 2u32; // logical-depth tree verification mode
+        for i in 0..n {
+            frame[8 + i] = pos as u32 + tree.depths[i];
+            frame[264 + i] = tree.anc_masks[i];
+        }
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
+        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+        let resident = self.decode.len() == 1;
+        let result = if resident && (n == 8 || n == 16) && self.verify_cmds.is_some() {
+            let cmds = self.verify_cmds.as_ref().unwrap();
+            let idx = usize::from(n == 16) + 2 * usize::from(verify != VerifyMode::Greedy);
+            gpu.submit_recorded(&cmds[idx]).map(|_| ())
+        } else if resident && n == 32 && self.verify_cmds_32.is_some() {
+            let cmds = self.verify_cmds_32.as_ref().unwrap();
+            let idx = usize::from(verify != VerifyMode::Greedy);
+            gpu.submit_recorded(&cmds[idx]).map(|_| ())
+        } else {
+            let end = self.steps.len() - usize::from(verify.uses_verify_head());
+            let projection = Projection::for_rows(n as u32);
+            self.steps[..end]
+                .chunks(self.submission_steps)
+                .try_for_each(|batch| {
+                    let mut items = Vec::with_capacity(batch.len() + 64);
+                    for s in batch {
+                        verify.push_target_items(s, n as u32, projection, true, &mut items);
+                    }
+                    if let Some(d) = self.draft.as_ref().filter(|_| resident) {
+                        items.extend(d.tail(verify).map(|s| s.item(n as u32)));
+                    }
+                    gpu.run_items(&items, 1).map(|_| ())
+                })
+        };
+        let result = result.and_then(|_| {
+            if let Some(d) = self.draft.as_ref().filter(|_| !resident) {
+                d.inject_streaming(gpu, n as u32, verify)?;
+            }
+            Ok(())
+        });
+        // Invariant 1: always clear tree mode flags immediately after verification (including on error).
+        let clear_res = gpu.write_buf(
+            &self.buffers[0],
+            bytemuck::cast_slice(&[pos as u32, 0u32, 0u32, 0u32]),
+        );
+        if let Err(err) = result.and(clear_res) {
+            self.reset();
+            return Err(err);
+        }
+        self.live_saved_logits = None;
+        self.oldest = self
+            .oldest
+            .max((pos + n).saturating_sub(self.swa_ring as usize));
+        Ok(())
+    }
+
+    fn compact_tree_kv(
+        &mut self,
+        gpu: &Gpu,
+        start: usize,
+        path: &[usize],
+        emitted: usize,
+    ) -> Result<()> {
+        let len = emitted.min(path.len());
+        if (1..len).all(|r| path[r] == r) {
+            return Ok(());
+        }
+        let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
+        let mut copies = Vec::with_capacity(
+            (self.target_kv_specs.len() + draft_specs.len()) * len.saturating_sub(1),
+        );
+        for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
+            let ring = if is_local { self.swa_ring as usize } else { self.ctx };
+            compact_ring_kv_items(&self.buffers[buf_idx], ring, row_b, start, path, len, &mut copies);
+        }
+        for &(buf_idx, row_b) in draft_specs {
+            compact_ring_kv_items(
+                &self.buffers[buf_idx],
+                self.swa_ring as usize,
+                row_b,
+                start,
+                path,
+                len,
+                &mut copies,
+            );
+        }
+        if !copies.is_empty() {
+            gpu.run_items(&copies, 1)?;
         }
         Ok(())
     }
@@ -1959,10 +2094,10 @@ impl Glimmer {
                         let (ref v_head, ref v_am, winners_buf) = *self.burst_verify.as_ref().unwrap();
                         let mut items = Vec::with_capacity(trunk_end + 2);
                         for s in &self.steps[..trunk_end] {
-                            mode.push_target_items(s, n as u32, proj, &mut items);
+                            mode.push_target_items(s, n as u32, proj, false, &mut items);
                         }
                         if mode == VerifyMode::SampledDecode {
-                            mode.push_target_items(&self.steps[trunk_end], n as u32, proj, &mut items);
+                            mode.push_target_items(&self.steps[trunk_end], n as u32, proj, false, &mut items);
                         } else {
                             items.push(v_head.item(n as u32));
                             if sampled_cfg.is_none() {
