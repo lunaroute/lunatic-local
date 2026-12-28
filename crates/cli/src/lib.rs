@@ -179,7 +179,7 @@ KEY `serve` OPTIONS:
   --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
   --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
-  --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
+  --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM (CUDA only) or host pread
   --moe-stream <auto|on|off>      Stream routed MoE experts from NVMe (.moe.qsc) when model exceeds RAM [default: auto]
   --moe-cache-mb <MiB>            Override wired GPU slot-pool budget for streamed MoE experts
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
@@ -329,7 +329,7 @@ OPTIONS:
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
-  --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
+  --ple-gpu | --ple-cpu           Qwen4 PLE table placement override (`--ple-gpu` is CUDA only)
 
 ENDPOINTS:
   GET  /v1/models

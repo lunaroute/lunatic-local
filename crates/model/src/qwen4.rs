@@ -622,6 +622,31 @@ fn ple_ram_decisions(host_ram: u64, file_len: u64, gpu_trunk_bytes: u64) -> (boo
     (tight_ram, can_prewarm, large_cache)
 }
 
+/// Where the Qwen4 PLE table lives on a host-PLE backend (Vulkan / Metal). Device-resident PLE
+/// (`--ple-gpu`) exists only in the CUDA engine (`crates/cuda/src/qwen4.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostPleMode {
+    Auto,
+    Mmap,
+    Pread,
+}
+
+/// Parse `LUNATIC_PLE_MODE` / `LUNATIC_PLE_PREAD` (`--ple-gpu` / `--ple-cpu`).
+fn host_ple_mode(mode_env: Option<&str>, pread_env: Option<&str>) -> Result<HostPleMode> {
+    if matches!(mode_env, Some("gpu" | "vram" | "1")) {
+        bail!(
+            "--ple-gpu places the Qwen4 PLE table in GPU VRAM and is CUDA-only; this backend keeps it in host memory (drop --ple-gpu, or pass --ple-cpu for host pread)"
+        );
+    }
+    if matches!(mode_env, Some("mmap")) {
+        return Ok(HostPleMode::Mmap);
+    }
+    if matches!(pread_env, Some("1" | "true")) || matches!(mode_env, Some("pread" | "cpu" | "0")) {
+        return Ok(HostPleMode::Pread);
+    }
+    Ok(HostPleMode::Auto)
+}
+
 pub struct PleTable {
     file: std::sync::Arc<File>,
     mmap: Option<std::sync::Arc<memmap2::Mmap>>,
@@ -666,12 +691,12 @@ impl PleTable {
     }
 
     pub fn open_for_trunk(path: &Path, cache_mib: usize, gpu_trunk_bytes: u64) -> Result<Self> {
-        let mode_env = std::env::var("LUNATIC_PLE_MODE").ok();
-        let explicit_mmap = matches!(mode_env.as_deref(), Some("mmap"));
-        let explicit_pread = matches!(
+        let mode = host_ple_mode(
+            std::env::var("LUNATIC_PLE_MODE").ok().as_deref(),
             std::env::var("LUNATIC_PLE_PREAD").ok().as_deref(),
-            Some("1" | "true")
-        ) || matches!(mode_env.as_deref(), Some("pread"));
+        )?;
+        let explicit_mmap = mode == HostPleMode::Mmap;
+        let explicit_pread = mode == HostPleMode::Pread;
         // Dynamic RAM-headroom PLE mode across all Apple Silicon / UMA tiers (16 GiB Base .. 512+ GiB Ultra):
         // - Tight headroom (`ram_after_gpu < ple_len + 10 GiB`, e.g. 16..36 GiB Base/Pro/Max, or 48 GiB Max with Q5_K_M/Q6_K):
         //   uncached 32-reader `pread` (`F_NOCACHE`) + 168 MiB (2.1M-row) 2-way cache (`0 B` OS file-cache pressure, zero swap).
@@ -1656,6 +1681,20 @@ mod tests {
         assert_eq!(ids, vec![255, 254, 253, 252, 251, 250, 249, 248]);
         let sum: f32 = ws.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn host_ple_mode_matches_cuda_vocabulary_and_refuses_device_ple() {
+        assert_eq!(host_ple_mode(None, None).unwrap(), HostPleMode::Auto);
+        assert_eq!(host_ple_mode(Some("mmap"), None).unwrap(), HostPleMode::Mmap);
+        for m in ["pread", "cpu", "0"] {
+            assert_eq!(host_ple_mode(Some(m), None).unwrap(), HostPleMode::Pread, "{m}");
+        }
+        assert_eq!(host_ple_mode(None, Some("1")).unwrap(), HostPleMode::Pread);
+        for m in ["gpu", "vram", "1"] {
+            let err = host_ple_mode(Some(m), None).unwrap_err().to_string();
+            assert!(err.contains("CUDA-only") && err.contains("--ple-cpu"), "{m}: {err}");
+        }
     }
 
     #[test]

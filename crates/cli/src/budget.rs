@@ -371,13 +371,13 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             }
         }
         // Account for VRAM shard-2 PLE at TP=2 (when sharded trunk + half-PLE + KV fits!) and TP=1 on 48+ GiB cards.
+        // Device PLE is CUDA-only: `--ple-gpu` is refused by the host-PLE engines, so never count it here.
         let ple_env = std::env::var("LUNATIC_PLE_MODE").ok();
         let ple_mode = ple_env.as_deref();
-        let force_gpu_ple = matches!(ple_mode, Some("gpu" | "vram" | "1"));
         let ple_vram_bytes = if ple_mode == Some("cpu")
             || ple_mode == Some("pread")
             || ple_mode == Some("0")
-            || (!is_cuda && !force_gpu_ple)
+            || !is_cuda
         {
             0
         } else {

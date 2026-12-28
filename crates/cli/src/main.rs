@@ -666,6 +666,11 @@ fn main() -> Result<()> {
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
             if arch == "qwen4exp" && g.meta.get_u32_array("qwen4exp.ple.layers").is_some_and(|v| !v.is_empty()) {
+                if !is_cuda && matches!(std::env::var("LUNATIC_PLE_MODE").ok().as_deref(), Some("gpu" | "vram" | "1")) {
+                    eprintln!(
+                        "warning: --ple-gpu is CUDA-only; this backend keeps the Qwen4 PLE table in host memory and refuses the flag"
+                    );
+                }
                 let ple_note = if b.ple_vram_gib > 0.0 && tp >= 2 {
                     format!("VramSharded across {tp} GPUs, {:.2} GiB/card included in weights", b.ple_vram_gib)
                 } else if b.ple_vram_gib > 0.0 {
