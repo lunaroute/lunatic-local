@@ -1521,7 +1521,7 @@ On a Radeon 890M (RADV), a 131-token prompt gave the following **single-run** ti
 | Qwen3.6-35B-A3B UD-IQ4_XS | 4.57 s | 0.45 s | 0.99604 |
 | Qwen3.8-27B UD-IQ4_XS | 23.89 s | 2.18 s | 0.99998 |
 
-NVFP4 GGUFs load on the same Wave32 Vulkan engine. Verified on Radeon 890M (`ctx 4096`, `--no-draft`): FreedomAISVR `Qwen3.5-4B/9B-MTP-NVFP4-GGUF` (native NVFP4 blocks; `9B --n-draft 1` accepted MTP drafts, 24 tokens in 2.66 s) and `ggml-org/Qwen3.8-27B-GGUF` `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` attention + `NVFP4` FFN/head with scalar `.scale` companions). All returned coherent greedy and `T = 0.6` text, including a 972-token prompt on 27B (first token `9.37 s`, 14 tokens `12.58 s`) and `/v1/systemone` (`0.997`, `billing`). Without applying the NVFP4 `.scale` companions, the 27B file produced garbage; `DenseW` now multiplies the NVFP4 output by the companion scalar (and refuses to merge gate/up pairs whose scales differ). MoE `NVFP4` GGUFs are not yet wired on Vulkan (`ExpsW` per-expert scales).
+NVFP4 GGUFs load on the same Wave32 Vulkan engine (and on Intel Arc B390 XMX, see [dense NVFP4 on Arc B390](#qwen35-9b--qwen38-27b-dense-nvfp4-on-arc-b390)). Verified on Radeon 890M (`ctx 4096`, `--no-draft`): FreedomAISVR `Qwen3.5-4B/9B-MTP-NVFP4-GGUF` (native NVFP4 blocks; `9B --n-draft 1` accepted MTP drafts, 24 tokens in 2.66 s) and `ggml-org/Qwen3.8-27B-GGUF` `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` attention + `NVFP4` FFN/head with scalar `.scale` companions). All returned coherent greedy and `T = 0.6` text, including a 972-token prompt on 27B (first token `9.37 s`, 14 tokens `12.58 s`) and `/v1/systemone` (`0.997`, `billing`). Without applying the NVFP4 `.scale` companions, the 27B file produced garbage; `DenseW` now multiplies the NVFP4 output by the companion scalar (and refuses to merge gate/up pairs whose scales differ). MoE `NVFP4` GGUFs are not yet wired on Vulkan (`ExpsW` per-expert scales).
 
 Dense Wave32 models with at least 48 recurrent layers (including Qwen3.8-27B) now keep Gated DeltaNet state in FP32 to reduce accumulated rounding error. This doubles recurrent state and checkpoint storage, **not** KV or weight storage. Set `QWEN35_GDN_F32=0` before loading to restore FP16 state. The table above predates this change. Mixed-precision serial, batched and speculative paths can still disagree on close token choices.
 
@@ -1709,6 +1709,20 @@ notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
 [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](./superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md)
 and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
 [Qwen 3.5 / 3.6 + Vision](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
+
+### Qwen3.5-9B / Qwen3.8-27B dense NVFP4 on Arc B390
+
+Dense `NVFP4` GGUFs run on the Arc B390 through the same Wave32/XMX `qwen35` Vulkan engine: decode `gemv_nvfp4_id.comp` (subgroup-32 pipe) and prefill `qwen4_mm` `FMT 7` with the `.scale` companion as `aux_in`. No kernel changes were needed — the dense NVFP4 XMX GEMM was already covered by `flint_ops` and `flint-v1.1`; the catalog simply did not list `intel-arc`.
+
+| Checkpoint (`ctx 4096`, `temperature: 0`, `--no-draft`) | Memory | Prefill | Decode | Oracle |
+|---|---:|---:|---:|---|
+| `FreedomAISVR/Qwen3.5-9B-MTP-NVFP4-GGUF:qwen35-9b-mtp-nvfp4.gguf` (inline MTP) | `5.07` w / `5.73` GiB total | `417 ms` TTFT (19 tok) | `~50 ms/tok` = **`20 tok/s`** | `5.07 GiB/tok` = `~102 GB/s` DRAM ceiling; same answer as `Q4_K_M`; inline MTP on == off |
+| `ggml-org/Qwen3.8-27B-GGUF:Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`) | `17.66` w / `18.53` GiB total | `882 tok` in `4.93 s` = `179 tok/s` | `~188 ms/tok` = **`5.3 tok/s`** | `17.66 GiB/tok` = `~94 GB/s`; greedy text **byte-identical to `llama.cpp` Vulkan** (`b50-e339c7d` `llama-server /completion`) on two prompts |
+
+- **Oracle:** `build-vulkan/bin/llama-server` (llama.cpp Vulkan, raw `/completion`, `temperature: 0`). 27B NVFP4: plain prompt `'The capital of France is'` → `' Paris.\nThe capital of Germany is Berlin.\nThe capital of Italy is Rome.\nThe'` and the ChatML prompt → `"The capital of France is **Paris**."`, identical in both engines (20 and 40 tokens). `llama-cli -st -p` is unusable as an oracle here: it wraps the prompt in the chat template and emits a `<think>` monologue on both NVFP4 and IQ4_XS.
+- The `FreedomAISVR` 9B file carries no `.scale` companions (implicit 1.0); llama.cpp refuses it ("tensor … of type nvfp4 requires a weight scale"), our engine applies 1.0 and answers coherently.
+- **MTP:** the 9B's inline `blk.*.nextn.*` block is loaded on Vulkan (greedy text identical with MTP and `--no-draft`). The 27B's external `mtp-Qwen3.8-27B-Q8_0.gguf` sibling is **not** auto-discovered on Vulkan (external donor discovery is CUDA-only, `crates/cuda/src/qwen35.rs`), so the 27B runs plain `M=1`.
+- An 882-token prompt prefills coherently with no device reset; the shipped default context at `ctx 4096` fits `18.53 / 23.16 GiB`.
 
 ### Nemotron-3-Diarization on Arc B390
 
