@@ -288,10 +288,14 @@ fn main() {
         }
     }
     // `pee_attn_d128` has an RDNA (`RDNA3_WMMA`) and a generic GLSL branch; Metal loads the
-    // native blob, so parse-check both branches here.
+    // native blob, so parse-check both branches here. The validator has no include handler, so
+    // inline `asr_common.glsl` (which has no includes of its own).
     {
+        let common = std::fs::read_to_string(vk_shaders.join("asr_common.glsl"))
+            .expect("asr_common.glsl");
         let src = std::fs::read_to_string(vk_shaders.join("pee_attn_d128.comp"))
-            .expect("pee_attn_d128.comp");
+            .expect("pee_attn_d128.comp")
+            .replace("#include \"asr_common.glsl\"", &common);
         println!("cargo:rerun-if-changed={}", vk_shaders.join("pee_attn_d128.comp").display());
         validate_vulkan_glsl_defines("pee_attn_d128", &src, &[]);
         validate_vulkan_glsl_defines("pee_attn_d128_wmma", &src, &[("RDNA3_WMMA", Some("1"))]);
