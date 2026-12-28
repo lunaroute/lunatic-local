@@ -33,6 +33,8 @@ pub mod glimmer_q4k;
 #[cfg(feature = "cuda")]
 pub mod hunyuan;
 #[cfg(feature = "cuda")]
+pub mod kv_snapshot;
+#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod nemochonk_runner;
@@ -65,6 +67,8 @@ pub mod qwen35;
 #[cfg(feature = "cuda")]
 pub mod qwen35_hf;
 #[cfg(feature = "cuda")]
+pub mod qwen3_tts;
+#[cfg(feature = "cuda")]
 pub mod qwen4;
 #[cfg(feature = "cuda")]
 pub mod qwen4_dflash2;
@@ -72,8 +76,6 @@ pub mod qwen4_dflash2;
 pub mod qwen4_runner;
 #[cfg(feature = "cuda")]
 pub mod qwen4_weights;
-#[cfg(feature = "cuda")]
-pub mod qwen3_tts;
 #[cfg(feature = "cuda")]
 pub mod runner;
 #[cfg(feature = "cuda")]
@@ -83,10 +85,10 @@ pub mod tp;
 #[cfg(feature = "cuda")]
 pub mod vision;
 #[cfg(feature = "cuda")]
-pub mod weights;
-#[cfg(feature = "cuda")]
 #[cfg(feature = "cuda")]
 pub mod voice_id;
+#[cfg(feature = "cuda")]
+pub mod weights;
 #[cfg(feature = "cuda")]
 pub mod whisper;
 
@@ -95,7 +97,7 @@ pub use caramel::CaramelCuda;
 #[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
 #[cfg(feature = "cuda")]
-pub use dflash::{discover_dflash_gguf, DFlashCuda, DFlashGgufConfig, DFlashProposal};
+pub use dflash::{DFlashCuda, DFlashGgufConfig, DFlashProposal, discover_dflash_gguf};
 #[cfg(feature = "cuda")]
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
@@ -111,8 +113,6 @@ pub use nemochonk_runner::NemoChonkCuda;
 #[cfg(feature = "cuda")]
 pub use nemochonk_tp::{NemoChonkEngine, NemoChonkTp, NemoTpShard};
 #[cfg(feature = "cuda")]
-pub use nemotron3_diar::Nemotron3DiarCuda;
-#[cfg(feature = "cuda")]
 pub use nemotron_asr::NemotronAsrCuda;
 #[cfg(feature = "cuda")]
 pub use nemotron_decision::NemotronDecisionCuda;
@@ -121,7 +121,9 @@ pub use nemotron_h::NemotronHCuda;
 #[cfg(feature = "cuda")]
 pub use nemotron_transcribe::Nemotron35TranscribeCuda;
 #[cfg(feature = "cuda")]
-pub use qwen35::{Qwen35Cuda, Qwen35CudaConfig};
+pub use nemotron3_diar::Nemotron3DiarCuda;
+#[cfg(feature = "cuda")]
+pub use qwen3_tts::Qwen3TtsCuda;
 #[cfg(feature = "cuda")]
 pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
 #[cfg(feature = "cuda")]
@@ -129,11 +131,11 @@ pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
 pub use qwen4_weights::Qwen4ExpertsPrecision;
 #[cfg(feature = "cuda")]
-pub use qwen3_tts::Qwen3TtsCuda;
+pub use qwen35::{Qwen35Cuda, Qwen35CudaConfig};
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
-pub use vision::{glimmer_hf_vision_proj_dim, VisionEncoderCuda};
+pub use vision::{VisionEncoderCuda, glimmer_hf_vision_proj_dim};
 #[cfg(feature = "cuda")]
 pub use voice_id::{EcapaCuda, EcapaProfile};
 #[cfg(feature = "cuda")]
