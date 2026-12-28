@@ -1772,6 +1772,27 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_30b_is_runnable_on_intel_arc() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].name = "Intel(R) Arc(tm) B390 (PTL)".into();
+        host.gpus[0].supports_asr = true;
+        let opts = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+        let rows = evaluate_fit(&host, &opts);
+        let row = rows
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must be listed on Intel Arc");
+        assert_eq!(row.quant.name, "IQ4_NL");
+        assert!(row.status.runnable(), "status {:?} est {:.2} GiB", row.status, row.est_mem_per_gpu_gib);
+        host.gpus[0].supports_asr = false;
+        let rows = evaluate_fit(&host, &opts);
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b"));
+    }
+
+    #[test]
     fn transcribe_30b_probe_on_apple_silicon() {
         let mac64 = mock_mac(64.0, 48.0);
         let opts_all = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
