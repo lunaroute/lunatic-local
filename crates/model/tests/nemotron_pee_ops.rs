@@ -13,9 +13,19 @@ use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_IM2COL_F16};
 use model::nemotron_transcribe_gpu::reorder_conv1d_k3_f16;
 use vk::{Buf, Gpu, Item};
 
+#[cfg(target_os = "macos")]
+fn pee_gpu_ok(_g: &Gpu) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pee_gpu_ok(g: &Gpu) -> bool {
+    model::nemotron_transcribe_gpu::pee_device_ok(g.supports_asr(), g.coopmat.f16_m)
+}
+
 fn try_gpu() -> Option<Gpu> {
     match Gpu::new() {
-        Ok(g) if cfg!(target_os = "macos") || model::nemotron_transcribe_gpu::pee_device_ok(g.supports_asr(), g.coopmat.f16_m) => Some(g),
+        Ok(g) if pee_gpu_ok(&g) => Some(g),
         Ok(_) => {
             eprintln!("skipping PEE op test: requires Apple Silicon Metal, Intel Arc XMX or AMD RDNA 3/3.5 Wave32 WMMA");
             None
