@@ -12,12 +12,13 @@
 //! - Captured CUDA Graphs for `M=1` decode, `M=2..4` MTP verify, and `blk.40` draft/catch-up, plus GPU-resident
 //!   multi-turn `PrefixSlot` recurrent state caching (`~0.5 ms` restore).
 
+use crate::kv_snapshot::{self, Reader, Writer};
 use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::qwen35::{read_nvfp4_expert_scales, read_nvfp4_scalar_scale, scales_match};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event,
+    copy_dtod_async, copy_dtoh_raw_async, copy_htod_raw_async, copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event,
     GraphExec, HostKvMode, HostMappedBuffer, Kernels, KvBuf, LaunchConfig, MemBuffer, Sm, Stream,
 };
 use crate::tp::{PpLink, PpLinkEnd, PpPleComm, PpPleEndpoint, Tp2Comm, Tp4Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
@@ -3215,6 +3216,8 @@ pub struct Qwen4Cuda {
     /// must not emit interior (periodic) anchors that would evict chat anchors.
     suppress_interior_anchors: AtomicBool,
     last_prefix_report: prefix_cache::PrefixReport,
+    /// `serve --kv-snapshot <file>`: dump the live conversation at shutdown, reload it at startup.
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
     tok_hist: Vec<u32>,
     mtp_kv_len: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
@@ -3500,6 +3503,10 @@ impl Qwen4Cuda {
             per_rank_host_kv_budget,
             HostKvMode::from_env(),
         )
+        .map(|mut q4| {
+            q4.kv_snapshot = kv_snapshot::env_path(&g.path);
+            q4
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4799,6 +4806,7 @@ impl Qwen4Cuda {
             prompt_hints: prefix_cache::PromptHints::default(),
             suppress_interior_anchors: AtomicBool::new(false),
             last_prefix_report: prefix_cache::PrefixReport::default(),
+            kv_snapshot: None,
             tok_hist: Vec::new(),
             mrope_delta: 0,
             mtp_kv_len: 0,
@@ -5286,6 +5294,383 @@ impl Qwen4Cuda {
         res
     }
 
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.tok_hist
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> kv_snapshot::Header {
+        kv_snapshot::Header {
+            engine: kv_snapshot::Engine::Gguf,
+            ident,
+            ctx_cap: self.ctx_cap,
+            kv_q8: self.kv_q8,
+            n_layers: self.n_qsa_total,
+            kv_tok_bytes: self.kv_tok_bytes,
+            mtp: self.has_mtp,
+        }
+    }
+
+    /// (index-pool row bytes, hidden bytes, MTP-current) for the live `[0..len)` rows.
+    fn kv_snapshot_geometry(&self, len: usize) -> (usize, usize, bool, usize) {
+        let mtp_ok = self.has_mtp && self.mtp_kv_len == len && !self.skip_r1_mtp();
+        (
+            self.full_cfg.idx_head_dim as usize * 2,
+            self.full_cfg.hc_dim() as usize * 4,
+            mtp_ok,
+            (len & !3) & (IDX_RAW_RING - 1),
+        )
+    }
+
+    /// Device bytes -> host. Synchronizes, so callers batch large regions (one per layer).
+    fn read_device(&self, src: u64, bytes: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; bytes.max(1)];
+        unsafe { copy_dtoh_raw_async(buf.as_mut_ptr(), src, buf.len(), &self.stream)? };
+        self.stream.synchronize()?;
+        Ok(buf)
+    }
+
+    /// Copy a host range into a device range.
+    fn write_device(&self, dst: u64, src: &[u8]) -> Result<()> {
+        ensure!(dst > 0 && !src.is_empty(), "kv snapshot write of {} bytes to {dst:#x}", src.len());
+        unsafe { copy_htod_raw_async(dst, src.as_ptr(), src.len(), &self.stream)? };
+        Ok(())
+    }
+
+    /// One anchor per kind in eviction-priority order, newest first. Every anchor's KV is the
+    /// dumped live cache (its tokens must prefix the live history), so bank-backed anchors are
+    /// saved too; ephemeral one-offs and anchors carrying a DFlash KV copy (not persisted) are not.
+    fn kv_snapshot_anchor_slots(&self) -> Vec<usize> {
+        use prefix_cache::{AnchorBacking, AnchorKind};
+        let mut out = Vec::new();
+        for kind in [
+            AnchorKind::PinnedBase,
+            AnchorKind::PromptEnd,
+            AnchorKind::Structural,
+            AnchorKind::GenEnd,
+            AnchorKind::Periodic,
+        ] {
+            if out.len() == kv_snapshot::MAX_ANCHORS {
+                break;
+            }
+            if let Some(si) = self
+                .prefix_index
+                .anchors()
+                .iter()
+                .enumerate()
+                .filter(|(si, a)| {
+                    a.kind == kind
+                        && a.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN
+                        && self.tok_hist.starts_with(&a.tokens)
+                        && !matches!(a.backing, AnchorBacking::Ephemeral)
+                        && self.prefix_slots.get(*si).is_some_and(|s| s.df_kv_copy.is_none())
+                        && !out.contains(si)
+                })
+                .max_by_key(|(_, a)| a.last_used_tick)
+                .map(|(si, _)| si)
+            {
+                out.push(si);
+            }
+        }
+        out
+    }
+
+    /// Append anchor slot `si`'s state in host-slot layout `[gdn | gconv | pconv | mtp_h | idx_tail]`.
+    fn kv_snapshot_write_anchor(&mut self, w: &mut Writer, si: usize, has_aux: bool) -> Result<()> {
+        let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
+        let idx_tail_bytes = self.n_qsa_total.max(1) * 4 * self.full_cfg.idx_head_dim as usize * 2;
+        match &self.prefix_slots[si].storage {
+            Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => {
+                w.bytes(&self.read_device(d_gdn.ptr(), self.gdn_state_bytes)?);
+                w.bytes(&self.read_device(d_gconv.ptr(), self.gdn_conv_bytes)?);
+                w.bytes(&self.read_device(d_pconv.ptr(), self.ple_conv_bytes)?);
+                if has_aux {
+                    w.bytes(&self.read_device(d_mtp_h.ptr(), hc_bytes)?);
+                }
+                w.bytes(&self.read_device(d_idx_tail.ptr(), idx_tail_bytes)?);
+            }
+            Q4AnchorStorage::Host { buf } => {
+                let s = buf.as_ref().context("host anchor slot missing buffer")?.host_slice();
+                let (gdn, gconv, pconv, mtp_h, tail, _) = self.q4_anchor_host_offsets();
+                w.bytes(&s[gdn..gdn + self.gdn_state_bytes]);
+                w.bytes(&s[gconv..gconv + self.gdn_conv_bytes]);
+                w.bytes(&s[pconv..pconv + self.ple_conv_bytes]);
+                if has_aux {
+                    w.bytes(&s[mtp_h..mtp_h + hc_bytes]);
+                }
+                w.bytes(&s[tail..tail + idx_tail_bytes]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy an anchor's state (`[gdn | gconv | pconv | mtp_h | idx_tail]`, `mtp_h` only when
+    /// `has_aux`) into prefix slot `si`, VRAM or host storage alike.
+    fn kv_snapshot_write_anchor_slot(
+        &mut self,
+        si: usize,
+        has_aux: bool,
+        tail_base: usize,
+        state: &[u8],
+    ) -> Result<()> {
+        let hc_bytes = self.full_cfg.hc_dim() as usize * 4;
+        let idx_tail_bytes = self.n_qsa_total.max(1) * 4 * self.full_cfg.idx_head_dim as usize * 2;
+        let total = self.q4_anchor_host_offsets().5;
+        let mut cur = 0usize;
+        let mut next = |n: usize| -> &[u8] {
+            let s = &state[cur..cur + n];
+            cur += n;
+            s
+        };
+        let gdn = next(self.gdn_state_bytes);
+        let gconv = next(self.gdn_conv_bytes);
+        let pconv = next(self.ple_conv_bytes);
+        let mtp_h = next(if has_aux { hc_bytes } else { 0 });
+        let tail = next(idx_tail_bytes);
+        ensure!(cur == state.len(), "anchor state is {} bytes, layout needs {cur}", state.len());
+        let (d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail) = match &mut self.prefix_slots[si].storage {
+            Q4AnchorStorage::Vram { d_gdn, d_gconv, d_pconv, d_mtp_h, d_idx_tail } => (
+                d_gdn.ptr(),
+                d_gconv.ptr(),
+                d_pconv.ptr(),
+                d_mtp_h.ptr(),
+                d_idx_tail.ptr(),
+            ),
+            Q4AnchorStorage::Host { buf } => {
+                if buf.is_none() {
+                    *buf = Some(HostMappedBuffer::alloc_zeroed(&self.ctx, total)?);
+                }
+                let base = buf.as_ref().unwrap().ptr();
+                let (gdn, gconv, pconv, mtp_h, tail, _) = self.q4_anchor_host_offsets();
+                (base + gdn as u64, base + gconv as u64, base + pconv as u64, base + mtp_h as u64, base + tail as u64)
+            }
+        };
+        self.write_device(d_gdn, gdn)?;
+        self.write_device(d_gconv, gconv)?;
+        self.write_device(d_pconv, pconv)?;
+        if has_aux {
+            self.write_device(d_mtp_h, mtp_h)?;
+        }
+        self.write_device(d_idx_tail, tail)?;
+        self.prefix_slots[si].tail_base_slot = tail_base as u32;
+        Ok(())
+    }
+
+    /// Dump the live conversation: `[0..len)` KV rows, index pool and tails, the live recurrent state
+    /// and up to [`kv_snapshot::MAX_ANCHORS`] anchors. The live cache is linear, so the anchors share
+    /// the dumped KV and only their recurrent state is written.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        let t0 = std::time::Instant::now();
+        let len = self.tok_hist.len();
+        if len < prefix_cache::MIN_ANCHOR_LEN {
+            eprintln!("Qwen4: kv snapshot skipped: no conversation is populated");
+            return Ok(false);
+        }
+        let header = self.kv_snapshot_header(ident);
+        let anchors = self.kv_snapshot_anchor_slots();
+        let (idx_hd_bytes, hc_bytes, mtp_ok, tail_base) = self.kv_snapshot_geometry(len);
+        let (trunk_layers, aux_layers) = q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, true, mtp_ok);
+        self.ctx.bind()?;
+        let mut w = Writer::new(&header);
+        w.usize(len);
+        w.usize(if mtp_ok { self.mtp_kv_len } else { 0 });
+        w.u64(self.prefix_index.tick());
+        w.tokens(&self.tok_hist);
+        let kv_layer = self.ctx_cap * self.kv_tok_bytes;
+        for l in 0..self.n_qsa_trunk {
+            let src = self.d_kv_cache.ptr() + (l * kv_layer) as u64;
+            w.bytes(&self.read_device(src, len * self.kv_tok_bytes)?);
+        }
+        if mtp_ok {
+            if let Some(mtp_kv) = &self.d_mtp_kv_cache {
+                w.bytes(&self.read_device(mtp_kv.ptr(), len * self.mtp_kv_tok_bytes)?);
+            }
+        }
+        let pool_layer = self.ctx_cap / 4 * idx_hd_bytes;
+        let ring_layer = IDX_RAW_RING * idx_hd_bytes;
+        for l in trunk_layers.clone().chain(aux_layers.clone()) {
+            w.bytes(&self.read_device(self.d_idx_pool.ptr() + (l * pool_layer) as u64, (len / 4) * idx_hd_bytes)?);
+            let tail = self.d_idx_raw.ptr() + (l * ring_layer + tail_base * idx_hd_bytes) as u64;
+            w.bytes(&self.read_device(tail, 4 * idx_hd_bytes)?);
+        }
+        let live = self.live_slot;
+        w.bytes(&self.read_device(self.d_gdn_state.ptr() + (live * self.gdn_state_bytes) as u64, self.gdn_state_bytes)?);
+        w.bytes(&self.read_device(self.d_gdn_conv.ptr() + (live * self.gdn_conv_bytes) as u64, self.gdn_conv_bytes)?);
+        w.bytes(&self.read_device(self.d_ple_conv.ptr() + (live * self.ple_conv_bytes) as u64, self.ple_conv_bytes)?);
+        if mtp_ok {
+            w.bytes(&self.read_device(self.scratch.d_mtp_h_in.ptr(), hc_bytes)?);
+        }
+        w.usize(anchors.len());
+        for &si in &anchors {
+            let a = self.prefix_index.anchors()[si].clone();
+            w.u64(a.kind as u64);
+            w.bool(a.has_aux);
+            w.u64(a.session_key.unwrap_or(0));
+            w.u64(a.last_used_tick);
+            w.u64(self.prefix_slots[si].tail_base_slot as u64);
+            w.usize(a.tokens.len());
+            w.tokens(&a.tokens);
+            self.kv_snapshot_write_anchor(&mut w, si, a.has_aux)?;
+            eprintln!("Qwen4: kv snapshot anchor {:?} @{} tokens", a.kind, a.tokens.len());
+        }
+        let bytes = w.finish();
+        kv_snapshot::write_atomic(&path, &bytes)?;
+        eprintln!(
+            "Qwen4: saved kv snapshot {} ({} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            len,
+            anchors.len(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload the conversation dumped by the previous process into the live cache and recreate
+    /// its anchors. A missing file is a cold start; a mismatched or corrupt file resets the engine cold.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        let t0 = std::time::Instant::now();
+        let header = self.kv_snapshot_header(ident);
+        let bytes = match kv_snapshot::load(&path, &header) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                eprintln!("Qwen4: kv snapshot {} ignored: {e:#}", path.display());
+                return Ok(false);
+            }
+        };
+        let n_anchors = match self.apply_kv_snapshot(&bytes) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("Qwen4: kv snapshot {} ignored: {e:#}", path.display());
+                self.reset()?;
+                return Ok(false);
+            }
+        };
+        eprintln!(
+            "Qwen4: restored kv snapshot {} ({} tokens, {n_anchors} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            self.tok_hist.len(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Body of [`Self::restore_kv_snapshot`] once the header is validated; returns the anchor count.
+    fn apply_kv_snapshot(&mut self, bytes: &[u8]) -> Result<usize> {
+        use prefix_cache::AnchorKind;
+        self.ctx.bind()?;
+        let mut r = Reader::new(bytes)?;
+        let len = r.usize()?;
+        let mtp_kv_len = r.usize()?;
+        let tick = r.u64()?;
+        ensure!(
+            len >= prefix_cache::MIN_ANCHOR_LEN && len <= self.ctx_cap && mtp_kv_len <= len,
+            "bank holds {len} tokens with {mtp_kv_len} MTP rows (ctx {})",
+            self.ctx_cap
+        );
+        let tokens = r.tokens(len)?;
+        let (idx_hd_bytes, hc_bytes, mtp_ok, tail_base) = self.kv_snapshot_geometry(len);
+        let mtp_ok = mtp_ok && mtp_kv_len == len;
+        let (trunk_layers, aux_layers) = q4_qsa_layer_ranges(self.n_qsa_trunk, self.n_qsa_total, true, mtp_ok);
+        let pool_blocks = len / 4;
+        self.reset_live()?;
+        let kv_layer = self.ctx_cap * self.kv_tok_bytes;
+        for l in 0..self.n_qsa_trunk {
+            let dst = self.d_kv_cache.ptr() + (l * kv_layer) as u64;
+            self.write_device(dst, r.bytes(len * self.kv_tok_bytes)?)?;
+        }
+        if mtp_ok {
+            let dst = self.d_mtp_kv_cache.as_ref().context("MTP KV missing")?.ptr();
+            self.write_device(dst, r.bytes(len * self.mtp_kv_tok_bytes)?)?;
+        }
+        let pool_layer = self.ctx_cap / 4 * idx_hd_bytes;
+        let ring_layer = IDX_RAW_RING * idx_hd_bytes;
+        for l in trunk_layers.clone().chain(aux_layers.clone()) {
+            self.write_device(self.d_idx_pool.ptr() + (l * pool_layer) as u64, r.bytes(pool_blocks * idx_hd_bytes)?)?;
+            let tail = self.d_idx_raw.ptr() + (l * ring_layer + tail_base * idx_hd_bytes) as u64;
+            self.write_device(tail, r.bytes(4 * idx_hd_bytes)?)?;
+        }
+        self.write_device(self.d_gdn_state.ptr(), r.bytes(self.gdn_state_bytes)?)?;
+        self.write_device(self.d_gdn_conv.ptr(), r.bytes(self.gdn_conv_bytes)?)?;
+        self.write_device(self.d_ple_conv.ptr(), r.bytes(self.ple_conv_bytes)?)?;
+        if mtp_ok {
+            self.write_device(self.scratch.d_mtp_h_in.ptr(), r.bytes(hc_bytes)?)?;
+        }
+        self.stream.synchronize()?;
+        self.tok_hist = tokens;
+        self.mtp_kv_len = if mtp_ok { mtp_kv_len } else { 0 };
+        self.prefix_index.record_live_written(0, &self.tok_hist, mtp_ok);
+        self.prefix_index.set_tick(tick);
+
+        let n_anchors = r.usize()?;
+        ensure!(n_anchors <= kv_snapshot::MAX_ANCHORS, "{n_anchors} anchors");
+        let mut restored = 0usize;
+        for _ in 0..n_anchors {
+            let kind = match r.u64()? {
+                0 => AnchorKind::GenEnd,
+                1 => AnchorKind::Periodic,
+                2 => AnchorKind::Structural,
+                3 => AnchorKind::PromptEnd,
+                4 => AnchorKind::PinnedBase,
+                k => bail!("anchor kind {k}"),
+            };
+            let has_aux = r.bool()? && mtp_ok;
+            let session = r.u64()?;
+            let session_key = (session != 0).then_some(session);
+            // Anchor tick only ordered the save; `commit_save` stamps the restored anchor afresh.
+            r.u64()?;
+            let tail_base = r.usize()?;
+            let tok_len = r.usize()?;
+            ensure!(tok_len >= prefix_cache::MIN_ANCHOR_LEN && tok_len <= len, "anchor holds {tok_len} of {len} tokens");
+            let atokens = r.tokens(tok_len)?;
+            let anchor_state = r.bytes(
+                self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes
+                    + if has_aux { hc_bytes } else { 0 }
+                    + self.n_qsa_total.max(1) * 4 * idx_hd_bytes,
+            )?.to_vec();
+            if !self.tok_hist.starts_with(&atokens) {
+                eprintln!("Qwen4: kv snapshot anchor {} is not a prefix of the conversation; skipped", kind as u64);
+                continue;
+            }
+            // Same admission as a live save: bind the anchor to a host KV bank when the restored
+            // live rows fit one, so it survives later live resets instead of living only in the cache.
+            let can_bank = self.host_bank_max_tokens > 0 && tok_len <= self.host_bank_max_tokens;
+            let eff_kind = if kind == AnchorKind::PinnedBase && !can_bank { AnchorKind::Structural } else { kind };
+            let Some(plan) = self.prefix_index.plan_save(&self.tok_hist[..tok_len], eff_kind, has_aux, session_key, can_bank)
+            else {
+                eprintln!("Qwen4: kv snapshot anchor {} did not plan; skipped", eff_kind as u64);
+                continue;
+            };
+            self.prefix_index.pre_invalidate_for_save(&plan);
+            if let Some(bs) = plan.bank_sync {
+                if bs.sync_from < bs.sync_to {
+                    self.copy_kv_bank_range(bs.bank_id, bs.sync_from, bs.sync_to, true, false, true)?;
+                }
+                if let Some(aux_from) = bs.sync_aux_from {
+                    if aux_from < bs.sync_to {
+                        self.copy_kv_bank_range(bs.bank_id, aux_from, bs.sync_to, false, true, true)?;
+                    }
+                }
+            }
+            self.kv_snapshot_write_anchor_slot(plan.anchor_slot, has_aux, tail_base, &anchor_state)?;
+            self.prefix_index.commit_save(
+                &plan,
+                &self.tok_hist[..tok_len],
+                eff_kind,
+                session_key,
+                eff_kind == AnchorKind::PromptEnd,
+                false,
+            );
+            self.prefix_slots[plan.anchor_slot].df_kv_copy = None;
+            restored += 1;
+        }
+        r.finish()?;
+        Ok(restored)
+    }
 
     pub fn reset(&mut self) -> Result<()> {
         self.reset_live()?;

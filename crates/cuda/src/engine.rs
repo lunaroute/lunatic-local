@@ -3162,6 +3162,29 @@ impl CudaEngine {
         }
     }
 
+    /// `serve --kv-snapshot`: dump the live conversation. Only the GGUF Qwen4 `TP = 1` engine
+    /// persists state; every other engine returns `false`.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.save_kv_snapshot(),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.restore_kv_snapshot(),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.tok_hist(),
+            _ => &[],
+        }
+    }
+
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
         match self {
             Self::InklingTp1(r) => r.set_prompt_hints(hints),

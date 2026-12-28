@@ -642,6 +642,16 @@ impl PrefixCacheIndex {
         self.cfg.n_conv_banks > 0
     }
 
+    /// Current cache clock (anchors and banks are evicted oldest-first by their last tick).
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Restores the clock after a snapshot reload so restored anchors keep their relative age.
+    pub fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+    }
+
     pub fn base_bank_id(&self) -> Option<usize> {
         self.cfg.has_base_bank.then_some(self.cfg.n_conv_banks)
     }
@@ -3022,5 +3032,26 @@ mod tests {
             None,
             "evicting a bank from sync_from == 0 with session_key == None must clear old tenant key"
         );
+    }
+}
+
+#[cfg(test)]
+mod restored_snapshot_tests {
+    use super::*;
+
+    /// A snapshot restore writes the live KV first and then re-plans each saved anchor; every
+    /// kind must find a slot on a fresh (banked) index without a prior request.
+    #[test]
+    fn plan_save_works_on_restored_live_tokens_without_a_request() {
+        let toks: Vec<u32> = (100..600).collect();
+        for kind in [AnchorKind::PinnedBase, AnchorKind::PromptEnd, AnchorKind::Structural, AnchorKind::GenEnd, AnchorKind::Periodic] {
+            let mut ix = PrefixCacheIndex::new(CacheConfig::banked(3, true, 16));
+            ix.on_live_reset();
+            ix.record_live_written(0, &toks, false);
+            let plan = ix
+                .plan_save(&toks[..500], kind, false, None, false)
+                .unwrap_or_else(|| panic!("{kind:?} anchor must plan on restored live tokens"));
+            assert_eq!(plan.len, 500);
+        }
     }
 }
