@@ -714,7 +714,7 @@ Measured on the same **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, `48 SMs`, `121
 - **NIAH (`--niah --prompt-len 32768`, 31.3K tok):** passes on `4B Q8_0`, `27B UD-IQ4_XS` / HF `NVFP4` (`31,281` tokens, `641.3 tok/s` pf / `10.22` dec) / ggml `NVFP4`, `35B-A3B UD-IQ4_XS`. `perf_qwen35` encodes ChatML prompts with `Tokenizer::tokenize_protocol_segment` because the HF tokenizers mark `<think>` / `</think>` `"special": false` (raw `encode` split them into 6 BPE subtokens and left the assistant in an unclosed thought state).
 - **Live HTTP (`serve --ctx 32768 --slots 1`):** `Qwen3.6-35B-A3B-UD-IQ4_XS` + `dflash-Qwen3.6-35B-A3B-Q8_0` reaches **`133.8 tok/s` E2E `T = 0.6` SSE** (`139.8` decode, `81.5 ms` TTFT), **`121.4 tok/s` `BurstEdit` E2E** (`2.11 s`), `2,195 ms -> 462 ms` 2-turn prefix cache (`cached = 4,096 / 4,520`), and native `get_weather` `<tool_call>`. `122B-A10B` HTTP 2-turn prefix cache: `10,807 ms -> 2,812 ms` (`cached = 4,096 / 4,522`), `26.7 tok/s` `T = 0.6` SSE, `24.9 tok/s` `BurstEdit`.
 - **`NVFP4` `M=1` is dequant-bound:** HF/GGUF `NVFP4` and `UD-IQ2_M` reach `173–208 GB/s` effective payload bandwidth per step (`74–89%` of the `233.5 GB/s` reference), vs `203–226 GB/s` (`87–97%`) for dense `Q8_0` / `IQ4_XS` / `UD-IQ4_XS`; `122B-A10B` HF `NVFP4` measures `237.3 GB/s` (`101.6%`), i.e. slightly above the 48-SM `uint4 __ldcs` microbenchmark.
-- **Multi-slot batching (`serve --slots 1..64` on CUDA `TP = 1`; single slot on Metal/Vulkan/`TP = 2`):** `Qwen35Cuda` decodes `B` rows in one `M = B` wave with a per-bucket CUDA graph (`B ∈ {2, 4, 8, 16, 32, 64}`; other widths run graphless, `Q35_NO_GRAPH=1` opts out and also disables the c=1 `M=1` decode graph), FP16 batched GDN state (`LUNATIC_GDN_FP16_STATE=0` forces FP32; `=1` flips the c=1 arena too), and a per-slot prompt snapshot that restores on an exact prompt extension (`LUNATIC_NO_BATCH_PREFIX=1` opts out). Prefill stays serial per slot, so TTFT grows with the burst. `--no-draft --ctx 32768`, `temperature: 0`, `128` output tokens, distinct `~170`-token prompts over `/v1/completions` SSE (`35B-A3B UD-IQ4_XS` at `--slots 16`, `122B-A10B` HF `NVFP4` at `--slots 8`):
+- **Multi-slot batching (`serve --slots 1..64` on CUDA `TP = 1`; single slot on Metal/Vulkan/`TP = 2`, except Qwen4 Linux Vulkan `--slots N` greedy slots — see [Qwen4 concurrent decode slots on AMD Strix Vulkan](#qwen4-concurrent-decode-slots-on-amd-strix-vulkan)):** `Qwen35Cuda` decodes `B` rows in one `M = B` wave with a per-bucket CUDA graph (`B ∈ {2, 4, 8, 16, 32, 64}`; other widths run graphless, `Q35_NO_GRAPH=1` opts out and also disables the c=1 `M=1` decode graph), FP16 batched GDN state (`LUNATIC_GDN_FP16_STATE=0` forces FP32; `=1` flips the c=1 arena too), and a per-slot prompt snapshot that restores on an exact prompt extension (`LUNATIC_NO_BATCH_PREFIX=1` opts out). Prefill stays serial per slot, so TTFT grows with the burst. `--no-draft --ctx 32768`, `temperature: 0`, `128` output tokens, distinct `~170`-token prompts over `/v1/completions` SSE (`35B-A3B UD-IQ4_XS` at `--slots 16`, `122B-A10B` HF `NVFP4` at `--slots 8`):
 
   | Checkpoint / `--slots` | C=1 | C=2 | C=4 | C=8 | C=16 | C=32 | C=64 |
   |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1607,6 +1607,37 @@ Measured with `perf_glimmer --dflash models/Muse-Glimmer-1.5-30B/dflash-Muse-Gli
 | `propose (M=8)` (5L DFlash-2 + 49K shortlist LM head + coalesced BF16 `conv_proj`) | `1.723 GB` | `21.79 ms` | **`24.6 ms`** | **`70.06 GB/s`** | **`88.57%`** |
 | `commit` (`fc` + 5L K/V inject via `gemv_kq`) | `0.163 GB` | `2.06 ms` | **`3.1 ms`** | `52.58 GB/s` | `66.45%` |
 | **Full speculative step (57 layers + attention + norms + SwiGLU + selector)** | **`16.803 GB`** | **`212.43 ms`** | **`228.0 ms`** | **`73.70 GB/s`** | **`93.17%`** |
+
+### Qwen4 concurrent decode slots on AMD Strix Vulkan
+
+`Qwen4Gpu` on Linux Vulkan serves `N` concurrent greedy sequences from one `M = B` trunk pass:
+`--slots N` (N > 1) gives each slot its own KV / index-pool / raw-ring region and state slot
+(`N + 1` regions: slot 0 stays the single-sequence scratch used by per-slot prefill and the `c = 1`
+path), `prefill_ragged_slots` prefills one prompt at a time into region 0 and copies it to the slot,
+and `step_decode_slots` emits a multislot frame (`Q4_RMODE_MULTISLOT`, per-row position `frame[16 + m]`
+and slot `frame[24 + m]`, strides in `frame[13..16]`) for the smallest recorded trunk graph that fits
+the active rows (`cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_batch` M=8). `--slots 1` keeps the prompt
+history banks + recurrent anchors; sampled and multimodal requests stay on the `c = 1` path (MTP,
+DFlash-2, `BurstEdit`).
+
+Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M** (RADV `STRIX1`, 60.43 GiB UMA),
+`Qwen4-35B-A3B-UD-IQ4_XS` (two-shard, zero-copy `mmap` PLE), `serve --no-draft --ctx 1024`,
+32-token greedy `/v1/chat/completions`, aggregate tok/s, outputs compared to the same requests run
+alone at `--slots 1`:
+
+| concurrent requests | `--slots 1` | `--slots C` | speedup | output vs `--slots 1` |
+|---|---:|---:|---:|---|
+| C = 2 | `23.8` | `35.4` | 1.49× | identical |
+| C = 3 | `23.8` | `38.8` | 1.63× | identical |
+| C = 6 | `23.5` | `49.9` | 2.12× | identical |
+
+The gain is sublinear because each token routes to its own experts: MoE weight traffic (most of the
+model) still scales with the active rows, while shared/dense weights are read once. Engine parity
+(`crates/model/tests/qwen4_multislot.rs`, `LUNATIC_TEST_MODEL=<gguf> cargo test --release --locked
+--features vulkan -p model --test qwen4_multislot -- --ignored`): three independent prompts × 8 greedy
+tokens decoded 3-at-a-time match single-sequence runs **8/8 per slot**, including `reset_seq_slot` +
+re-prefill and a lone post-reset step. `info --slots N` budgets the extra scratch region. Recipe:
+[`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md).
 
 ### Vulkan Environment Tuning Knobs
 

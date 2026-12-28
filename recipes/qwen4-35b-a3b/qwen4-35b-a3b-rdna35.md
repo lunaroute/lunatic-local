@@ -87,6 +87,55 @@ See [`docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md`]
 
 ---
 
+## Concurrent decode slots (`--slots N`, Linux Vulkan)
+
+`serve --slots N` with `N > 1` runs `N` concurrent greedy sequences on `qwen4exp` without changing the
+`--slots 1` (history-bank) path:
+
+- Each slot owns KV / index-pool / raw-ring region and state slot `s + 1`; region and state slot 0 is
+  the single-sequence scratch used by per-slot prefill and by `c = 1` requests.
+- Prompts prefill one at a time (`prefill_ragged_slots`: prefills into region 0, copies KV / pool / raw
+  to the slot; state lands in the slot directly), then `step_decode_slots` decodes every active slot in
+  one `M = B` trunk pass with the multislot frame (`Q4_RMODE_MULTISLOT`, per-row position and slot) on
+  the smallest recorded trunk graph that fits (`cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_batch` M=8).
+- Batched rows are greedy and text-only: sampled or multimodal requests stay on the `c = 1` path, which
+  keeps MTP / DFlash-2 / `BurstEdit` and prefix anchors. After any batched pass, the single-sequence
+  bookkeeping is cleared so the next `c = 1` request starts cold rather than restoring stale prefix KV.
+- Memory: `N + 1` KV regions and state slots; `info --slots N` budgets the extra scratch region.
+  `--slots 1` (default) still allocates up to 6 grow-on-demand history banks + 12 recurrent anchors.
+
+Measured on Strix Point (Radeon 890M, `Qwen4-35B-A3B-UD-IQ4_XS`, `--no-draft --ctx 1024`, 32-token
+greedy requests, aggregate tok/s; outputs identical to single-request runs):
+
+| concurrent requests | `--slots 1` | `--slots N` | speedup |
+|---|---:|---:|---:|
+| 2 | 23.8 | **35.4** | 1.49× |
+| 3 | 23.8 | **38.8** | 1.63× |
+| 6 | 23.5 | **49.9** | 2.12× |
+
+The gain is sublinear because each token routes to its own experts: MoE weight traffic (most of the
+model) still scales with the active rows while shared/dense weights are read once. Engine parity test
+(`crates/model/tests/qwen4_multislot.rs`, `LUNATIC_TEST_MODEL=<gguf> cargo test --release --locked
+--features vulkan -p model --test qwen4_multislot -- --ignored --nocapture`) decodes three prompts × 8
+greedy tokens 3-at-a-time and matches single-sequence runs 8/8 per slot, plus `reset_seq_slot` +
+re-prefill and a lone post-reset step.
+
+```bash
+# Serve 4 concurrent greedy slots (capacity for 4 simultaneous requests)
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 4096 --no-draft --slots 4
+
+# Send concurrent requests (each runs as a row of the batched trunk pass)
+for q in "The capital of France is" "List the first three prime numbers:" "2 + 2 ="; do
+  curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d "{\"model\":\"default\",\"temperature\":0,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}]}" &
+done; wait
+```
+
+Design and frame layout: [`docs/superpowers/specs/2026-12-27-qwen4-vulkan-multislot-decode-design.md`](../../docs/superpowers/specs/2026-12-27-qwen4-vulkan-multislot-decode-design.md).
+
+---
+
 ## NVMe MoE Expert Streaming (`16–32 GiB` Strix Laptops, Bounded Services & `Q8_0` Checkpoints)
 
 When a `qwen4exp` or `qwen35moe` checkpoint exceeds available UMA headroom (for example `Q8_0` `37–38 GiB` on 64 GiB Strix Point's `36.29 GiB` RADV UMA heap, `UD-IQ4_XS` / `Q4_K_M` on 16–24 GiB Strix laptops, or inside a bounded `systemd` cgroup), `lunatic-local` automatically switches to NVMe expert streaming (`--moe-stream auto`).
