@@ -199,6 +199,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => "Nemotron Decision",
             Self::Hunyuan(_) => "Hy-MT3",
             Self::Dory2(_) => "Dory 2",
+            Self::Neutrino(_) => "Neutrino-2",
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
