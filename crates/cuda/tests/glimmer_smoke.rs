@@ -447,6 +447,23 @@ fn glimmer_dflash_reset_parity() -> Result<()> {
     // The first generation changes the shortlist. Reset must restore both
     // token IDs and weights, not merely rewind the target KV position.
     assert_eq!(generate(&mut engine)?, first);
+
+    // Depth-seeded T=0.7 DFlash-2 Tree-16 verification on TP=1 must draft, accept, and replay identically.
+    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 40, top_p: 0.9, min_p: 0.0 };
+    let run_sampled = |eng: &mut GlimmerQ4kCuda| -> Result<(Vec<u32>, usize)> {
+        eng.reset()?;
+        let mut ids = Vec::new();
+        let st = eng.generate_stream(&prompt, 128, Some((&scfg, 42)), &mut |id| {
+            ids.push(id);
+            id != 200001
+        })?;
+        assert!(st.drafted > 0, "expected T>0 DFlash-2 drafting on GlimmerQ4kCuda");
+        Ok((ids, st.accepted))
+    };
+    let (s1, acc1) = run_sampled(&mut engine)?;
+    let (s2, acc2) = run_sampled(&mut engine)?;
+    assert_eq!(s1, s2, "T=0.7 DFlash-2 Tree-16 must replay deterministically after reset");
+    assert!(acc1 > 0 && acc2 > 0, "expected positive T=0.7 tree acceptance");
     Ok(())
 }
 

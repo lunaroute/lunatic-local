@@ -11,9 +11,11 @@
 //! - SwiGLU FFN, final `output_norm -> output.weight * logit_scale -> softcap * tanh(x / softcap)`
 
 use crate::dflash::DFlashCuda;
+use crate::host::{clamp_gpu_sample_top_k_f32, inkling_sample_seed};
 use crate::params::{
-    GlimmerQ4kAttnArgs, GlimmerEmbArgs, GlimmerGemmArgs, GlimmerGemmGroup, GlimmerPostArgs, GlimmerSwigluArgs, GlimmerTpArgs,
-    Q4ArgmaxArgs, QscLinearArgs, QscSplitKReduceArgs, Tp2StepArgs,
+    GlimmerEmbArgs, GlimmerGemmArgs, GlimmerGemmGroup, GlimmerHeadArgs, GlimmerPostArgs,
+    GlimmerQ4kAttnArgs, GlimmerSwigluArgs, GlimmerTpArgs, Ink2VocabRedArgs, Q4ArgmaxArgs,
+    QscLinearArgs, QscSplitKReduceArgs, Tp2StepArgs,
 };
 use crate::qsc_cuda::{pdl_cfg, QscLinear};
 use crate::runner::{sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
@@ -944,6 +946,9 @@ pub struct GlimmerScratch {
     arg_part_vals: DeviceBuffer, // f32 [16 * 64]
     arg_part_idxs: DeviceBuffer, // i32 [16 * 64]
     argmax: DeviceBuffer,  // i32 [16]
+    sample_temps: DeviceBuffer, // f32 [16 * 4]
+    sample_seeds: DeviceBuffer, // u64 [16]
+    sample_ids: DeviceBuffer,   // i32 [16]
     frame: DeviceBuffer,   // position, M, tree flag, 16 ancestor masks
 }
 
@@ -1192,6 +1197,9 @@ impl GlimmerRank {
             arg_part_vals: alloc(GLIMMER_MAX_SMALL_M * 64 * 4)?,
             arg_part_idxs: alloc(GLIMMER_MAX_SMALL_M * 64 * 4)?,
             argmax: alloc(GLIMMER_MAX_SMALL_M * 4)?,
+            sample_temps: alloc(GLIMMER_MAX_SMALL_M * 4 * 4)?,
+            sample_seeds: alloc(GLIMMER_MAX_SMALL_M * 8)?,
+            sample_ids: alloc(GLIMMER_MAX_SMALL_M * 4)?,
             frame: alloc(19 * 4)?,
         };
 
@@ -2336,6 +2344,127 @@ impl GlimmerRank {
         Ok(out)
     }
 
+    /// Scale + softcap `[rows, local_vocab]` in `self.scratch.logits` in place on GPU.
+    pub fn scale_softcap_local_logits(&self, rows: usize) -> Result<()> {
+        let vocab = self.shard.local_vocab;
+        let total_elems = rows * vocab;
+        let gx = (total_elems as u32).div_ceil(1024).max(1);
+        let mut ha = GlimmerHeadArgs {
+            logits: self.scratch.logits.ptr(),
+            part_vals: 0,
+            part_idxs: 0,
+            out_ids: 0,
+            m: rows as i32,
+            vocab: vocab as i32,
+            num_parts: 0,
+            apply_in_place: 2,
+            logit_scale: self.full_cfg.logit_scale,
+            softcap: self.full_cfg.final_logit_softcapping,
+        };
+        unsafe {
+            self.kernels.launch(
+                "gl_logit_softcap_argmax",
+                &pdl_cfg([gx, 1, 1], [256, 1, 1], &self.stream, false),
+                &mut ha,
+            )
+        }
+    }
+
+    /// Sample `rows` already-scaled/softcapped full-vocab logits rows on GPU (`logits_ptr` is `[rows, vocab]` f32).
+    /// When `tree` is `Some(parents)`, each node receives `inkling_sample_seed(base_seed, start_out_idx + depth(node))`
+    /// so seeded `T > 0` tree verification matches non-speculative decoding depth-for-depth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_scaled_logits_gpu(
+        &self,
+        logits_ptr: u64,
+        vocab: usize,
+        rows: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+        tree: Option<&[u32; 16]>,
+    ) -> Result<Vec<u32>> {
+        ensure!((1..=GLIMMER_MAX_SMALL_M).contains(&rows), "sample_scaled_logits_gpu rows={rows} out of range");
+        self.ctx.bind()?;
+        let row_param = [cfg.temp, cfg.top_p, cfg.min_p, clamp_gpu_sample_top_k_f32(cfg.top_k)];
+        let mut params = [[0.0f32; 4]; GLIMMER_MAX_SMALL_M];
+        for p in &mut params[..rows] {
+            *p = row_param;
+        }
+        let mut depths = [0usize; GLIMMER_MAX_SMALL_M];
+        if let Some(parents) = tree {
+            for i in 1..rows {
+                let p = parents[i] as usize;
+                ensure!(p < i, "invalid draft parent {p} for node {i}");
+                depths[i] = depths[p] + 1;
+            }
+        } else {
+            for (i, d) in depths[..rows].iter_mut().enumerate() {
+                *d = i;
+            }
+        }
+        let mut seeds = [0u64; GLIMMER_MAX_SMALL_M];
+        for i in 0..rows {
+            seeds[i] = inkling_sample_seed(base_seed, start_out_idx + depths[i]);
+        }
+        self.scratch
+            .sample_temps
+            .write_async(0, bytemuck::cast_slice(&params[..rows]), &self.stream)?;
+        self.scratch
+            .sample_seeds
+            .write_async(0, bytemuck::cast_slice(&seeds[..rows]), &self.stream)?;
+        let mut sa = Ink2VocabRedArgs {
+            logits: logits_ptr,
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: self.scratch.sample_ids.ptr(),
+            temp_ptr: self.scratch.sample_temps.ptr(),
+            rng_ptr: self.scratch.sample_seeds.ptr(),
+            rows: rows as i32,
+            vocab_size: vocab as i32,
+            unpadded_vocab: vocab as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "ink2_sample_rows_f32",
+                &LaunchConfig::new([rows as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut sa,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let mut out_i32 = [0i32; GLIMMER_MAX_SMALL_M];
+        self.scratch
+            .sample_ids
+            .read(0, bytemuck::cast_slice_mut(&mut out_i32[..rows]))?;
+        Ok(out_i32[..rows].iter().map(|&v| v as u32).collect())
+    }
+
+    /// Apply `logit_scale` + `final_logit_softcapping` in place and sample `rows` rows on GPU (TP=1 only).
+    pub fn sample_logits_rows_gpu(
+        &self,
+        rows: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+        tree: Option<&[u32; 16]>,
+    ) -> Result<Vec<u32>> {
+        ensure!(self.tp.is_none(), "GlimmerRank GPU row sampling requires TP=1");
+        self.ctx.bind()?;
+        self.scale_softcap_local_logits(rows)?;
+        self.sample_scaled_logits_gpu(
+            self.scratch.logits.ptr(),
+            self.shard.local_vocab,
+            rows,
+            cfg,
+            base_seed,
+            start_out_idx,
+            tree,
+        )
+    }
+
     /// Single-token decode (greedy argmax or logits).
     pub fn step_m1(&mut self, tok: u32, pos: usize, head: GlimmerHead) -> Result<()> {
         ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
@@ -2352,6 +2481,18 @@ impl GlimmerRank {
             } else {
                 self.graph_m1 = try_capture_graph(&self.stream, || self.launch_trunk(1, head, false))?;
             }
+        } else if !self.no_graph && head == GlimmerHead::LastLogits {
+            let gkey = 1usize | (1usize << 9);
+            if let Some(exec) = self.graph_verify.get(&gkey) {
+                exec.launch(&self.stream)?;
+            } else if !self.verify_warmed.get(&gkey).copied().unwrap_or(false) {
+                self.launch_trunk(1, head, false)?;
+                self.verify_warmed.insert(gkey, true);
+            } else if let Some(e) = try_capture_graph(&self.stream, || self.launch_trunk(1, head, false))? {
+                self.graph_verify.insert(gkey, e);
+            } else {
+                self.no_graph = true;
+            }
         } else {
             self.launch_trunk(1, head, false)?;
         }
@@ -2364,7 +2505,14 @@ impl GlimmerRank {
         self.verify_rows(toks, pos, capture_taps, None)
     }
 
-    fn verify_rows(&mut self, toks: &[u32], pos: usize, capture_taps: bool, tree: Option<&[u32; 16]>) -> Result<Vec<u32>> {
+    fn verify_rows_head(
+        &mut self,
+        toks: &[u32],
+        pos: usize,
+        capture_taps: bool,
+        tree: Option<&[u32; 16]>,
+        head: GlimmerHead,
+    ) -> Result<()> {
         let m = toks.len();
         ensure!((2..=GLIMMER_MAX_SMALL_M).contains(&m), "verify_block m={m} out of 2..={GLIMMER_MAX_SMALL_M}");
         ensure!(pos + m <= self.ctx_cap, "verify_block exceeds ctx");
@@ -2383,16 +2531,17 @@ impl GlimmerRank {
             self.write_frame(pos, m)?;
         }
         let want_graph = !self.no_graph;
-        let gkey = m + (usize::from(capture_taps) << 8);
+        let is_logits = usize::from(head == GlimmerHead::AllLogits);
+        let gkey = m | (usize::from(capture_taps) << 8) | (is_logits << 9);
         if want_graph {
             if let Some(exec) = self.graph_verify.get(&gkey) {
                 exec.launch(&self.stream)?;
             } else if !self.verify_warmed.get(&gkey).copied().unwrap_or(false) {
-                self.launch_trunk(m, GlimmerHead::AllArgmax, capture_taps)?;
+                self.launch_trunk(m, head, capture_taps)?;
                 self.verify_warmed.insert(gkey, true);
             } else {
                 let exec = try_capture_graph(&self.stream, || {
-                    self.launch_trunk(m, GlimmerHead::AllArgmax, capture_taps)
+                    self.launch_trunk(m, head, capture_taps)
                 })?;
                 if let Some(e) = exec {
                     self.graph_verify.insert(gkey, e);
@@ -2401,10 +2550,48 @@ impl GlimmerRank {
                 }
             }
         } else {
-            self.launch_trunk(m, GlimmerHead::AllArgmax, capture_taps)?;
+            self.launch_trunk(m, head, capture_taps)?;
+        }
+        Ok(())
+    }
+
+    fn verify_rows(&mut self, toks: &[u32], pos: usize, capture_taps: bool, tree: Option<&[u32; 16]>) -> Result<Vec<u32>> {
+        self.verify_rows_head(toks, pos, capture_taps, tree, GlimmerHead::AllArgmax)?;
+        self.stream.synchronize()?;
+        self.read_argmax(toks.len())
+    }
+
+    fn verify_rows_sampled(
+        &mut self,
+        toks: &[u32],
+        pos: usize,
+        capture_taps: bool,
+        tree: Option<&[u32; 16]>,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+    ) -> Result<Vec<u32>> {
+        self.verify_rows_head(toks, pos, capture_taps, tree, GlimmerHead::AllLogits)?;
+        self.sample_logits_rows_gpu(toks.len(), cfg, base_seed, start_out_idx, tree)
+    }
+
+    fn verify_rows_scaled_to_host(
+        &mut self,
+        toks: &[u32],
+        pos: usize,
+        capture_taps: bool,
+        tree: Option<&[u32; 16]>,
+        dst_host_ptr: *mut u8,
+    ) -> Result<()> {
+        let m = toks.len();
+        self.verify_rows_head(toks, pos, capture_taps, tree, GlimmerHead::AllLogits)?;
+        self.scale_softcap_local_logits(m)?;
+        let bytes = m * self.shard.local_vocab * 4;
+        unsafe {
+            crate::runtime::copy_dtoh_raw_async(dst_host_ptr, self.scratch.logits.ptr(), bytes, &self.stream)?;
         }
         self.stream.synchronize()?;
-        self.read_argmax(m)
+        Ok(())
     }
 
     fn compact_path(&self, pos: usize, path: &[usize]) -> Result<()> {
@@ -2982,6 +3169,64 @@ impl GlimmerQ4kCuda {
         Ok(0)
     }
 
+    pub fn prefill_sampled(
+        &mut self,
+        prompt: &[u32],
+        capture_taps: bool,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        out_idx: usize,
+    ) -> Result<u32> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        self.rank.ctx.bind()?;
+        let mut pos = self.tok_hist.len();
+        ensure!(pos + prompt.len() <= self.rank.ctx_cap, "prompt exceeds ctx");
+        let mut off = 0usize;
+        while off < prompt.len() {
+            let take = (prompt.len() - off).min(self.rank.chunk);
+            let slice = &prompt[off..off + take];
+            let is_last = off + take == prompt.len();
+            let head = if is_last { GlimmerHead::LastLogits } else { GlimmerHead::Skip };
+            self.rank.prefill_chunk(slice, pos, head, capture_taps && self.dflash.is_some())?;
+            if let Some(df) = &mut self.dflash {
+                let mut r = 0usize;
+                while r < take {
+                    let cnt = (take - r).min(GLIMMER_MAX_SMALL_M);
+                    df.commit_taps_async(&self.rank.kernels, &self.rank.stream, pos + r, r, cnt)?;
+                    r += cnt;
+                }
+                df.ensure_shortlist_tokens_async(
+                    &self.rank.kernels,
+                    &self.rank.stream,
+                    &self.rank.w_output,
+                    slice,
+                )?;
+                self.rank.stream.synchronize()?;
+            }
+            self.tok_hist.extend_from_slice(slice);
+            pos += take;
+            off += take;
+        }
+        Ok(self.rank.sample_logits_rows_gpu(1, cfg, base_seed, out_idx, None)?[0])
+    }
+
+    pub fn step_m1_sampled(
+        &mut self,
+        tok: u32,
+        pos: usize,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        out_idx: usize,
+    ) -> Result<u32> {
+        self.rank.step_m1(tok, pos, GlimmerHead::LastLogits)?;
+        let sampled = self.rank.sample_logits_rows_gpu(1, cfg, base_seed, out_idx, None)?[0];
+        if self.tok_hist.len() <= pos {
+            self.tok_hist.resize(pos + 1, 0);
+        }
+        self.tok_hist[pos] = tok;
+        Ok(sampled)
+    }
+
     pub fn generate_stream(
         &mut self,
         prompt: &[u32],
@@ -2990,19 +3235,16 @@ impl GlimmerQ4kCuda {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
-        if sampling.is_none() && self.dflash.is_some() {
-            return self.generate_stream_dflash(prompt, max_new, sink);
+        if self.dflash.is_some() {
+            return self.generate_stream_dflash_opt(prompt, max_new, sampling, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
-        let mut next_tok;
-        if let Some((cfg, _)) = sampling {
-            let logits = self.prefill_logits(prompt, false)?;
-            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+        let mut next_tok = if let Some((cfg, seed)) = sampling {
+            self.prefill_sampled(prompt, false, cfg, seed, 0)?
         } else {
-            next_tok = self.prefill(prompt, false)?;
-        }
+            self.prefill(prompt, false)?
+        };
         stats.prefill_secs = t0.elapsed().as_secs_f64();
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
@@ -3011,12 +3253,11 @@ impl GlimmerQ4kCuda {
         let mut pos = self.tok_hist.len();
         while emitted < max_new && pos < self.rank.ctx_cap {
             let tv = std::time::Instant::now();
-            if let Some((cfg, _)) = sampling {
-                let (_, logits) = self.step_logits(next_tok, pos)?;
-                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            next_tok = if let Some((cfg, seed)) = sampling {
+                self.step_m1_sampled(next_tok, pos, cfg, seed, emitted)?
             } else {
-                next_tok = self.step_m1(next_tok, pos)?;
-            }
+                self.step_m1(next_tok, pos)?
+            };
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -3034,10 +3275,24 @@ impl GlimmerQ4kCuda {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_opt(prompt, max_new, None, sink)
+    }
+
+    fn generate_stream_dflash_opt(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampling: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(self.dflash.is_some(), "generate_stream_dflash requires DFlash");
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, true)?;
+        let mut next_tok = if let Some((cfg, seed)) = sampling {
+            self.prefill_sampled(prompt, true, cfg, seed, 0)?
+        } else {
+            self.prefill(prompt, true)?
+        };
         stats.prefill_secs = t0.elapsed().as_secs_f64();
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
@@ -3058,7 +3313,11 @@ impl GlimmerQ4kCuda {
             let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
             if block_len < 2 {
                 let tv = std::time::Instant::now();
-                let pred = self.step_m1(next_tok, pos)?;
+                let pred = if let Some((cfg, seed)) = sampling {
+                    self.step_m1_sampled(next_tok, pos, cfg, seed, emitted)?
+                } else {
+                    self.step_m1(next_tok, pos)?
+                };
                 stats.verify_secs += tv.elapsed().as_secs_f64();
                 stats.rounds += 1;
                 pos += 1;
@@ -3095,7 +3354,19 @@ impl GlimmerQ4kCuda {
             batch.extend_from_slice(&prop.tokens);
 
             let tv = std::time::Instant::now();
-            let preds = self.rank.verify_rows(&batch, pos, true, tree.then_some(&parents))?;
+            let preds = if let Some((cfg, seed)) = sampling {
+                self.rank.verify_rows_sampled(
+                    &batch,
+                    pos,
+                    true,
+                    tree.then_some(&parents),
+                    cfg,
+                    seed,
+                    emitted,
+                )?
+            } else {
+                self.rank.verify_rows(&batch, pos, true, tree.then_some(&parents))?
+            };
             let (path, n_acc, bonus) = accepted_path(&mut batch, &preds, tree.then_some(&parents));
 
             let mut stopped_at: Option<usize> = None;
@@ -3189,6 +3460,7 @@ enum TpCmd {
     Reset,
     PrefillChunk { toks: Vec<u32>, pos: usize, head: GlimmerHead, capture_taps: bool },
     Verify { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
+    VerifyLogits { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
     Compact { pos: usize, path: [usize; GLIMMER_MAX_SMALL_M], keep: usize },
     StepM1 { tok: u32, pos: usize, head: GlimmerHead },
     VramUsed,
@@ -3227,11 +3499,14 @@ pub struct TpNGlimmer {
     pub dflash_lm_head: Option<QscLinear>,
     pub tok_hist: Vec<u32>,
     pub last_prefix_hit: usize,
-    workers: Vec<TpWorker>,
+    workers: Vec<TpWorker>, // dropped before `full_logits_host` so worker threads join first
     dev_names: Vec<String>,
     anchor_emb: DeviceBuffer,
     anchor_host: Vec<f32>,
     local_vocabs: Vec<usize>,
+    vocab_offsets: Vec<usize>,
+    full_logits_dev: DeviceBuffer,
+    full_logits_host: HostMappedBuffer,
     _comm: GlimmerTpComm,
 }
 
@@ -3291,10 +3566,22 @@ impl TpNGlimmer {
         let mut ranks = ranks?;
         let dev_names: Vec<String> = ranks.iter().map(|r| r.device_name()).collect();
         let local_vocabs: Vec<usize> = ranks.iter().map(|r| r.shard.local_vocab).collect();
+        let mut vocab_offsets = Vec::with_capacity(tp);
+        let mut voff = 0usize;
+        for &lv in &local_vocabs {
+            vocab_offsets.push(voff);
+            voff += lv;
+        }
         let rank0 = ranks.remove(0);
+        rank0.ctx.bind()?;
+        let full_logits_bytes = GLIMMER_MAX_SMALL_M * cfg.vocab_size as usize * 4;
+        let full_logits_dev = DeviceBuffer::alloc(&rank0.ctx, full_logits_bytes)?;
+        let full_logits_host = HostMappedBuffer::alloc_zeroed(&rank0.ctx, full_logits_bytes)?;
+        let host_base_addr = full_logits_host.host_ptr() as usize;
 
         let mut workers = Vec::with_capacity(tp - 1);
         for (i, mut r) in ranks.into_iter().enumerate() {
+            let worker_dst_addr = host_base_addr + GLIMMER_MAX_SMALL_M * vocab_offsets[i + 1] * 4;
             let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<TpCmd>(4);
             let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<TpAck>(4);
             let name = format!("lunatic-glimmer-tp{}", i + 1);
@@ -3331,6 +3618,18 @@ impl TpNGlimmer {
                             TpCmd::Verify { toks, pos, parents } => {
                                 match r.verify_rows(&toks, pos, false, parents.as_ref()) {
                                     Ok(_) => TpAck::Ok,
+                                    Err(e) => TpAck::Err(format!("{e:#}")),
+                                }
+                            }
+                            TpCmd::VerifyLogits { toks, pos, parents } => {
+                                match r.verify_rows_scaled_to_host(
+                                    &toks,
+                                    pos,
+                                    false,
+                                    parents.as_ref(),
+                                    worker_dst_addr as *mut u8,
+                                ) {
+                                    Ok(()) => TpAck::Ok,
                                     Err(e) => TpAck::Err(format!("{e:#}")),
                                 }
                             }
@@ -3372,6 +3671,9 @@ impl TpNGlimmer {
             anchor_emb,
             anchor_host,
             local_vocabs,
+            vocab_offsets,
+            full_logits_dev,
+            full_logits_host,
             _comm: comm,
         };
         if let Some(dp) = draft_path {
@@ -3684,6 +3986,70 @@ impl TpNGlimmer {
         Ok(preds)
     }
 
+    /// Run `AllLogits` verify across all TP ranks, gather scaled/softcapped shards to GPU 0 via pinned DMA,
+    /// and sample all rows on GPU 0 via `ink2_sample_rows_f32` with depth-indexed seeds (~1 ms total).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_sample_path(
+        &mut self,
+        batch: &mut [u32],
+        pos: usize,
+        capture_taps: bool,
+        parents: Option<&[u32; 16]>,
+        cfg: &CudaSampleCfg,
+        base_seed: u64,
+        start_out_idx: usize,
+    ) -> Result<([usize; GLIMMER_MAX_SMALL_M], usize, u32)> {
+        let m = batch.len();
+        let vocab = self.cfg.vocab_size as usize;
+        self.send_workers(|| TpCmd::VerifyLogits {
+            toks: batch.to_vec(),
+            pos,
+            parents: parents.copied(),
+        })?;
+        self.rank0.verify_rows_head(
+            batch,
+            pos,
+            capture_taps && self.dflash.is_some(),
+            parents,
+            GlimmerHead::AllLogits,
+        )?;
+        self.rank0.scale_softcap_local_logits(m)?;
+        // Copy rank 0's own `[m, local_vocab_0]` shard into `full_logits_dev` inside GDDR6X while workers DMA.
+        let lv0 = self.local_vocabs[0];
+        let lv0_bytes = lv0 * 4;
+        for row in 0..m {
+            let src = self.rank0.scratch.logits.ptr() + (row * lv0_bytes) as u64;
+            let dst = self.full_logits_dev.ptr() + (row * vocab * 4) as u64;
+            crate::runtime::copy_dtod_async(dst, src, lv0_bytes, &self.rank0.stream)?;
+        }
+        self.wait_workers()?;
+        // DMA each worker's already-scaled/softcapped shard from pinned host memory into `full_logits_dev`.
+        let host_base = self.full_logits_host.host_ptr() as usize;
+        for i in 1..self.tp {
+            let lv = self.local_vocabs[i];
+            let voff = self.vocab_offsets[i];
+            let lv_bytes = lv * 4;
+            let src_base = host_base + GLIMMER_MAX_SMALL_M * voff * 4;
+            for row in 0..m {
+                let src = (src_base + row * lv_bytes) as *const u8;
+                let dst = self.full_logits_dev.ptr() + ((row * vocab + voff) * 4) as u64;
+                unsafe {
+                    crate::runtime::copy_htod_raw_async(dst, src, lv_bytes, &self.rank0.stream)?;
+                }
+            }
+        }
+        let preds = self.rank0.sample_scaled_logits_gpu(
+            self.full_logits_dev.ptr(),
+            vocab,
+            m,
+            cfg,
+            base_seed,
+            start_out_idx,
+            parents,
+        )?;
+        Ok(accepted_path(batch, &preds, parents))
+    }
+
     fn compact_path(&self, pos: usize, path: [usize; GLIMMER_MAX_SMALL_M], keep: usize) -> Result<()> {
         // Source rows increase strictly, so an unchanged last row implies
         // an identity gather. Worker streams order the gather before the
@@ -3718,15 +4084,15 @@ impl TpNGlimmer {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
-        if sampling.is_none() && self.dflash.is_some() {
-            return self.generate_stream_dflash(prompt, max_new, sink);
+        if self.dflash.is_some() {
+            return self.generate_stream_dflash_opt(prompt, max_new, sampling, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
         let mut next_tok;
-        if let Some((cfg, _)) = sampling {
+        if let Some((cfg, seed)) = sampling {
             let logits = self.prefill_logits(prompt, false)?;
+            let mut rng = inkling_sample_seed(seed, 0);
             next_tok = sample_host_logits(&logits, cfg, &mut rng);
         } else {
             next_tok = self.prefill(prompt, false)?;
@@ -3739,8 +4105,9 @@ impl TpNGlimmer {
         let mut pos = self.tok_hist.len();
         while emitted < max_new && pos < self.rank0.ctx_cap {
             let tv = std::time::Instant::now();
-            if let Some((cfg, _)) = sampling {
+            if let Some((cfg, seed)) = sampling {
                 let (_, logits) = self.step_logits(next_tok, pos)?;
+                let mut rng = inkling_sample_seed(seed, emitted);
                 next_tok = sample_host_logits(&logits, cfg, &mut rng);
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
@@ -3762,10 +4129,26 @@ impl TpNGlimmer {
         max_new: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_opt(prompt, max_new, None, sink)
+    }
+
+    fn generate_stream_dflash_opt(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampling: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         ensure!(self.dflash.is_some(), "generate_stream_dflash requires DFlash");
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = self.prefill(prompt, true)?;
+        let mut next_tok = if let Some((cfg, seed)) = sampling {
+            let logits = self.prefill_logits(prompt, true)?;
+            let mut rng = inkling_sample_seed(seed, 0);
+            sample_host_logits(&logits, cfg, &mut rng)
+        } else {
+            self.prefill(prompt, true)?
+        };
         stats.prefill_secs = t0.elapsed().as_secs_f64();
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
@@ -3785,7 +4168,13 @@ impl TpNGlimmer {
             let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
             if block_len < 2 {
                 let tv = std::time::Instant::now();
-                let pred = self.step_m1(next_tok, pos)?;
+                let pred = if let Some((cfg, seed)) = sampling {
+                    let (_, logits) = self.step_logits(next_tok, pos)?;
+                    let mut rng = inkling_sample_seed(seed, emitted);
+                    sample_host_logits(&logits, cfg, &mut rng)
+                } else {
+                    self.step_m1(next_tok, pos)?
+                };
                 stats.verify_secs += tv.elapsed().as_secs_f64();
                 stats.rounds += 1;
                 pos += 1;
@@ -3822,8 +4211,20 @@ impl TpNGlimmer {
 
             let tv = std::time::Instant::now();
             let parents = tree.then_some(&parents);
-            let preds = self.verify_rows(&batch, pos, true, parents)?;
-            let (path, n_acc, bonus) = accepted_path(&mut batch, &preds, parents);
+            let (path, n_acc, bonus) = if let Some((cfg, seed)) = sampling {
+                self.verify_and_sample_path(
+                    &mut batch,
+                    pos,
+                    true,
+                    parents,
+                    cfg,
+                    seed,
+                    emitted,
+                )?
+            } else {
+                let preds = self.verify_rows(&batch, pos, true, parents)?;
+                accepted_path(&mut batch, &preds, parents)
+            };
             let mut stopped_at: Option<usize> = None;
             for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
                 emitted += 1;

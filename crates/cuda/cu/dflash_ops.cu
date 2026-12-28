@@ -725,7 +725,13 @@ __device__ __forceinline__ void df_select(const AsrOpArgs& a) {
     float frontier = -INFINITY;
 
     uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    uint32_t steps = a.a1, K = a.a2, rank = a.a3;
+    bool has_calib = (a.a1 & 0x80000000u) != 0u;
+    uint32_t steps = a.a1 & 0xffffu;
+    uint32_t K = a.a2 & 0xffffu;
+    uint32_t rank = a.a3 & 0xffffu;
+    float beta0 = has_calib ? __half2float(__ushort_as_half((uint16_t)(a.a2 >> 16))) : 1.0f;
+    float beta_deep = has_calib ? __half2float(__ushort_as_half((uint16_t)(a.a3 >> 16))) : 1.0f;
+    float log_gamma = has_calib ? a.f1 : 0.0f;
     const float* top_v = (const float*)a.b0;
     const int32_t* top_i = (const int32_t*)a.b1;
     const float* h_proj = (const float*)a.b2;
@@ -765,7 +771,10 @@ __device__ __forceinline__ void df_select(const AsrOpArgs& a) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) dot = fmaf(s_pred_h[r0 + j], lf_bf(sbp[j]), dot);
                 dot = lf_warp_sum(dot);
-                if (lane == 0u) s_scores[k] = top_v[(int64_t)s * K + k] + dot;
+                if (lane == 0u) {
+                    float beta = (s == 0u) ? beta0 : beta_deep;
+                    s_scores[k] = top_v[(int64_t)s * K + k] + beta * dot;
+                }
             }
         }
         __syncthreads();
@@ -782,7 +791,7 @@ __device__ __forceinline__ void df_select(const AsrOpArgs& a) {
                 // Flatten the selector scores for ranking draft paths only.
                 // Target verification is still greedy over the full vocabulary.
                 for (uint32_t k = 0; k < K; ++k) mass += __expf((s_scores[k] - bs) * a.f0);
-                cutoff[node] = path_score[node] - __logf(mass);
+                cutoff[node] = path_score[node] - __logf(mass) + log_gamma;
             } else if (out_p1) {
                 float mass = 0.f;
                 for (uint32_t k = 0u; k < K; ++k) mass += __expf(s_scores[k] - bs);
@@ -854,6 +863,30 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_commit_path(const __grid
     uint32_t src = (uint32_t)(((a.b3 >> (4 * r)) & 15ull) | (((a.b6 >> (4 * r)) & 15ull) << 4));
     uint32_t kv_stripes = a.b4;
     uint32_t layer = blockIdx.x / kv_stripes;
+    bool glob_q8 = (a.f0 > 0.5f);
+    if (layer < a.a3 && layer >= a.a2 && glob_q8) {
+        uint32_t kh = blockIdx.x % kv_stripes;
+        int64_t slot_stride = 2LL * (int64_t)kv_stripes * 34LL;
+        uint32_t* gbase = (uint32_t*)a.b1 + (int64_t)(layer - a.a2) * (int64_t)a.a5 * slot_stride;
+        uint32_t in_row = (a.a0 + src) % a.a5;
+        uint32_t out_row = (a.a0 + r) % a.a5;
+        const uint32_t* k_in = gbase + (int64_t)in_row * slot_stride + (int64_t)kh * 34LL;
+        const uint32_t* v_in = k_in + (int64_t)kv_stripes * 34LL;
+        uint32_t* k_out = gbase + (int64_t)out_row * slot_stride + (int64_t)kh * 34LL;
+        uint32_t* v_out = k_out + (int64_t)kv_stripes * 34LL;
+        uint2 vk = make_uint2(0u, 0u);
+        uint2 vv = make_uint2(0u, 0u);
+        if (r < a.a1 && lane < 17u) {
+            vk = ((const uint2*)k_in)[lane];
+            vv = ((const uint2*)v_in)[lane];
+        }
+        __syncthreads();
+        if (r < a.a1 && src != r && lane < 17u) {
+            ((uint2*)k_out)[lane] = vk;
+            ((uint2*)v_out)[lane] = vv;
+        }
+        return;
+    }
     uint4* base;
     uint32_t in_row, out_row, stride;
     if (layer < a.a3) {

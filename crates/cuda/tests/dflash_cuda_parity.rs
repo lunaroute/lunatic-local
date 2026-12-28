@@ -503,4 +503,57 @@ fn df_top2_softmax_topk16_and_selector_walk_match_cpu() {
         nodes.push((tok, nodes[parent].1 + 1, score));
     }
     assert!(parents.iter().enumerate().any(|(i, &p)| (p as usize) < i));
+
+    // Calibrated edge scoring (`0x8000_0000` flag bit): verify `(beta0, beta_deep, gamma)` including explicit `0.0`.
+    for &(beta0, beta_deep, gamma, inv_temp) in &[
+        (0.5f32, 0.25f32, 0.9f32, 0.6667f32),
+        (0.0f32, 0.0f32, 1.0f32, 0.55f32),
+    ] {
+        let mut cal = walk;
+        cal.a1 = 0x8000_0000u32 | (steps as u32);
+        cal.a2 = (k as u32) | ((half::f16::from_f32(beta0).to_bits() as u32) << 16);
+        cal.a3 = (rank as u32) | ((half::f16::from_f32(beta_deep).to_bits() as u32) << 16);
+        cal.f0 = inv_temp;
+        cal.f1 = gamma.ln();
+        unsafe {
+            kernels.launch("df_selector_tree", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut cal).unwrap();
+        }
+        stream.synchronize().unwrap();
+        d_op.read(0, bytemuck::cast_slice_mut(&mut parents)).unwrap();
+        d_ot.read(0, bytemuck::cast_slice_mut(&mut gpu_toks)).unwrap();
+
+        let b0_eff = half::f16::from_f32(beta0).to_f32();
+        let bd_eff = half::f16::from_f32(beta_deep).to_f32();
+        let log_g = gamma.ln();
+        let mut nodes_c = vec![(anchor_tok as usize, 0usize, 0f32)];
+        let mut pending_c = Vec::new();
+        for i in 0..steps {
+            let (prev, depth, base) = nodes_c[i];
+            let beta = if depth == 0 { b0_eff } else { bd_eff };
+            let mut logits_c = Vec::new();
+            for col in depth * k..(depth + 1) * k {
+                let tok = gpu_top[col] as usize;
+                let mut dot = 0f32;
+                for r in 0..rank {
+                    let p = half::bf16::from_bits(pred_bf[prev * rank + r]).to_f32();
+                    let s = half::bf16::from_bits(succ_bf[tok * rank + r]).to_f32();
+                    dot += p * h_proj[depth * rank + r] * s;
+                }
+                logits_c.push((tok, (scores[col] + beta * dot) * inv_temp));
+            }
+            let max = logits_c.iter().map(|e| e.1).fold(f32::NEG_INFINITY, f32::max);
+            let norm = max + logits_c.iter().map(|e| (e.1 - max).exp()).sum::<f32>().ln();
+            for (tok, logit) in logits_c {
+                pending_c.push((i, tok, base + logit - norm + log_g));
+            }
+            let mut best = 0;
+            for j in 1..pending_c.len() {
+                if pending_c[j].2 > pending_c[best].2 { best = j; }
+            }
+            let (parent, tok, score) = pending_c.remove(best);
+            assert_eq!(parents[i] as usize, parent, "cal({beta0},{beta_deep},{gamma}) parent of node {}", i + 1);
+            assert_eq!(gpu_toks[i + 1] as usize, tok, "cal({beta0},{beta_deep},{gamma}) token at node {}", i + 1);
+            nodes_c.push((tok, nodes_c[parent].1 + 1, score));
+        }
+    }
 }

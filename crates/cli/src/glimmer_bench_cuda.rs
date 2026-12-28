@@ -98,6 +98,19 @@ pub fn run() -> Result<()> {
     let n_draft = if has("--no-draft") { 0 } else {
         get("--n-draft").map(|s| s.parse::<usize>()).transpose()?.unwrap_or(15)
     };
+    let temp: f32 = get("--temp")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if has("--sampled") { 0.6 } else { 0.0 });
+    let top_k: usize = get("--top-k").and_then(|s| s.parse().ok()).unwrap_or(64);
+    let top_p: f32 = get("--top-p").and_then(|s| s.parse().ok()).unwrap_or(0.95);
+    let sample_seed: u64 = get("--seed").and_then(|s| s.parse().ok()).unwrap_or(42);
+    let sample_cfg = cuda::CudaSampleCfg {
+        temp,
+        top_k,
+        top_p,
+        min_p: 0.0,
+    };
+    let sample_opt = (temp > 0.0).then_some((&sample_cfg, sample_seed));
 
     let t0 = Instant::now();
     let g = Arc::new(Gguf::open(&model_path).with_context(|| format!("open {}", model_path.display()))?);
@@ -199,7 +212,7 @@ pub fn run() -> Result<()> {
             let t_g = Instant::now();
             let mut out_ids: Vec<u32> = Vec::new();
             let mut first = true;
-            let stats = eng.generate_stream(&ids, n_gen, None, &mut |t| {
+            let stats = eng.generate_stream(&ids, n_gen, sample_opt, &mut |t| {
                 if first {
                     first = false;
                     eprintln!("  prefill+first-token latency: {:.1} ms", t_g.elapsed().as_secs_f64() * 1000.0);
@@ -330,7 +343,7 @@ pub fn run() -> Result<()> {
         let t_g = Instant::now();
         let mut out_ids: Vec<u32> = Vec::new();
         let mut first = true;
-        let stats = eng.generate_stream(&ids, n_gen, None, &mut |t| {
+        let stats = eng.generate_stream(&ids, n_gen, sample_opt, &mut |t| {
             if first {
                 first = false;
                 eprintln!("  prefill+first-token latency: {:.1} ms", t_g.elapsed().as_secs_f64() * 1000.0);

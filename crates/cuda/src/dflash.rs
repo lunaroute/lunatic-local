@@ -1895,6 +1895,43 @@ impl DFlashCuda {
                 f0: self.cfg.logit_scale,
                 ..Default::default()
             };
+            let (a1, a2, a3, f0, f1) = if is_tree {
+                let default_inv_temp = self.tree_inv_temp.unwrap_or(1.0);
+                let inv_temp = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(default_inv_temp);
+                let beta0 = std::env::var("LUNATIC_GLIMMER_TREE_BETA0")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 10.0);
+                let beta_deep = std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 10.0);
+                let gamma = std::env::var("LUNATIC_GLIMMER_TREE_GAMMA")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.1, 1.0);
+                let b0_bits = half::f16::from_f32(beta0).to_bits() as u32;
+                let bd_bits = half::f16::from_f32(beta_deep).to_bits() as u32;
+                (
+                    0x8000_0000u32 | (steps as u32),
+                    (k as u32) | (b0_bits << 16),
+                    (self.cfg.selector_rank as u32) | (bd_bits << 16),
+                    inv_temp,
+                    gamma.ln(),
+                )
+            } else {
+                (steps as u32, k as u32, self.cfg.selector_rank as u32, 1.0, 0.0)
+            };
             let mut walk = AsrOpArgs {
                 b0: sel.d_top_vals.ptr(),
                 b1: sel.d_top_ids.ptr(),
@@ -1904,13 +1941,13 @@ impl DFlashCuda {
                 b5: sel.d_out_toks.ptr(),
                 b6: sel.d_out_p1.ptr(),
                 a0: anchor_tok,
-                a1: steps as u32,
-                a2: k as u32,
-                a3: self.cfg.selector_rank as u32,
+                a1,
+                a2,
+                a3,
                 a4: ra_lo,
                 a5: ra_hi,
-                f0: self.tree_inv_temp.unwrap_or(1.0),
-                ..Default::default()
+                f0,
+                f1,
             };
             unsafe {
                 kernels.launch(

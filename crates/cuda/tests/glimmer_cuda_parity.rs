@@ -6905,3 +6905,198 @@ fn glimmer_tree16_tree32_tree64_sampled_and_beta_parity() -> Result<()> {
     );
     Ok(())
 }
+
+/// Bit-exact CPU-oracle parity for `Q8_0` global KV (`34` u32s/head) tree compaction in both
+/// single-slot `gl_commit_path` (`f0 = 1.0`) and multi-slot `gl_commit_path_paged_batched`
+/// (`f0 = 1.0`, straddling a 256-token page boundary + SWA ring wrap). Runs on every `sm_86+` GPU.
+#[test]
+fn gl_commit_path_glob_q8_and_paged_match_cpu_oracle() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping gl_commit_path_glob_q8_and_paged_match_cpu_oracle: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    ctx.bind()?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let n_swa_l = 2usize;
+    let n_glob_l = 2usize;
+    let n_layer = n_swa_l + n_glob_l;
+    let nkv = 2usize;
+    let swa_ring_len = 64usize;
+    let ctx_cap = 128usize;
+    let swa_stride = 2 * nkv * 64; // u32s/tok
+    let glob_stride = 2 * nkv * 34; // Q8_0 u32s/tok
+    let tap_u4 = 64usize; // 64 uint4s = 256 u32s per tap row
+
+    // 1. Single-slot `gl_commit_path` with `f0 = 1.0` (`glob_q8`) + SWA wrap at pos = 58
+    let pos = 58usize;
+    let path = [0usize, 2, 5, 7, 11, 14];
+    let count = path.len();
+    let mut h_swa: Vec<u32> = (0..(n_swa_l * swa_ring_len * swa_stride) as u32)
+        .map(|i| i.wrapping_mul(2654435761).wrapping_add(17))
+        .collect();
+    let mut h_glob: Vec<u32> = (0..(n_glob_l * ctx_cap * glob_stride) as u32)
+        .map(|i| i.wrapping_mul(2246822519).wrapping_add(91))
+        .collect();
+    let mut h_taps: Vec<u32> = (0..(16 * tap_u4 * 4) as u32)
+        .map(|i| i.wrapping_mul(3266489917).wrapping_add(3))
+        .collect();
+    let mut exp_swa = h_swa.clone();
+    let mut exp_glob = h_glob.clone();
+    let mut exp_taps = h_taps.clone();
+    for l in 0..n_swa_l {
+        let base = l * swa_ring_len * swa_stride;
+        let snap = exp_swa[base..base + swa_ring_len * swa_stride].to_vec();
+        for (r, &src) in path.iter().enumerate() {
+            let in_r = (pos + src) % swa_ring_len;
+            let out_r = (pos + r) % swa_ring_len;
+            exp_swa[base + out_r * swa_stride..base + (out_r + 1) * swa_stride]
+                .copy_from_slice(&snap[in_r * swa_stride..(in_r + 1) * swa_stride]);
+        }
+    }
+    for l in 0..n_glob_l {
+        let base = l * ctx_cap * glob_stride;
+        let snap = exp_glob[base..base + ctx_cap * glob_stride].to_vec();
+        for (r, &src) in path.iter().enumerate() {
+            let in_r = pos + src;
+            let out_r = pos + r;
+            exp_glob[base + out_r * glob_stride..base + (out_r + 1) * glob_stride]
+                .copy_from_slice(&snap[in_r * glob_stride..(in_r + 1) * glob_stride]);
+        }
+    }
+    {
+        let snap = exp_taps.clone();
+        let row_u32 = tap_u4 * 4;
+        for (r, &src) in path.iter().enumerate() {
+            exp_taps[r * row_u32..(r + 1) * row_u32]
+                .copy_from_slice(&snap[src * row_u32..(src + 1) * row_u32]);
+        }
+    }
+
+    let d_swa = cuda::runtime::DeviceBuffer::alloc(&ctx, h_swa.len() * 4)?;
+    let d_glob = cuda::runtime::DeviceBuffer::alloc(&ctx, h_glob.len() * 4)?;
+    let d_taps = cuda::runtime::DeviceBuffer::alloc(&ctx, h_taps.len() * 4)?;
+    d_swa.write(0, bytemuck::cast_slice(&h_swa))?;
+    d_glob.write(0, bytemuck::cast_slice(&h_glob))?;
+    d_taps.write(0, bytemuck::cast_slice(&h_taps))?;
+    let mut packed_lo = 0u64;
+    for (r, &src) in path.iter().enumerate() {
+        packed_lo |= ((src as u64) & 15) << (4 * r);
+    }
+    let mut args = cuda::params::AsrOpArgs {
+        b0: d_swa.ptr(),
+        b1: d_glob.ptr(),
+        b2: d_taps.ptr(),
+        b3: packed_lo,
+        b4: nkv as u64,
+        b5: tap_u4 as u64,
+        b6: 0,
+        a0: pos as u32,
+        a1: count as u32,
+        a2: n_swa_l as u32,
+        a3: n_layer as u32,
+        a4: swa_ring_len as u32,
+        a5: ctx_cap as u32,
+        f0: 1.0,
+        ..Default::default()
+    };
+    let grid = (n_layer * nkv + tap_u4.div_ceil(32)) as u32;
+    unsafe {
+        kernels.launch("gl_commit_path", &cuda::runtime::LaunchConfig::new([grid, 1, 1], [512, 1, 1], &stream), &mut args)?;
+    }
+    stream.synchronize()?;
+    d_swa.read(0, bytemuck::cast_slice_mut(&mut h_swa))?;
+    d_glob.read(0, bytemuck::cast_slice_mut(&mut h_glob))?;
+    d_taps.read(0, bytemuck::cast_slice_mut(&mut h_taps))?;
+    assert_eq!(h_swa, exp_swa, "single-slot SWA compaction mismatch");
+    assert_eq!(h_glob, exp_glob, "single-slot Q8_0 global KV compaction mismatch");
+    assert_eq!(h_taps, exp_taps, "single-slot taps compaction mismatch");
+
+    // 2. Multi-slot `gl_commit_path_paged_batched` with `f0 = 1.0` (`glob_q8`), crossing 256-tok page boundary!
+    let n_slots = 2usize;
+    let n_pages = 4usize;
+    let max_pages = 2usize;
+    let p_pos = 250usize; // path[0..6] spans 250..264 -> pages 0 and 1!
+    let slot_id = 1usize;
+    let page_table: [i32; 4] = [0, 1, 3, 2]; // slot 1 -> logical page 0 is phys 3, logical page 1 is phys 2
+    let mut hp_swa: Vec<u32> = (0..(n_slots * n_swa_l * swa_ring_len * swa_stride) as u32)
+        .map(|i| i.wrapping_mul(1664525).wrapping_add(1013904223))
+        .collect();
+    let mut hp_glob: Vec<u32> = (0..(n_pages * n_glob_l * 256 * glob_stride) as u32)
+        .map(|i| i.wrapping_mul(1103515245).wrapping_add(12345))
+        .collect();
+    let mut exp_p_swa = hp_swa.clone();
+    let mut exp_p_glob = hp_glob.clone();
+    for l in 0..n_swa_l {
+        let base = (slot_id * n_swa_l + l) * swa_ring_len * swa_stride;
+        let snap = exp_p_swa[base..base + swa_ring_len * swa_stride].to_vec();
+        for (r, &src) in path.iter().enumerate() {
+            let in_r = (p_pos + src) % swa_ring_len;
+            let out_r = (p_pos + r) % swa_ring_len;
+            exp_p_swa[base + out_r * swa_stride..base + (out_r + 1) * swa_stride]
+                .copy_from_slice(&snap[in_r * swa_stride..(in_r + 1) * swa_stride]);
+        }
+    }
+    {
+        let snap = exp_p_glob.clone();
+        for l in 0..n_glob_l {
+            for (r, &src) in path.iter().enumerate() {
+                let in_p = p_pos + src;
+                let out_p = p_pos + r;
+                let in_pg = page_table[slot_id * max_pages + (in_p >> 8)] as usize;
+                let out_pg = page_table[slot_id * max_pages + (out_p >> 8)] as usize;
+                let in_off = ((in_pg * n_glob_l + l) * 256 + (in_p & 255)) * glob_stride;
+                let out_off = ((out_pg * n_glob_l + l) * 256 + (out_p & 255)) * glob_stride;
+                exp_p_glob[out_off..out_off + glob_stride]
+                    .copy_from_slice(&snap[in_off..in_off + glob_stride]);
+            }
+        }
+    }
+    let d_pswa = cuda::runtime::DeviceBuffer::alloc(&ctx, hp_swa.len() * 4)?;
+    let d_pglob = cuda::runtime::DeviceBuffer::alloc(&ctx, hp_glob.len() * 4)?;
+    let d_pt = cuda::runtime::DeviceBuffer::alloc(&ctx, page_table.len() * 4)?;
+    let rec = cuda::params::GlimmerPagedTreeCompactRec {
+        slot_id: slot_id as i32,
+        p0: p_pos as i32,
+        count: count as i32,
+        _pad: 0,
+        packed_lo,
+        packed_hi: 0,
+    };
+    let d_recs = cuda::runtime::DeviceBuffer::alloc(&ctx, std::mem::size_of::<cuda::params::GlimmerPagedTreeCompactRec>())?;
+    d_pswa.write(0, bytemuck::cast_slice(&hp_swa))?;
+    d_pglob.write(0, bytemuck::cast_slice(&hp_glob))?;
+    d_pt.write(0, bytemuck::cast_slice(&page_table))?;
+    d_recs.write(0, bytemuck::bytes_of(&rec))?;
+    let mut ca = cuda::params::GlimmerDf2Args {
+        p0: d_pswa.ptr(),
+        p1: d_pglob.ptr(),
+        p2: d_pt.ptr(),
+        p3: d_recs.ptr(),
+        i0: 1,
+        i1: n_swa_l as i32,
+        i2: n_glob_l as i32,
+        i3: nkv as i32,
+        i4: swa_ring_len as i32,
+        i5: max_pages as i32,
+        f0: 1.0,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch(
+            "gl_commit_path_paged_batched",
+            &cuda::runtime::LaunchConfig::new([(n_layer * nkv) as u32, 1, 1], [512, 1, 1], &stream),
+            &mut ca,
+        )?;
+    }
+    stream.synchronize()?;
+    d_pswa.read(0, bytemuck::cast_slice_mut(&mut hp_swa))?;
+    d_pglob.read(0, bytemuck::cast_slice_mut(&mut hp_glob))?;
+    assert_eq!(hp_swa, exp_p_swa, "paged SWA compaction mismatch");
+    assert_eq!(hp_glob, exp_p_glob, "paged Q8_0 global KV compaction across page boundary mismatch");
+    Ok(())
+}

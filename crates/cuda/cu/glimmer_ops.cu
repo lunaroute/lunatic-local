@@ -9458,6 +9458,46 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_commit_path_paged_batche
     uint32_t count = (uint32_t)max(0, min(16, rec.count));
     uint32_t src = (uint32_t)(((rec.packed_lo >> (4u * r)) & 15ULL) | (((rec.packed_hi >> (4u * r)) & 15ULL) << 4));
 
+    bool glob_q8 = (a.f0 > 0.5f);
+    if (layer >= n_swa_layers && glob_q8) {
+        int glob_slot = layer - n_swa_layers;
+        int64_t q8_stride = 2LL * n_kv * 34;
+        const uint32_t* k_in = nullptr;
+        const uint32_t* v_in = nullptr;
+        uint32_t* k_out = nullptr;
+        uint32_t* v_out = nullptr;
+        if (r < count && lane < 17u) {
+            uint32_t in_pos = (uint32_t)rec.p0 + src;
+            uint32_t out_pos = (uint32_t)rec.p0 + r;
+            uint32_t* glob_pool = (uint32_t*)a.p1;
+            const int32_t* pt = (const int32_t*)a.p2 + (int64_t)rec.slot_id * a.i5;
+            int in_page = pt[in_pos >> 8];
+            int out_page = pt[out_pos >> 8];
+            if (in_page >= 0 && out_page >= 0) {
+                k_in = glob_pool
+                    + (((int64_t)in_page * n_glob_layers + glob_slot) * 256 + (in_pos & 255u)) * q8_stride
+                    + (int64_t)kh * 34;
+                v_in = k_in + (int64_t)n_kv * 34;
+                k_out = glob_pool
+                    + (((int64_t)out_page * n_glob_layers + glob_slot) * 256 + (out_pos & 255u)) * q8_stride
+                    + (int64_t)kh * 34;
+                v_out = k_out + (int64_t)n_kv * 34;
+            }
+        }
+        uint2 vk = make_uint2(0u, 0u);
+        uint2 vv = make_uint2(0u, 0u);
+        if (k_in) {
+            vk = ((const uint2*)k_in)[lane];
+            vv = ((const uint2*)v_in)[lane];
+        }
+        __syncthreads();
+        if (k_out && src != r) {
+            ((uint2*)k_out)[lane] = vk;
+            ((uint2*)v_out)[lane] = vv;
+        }
+        return;
+    }
+
     uint32_t* in_u32 = nullptr;
     uint32_t* out_u32 = nullptr;
     if (r < count) {

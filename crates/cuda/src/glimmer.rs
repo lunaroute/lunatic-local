@@ -4460,8 +4460,7 @@ impl GlimmerCuda {
 
     fn tree_decode_nodes(&self) -> usize {
         if self.dflash2.is_none()
-            || self.glob_kv_q8
-            || !self.kernels.sm.has_nvfp4_hw()
+            || !self.kernels.sm.has_imma_s8()
             || self.n_draft < 15
         {
             return 0;
@@ -4471,7 +4470,7 @@ impl GlimmerCuda {
             .layers
             .first()
             .is_some_and(|l| l.w_o.nvfp4_rep_sm120 || l.w_o.canonical == Canonical::Q8);
-        let default_tree = if matches!(self.kernels.sm, Sm::Sm121a) && trunk_nvfp4_or_q8 {
+        let default_tree = if matches!(self.kernels.sm, Sm::Sm121a) && trunk_nvfp4_or_q8 && !self.glob_kv_q8 {
             32
         } else {
             16
@@ -4536,7 +4535,6 @@ impl GlimmerCuda {
     }
 
     fn compact_tree_path(&self, pos: usize, path: &[usize], count: usize) -> Result<()> {
-        ensure!(!self.glob_kv_q8, "tree compaction requires FP16 global KV");
         ensure!(count <= 16 && path.len() >= count, "invalid tree path count {count}");
         self.clamp_mxfp8_shadow(pos);
         if let Some(r1) = &self.rank1 {
@@ -4571,6 +4569,7 @@ impl GlimmerCuda {
             a3: n_layer,
             a4: self.swa_ring_len as u32,
             a5: self.ctx_cap as u32,
+            f0: if self.glob_kv_q8 { 1.0 } else { 0.0 },
             ..Default::default()
         };
         let tap_stripes = (tap_stride_uint4 as u32).div_ceil(32);
@@ -6590,8 +6589,7 @@ impl GlimmerCuda {
 
     fn select_batched_tree_v(&self, b: usize, draft_w: usize, all_greedy: bool) -> Option<usize> {
         if b == 0
-            || self.glob_kv_q8
-            || !self.kernels.sm.has_nvfp4_hw()
+            || !self.kernels.sm.has_imma_s8()
             || !matches!(draft_w, 8 | 16)
             || self.n_draft < draft_w - 1
             || self.tree_decode_nodes() == 0
@@ -6995,6 +6993,7 @@ impl GlimmerCuda {
                     i3: nkv as i32,
                     i4: ms.swa_ring_len as i32,
                     i5: ms.max_pages_per_slot as i32,
+                    f0: if self.glob_kv_q8 { 1.0 } else { 0.0 },
                     ..Default::default()
                 };
                 let grid_x = ((n_swa_l + n_glob_l) * nkv) as u32;
