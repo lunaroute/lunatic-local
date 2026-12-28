@@ -45,14 +45,27 @@ rows, and history-bank prefix reuse while `slots > 1` (banks stay as they are fo
 
 ### 1. Per-row addressing in the frame
 
-Extend `i_frame` to `16 + 2*BATCH_M` u32 words. New rows go after the 16 fixed words:
-`frame[16 + m]` = logical position of row `m`, `frame[16 + BATCH_M + m]` = sequence slot of row `m`.
-Set a mode bit in `frame[6]` (`rmode`, bit `0x0400_0000`, currently unused) — call it
-`Q4_RMODE_MULTISLOT`. When clear, every shader keeps its current `pos0 + m` / `frame[1]` arithmetic
-bit-for-bit, so single-slot decode, MTP, DFlash-2 and BurstEdit are untouched. When set, each shader
-swaps `pos` for `frame[16 + m]` and its KV/state base for `frame[16 + BATCH_M + m]`. `m_lim`
-(`rmode & 0xFF`) already caps the row loops; padding rows `m >= m_lim` must not write state (check each
-op honours `m_lim`; `Q4_OP_GDN_QK_NORM_GB` and `QSA_OP_PREP` do not read it today).
+`i_frame` is 32 `u32` words (`qwen4_gpu.rs`). Rows are fixed-offset so every `BATCH_M` specialization
+reads the same words:
+
+| words | single-slot (bit clear) | multislot (bit set) |
+|---|---|---|
+| `[0..13]` | pos0, live_slot, n_state_slots, flags, mrope, rmode, tree words | unchanged (`[0]`/`[1]` unused) |
+| `[13..16]` | 0 | per-slot row strides: KV (`n_qsa * ctx`), index pool (`n_qsa * ctx/4`), raw ring (`n_qsa * 4096`) |
+| `[16..24]` | 0 | row `m` logical position |
+| `[24..32]` | 0 | row `m` sequence slot |
+
+A mode bit in `frame[6]` (`rmode`, `0x0400_0000`) — `Q4_RMODE_MULTISLOT` — selects the per-row
+layout; the low byte of `rmode` stays the active row count (`m_lim`), so padding rows `m >= m_lim`
+must not write state, KV or the index pool. When clear, every shader keeps its current `pos0 + m` /
+`frame[1]` arithmetic bit-for-bit, so single-slot decode, MTP, DFlash-2 and BurstEdit are untouched.
+
+Shaders honouring the bit (Linux Vulkan `.comp` only; `.metal` copies are a follow-up):
+`qwen4_ops.comp` (`Q4_OP_PLE_CONV_ADD`, `Q4_OP_GDN_CONV_SILU`), `qwen4_gdn.comp`,
+`qwen4_qsa.comp` (`QSA_OP_PREP`, `IDX_PREP`, `IDX_SCORE`, `IDX_TOPK`, `ATTN_GATE_Q`) and both
+decode-attention kernels (`qwen4_qsa_dec_wave32.comp`, `qwen4_qsa_dec_xmx.comp`).
+`crates/kernels/tests/qwen4_multislot.rs` checks each against per-row single-sequence runs
+(F16 and Q8 KV, dense and sparse attention, and `m_lim` gating).
 
 ### 2. KV and index pools per slot
 
@@ -71,11 +84,11 @@ Size the slot count the way Inkling does (`inkling_gpu.rs:847`): cap by the Vulk
 ### 3. State slots become sequence slots
 
 With `slots > 1`, `n_slots_state = slots` for `i_gdn_state`, `i_gdn_conv`, `i_ple_conv`.
-`Q4_RMODE_MULTISLOT` rows read state from `slot = frame[16 + BATCH_M + m]`, run one recurrence step
+`Q4_RMODE_MULTISLOT` rows read state from `slot = frame[24 + m]`, run one recurrence step
 for that one token and write back to the same slot (no ring advance). `replay_ssm` / commit stays the
 single-slot path (`replay_ssm` is built for `m_cap > 1` verify; batched multi-slot decode commits
-in place per row). `Q4_OP_PLE_CONV_ADD` and `Q4_OP_GDN_CONV_SILU` need the independent-row branch
-(single step per row from its own slot) in addition to the chained `h0..h8` loop.
+in place per row). `Q4_OP_PLE_CONV_ADD` and `Q4_OP_GDN_CONV_SILU` step each row from its own slot
+in place (already implemented in phase 1).
 
 ### 4. Engine API and serve
 

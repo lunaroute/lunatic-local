@@ -52,6 +52,12 @@ const uint QSA_OP_IDX_TOPK    = 3u;
 const uint QSA_OP_ATTN_GATE_Q = 4u;
 const uint IDX_RAW_RING       = 4096u;
 const uint IDX_RAW_MASK       = 4095u;
+// Multislot decode (frame[6] bit 0x04000000, Linux Vulkan only): row `m`'s logical position is
+// frame[16 + m] and its sequence slot is frame[24 + m]; frame[13..16] hold the per-slot row strides
+// (KV rows, index-pool rows, raw-ring rows). Never set on Metal, whose shaders keep reading frame[0].
+const uint Q4_RMODE_MULTISLOT = 0x04000000u;
+const uint Q4_MS_POS_OFF      = 16u;
+const uint Q4_MS_SLOT_OFF     = 24u;
 
 shared float sm[8];
 shared float sm1[8];
@@ -200,7 +206,12 @@ void main() {
     if (op == QSA_OP_PREP) {
         uint wg = gl_WorkGroupID.x;
         uint tok_m = gl_WorkGroupID.y;
-        uint pos = b7u.u[0] + tok_m;
+        uint rmode = b7u.u[6];
+        bool ms = (rmode & Q4_RMODE_MULTISLOT) != 0u;
+        uint m_lim = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
+        if (ms && tok_m >= m_lim) { return; }
+        uint pos = ms ? b7u.u[Q4_MS_POS_OFF + tok_m] : (b7u.u[0] + tok_m);
+        uint kv_layer = ms ? (b7u.u[Q4_MS_SLOT_OFF + tok_m] * b7u.u[13] + pc.layer * pc.ctx) : (pc.layer * pc.ctx);
         uint hd = pc.hd;
         if (wg < pc.n_head) {
             uint h = wg;
@@ -234,14 +245,14 @@ void main() {
                 if (t < hd && (t & 1u) == 0u) {
                     uint hd2 = hd >> 1u;
                     uint slot_stride = 2u * pc.n_kv * hd2;
-                    uint base = (pc.layer * pc.ctx + pos) * slot_stride;
+                    uint base = (kv_layer + pos) * slot_stride;
                     b6u.u[base + h * hd2 + (t >> 1u)] = packHalf2x16(vec2(kv, kv_hi));
                     b6u.u[base + (pc.n_kv + h) * hd2 + (t >> 1u)] = packHalf2x16(vec2(vv, vv_hi));
                 }
             } else {
                 uint head_u32 = 68u;
                 uint slot_stride = 2u * pc.n_kv * head_u32;
-                uint base = (pc.layer * pc.ctx + pos) * slot_stride;
+                uint base = (kv_layer + pos) * slot_stride;
                 store_kv_q8_b6(base + h * head_u32, kv, t, warp, lane);
                 store_kv_q8_b6(base + (pc.n_kv + h) * head_u32, vv, t, warp, lane);
             }
@@ -261,10 +272,14 @@ void main() {
         uint hd = pc.hd; // 128
         uint hd2 = hd >> 1u;
         uint pos0 = b7u.u[0];
+        uint rmode = b7u.u[6];
+        bool ms = (rmode & Q4_RMODE_MULTISLOT) != 0u;
+        uint m_lim = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
+        uint rows = ms ? m_lim : BATCH_M;
         if (wg < pc.n_head) {
             uint h = wg;
-            for (uint m = 0u; m < BATCH_M; ++m) {
-                uint pos = pos0 + m;
+            for (uint m = 0u; m < rows; ++m) {
+                uint pos = ms ? b7u.u[Q4_MS_POS_OFF + m] : (pos0 + m);
                 uint off = (m * pc.n_head + h) * hd;
                 float qv = (t < hd) ? b0f.f[off + t] : 0.0;
                 float ss = warp_sum(qv * qv);
@@ -279,7 +294,6 @@ void main() {
         } else {
             uint raw_layer_off = pc.layer * IDX_RAW_RING * hd2;
             uint pool_layer_off = pc.layer * (pc.ctx >> 2u) * hd2;
-            uint rmode = b7u.u[6];
             bool replay_commit = (rmode & 0x40000000u) != 0u;
             bool tree_mode = (rmode & 0x08000000u) != 0u;
             if (replay_commit) {
@@ -326,12 +340,19 @@ void main() {
                 }
                 return;
             }
-            for (uint m = 0u; m < BATCH_M; ++m) {
-                uint pos = pos0 + m;
+            for (uint m = 0u; m < rows; ++m) {
+                uint pos = ms ? b7u.u[Q4_MS_POS_OFF + m] : (pos0 + m);
+                uint rlo = raw_layer_off;
+                uint plo = pool_layer_off;
+                if (ms) {
+                    uint sl = b7u.u[Q4_MS_SLOT_OFF + m];
+                    rlo = (sl * b7u.u[15] + pc.layer * IDX_RAW_RING) * hd2;
+                    plo = (sl * b7u.u[14] + pc.layer * (pc.ctx >> 2u)) * hd2;
+                }
                 float kv = (t < hd) ? b1f.f[m * hd + t] : 0.0;
                 float kv_hi = subgroupShuffleXor(kv, 1u);
                 if (t < hd && (t & 1u) == 0u) {
-                    b3u.u[raw_layer_off + (pos & IDX_RAW_MASK) * hd2 + (t >> 1u)] = packHalf2x16(vec2(kv, kv_hi));
+                    b3u.u[rlo + (pos & IDX_RAW_MASK) * hd2 + (t >> 1u)] = packHalf2x16(vec2(kv, kv_hi));
                 }
                 memoryBarrierBuffer();
                 barrier();
@@ -342,7 +363,7 @@ void main() {
                         uint pair_idx = t >> 1u;
                         bool is_hi = (t & 1u) != 0u;
                         for (uint k = 0u; k < 4u; ++k) {
-                            vec2 p = unpackHalf2x16(b3u.u[raw_layer_off + ((b_start + k) & IDX_RAW_MASK) * hd2 + pair_idx]);
+                            vec2 p = unpackHalf2x16(b3u.u[rlo + ((b_start + k) & IDX_RAW_MASK) * hd2 + pair_idx]);
                             avg += is_hi ? p.y : p.x;
                         }
                         avg *= 0.25;
@@ -357,7 +378,7 @@ void main() {
                     avg = apply_partial_imrope(avg, t, bp, bp, bp, pc.n_rot, pc.f1);
                     float a_hi = subgroupShuffleXor(avg, 1u);
                     if (t < hd && (t & 1u) == 0u) {
-                        b4u.u[pool_layer_off + (b_start >> 2u) * hd2 + (t >> 1u)] = packHalf2x16(vec2(avg, a_hi));
+                        b4u.u[plo + (b_start >> 2u) * hd2 + (t >> 1u)] = packHalf2x16(vec2(avg, a_hi));
                     }
                 }
             }
@@ -369,13 +390,43 @@ void main() {
     // Dispatch: (ceil((ctx/4) / 8), 1, 1). 1 warp = 1 pooled block, 8 blocks/WG.
     if (op == QSA_OP_IDX_SCORE) {
         bool is_tree = (b7u.u[6] & 0x08000000u) != 0u;
+        bool ms = (b7u.u[6] & Q4_RMODE_MULTISLOT) != 0u;
+        uint m_lim = ((b7u.u[6] & 0xFFu) > 0u) ? min(BATCH_M, b7u.u[6] & 0xFFu) : BATCH_M;
         uint n_pool_max = is_tree ? (b7u.u[0] >> 2u) : ((b7u.u[0] + BATCH_M) >> 2u);
+        if (ms) {
+            // Multislot: rows have independent positions; max pool over the active rows.
+            uint maxp = 0u;
+            for (uint m = 0u; m < m_lim; ++m) { maxp = max(maxp, b7u.u[Q4_MS_POS_OFF + m]); }
+            n_pool_max = (maxp + 1u) >> 2u;
+        }
         if (n_pool_max <= pc.top_blk) { return; }
         uint blk = gl_WorkGroupID.x * 8u + warp;
         if (blk >= n_pool_max) { return; }
         uint hd = pc.hd; // 128
         uint hd2 = hd >> 1u;
         uint max_pool = pc.ctx >> 2u;
+        if (ms) {
+            for (uint tok_m = 0u; tok_m < m_lim; ++tok_m) {
+                uint n_pool = (b7u.u[Q4_MS_POS_OFF + tok_m] + 1u) >> 2u;
+                if (n_pool > pc.top_blk && blk < n_pool) {
+                    uint k_off = ((b7u.u[Q4_MS_SLOT_OFF + tok_m] * b7u.u[14] + pc.layer * max_pool) + blk) * hd2 + lane * 2u;
+                    vec2 kp0 = unpackHalf2x16(b1u.u[k_off]);
+                    vec2 kp1 = unpackHalf2x16(b1u.u[k_off + 1u]);
+                    float score = 0.0;
+                    for (uint h = 0u; h < pc.n_head; ++h) {
+                        uint q_off = (tok_m * pc.n_head + h) * hd + lane * 4u;
+                        float d = b0f.f[q_off] * kp0.x + b0f.f[q_off + 1u] * kp0.y
+                                + b0f.f[q_off + 2u] * kp1.x + b0f.f[q_off + 3u] * kp1.y;
+                        d = warp_sum(d);
+                        score += max(d, 0.0);
+                    }
+                    if (lane == 0u) {
+                        b2f.f[tok_m * max_pool + blk] = score * pc.f1;
+                    }
+                }
+            }
+            return;
+        }
         uint k_off = (pc.layer * max_pool + blk) * hd2 + lane * 2u;
         vec2 kp0 = unpackHalf2x16(b1u.u[k_off]);
         vec2 kp1 = unpackHalf2x16(b1u.u[k_off + 1u]);
@@ -404,7 +455,9 @@ void main() {
     if (op == QSA_OP_IDX_TOPK) {
         uint tok_m = gl_WorkGroupID.y;
         bool is_tree = (b7u.u[6] & 0x08000000u) != 0u;
-        uint pos = b7u.u[0] + tok_m;
+        bool ms = (b7u.u[6] & Q4_RMODE_MULTISLOT) != 0u;
+        if (ms && tok_m >= (((b7u.u[6] & 0xFFu) > 0u) ? min(BATCH_M, b7u.u[6] & 0xFFu) : BATCH_M)) { return; }
+        uint pos = ms ? b7u.u[Q4_MS_POS_OFF + tok_m] : (b7u.u[0] + tok_m);
         uint n_pool = is_tree ? (b7u.u[0] >> 2u) : ((pos + 1u) >> 2u);
         if (n_pool <= pc.top_blk) { return; }
         uint max_pool = pc.ctx >> 2u;
@@ -508,7 +561,11 @@ void main() {
     if (op == QSA_OP_ATTN_GATE_Q) {
         uint h = gl_WorkGroupID.x;
         uint tok_m = gl_WorkGroupID.y;
-        uint pos = b5u.u[0] + tok_m;
+        uint rmode = b5u.u[6];
+        bool ms = (rmode & Q4_RMODE_MULTISLOT) != 0u;
+        uint m_lim_t = ((rmode & 0xFFu) > 0u) ? min(BATCH_M, rmode & 0xFFu) : BATCH_M;
+        if (ms && tok_m >= m_lim_t) { return; }
+        uint pos = ms ? b5u.u[Q4_MS_POS_OFF + tok_m] : (b5u.u[0] + tok_m);
         uint hd = pc.hd; // 256
         uint hd2 = hd >> 1u;
         uint gqa_rep = pc.n_head / pc.n_kv;
@@ -518,17 +575,17 @@ void main() {
 
         uint head_u32 = (KV_Q8 != 0u) ? 68u : hd2;
         uint slot_stride = 2u * pc.n_kv * head_u32;
-        uint k_layer_base = pc.layer * pc.ctx * slot_stride + kvh * head_u32;
-        uint v_layer_base = pc.layer * pc.ctx * slot_stride + (pc.n_kv + kvh) * head_u32;
+        uint kv_layer = ms ? (b5u.u[Q4_MS_SLOT_OFF + tok_m] * b5u.u[13] + pc.layer * pc.ctx) : (pc.layer * pc.ctx);
+        uint k_layer_base = kv_layer * slot_stride + kvh * head_u32;
+        uint v_layer_base = kv_layer * slot_stride + (pc.n_kv + kvh) * head_u32;
 
         float m_max = -3.4e38;
         float l_sum = 0.0;
         float acc = 0.0;
 
         uint pos0 = b5u.u[0];
-        bool is_tree = (b5u.u[6] & 0x08000000u) != 0u;
+        bool is_tree = (rmode & 0x08000000u) != 0u;
         uint anc_mask = is_tree ? (((tok_m < 4u ? b5u.u[10] : b5u.u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu) : 0xFFu;
-        uint m_lim_t = ((b5u.u[6] & 0xFFu) > 0u) ? min(BATCH_M, b5u.u[6] & 0xFFu) : BATCH_M;
         uint end_pos = is_tree ? (pos0 + m_lim_t - 1u) : pos;
         uint n_pool = is_tree ? (pos0 >> 2u) : ((pos + 1u) >> 2u);
         if (n_pool <= pc.top_blk) {

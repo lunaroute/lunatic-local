@@ -21,6 +21,11 @@ layout(push_constant) uniform PC {
     float scale;
 } pc;
 const uint WORDS = Q8 != 0 ? 68 : 128;
+// Multislot decode (fr[6] bit 0x04000000, Linux Vulkan only, never set on Metal): row `tok`'s
+// position is fr[16 + tok], its KV slot fr[24 + tok]; fr[13] is the per-slot KV row stride.
+const uint Q4_RMODE_MULTISLOT = 0x04000000u;
+const uint Q4_MS_POS_OFF = 16u;
+const uint Q4_MS_SLOT_OFF = 24u;
 #define lane gl_SubgroupInvocationID
 #define wave gl_SubgroupID
 
@@ -35,15 +40,17 @@ vec4 row(uint base, uint offset) {
     return d * vec4(bitfieldExtract(p,0,8), bitfieldExtract(p,8,8),
                     bitfieldExtract(p,16,8), p>>24);
 }
+bool is_ms() { return (fr[6] & Q4_RMODE_MULTISLOT) != 0u; }
+uint row_pos(uint tok) { return is_ms() ? fr[Q4_MS_POS_OFF + tok] : (fr[0] + tok); }
 uint lengthKV(uint tok) {
-    uint pos = fr[0];
     if ((fr[6] & 0x08000000u) != 0u) {
+        uint pos = fr[0];
         uint m_lim = ((fr[6] & 0xFFu) > 0u) ? min(8u, fr[6] & 0xFFu) : 8u;
         uint n = pos + m_lim;
         uint np = pos / 4u;
         return np > pc.top ? pc.top*4u + (n - np*4u) : n;
     }
-    uint n = pos+tok+1;
+    uint n = row_pos(tok) + 1u;
     return n/4 > pc.top ? pc.top*4 + (n&3) : n;
 }
 uint activeSplits(uint n) { return min(pc.splits, (n+31)/32); }
@@ -53,22 +60,25 @@ void streamKV() {
     uint y = gl_WorkGroupID.y, s = gl_WorkGroupID.x;
     uint tok = y/(pc.nk*blocks), kh = (y/blocks)%pc.nk;
     uint localHead = (y%blocks)*8 + wave;
+    bool ms = is_ms();
+    if (ms && tok >= (((fr[6] & 0xFFu) > 0u) ? min(8u, fr[6] & 0xFFu) : 8u)) return;
+    uint pos = row_pos(tok);
     uint n = lengthKV(tok), ns = activeSplits(n);
     if (localHead >= gqa || s >= ns) return;
     uint h = kh*gqa + localHead;
     uint start = n*s/ns, end = n*(s+1)/ns;
     uint stride = 2*pc.nk*WORDS;
-    uint base = pc.layer*pc.ctx*stride + kh*WORDS;
+    uint layer_rows = ms ? (fr[Q4_MS_SLOT_OFF + tok] * fr[13] + pc.layer * pc.ctx) : (pc.layer * pc.ctx);
+    uint base = layer_rows*stride + kh*WORDS;
     uint q = (tok*pc.nh+h)*256 + lane*4;
     vec4 q0 = vec4(x[q],x[q+1],x[q+2],x[q+3]);
     vec4 q1 = vec4(x[q+128],x[q+129],x[q+130],x[q+131]);
     vec4 a = vec4(0), b = vec4(0);
     float mx = -3.4e38, den = 0;
-    uint pos = fr[0];
     bool is_tree = (fr[6] & 0x08000000u) != 0u;
     uint anc_mask = is_tree ? (((tok < 4u ? fr[10] : fr[11]) >> ((tok & 3u) * 8u)) & 0xFFu) : 0xFFu;
     uint m_lim = ((fr[6] & 0xFFu) > 0u) ? min(8u, fr[6] & 0xFFu) : 8u;
-    uint full = is_tree ? (pos + m_lim) : (pos + tok + 1u);
+    uint full = is_tree ? (pos + m_lim) : (pos + 1u);
     uint np = is_tree ? (pos / 4u) : (full / 4u);
     for (uint i=start; i<end; i++) {
         uint p = i;
@@ -95,6 +105,7 @@ void streamKV() {
 
 void mergeKV() {
     uint h = gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
+    if (is_ms() && tok >= (((fr[6] & 0xFFu) > 0u) ? min(8u, fr[6] & 0xFFu) : 8u)) return;
     uint ns = activeSplits(lengthKV(tok));
     uint base = tok*pc.splits*pc.nh+h, d = wave*32+lane;
     float mx = -3.4e38;

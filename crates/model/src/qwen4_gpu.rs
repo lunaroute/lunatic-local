@@ -2252,7 +2252,10 @@ impl Qwen4Gpu {
         let i_qsa_part_o = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * hd)?;
         let i_qsa_part_ml = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * 2)?;
 
-        let i_frame = upload_f32(&mut keep, gpu, &[0.0f32; 16])?;
+        // 32 words: the M=1/single-slot frame uses [0..16]; multislot decode (frame[6] bit 0x04000000,
+        // Linux Vulkan only) adds frame[13..16] = per-slot KV / index-pool / raw-ring row strides and
+        // per-row frames: [16 + m] logical position, [24 + m] sequence slot (see Qwen4Gpu spec).
+        let i_frame = upload_f32(&mut keep, gpu, &[0.0f32; 32])?;
         let i_res_hc = alloc_f32(&mut keep, gpu, m_cap * hc_dim)?;
         let dbg_layers = if std::env::var("QWEN4_DEBUG_LAYER_DUMP").as_deref() == Ok("1") {
             Some(alloc_f32(&mut keep, gpu, 3 * n_layer * hc_dim)?)

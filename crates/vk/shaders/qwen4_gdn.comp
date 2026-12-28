@@ -94,6 +94,37 @@ void main() {
     for (uint r = 0u; r < 8u; ++r) {
         uint j = j_start + r;
         uint r_off4 = head_base4 + j * s4 + lane;
+        // Multislot decode (frame[6] bit 0x04000000, Linux Vulkan only): each row `m` is an
+        // independent sequence whose state lives in slot `frame[24 + m]`, updated in place.
+        if ((rmode & 0x04000000u) != 0u) {
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                if (m < m_lim) {
+                    uint idx_m = fr.u[24u + m] * snap_stride4 + r_off4;
+                    vec4 st_m;
+                    if (st_f16) {
+                        uvec2 p = sth4.h4[idx_m];
+                        st_m = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+                    } else {
+                        st_m = st4.v4[idx_m];
+                    }
+                    st_m *= d_m[m];
+                    float dk = warp_sum(dot(st_m, k_m[m]));
+                    float dl = (qkv.f[m * pc.conv_dim + v_head_off + j] - dk) * b_m[m];
+                    st_m += k_m[m] * dl;
+                    if (!state_only) {
+                        float dq = warp_sum(dot(st_m, q_m[m]));
+                        if (lane == 0u) { o[m * val_dim + h * s + j] = dq * scale; }
+                    }
+                    if (st_f16) {
+                        vec4 sc = clamp(st_m, vec4(-65504.0), vec4(65504.0));
+                        sth4.h4[idx_m] = uvec2(packHalf2x16(sc.xy), packHalf2x16(sc.zw));
+                    } else {
+                        st4.v4[idx_m] = st_m;
+                    }
+                }
+            }
+            continue;
+        }
         uint src_idx = src_slot * snap_stride4 + r_off4;
         vec4 st;
         if (st_f16) {

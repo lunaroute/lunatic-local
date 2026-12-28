@@ -65,6 +65,11 @@ const uint HD2 = 128u;
 const uint SD  = 130u;
 const uint SC  = 18u;
 const uint SCF = 34u;
+// Multislot decode (frame[6] bit 0x04000000, Linux Vulkan only, never set on Metal): row `tok_m`'s
+// position is frame[16 + tok_m], its KV slot frame[24 + tok_m]; frame[13] is the per-slot KV row stride.
+const uint Q4_RMODE_MULTISLOT = 0x04000000u;
+const uint Q4_MS_POS_OFF = 16u;
+const uint Q4_MS_SLOT_OFF = 24u;
 
 const uint DEC_Q_SZ  = (SPEC_OP == 0u) ? (8u * SD) : 1u;
 const uint DEC_KV_SZ = (SPEC_OP == 0u) ? (32u * SD) : 1u;
@@ -117,6 +122,8 @@ void main() {
         uint h = gl_WorkGroupID.x;
         uint tok_m = gl_WorkGroupID.y;
         uint sk = pc.split_k;
+        if ((b5u.u[6] & Q4_RMODE_MULTISLOT) != 0u
+            && tok_m >= (((b5u.u[6] & 0xFFu) > 0u) ? min(8u, b5u.u[6] & 0xFFu) : 8u)) { return; }
 
         // Load m[0..sk] and l[0..sk] for (tok_m, h)
         float m_tot = -3.4e38;
@@ -186,9 +193,11 @@ void main() {
 
     uint pos0 = b5u.u[0];
     bool is_tree = (b5u.u[6] & 0x08000000u) != 0u;
+    bool ms = (b5u.u[6] & Q4_RMODE_MULTISLOT) != 0u;
     uint anc_mask = is_tree ? (((tok_m < 4u ? b5u.u[10] : b5u.u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu) : 0xFFu;
     uint m_lim_t = ((b5u.u[6] & 0xFFu) > 0u) ? min(8u, b5u.u[6] & 0xFFu) : 8u;
-    uint q_pos = is_tree ? (pos0 + m_lim_t - 1u) : (pos0 + tok_m);
+    if (ms && tok_m >= m_lim_t) { return; }
+    uint q_pos = is_tree ? (pos0 + m_lim_t - 1u) : (ms ? b5u.u[Q4_MS_POS_OFF + tok_m] : (pos0 + tok_m));
     uint n_pool = is_tree ? (pos0 >> 2u) : ((q_pos + 1u) >> 2u);
     bool is_sparse = n_pool > pc.top_blk;
 
@@ -225,7 +234,7 @@ void main() {
 
     uint head_u32 = (KV_Q8 != 0u) ? 68u : HD2;
     uint slot_stride = 2u * pc.n_kv * head_u32;
-    uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
+    uint kv_layer_base = (ms ? (b5u.u[Q4_MS_SLOT_OFF + tok_m] * b5u.u[13] + pc.layer * pc.ctx) : (pc.layer * pc.ctx)) * slot_stride;
 
     // Load up to 8 GQA query heads (pre-scaled by 1/sqrt(256) * log2(e) for hardware exp2!) into sh_q
     {

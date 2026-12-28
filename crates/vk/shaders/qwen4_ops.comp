@@ -74,6 +74,13 @@ const uint Q4_OP_MOE_COMBINE_NORM_Q = 26u;
 const uint Q4_OP_HC_UP_GATE_MIX_Q   = 27u;
 const uint Q4_OP_TREE_COMPACT_KV    = 28u;
 const uint Q4_RMODE_TREE            = 0x08000000u;
+// Multislot decode (frame[6] bit 0x04000000): each row `m` is an independent sequence whose
+// logical position is frame[16 + m] and whose KV/state slot is frame[24 + m]. frame[13..16] hold
+// the per-slot row strides (KV, index pool, raw ring). Never set on Metal, whose shaders keep
+// reading frame[0]/frame[1].
+const uint Q4_RMODE_MULTISLOT       = 0x04000000u;
+const uint Q4_MS_POS_OFF            = 16u;
+const uint Q4_MS_SLOT_OFF           = 24u;
 
 shared float sm0[8];
 shared float sm1[8];
@@ -371,6 +378,25 @@ void main() {
             }
             return;
         }
+        if ((rmode & Q4_RMODE_MULTISLOT) != 0u) {
+            // One step per independent row from its own state slot (frame[24 + m]), written back in place.
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                if (m < m_lim) {
+                    uint sso_m = b5u.u[Q4_MS_SLOT_OFF + m] * pc.a1 + so;
+                    float a0 = b2f.f[sso_m + 0u], a1 = b2f.f[sso_m + 1u], a2 = b2f.f[sso_m + 2u];
+                    float a3 = b2f.f[sso_m + 3u], a4 = b2f.f[sso_m + 4u], a5 = b2f.f[sso_m + 5u];
+                    float a6 = b2f.f[sso_m + 6u], a7 = b2f.f[sso_m + 7u], a8 = b2f.f[sso_m + 8u];
+                    float x = b0f.f[m * ch + c];
+                    float acc = a0 * w0 + a3 * w1 + a6 * w2 + x * w3;
+                    float co = acc / (1.0 + exp(-acc));
+                    b4f.f[m * ch + c] += b3f.f[m * ch + c] + co;
+                    b2f.f[sso_m + 0u] = a1; b2f.f[sso_m + 1u] = a2; b2f.f[sso_m + 2u] = a3;
+                    b2f.f[sso_m + 3u] = a4; b2f.f[sso_m + 4u] = a5; b2f.f[sso_m + 5u] = a6;
+                    b2f.f[sso_m + 6u] = a7; b2f.f[sso_m + 7u] = a8; b2f.f[sso_m + 8u] = x;
+                }
+            }
+            return;
+        }
         uint path_pack = (tree_mode && replay_commit) ? b5u.u[12] : 0u;
         for (uint m = 0u; m < BATCH_M; ++m) {
             if (m < m_lim) {
@@ -447,6 +473,20 @@ void main() {
                     }
                     float y = p0 * w0 + p1 * w1 + p2 * w2 + x * w3;
                     b3f.f[m * ch + c] = y / (1.0 + exp(-y));
+                }
+            }
+            return;
+        }
+        if ((rmode & Q4_RMODE_MULTISLOT) != 0u) {
+            // One conv step per independent row from its own state slot (frame[24 + m]), in place.
+            for (uint m = 0u; m < BATCH_M; ++m) {
+                if (m < m_lim) {
+                    uint sso_m = b5u.u[Q4_MS_SLOT_OFF + m] * pc.a3 + so;
+                    float a0 = b2f.f[sso_m], a1 = b2f.f[sso_m + 1u], a2 = b2f.f[sso_m + 2u];
+                    float x = b0f.f[m * pc.a2 + c];
+                    float y = a0 * w0 + a1 * w1 + a2 * w2 + x * w3;
+                    b3f.f[m * ch + c] = y / (1.0 + exp(-y));
+                    b2f.f[sso_m] = a1; b2f.f[sso_m + 1u] = a2; b2f.f[sso_m + 2u] = x;
                 }
             }
             return;
