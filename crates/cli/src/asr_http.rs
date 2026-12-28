@@ -21,7 +21,7 @@ use lunatic_asr::voice_id::{
     OperatingPoint, SpeakerEmbeddingEngine, SpeakerModelInfo, VoiceIdError, VoiceIdErrorCode,
 };
 use lunatic_asr::{
-    diarization_support, AsrEngine as Engine, DiarResult, ModelInfo, SileroVad, Task,
+    diarization_support, AsrEngine as Engine, DiarOptions, DiarResult, ModelInfo, SileroVad, Task,
     TranscribeOptions, VadOptions, WhisperFilterOptions,
 };
 
@@ -219,13 +219,25 @@ fn diar_loaded(_slot: &DiarSlot) -> bool {
     false
 }
 
+/// Parse a non-negative finite `min_speaker_s` value.
+pub fn parse_min_speaker_s(v: &str) -> std::result::Result<f64, String> {
+    let s: f64 = v
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid min_speaker_s '{v}' (expected number >= 0)"))?;
+    if !s.is_finite() || s < 0.0 {
+        return Err(format!("invalid min_speaker_s '{v}' (must be >= 0)"));
+    }
+    Ok(s)
+}
+
 /// Diarise 16 kHz mono PCM with the slot's diariser.
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
-pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32]) -> Result<DiarResult> {
-    slot.as_mut().context(NO_DIARIZER)?.diarize(pcm)
+pub fn run_diar(slot: &mut DiarSlot, pcm: &[f32], opts: &DiarOptions) -> Result<DiarResult> {
+    slot.as_mut().context(NO_DIARIZER)?.diarize_with(pcm, opts)
 }
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
-pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32]) -> Result<DiarResult> {
+pub fn run_diar(_slot: &mut DiarSlot, _pcm: &[f32], _opts: &DiarOptions) -> Result<DiarResult> {
     bail!("diarisation needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA")
 }
 
@@ -266,6 +278,7 @@ pub(crate) struct RequestFields {
     pub(crate) response_format: String,
     pub(crate) task: Option<String>,
     pub(crate) diarize: Option<String>,
+    min_speaker_s: Option<String>,
     pub(crate) request_model: Option<String>,
     identify_speakers: Option<String>,
     return_speaker_embeddings: Option<String>,
@@ -328,6 +341,7 @@ impl RequestFields {
                 .cloned(),
             compression_ratio_threshold: q.get("compression_ratio_threshold").cloned(),
             diarize: q.get("diarize").cloned(),
+            min_speaker_s: q.get("min_speaker_s").cloned(),
             request_model: q.get("model").cloned(),
             identify_speakers: q.get("identify_speakers").cloned(),
             return_speaker_embeddings: q.get("return_speaker_embeddings").cloned(),
@@ -390,6 +404,9 @@ impl RequestFields {
         if let Some(s) = text("diarize") {
             self.diarize = Some(s.to_string());
         }
+        if let Some(s) = nonempty("min_speaker_s") {
+            self.min_speaker_s = Some(s);
+        }
         if let Some(s) = nonempty("model") {
             self.request_model = Some(s);
         }
@@ -428,6 +445,21 @@ impl RequestFields {
             ambiguity_margin: self.ambiguity_margin.clone(),
             min_speech_ms: self.min_speech_ms.clone(),
         })
+    }
+
+    /// Resolve diariser options for one request. `min_speaker_s` requires diarisation to be active
+    /// so callers get a 400 rather than silently ignoring the parameter.
+    pub(crate) fn resolve_diar_options(&self, diar: DiarRequest) -> Result<DiarOptions> {
+        let mut opts = DiarOptions::default();
+        if let Some(s) = self.min_speaker_s.as_deref() {
+            if diar == DiarRequest::Off {
+                bail!(
+                    "min_speaker_s requires a diarised response: response_format=diarized_json, or verbose_json with diarize=true"
+                );
+            }
+            opts.min_speaker_s = parse_min_speaker_s(s).map_err(anyhow::Error::msg)?;
+        }
+        Ok(opts)
     }
 
     pub(crate) fn resolve_vad(&self, cfg: &VadConfig) -> Result<(bool, VadOptions)> {
@@ -937,6 +969,13 @@ fn handle_conn(
                 let err = json!({ "error": { "message": reason } }).to_string();
                 return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
             }
+            let diar_opts = match rf.resolve_diar_options(diar) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = json!({ "error": { "message": e.to_string() } }).to_string();
+                    return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
+                }
+            };
 
             let (use_vad, vad_opts) = match rf.resolve_vad(vad) {
                 Ok(v) => v,
@@ -1045,7 +1084,7 @@ fn handle_conn(
                             let diarised = match diar {
                                 DiarRequest::Off => None,
                                 _ => {
-                                    let r = run_diar(&mut g.diar, &pcm)?;
+                                    let r = run_diar(&mut g.diar, &pcm, &diar_opts)?;
                                     Some((label_words(&text, &tm, &r), r))
                                 }
                             };
@@ -1550,6 +1589,40 @@ mod tests {
         let q = RequestFields::from_query(&parse_query("response_format=diarized_json"), "verbatim", 448);
         assert_eq!(q.request_model, None);
         assert_eq!(diar_request(&q.response_format, q.diarize.as_deref()), DiarRequest::DiarizedJson);
+    }
+
+    #[test]
+    fn min_speaker_s_parses_and_validates() {
+        // Default when omitted.
+        let rf = RequestFields::from_query(&parse_query("response_format=diarized_json"), "verbatim", 448);
+        assert_eq!(rf.resolve_diar_options(DiarRequest::DiarizedJson).unwrap().min_speaker_s, 5.0);
+        assert_eq!(rf.resolve_diar_options(DiarRequest::Off).unwrap().min_speaker_s, 5.0);
+
+        // Query param works and multipart overrides query.
+        let mut rf = RequestFields::from_query(
+            &parse_query("response_format=diarized_json&min_speaker_s=0.5"),
+            "verbatim",
+            448,
+        );
+        assert_eq!(rf.resolve_diar_options(DiarRequest::DiarizedJson).unwrap().min_speaker_s, 0.5);
+        let mut mp = HashMap::new();
+        mp.insert("min_speaker_s".to_string(), &b"0"[..]);
+        rf.apply_multipart(&mp);
+        assert_eq!(rf.resolve_diar_options(DiarRequest::DiarizedJson).unwrap().min_speaker_s, 0.0);
+
+        // Rejected when diarisation is not active.
+        let rf = RequestFields::from_query(&parse_query("min_speaker_s=0.5"), "verbatim", 448);
+        assert!(rf.resolve_diar_options(DiarRequest::Off).is_err());
+
+        // Invalid / negative / non-finite values rejected.
+        for bad in ["-0.1", "NaN", "inf", "abc"] {
+            let rf = RequestFields::from_query(
+                &parse_query(&format!("response_format=diarized_json&min_speaker_s={bad}")),
+                "verbatim",
+                448,
+            );
+            assert!(rf.resolve_diar_options(DiarRequest::DiarizedJson).is_err(), "min_speaker_s={bad}");
+        }
     }
 
     fn speaker_info(operating_point: Option<model::speaker_embedding::OperatingPoint>) -> SpeakerModelInfo {

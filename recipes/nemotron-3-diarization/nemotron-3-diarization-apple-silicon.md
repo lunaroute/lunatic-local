@@ -58,7 +58,7 @@ curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions -F file=@meeting.wav -F
 curl -fsS http://127.0.0.1:18080/v1/audio/transcriptions -F file=@meeting.wav -F response_format=verbose_json -F diarize=true
 ```
 
-`response_format=diarized_json` always diarises; `verbose_json` diarises when `diarize` is `1`, `true` or `yes`. A diarised request to a Whisper model, or to a server started without `--diarizer`, returns HTTP 400 with the reason and logs one stderr line. Requests without diarisation return exactly what the server returned before. Requests run one at a time.
+`response_format=diarized_json` always diarises; `verbose_json` diarises when `diarize` is `1`, `true` or `yes`. Pass `min_speaker_s` (query or multipart, default `5.0`; CLI `transcribe --min-speaker-s`) to override the diariser's per-slot total-speech filter on short windows. A diarised request to a Whisper model, or to a server started without `--diarizer`, returns HTTP 400 with the reason and logs one stderr line. Requests without diarisation return exactly what the server returned before. Requests run one at a time.
 
 Benchmark: `perf_diar --model ~/Models/asr/nemotron-3-diarization --wav meeting.wav [--runs 3] [--warmup 1] [--profile] [--parity <reference_clip_dir>] [--json]`.
 

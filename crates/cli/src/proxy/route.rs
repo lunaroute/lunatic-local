@@ -286,6 +286,9 @@ pub(super) fn select<'a>(
                     ));
                 }
             }
+            fields
+                .resolve_diar_options(diar)
+                .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, e.to_string()))?;
             // Voice ID compatibility is checked before any pool switch or child launch.
             if let Some(info) = entry.asr_info.as_ref() {
                 let voice_req = fields.voice_id_request().map_err(voice_problem)?;
@@ -1057,11 +1060,21 @@ groups:
             ]),
             (StatusCode::BAD_REQUEST, Some("model_incompatible"))
         );
+        // Bad min_speaker_s or min_speaker_s without diarisation must be rejected before pool eviction.
+        assert_eq!(
+            err(&[("model", "cohere"), ("response_format", "diarized_json"), ("min_speaker_s", "-1")]),
+            (StatusCode::BAD_REQUEST, None)
+        );
+        assert_eq!(
+            err(&[("model", "cohere"), ("response_format", "json"), ("min_speaker_s", "0.5")]),
+            (StatusCode::BAD_REQUEST, None)
+        );
         // Valid Voice ID requests pass validation before any group starts.
         for parts in [
             vec![
                 ("model", "cohere"),
                 ("response_format", "diarized_json"),
+                ("min_speaker_s", "0.5"),
                 ("identify_speakers", "true"),
                 ("candidates", good.as_str()),
                 ("accept_threshold", "0.5"),

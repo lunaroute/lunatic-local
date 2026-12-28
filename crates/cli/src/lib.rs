@@ -451,6 +451,8 @@ OPTIONS:
   --compression-ratio-threshold <F>  Whisper hallucination-loop ratio cutoff (> 0) [default: 2.4]
   --diarizer <dir>    Apple Silicon Metal / AMD RDNA / Intel Arc Vulkan / NVIDIA CUDA: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
+  --min-speaker-s <S> With --diarizer: drop speaker slots with less than S seconds of total speech
+                      in the clip [default: 5] (distinct from Voice ID's --min-speech-ms)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
   --speaker-model <dir>  With --diarizer: attach a `ecapa_tdnn_speaker` checkpoint for Voice ID
@@ -493,7 +495,8 @@ OPTIONS:
   --accept-threshold <F>          Voice ID accept_threshold override (--threshold stays the diariser's)
   --margin <F>                    Voice ID ambiguity_margin override
   --min-speech-ms <MS>            Voice ID min_speech_ms override
-  --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
+  --threshold applies to `diarize` only; `--min-speaker-s` also works on `transcribe --diarizer`
+  and as the `min_speaker_s` field on diarised `/v1/audio/transcriptions` requests.
   Speaker embeddings and voiceprints (`ecapa_tdnn_speaker` directory) use `embed-voice` and
   `identify-voice` instead; `serve <spk_dir>` mounts the standalone Voice ID HTTP API.
 "

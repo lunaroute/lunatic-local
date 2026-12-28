@@ -35,7 +35,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr|tts] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--task transcribe|translate] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
-  lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> [--speaker-model <spk_dir>] <audio> [--response-format text|verbose_json|diarized_json]
+  lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> [--min-speaker-s 5] [--speaker-model <spk_dir>] <audio> [--response-format text|verbose_json|diarized_json]
   lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy] [--speaker-model <spk_dir> --accept-threshold <F> --margin <F> --min-speech-ms <MS> --candidates <file.json> --identify-speakers] [--return-speaker-embeddings]
   lunatic-local embed-voice <spk_dir> <audio> [--vad-model <path>] [--json]
   lunatic-local identify-voice <spk_dir> <audio> --candidates <file.json> [--threshold <F>] [--margin <F>] [--min-speech-ms <MS>] [--vad-model <path>] [--json]
@@ -1153,6 +1153,7 @@ fn main() -> Result<()> {
             let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
             let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
             let diarizer_dir = flag_str("--diarizer");
+            let min_speaker_s = flag_str("--min-speaker-s");
             let response_format = flag_str("--response-format");
             let speaker_model_dir = flag_str("--speaker-model");
             let identify_speakers = args.iter().any(|a| a == "--identify-speakers");
@@ -1169,6 +1170,7 @@ fn main() -> Result<()> {
                 || candidates_path.is_some()
                 || has_overrides;
             let model_info = lunatic_asr::inspect_model(model_dir)?;
+            let mut diar_opts = lunatic_asr::DiarOptions::default();
             if let Some(d) = &diarizer_dir {
                 check_diarizer(model_dir, model_info.as_ref(), Path::new(d), device.as_deref());
                 let refusal = if stdin_jsonl {
@@ -1183,6 +1185,18 @@ fn main() -> Result<()> {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
+                if let Some(v) = min_speaker_s.as_deref() {
+                    match lunatic_local::asr_http::parse_min_speaker_s(v) {
+                        Ok(s) => diar_opts.min_speaker_s = s,
+                        Err(e) => {
+                            eprintln!("{}", e.replacen("min_speaker_s", "--min-speaker-s", 1));
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            } else if min_speaker_s.is_some() {
+                eprintln!("--min-speaker-s needs --diarizer");
+                std::process::exit(2);
             } else if let Some(f) = response_format.as_deref().filter(|f| *f != "text") {
                 eprintln!("--response-format {f} needs --diarizer");
                 std::process::exit(2);
@@ -1286,7 +1300,7 @@ fn main() -> Result<()> {
                 );
                 if diarizer_dir.is_some() {
                     // Diarise the same decoded PCM the ASR engine transcribed.
-                    let r = lunatic_local::asr_http::run_diar(&mut diar, &pcm)?;
+                    let r = lunatic_local::asr_http::run_diar(&mut diar, &pcm, &diar_opts)?;
                     eprintln!("{}", lunatic_local::diar::timing_line(&r));
                     let l = lunatic_local::diar_format::label_words(&text, &tm, &r);
                     let attr = match &voice {

@@ -152,4 +152,29 @@ fn refusals_exit_2() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "transcribe --device cpu: {err}");
     assert!(err.contains("--device cpu"), "{err}");
+
+    // `transcribe --min-speaker-s` without `--diarizer` or with invalid value exits 2 before loading weights.
+    let out = Command::new(env!("CARGO_BIN_EXE_lunatic-local"))
+        .arg("transcribe")
+        .arg(&not_diar)
+        .args(["--min-speaker-s", "0.5"])
+        .arg(&audio)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "transcribe --min-speaker-s without diarizer: {err}");
+    assert!(err.contains("--min-speaker-s needs --diarizer"), "{err}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_lunatic-local"))
+        .arg("transcribe")
+        .arg(&not_diar)
+        .arg("--diarizer")
+        .arg(&diar)
+        .args(["--min-speaker-s", "-1"])
+        .arg(&audio)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "transcribe --min-speaker-s -1: {err}");
+    assert!(err.contains("invalid --min-speaker-s '-1'"), "{err}");
 }

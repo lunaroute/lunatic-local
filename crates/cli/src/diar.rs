@@ -146,11 +146,8 @@ pub fn check_args(
         opts.threshold = t;
     }
     if let Some(v) = min_speaker_s {
-        let s: f64 = v.parse().map_err(|_| format!("invalid --min-speaker-s '{v}'"))?;
-        if !s.is_finite() || s < 0.0 {
-            return Err(format!("invalid --min-speaker-s '{v}' (must be >= 0)"));
-        }
-        opts.min_speaker_s = s;
+        opts.min_speaker_s = crate::asr_http::parse_min_speaker_s(v)
+            .map_err(|e| e.replacen("min_speaker_s", "--min-speaker-s", 1))?;
     }
     Ok(opts)
 }
