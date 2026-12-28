@@ -137,10 +137,10 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
   --host 127.0.0.1 --port 18080 --ctx 4096
 ```
 
-| Checkpoint (`ctx 4096`, `temperature: 0`, `--no-draft`) | Memory | Prefill | Decode | Notes |
+| Checkpoint (`ctx 4096`, `temperature: 0`) | Memory | Prefill | Decode | Notes |
 |---|---:|---:|---:|---|
-| `qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP) | `5.07` w / `5.73` GiB | `417 ms` TTFT (19 tok) | `~50 ms/tok` = **`20 tok/s`** | `5.07 GiB/tok` ≈ `102 GB/s` (DRAM ceiling); MTP on == `--no-draft` greedy text |
-| `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`) | `17.66` w / `18.53` GiB | `882 tok` in `4.93 s` = `179 tok/s` | `~188 ms/tok` = **`5.3 tok/s`** | `17.66 GiB/tok` ≈ `94 GB/s`; plain `M=1` (external `mtp-*.gguf` is not discovered on Vulkan) |
+| `qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP, default) | `5.07` w / `5.73` GiB | `232 ms` TTFT (9 tok) | `~46 ms/tok` = **`21.9 tok/s`** (`--no-draft`: `48.2 ms/tok` = `20.8 tok/s`) | greedy text identical with MTP and `--no-draft`; llama.cpp refuses the file (no `.scale`) |
+| `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`, `--no-draft`) | `17.66` w / `18.53` GiB | `882 tok` in `4.93 s` = `179 tok/s` | `~188 ms/tok` = **`5.3 tok/s`** | `17.66 GiB/tok` ≈ `101 GB/s` (≈99% of the 102 GB/s DRAM ceiling); plain `M=1` (external `mtp-*.gguf` is not discovered on Vulkan) |
 
 - **Oracle:** `build-vulkan/bin/llama-server` (llama.cpp Vulkan `b50-e339c7d`, raw `/completion`,
   `temperature: 0`). On the 27B NVFP4 the greedy text is byte-identical to ours on two prompts:
@@ -151,10 +151,11 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
   ("tensor … of type nvfp4 requires a weight scale"), our engine applies `1.0` and answers
   coherently, matching the same model's `Q4_K_M` (which our engine and llama.cpp agree on
   token-for-token).
-- Both models decode at the iGPU's memory-bandwidth ceiling: a dense 27B streams its 17.66 GiB of
-  weights per token, so `5.3 tok/s` is the hardware limit here, not an engine shortfall.
-- An 882-token prompt prefills coherently with no device reset; `catalog` / `probe` list the dense
-  `NVFP4` rows for `intel-arc`.
+- The 27B decodes at the iGPU's memory-bandwidth ceiling: a dense 27B streams its 17.66 GiB of
+  weights per token (18.97 GB ÷ 0.188 s ≈ 101 GB/s of the 102 GB/s ceiling), so `5.3 tok/s` is the
+  hardware limit here, not an engine shortfall. The 9B's inline MTP adds ~5% (`21.9` vs `20.8 tok/s`).
+- An 882-token prompt (7 chunks of 128) prefills coherently with no device reset; `catalog` /
+  `probe` list the dense `NVFP4` rows for `intel-arc`.
 - Not wired on Vulkan: external `mtp-*.gguf` donors for dense `qwen35` (CUDA-only discovery) and
   MoE `NVFP4` (`gemm_nvfp4_moe.comp` has no Intel XMX branch).
 
