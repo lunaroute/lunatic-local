@@ -5173,3 +5173,76 @@ fn qsc_coal_m_splitk_parity_and_determinism() -> Result<()> {
     }
     Ok(())
 }
+
+/// Dense `Q8_0` W8A8 prefill GEMM rate (`TOPS`) on the local GPU at the Qwen4-35B GDN / MoE / head shapes.
+/// `cargo test --release --no-default-features --features cuda -p cuda --test qsc_parity q8_dense_prefill_gemm_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "micro-benchmark"]
+fn q8_dense_prefill_gemm_bench() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping q8 dense bench: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    for (rows, cols) in [(12288usize, 2048usize), (2048usize, 4096usize), (256usize, 8192usize), (520usize, 8192usize)] {
+        let nb = cols / 32;
+        let mut codes_b = vec![0u8; rows * nb * 32];
+        let mut params_b = vec![0u8; rows * nb * 2];
+        let mut rng: u64 = 0x517cc1b727220a95;
+        for i in 0..codes_b.len() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            codes_b[i] = (rng >> 33) as u8;
+        }
+        for b in 0..(rows * nb) {
+            let d_bits = half::f16::from_f32(0.01 + (b % 7) as f32 * 0.002).to_bits().to_le_bytes();
+            params_b[b * 2..b * 2 + 2].copy_from_slice(&d_bits);
+        }
+        let lin = QscLinear::from_host_streams(&ctx, Canonical::Q8, &codes_b, &params_b, rows, cols, None)?;
+        for m in [2048usize, 4096usize] {
+            let d_xbf = DeviceBuffer::alloc(&ctx, m * cols * 2)?;
+            let d_xq8 = DeviceBuffer::alloc(&ctx, m * cols)?;
+            let d_xds = DeviceBuffer::alloc(&ctx, m * (cols / 16) * 8)?;
+            let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+            let mut x_bf = vec![0u16; m * cols];
+            for t in 0..m {
+                for c in 0..cols {
+                    x_bf[t * cols + c] = bf16::from_f32((((t * 53 + c * 17) as f32) * 0.031).sin() * 1.25).to_bits();
+                }
+            }
+            d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+            let mut qa = cuda::params::QscQuantXArgs {
+                x_bf16: d_xbf.ptr(),
+                x_q8: d_xq8.ptr(),
+                x_ds: d_xds.ptr(),
+                rows: m as i32,
+                cols: cols as i32,
+            };
+            unsafe {
+                kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+            }
+            for _ in 0..2 {
+                lin.launch_prequant_ex(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_out.ptr(), m, 0, 0.0, 0, None)?;
+            }
+            stream.synchronize()?;
+            let e0 = cuda::runtime::Event::new_timed(&ctx)?;
+            e0.record(&stream)?;
+            for _ in 0..5 {
+                lin.launch_prequant_ex(&kernels, &stream, d_xbf.ptr(), d_xq8.ptr(), d_xds.ptr(), d_out.ptr(), m, 0, 0.0, 0, None)?;
+            }
+            let e1 = cuda::runtime::Event::new_timed(&ctx)?;
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            let ms = (e1.elapsed_ms(&e0)? / 5.0) as f64;
+            let tops = 2.0 * m as f64 * rows as f64 * cols as f64 / (ms * 1e-3) / 1e12;
+            let gbs = (rows * cols + m * cols) as f64 / (ms * 1e-3) / 1e9;
+            println!(
+                "Q8 dense [{rows}x{cols}] m={m}: {ms:.3} ms = {tops:.1} TOPS, weight+act {gbs:.0} GB/s"
+            );
+        }
+    }
+    Ok(())
+}

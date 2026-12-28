@@ -1591,6 +1591,9 @@ fn qwen4_32gib_chunk_and_qsa_splitk_policies() {
     assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 131_072), 1024);
     assert_eq!(default_qwen4_prefill_chunk(2, 32 * GIB, 32_768), 2048);
     assert_eq!(default_qwen4_prefill_chunk(1, 48 * GIB, 131_072), 2048);
+    // GB10 / 96 GB parts double the chunk so grouped MoE tiles fill (measured +10% pp8192 on Q8_0).
+    assert_eq!(default_qwen4_prefill_chunk(1, 96 * GIB, 32_768), 4096);
+    assert_eq!(default_qwen4_prefill_chunk(1, 128 * GIB, 131_072), 4096);
     assert_eq!(default_qsa_split_k(82), 8);
     assert_eq!(default_qsa_split_k(84), 8);
     assert_eq!(default_qsa_split_k(128), 32);

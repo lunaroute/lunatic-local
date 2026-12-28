@@ -682,6 +682,17 @@ Exact per-step DRAM payload traffic across the 40-layer trunk (`blk.0..blk.39`, 
 | **`UD-IQ4_XS`** | `2,691 MB` | `75.22 tok/s` | **`202.5 GB/s`** | **`86.7%`** | `86.8 tok/s` |
 | **`UD-IQ2_M`** | `2,286 MB` | `82.56 tok/s` | **`188.7 GB/s`** | **`80.8%`** | `102.2 tok/s` |
 
+### `Q8_0` Prefill Tuning on GB10 (`sparky2`): `chunk=4096` + sequential `chunk16` GDN scan (`+12%`)
+
+The highest GGUF that runs on a `128 GB` GB10 is `Q8_0` (`60 GB` incl. the `Q8_0` PLE shard; `BF16` is `112.8 GB` of weights and does not fit). Its `M=1` decode is bus-bound (`~94%` of the `233.5 GB/s` roof on `sparky2`: `16.1 ms/step`, `62.1 tok/s`; `LUNATIC_GDN_FP16_STATE=1` halves the `125.8 MB` FP32 recurrent-state traffic for `+2.4%` at `PPL 4.9305 -> 4.9385` on `README.md`, opt-in), so the headroom is prefill. `LUNATIC_PREFILL_PROFILE=1` per `4096`-token chunk (`~1,230 ms`): MoE experts `35%` (grouped W8A8 IMMA, `~3.9 ms/layer` weight-read floor + `~1.8 ms` per `1024` tokens), hyper-connection pre/mid `19%`, GDN scan `14%`, QSA layers `17%` (sparse attention is L2-bandwidth-bound: every query token re-reads its `2048` selected K/V rows, `~16 GB/layer`), GDN projections `7%` (`85–90` int8 TOPS in isolation, `qsc_parity::q8_dense_prefill_gemm_bench`). Two defaults changed:
+
+| Change | Why | Measured (`pp8192`, interleaved A/B) |
+|---|---|---:|
+| Prefill chunk `2048 -> 4096` on `>= 64 GiB` parts (`default_qwen4_prefill_chunk`; the free-memory clamp allows `4096` with `>= 32 GiB` free) | doubles tokens/expert so grouped MoE tiles fill | `2,960 -> 3,248 tok/s` (`+9.7%`) |
+| GDN chunked scan: sequential `q4_gdn_chunk16_tc` instead of the two-pass `wy32` scan when `sm_count < 64` (`LUNATIC_GDN_C16=0|1` overrides) | WY32 was tuned on an `82`-SM RTX 3090; on `48` SMs its extra passes cost more than the shorter serial chain saves | `+3.2%`; `+17%` on a `12K` NIAH prefill (`2,691 -> 3,161 tok/s`, same reply) |
+
+Net on `sparky2`: `pp4096` `2,960 -> 3,284`, `pp8192` `2,887 -> 3,232`, `pp16384` `3,218 tok/s`; `12K`-prompt NIAH `3,131 tok/s` `PASS`. `chunk=8192` and doubling the sparse-attention occupancy measured no change. GB10 is power-capped (`SW Power Cap`; SM clock `3003 -> ~2411 MHz` under sustained GEMM load), so prefill numbers drift `5–8%` between sequential runs — compare interleaved runs only. Details: [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) §4b.
+
 ---
 
 ## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Qwen 3.x Family & `NVFP4` Multi-Model Sweep)

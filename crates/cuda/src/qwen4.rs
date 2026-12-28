@@ -398,7 +398,9 @@ const IDX_RAW_RING: usize = 4096;
 /// - `< 30 GiB` (RTX 3090 24 GiB): `1024` at `TP >= 2`, `512` at `TP = 1`
 pub fn default_qwen4_prefill_chunk(tp_size: usize, total_vram_bytes: usize, ctx_len: usize) -> usize {
     const GIB: usize = 1usize << 30;
-    if total_vram_bytes >= 40 * GIB {
+    if total_vram_bytes >= 64 * GIB {
+        4096
+    } else if total_vram_bytes >= 40 * GIB {
         2048
     } else if total_vram_bytes >= 30 * GIB {
         if ctx_len <= 65_536 || tp_size > 1 { 2048 } else { 1024 }
@@ -4453,7 +4455,14 @@ impl Qwen4Cuda {
         let eff_chunk = if pp.pp_stages > 1 {
             chunk.clamp(16, 2048)
         } else {
-            let max_ch = if free_now >= 4 * (1usize << 30) { 2048 } else { 1024 };
+            // 4096 doubles tokens/expert per grouped MoE tile on big-memory UMA parts; scratch scales with `max_rows`.
+            let max_ch = if free_now >= 32 * (1usize << 30) {
+                4096
+            } else if free_now >= 4 * (1usize << 30) {
+                2048
+            } else {
+                1024
+            };
             let auto_ch = if tp_ep.is_none()
                 && chunk == 512
                 && free_now >= 6 * (1usize << 30)
@@ -6754,6 +6763,7 @@ impl Qwen4Cuda {
         // 3. Token Mixer (GDN or Sparse QSA)
         let mixer_lbl = match &blk.mixer { DevMixer::Gdn { .. } => "gdn_mixer", DevMixer::Qsa { .. } => "qsa_mixer" };
         let t_mix = mark(&mut prof)?;
+        let t_proj = if matches!(&blk.mixer, DevMixer::Gdn { .. }) { mark(&mut prof)? } else { None };
         let mixer_out_mode = if tp_ep.is_some() { 0 } else { 1 }; // BF16 partial for TP=2 AllReduce, F32 for TP=1!
         let use_mixer_aux = !env_flag("QWEN4_NO_AUX_STREAM")
             && std::env::var("LUNATIC_MIXER_AUX").ok().as_deref() != Some("0")
@@ -6798,6 +6808,7 @@ impl Qwen4Cuda {
                     self.ev_join.record(&self.stream_aux)?;
                     self.ev_join.wait_on(&self.stream)?;
                 }
+                end_mark(&mut prof, "gdn_proj", t_proj)?;
                 if save_replay {
                     if let Some(df) = &self.dflash {
                         let gi = *gdn_idx as usize;
@@ -6820,6 +6831,7 @@ impl Qwen4Cuda {
                 let ds = b_cfg.d_state as i32;
                 let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
                 let conv_dim = b_cfg.conv_dim();
+                let t_scan = mark(&mut prof)?;
                 let mut ga = Q4GdnArgs {
                     qkvz: self.scratch.d_qkvz.ptr(),
                     ba: self.scratch.d_ba.ptr(),
@@ -6878,9 +6890,12 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                         let n_wy_chunks = m.div_ceil(32);
                         let wy_bytes = (nv as usize) * n_wy_chunks * 9408 * 2;
+                        // WY32 two-pass scan needs the SMs of a discrete GPU; on 48-SM GB10 the
+                        // sequential `chunk16_tc` scan is 3-17% faster at every `m` (measured, Q8_0).
                         let use_wy32 = use_chunk_tc
                             && m >= 32
                             && self.scratch.d_exp_partials.len() >= wy_bytes
+                            && self.kernels.sm_count >= 64
                             && std::env::var("LUNATIC_GDN_C16").ok().as_deref() != Some("1");
                         if use_wy32 {
                             let saved_out = ga.out_bf16;
@@ -6900,6 +6915,7 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     }
                 }
+                end_mark(&mut prof, "gdn_scan", t_scan)?;
                 w_out.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
@@ -6915,6 +6931,7 @@ impl Qwen4Cuda {
                 )?;
             }
             DevMixer::Qsa { qsa_idx, w_q, w_kv, qk_norms, w_idx_q, w_idx_k, idx_norms, w_out } => {
+                let t_qproj = mark(&mut prof)?;
                 let qsa_aux_stream = if use_mixer_aux {
                     self.ev_fork.record(&self.stream)?;
                     self.ev_fork.wait_on(&self.stream_aux)?;
@@ -7133,6 +7150,7 @@ impl Qwen4Cuda {
                         && self.kernels.sm.has_imma_s8()
                         && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
                     let n_pool_max_host = (self.tok_hist.len() + m) / 4;
+                end_mark(&mut prof, "qsa_proj", t_qproj)?;
                     let t_is = mark(&mut prof)?;
                     unsafe {
                         if use_par_topk {
