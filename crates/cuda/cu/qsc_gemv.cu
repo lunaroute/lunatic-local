@@ -5958,3 +5958,131 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q6kp_m4(const __gr
     }
     lf_pdl_launch();
 }
+
+struct QscGatherSlotsArgs {
+    const uint8_t* src[6];
+    uint8_t*       dst[6];
+    int64_t        bytes[6];
+    const int32_t* pairs; // [2 * n_items]: (src_slot, dst_slot)
+    int32_t        n_items;
+    int32_t        _pad;
+};
+
+// Batched VRAM-to-VRAM gather of `n_items` active experts across up to 6 streams
+// (`w13_c, w13_p, w3_c, w3_p, w2_c, w2_p`) in ONE launch (`grid = [n_items, blocks_per_item, 1]`, `block = [256, 1, 1]`).
+LF_KERNEL(qsc_gather_slots, QscGatherSlotsArgs) {
+    lf_pdl_wait();
+    int item = (int)blockIdx.x;
+    if (item >= a.n_items) { lf_pdl_launch(); return; }
+    int64_t src_slot = (int64_t)a.pairs[item * 2];
+    int64_t dst_slot = (int64_t)a.pairs[item * 2 + 1];
+    int64_t tid = (int64_t)blockIdx.y * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+    int64_t stride = (int64_t)gridDim.y * (int64_t)blockDim.x;
+
+#pragma unroll
+    for (int s = 0; s < 6; ++s) {
+        int64_t nb = a.bytes[s];
+        if (nb <= 0 || !a.src[s] || !a.dst[s]) continue;
+        const uint8_t* sp = a.src[s] + src_slot * nb;
+        uint8_t* dp = a.dst[s] + dst_slot * nb;
+        if (((((uintptr_t)sp) | ((uintptr_t)dp) | (uintptr_t)nb) & 15u) == 0u) {
+            int64_t n16 = nb >> 4;
+            const uint4* s16 = (const uint4*)sp;
+            uint4* d16 = (uint4*)dp;
+            for (int64_t i = tid; i < n16; i += stride) {
+                d16[i] = __ldg(s16 + i);
+            }
+        } else if (((((uintptr_t)sp) | ((uintptr_t)dp) | (uintptr_t)nb) & 3u) == 0u) {
+            int64_t n4 = nb >> 2;
+            const uint32_t* s4 = (const uint32_t*)sp;
+            uint32_t* d4 = (uint32_t*)dp;
+            for (int64_t i = tid; i < n4; i += stride) {
+                d4[i] = __ldg(s4 + i);
+            }
+        } else {
+            for (int64_t i = tid; i < nb; i += stride) {
+                dp[i] = sp[i];
+            }
+        }
+    }
+    lf_pdl_launch();
+}
+
+struct QscSplitDesc {
+    uint64_t src_off;
+    uint64_t dst_c_ptr;
+    uint64_t dst_p_ptr;
+    int32_t  n_blocks;
+    int32_t  c_len;
+    int32_t  p_len;
+    int32_t  params_first;
+};
+
+struct QscSplitRawArgs {
+    const uint8_t*      raw_base;
+    const QscSplitDesc* descs;
+    int32_t             n_descs;
+    int32_t             _pad;
+};
+
+LF_DEV void qsc_copy_aligned(uint8_t* dst, const uint8_t* src, int len) {
+    uintptr_t bits = ((uintptr_t)dst) | ((uintptr_t)src) | (uintptr_t)len;
+    if ((bits & 15u) == 0u) {
+        const uint4* s = (const uint4*)src;
+        uint4* d = (uint4*)dst;
+        int n = len >> 4;
+        for (int i = 0; i < n; ++i) d[i] = __ldg(s + i);
+    } else if ((bits & 7u) == 0u) {
+        const uint2* s = (const uint2*)src;
+        uint2* d = (uint2*)dst;
+        int n = len >> 3;
+        for (int i = 0; i < n; ++i) d[i] = __ldg(s + i);
+    } else if ((bits & 3u) == 0u) {
+        const uint32_t* s = (const uint32_t*)src;
+        uint32_t* d = (uint32_t*)dst;
+        int n = len >> 2;
+        for (int i = 0; i < n; ++i) d[i] = __ldg(s + i);
+    } else if ((bits & 1u) == 0u) {
+        const uint16_t* s = (const uint16_t*)src;
+        uint16_t* d = (uint16_t*)dst;
+        int n = len >> 1;
+        for (int i = 0; i < n; ++i) d[i] = __ldg(s + i);
+    } else {
+        for (int i = 0; i < len; ++i) dst[i] = src[i];
+    }
+}
+
+// GPU-side GGUF raw-block deinterleaver (`[params|codes]` or `[codes|params]` -> separate VRAM pools at 936 GB/s).
+// `grid = [n_descs, blocks_per_desc, 1]`, `block = [256, 1, 1]`.
+LF_KERNEL(qsc_split_raw_slots, QscSplitRawArgs) {
+    lf_pdl_wait();
+    int di = (int)blockIdx.x;
+    if (di >= a.n_descs) { lf_pdl_launch(); return; }
+    QscSplitDesc d = a.descs[di];
+    const uint8_t* raw = a.raw_base + d.src_off;
+    uint8_t* dst_c = (uint8_t*)d.dst_c_ptr;
+    uint8_t* dst_p = (uint8_t*)d.dst_p_ptr;
+    int64_t tid = (int64_t)blockIdx.y * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+    int64_t stride = (int64_t)gridDim.y * (int64_t)blockDim.x;
+    if (d.p_len == 0) {
+        int64_t total = (int64_t)d.n_blocks * (int64_t)d.c_len;
+        if (((((uintptr_t)raw) | ((uintptr_t)dst_c) | (uintptr_t)total) & 15u) == 0u) {
+            int64_t n16 = total >> 4;
+            const uint4* s16 = (const uint4*)raw;
+            uint4* d16 = (uint4*)dst_c;
+            for (int64_t i = tid; i < n16; i += stride) d16[i] = __ldg(s16 + i);
+        } else {
+            for (int64_t i = tid; i < total; i += stride) dst_c[i] = raw[i];
+        }
+    } else {
+        int bb = d.c_len + d.p_len;
+        int c_off = d.params_first ? d.p_len : 0;
+        int p_off = d.params_first ? 0 : d.c_len;
+        for (int64_t b = tid; b < (int64_t)d.n_blocks; b += stride) {
+            const uint8_t* src_b = raw + b * bb;
+            qsc_copy_aligned(dst_c + b * d.c_len, src_b + c_off, d.c_len);
+            qsc_copy_aligned(dst_p + b * d.p_len, src_b + p_off, d.p_len);
+        }
+    }
+    lf_pdl_launch();
+}

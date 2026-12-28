@@ -418,17 +418,28 @@ impl DevQ35GdnBa {
     }
 }
 
+enum DevQ35MoeExperts {
+    Resident(QscMoeExperts),
+    Streamed {
+        layer_idx: usize,
+        w13_exp_scale: Option<DeviceBuffer>,
+        w2_exp_scale: Option<DeviceBuffer>,
+    },
+}
+
 struct DevQ35Routed {
     router: QscLinear,
     shared_gate: DeviceBuffer,
-    experts: QscMoeExperts,
+    experts: DevQ35MoeExperts,
 }
 
 impl DevQ35Routed {
+    #[allow(clippy::too_many_arguments)]
     fn upload(
         ctx: &Context,
         g: &Gguf,
         sc: &Sidecar,
+        layer_idx: Option<usize>,
         pfx: &dyn Fn(&str) -> String,
         cfg: &Qwen35CudaConfig,
         route: &Qwen35Routed,
@@ -457,33 +468,90 @@ impl DevQ35Routed {
         tensor("ffn_gate_shexp.weight", &[h, sh])?;
         tensor("ffn_up_shexp.weight", &[h, sh])?;
         tensor("ffn_down_shexp.weight", &[sh, h])?;
-        let down = tensor("ffn_down_exps.weight", &[inter, h, ne])?;
-        let down_sc = read_nvfp4_expert_scales(g, &down, ne)?;
-        let experts = if route.fused_gate_up {
-            let gu = tensor("ffn_gate_up_exps.weight", &[h, 2 * inter, ne])?;
-            let gu_sc = read_nvfp4_expert_scales(g, &gu, ne)?;
-            QscMoeExperts::upload(ctx, sc, &gu, gu_sc.as_deref(), &down, down_sc.as_deref(), ne, inter, h, rank, size, dontneed)?
+        let is_streamed = size == 1
+            && layer_idx.is_some_and(|il| sc.bundles().iter().any(|b| b.layer_idx as usize == il));
+        let experts = if is_streamed {
+            let il = layer_idx.unwrap();
+            let down_name = pfx("ffn_down_exps.weight");
+            let down_sc = read_nvfp4_expert_scales(g, &down_name, ne)?;
+            let w13_exp_scale = if route.fused_gate_up {
+                let gu_name = pfx("ffn_gate_up_exps.weight");
+                if let Some(s) = read_nvfp4_expert_scales(g, &gu_name, ne)? {
+                    let mut both = Vec::with_capacity(2 * ne);
+                    both.extend_from_slice(&s);
+                    both.extend_from_slice(&s);
+                    Some(upload_f32s(ctx, &both)?)
+                } else {
+                    None
+                }
+            } else {
+                let ge_sc = read_nvfp4_expert_scales(g, &pfx("ffn_gate_exps.weight"), ne)?;
+                let ue_sc = read_nvfp4_expert_scales(g, &pfx("ffn_up_exps.weight"), ne)?;
+                if ge_sc.is_some() || ue_sc.is_some() {
+                    let mut both = Vec::with_capacity(2 * ne);
+                    if let Some(gs) = ge_sc.as_deref() {
+                        both.extend_from_slice(gs);
+                    } else {
+                        both.resize(ne, 1.0f32);
+                    }
+                    if let Some(us) = ue_sc.as_deref() {
+                        both.extend_from_slice(us);
+                    } else {
+                        both.resize(2 * ne, 1.0f32);
+                    }
+                    Some(upload_f32s(ctx, &both)?)
+                } else {
+                    None
+                }
+            };
+            let w2_exp_scale = down_sc.as_deref().map(|s| upload_f32s(ctx, s)).transpose()?;
+            DevQ35MoeExperts::Streamed {
+                layer_idx: il,
+                w13_exp_scale,
+                w2_exp_scale,
+            }
         } else {
-            let gate = tensor("ffn_gate_exps.weight", &[h, inter, ne])?;
-            let up = tensor("ffn_up_exps.weight", &[h, inter, ne])?;
-            let gate_sc = read_nvfp4_expert_scales(g, &gate, ne)?;
-            let up_sc = read_nvfp4_expert_scales(g, &up, ne)?;
-            QscMoeExperts::upload_split_gate_up(
-                ctx,
-                sc,
-                &gate,
-                &up,
-                gate_sc.as_deref(),
-                up_sc.as_deref(),
-                &down,
-                down_sc.as_deref(),
-                ne,
-                inter,
-                h,
-                rank,
-                size,
-                dontneed,
-            )?
+            let down = tensor("ffn_down_exps.weight", &[inter, h, ne])?;
+            let down_sc = read_nvfp4_expert_scales(g, &down, ne)?;
+            if route.fused_gate_up {
+                let gu = tensor("ffn_gate_up_exps.weight", &[h, 2 * inter, ne])?;
+                let gu_sc = read_nvfp4_expert_scales(g, &gu, ne)?;
+                DevQ35MoeExperts::Resident(QscMoeExperts::upload(
+                    ctx,
+                    sc,
+                    &gu,
+                    gu_sc.as_deref(),
+                    &down,
+                    down_sc.as_deref(),
+                    ne,
+                    inter,
+                    h,
+                    rank,
+                    size,
+                    dontneed,
+                )?)
+            } else {
+                let gate = tensor("ffn_gate_exps.weight", &[h, inter, ne])?;
+                let up = tensor("ffn_up_exps.weight", &[h, inter, ne])?;
+                let gate_sc = read_nvfp4_expert_scales(g, &gate, ne)?;
+                let up_sc = read_nvfp4_expert_scales(g, &up, ne)?;
+                DevQ35MoeExperts::Resident(QscMoeExperts::upload_split_gate_up(
+                    ctx,
+                    sc,
+                    &gate,
+                    &up,
+                    gate_sc.as_deref(),
+                    up_sc.as_deref(),
+                    &down,
+                    down_sc.as_deref(),
+                    ne,
+                    inter,
+                    h,
+                    rank,
+                    size,
+                    dontneed,
+                )?)
+            }
         };
         Ok(Self { router, shared_gate, experts })
     }
@@ -813,7 +881,7 @@ impl Qwen35Weights {
             let routed = full_cfg
                 .routed
                 .as_ref()
-                .map(|r| DevQ35Routed::upload(ctx, g, sc, &pfx, full_cfg, r, tp_rank, tp_size))
+                .map(|r| DevQ35Routed::upload(ctx, g, sc, Some(il), &pfx, full_cfg, r, tp_rank, tp_size))
                 .transpose()?;
             let suffix = if routed.is_some() { "_shexp" } else { "" };
             let ffn_name = |part: &str| pfx(&format!("ffn_{part}{suffix}.weight"));
@@ -909,7 +977,7 @@ fn load_mtp_block(
     let lff = local_cfg.n_ff as usize;
     let routed = if g.tensors.iter().any(|t| t.name == pfx("ffn_gate_inp.weight")) {
         let r = full_cfg.routed.as_ref().context("MTP routed FFN requires a MoE trunk")?;
-        Some(DevQ35Routed::upload(ctx, g, sc, &pfx, full_cfg, r, tp_rank, tp_size)?)
+        Some(DevQ35Routed::upload(ctx, g, sc, None, &pfx, full_cfg, r, tp_rank, tp_size)?)
     } else {
         None
     };
@@ -1226,6 +1294,7 @@ pub struct Qwen35Cuda {
     pub has_mtp: bool,
     pub last_prefix_hit: usize,
     weights: Qwen35Weights,
+    moe_stream: Option<std::sync::Mutex<crate::moe_stream::CudaMoeStreamer>>,
     scratch: Qwen35Scratch,
     tp_ep: Option<TpRankEndpoints>,
     // Recurrent + KV state
@@ -1398,7 +1467,7 @@ impl Qwen35Cuda {
                 weights.mtp = load_external_mtp(&ctx, mp, &full_cfg, &full_cfg, 0, 1)?;
             }
         }
-        Self::finish_open(
+        let mut q35 = Self::finish_open(
             dev,
             sm,
             ctx,
@@ -1413,7 +1482,12 @@ impl Qwen35Cuda {
             free_before,
             total_vram,
             None,
-        )
+        )?;
+        if !sc.bundles().is_empty() {
+            let ms = crate::moe_stream::CudaMoeStreamer::new(&q35.ctx, &q35.dev, &q35.kernels, &q35.stream, g, sc)?;
+            q35.moe_stream = Some(std::sync::Mutex::new(ms));
+        }
+        Ok(q35)
     }
 
     pub fn open_tp2(
@@ -1716,6 +1790,7 @@ impl Qwen35Cuda {
             has_mtp,
             last_prefix_hit: 0,
             weights,
+            moe_stream: None,
             scratch,
             tp_ep,
             gdn_fp16,
@@ -1920,6 +1995,10 @@ impl Qwen35Cuda {
 
     /// Batched-arena slot count (`1` when `LUNATIC_SLOTS` is unset). A wave is also capped at `chunk`
     /// rows (the non-head scratch is `chunk`-rowed), so never advertise more slots than one wave serves.
+    pub fn moe_stream_stats(&self) -> Option<crate::moe_stream::CudaMoeStreamStats> {
+        self.moe_stream.as_ref().and_then(|m| m.lock().ok().map(|s| s.stats()))
+    }
+
     pub fn num_slots(&self) -> usize {
         self.n_batch_slots.min(self.chunk).max(1)
     }
@@ -2679,7 +2758,33 @@ impl Qwen35Cuda {
                     eps,
                     ..Default::default()
                 };
-                scratch.launch_routed(&self.kernels, &self.stream, &routed.experts, &mut ma, x)?;
+                match &routed.experts {
+                    DevQ35MoeExperts::Resident(experts) => {
+                        scratch.launch_routed(&self.kernels, &self.stream, experts, &mut ma, x)?;
+                    }
+                    DevQ35MoeExperts::Streamed {
+                        layer_idx,
+                        w13_exp_scale,
+                        w2_exp_scale,
+                    } => {
+                        let mut ms = self
+                            .moe_stream
+                            .as_ref()
+                            .context("missing CudaMoeStreamer for streamed Qwen35 layer")?
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("CudaMoeStreamer lock poisoned"))?;
+                        scratch.launch_routed_streamed(
+                            &self.kernels,
+                            &self.stream,
+                            &mut ms,
+                            *layer_idx,
+                            w13_exp_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            w2_exp_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            &mut ma,
+                            x,
+                        )?;
+                    }
+                }
                 unsafe {
                     self.kernels.launch("fl_moe_shexp_combine", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                 }
@@ -3177,7 +3282,14 @@ impl Qwen35Cuda {
                 eps,
                 ..Default::default()
             };
-            scratch.launch_routed(&self.kernels, &self.stream, &routed.experts, &mut ma, x)?;
+            match &routed.experts {
+                DevQ35MoeExperts::Resident(experts) => {
+                    scratch.launch_routed(&self.kernels, &self.stream, experts, &mut ma, x)?;
+                }
+                DevQ35MoeExperts::Streamed { .. } => {
+                    bail!("MTP routed layer must be resident");
+                }
+            }
             unsafe {
                 self.kernels.launch("fl_moe_shexp_combine", &pdl_cfg([1, 1, 1], [256, 1, 1], &self.stream, true), &mut ma)?;
             }
@@ -3809,7 +3921,7 @@ impl Qwen35Cuda {
     /// first graphless warm-up call of the bucket, or a bucket whose capture already failed); `true` when
     /// the trunk already ran (graph replay, or `try_capture_graph`'s capture-time launch).
     fn try_launch_batched_graph(&mut self, b: usize, greedy: bool) -> Result<bool> {
-        if env_flag("Q35_NO_GRAPH") || env_flag("INK_NO_GRAPH") || !BATCH_GRAPH_BUCKETS.contains(&b) {
+        if env_flag("Q35_NO_GRAPH") || env_flag("INK_NO_GRAPH") || self.moe_stream.is_some() || !BATCH_GRAPH_BUCKETS.contains(&b) {
             return Ok(false);
         }
         let key = (b, greedy);
@@ -4036,7 +4148,7 @@ impl Qwen35Cuda {
         self.scratch.d_tokens.write_async(0, bytemuck::bytes_of(&tok), &self.stream)?;
         self.write_frame_1d(pos, 0)?;
 
-        let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
+        let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH") && self.moe_stream.is_none();
         let slot = usize::from(head == Head::LastLogits);
         if let Some(g) = &self.graph_m1[slot] {
             g.launch(&self.stream)?;
@@ -4066,7 +4178,7 @@ impl Qwen35Cuda {
         self.write_frame_1d(pos0, 1)?;
 
         let slot = m - 2;
-        let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
+        let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH") && self.moe_stream.is_none();
         let save_mtp = self.has_mtp;
         if let Some(g) = &self.graph_verify[slot] {
             g.launch(&self.stream)?;
@@ -4101,7 +4213,7 @@ impl Qwen35Cuda {
         self.write_frame_1d(pos0, 1)?;
 
         let slot = m - 2;
-        let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH");
+        let use_graph = !env_flag("Q35_NO_GRAPH") && !env_flag("INK_NO_GRAPH") && self.moe_stream.is_none();
         let save_mtp = self.has_mtp;
         if let Some(g) = &self.graph_verify_logits[slot] {
             g.launch(&self.stream)?;
@@ -4150,7 +4262,9 @@ impl Qwen35Cuda {
         // `frame[3] = 2u32`: `ro_scratch` mode (`!ring`, writes final state to `(live_slot + 1) % n_slots`)!
         self.write_frame_1d(pos0, 2)?;
         let head = if row_sample.is_some() { Head::AllLogits } else { Head::VerifyAll };
-        let use_graph = std::env::var("QWEN35_NO_GRAPH").ok().as_deref() != Some("1") && self.tp_ep.is_none();
+        let use_graph = std::env::var("QWEN35_NO_GRAPH").ok().as_deref() != Some("1")
+            && self.tp_ep.is_none()
+            && self.moe_stream.is_none();
         if use_graph {
             let cached = {
                 let df = self.dflash.as_ref().unwrap();

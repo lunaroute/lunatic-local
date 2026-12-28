@@ -1851,6 +1851,25 @@ enum DevMixer {
     },
 }
 
+enum DevMoeExperts {
+    Resident(QscMoeExperts),
+    Streamed {
+        layer_idx: usize,
+        w13_canonical: Canonical,
+        w13_exp_scale: Option<DeviceBuffer>,
+        w2_exp_scale: Option<DeviceBuffer>,
+    },
+}
+
+impl DevMoeExperts {
+    fn w13_canonical(&self) -> Canonical {
+        match self {
+            Self::Resident(e) => e.w13_canonical,
+            Self::Streamed { w13_canonical, .. } => *w13_canonical,
+        }
+    }
+}
+
 struct DevBlock {
     ple: Option<DevPleWeights>,
     hc_attn_norm: DeviceBuffer,
@@ -1861,7 +1880,7 @@ struct DevBlock {
     w_hc_ffn_down: QscLinear,
     w_hc_ffn_up: QscLinear,
     w_router: QscLinear,
-    experts: QscMoeExperts,
+    experts: DevMoeExperts,
     shexp_gate_w: DeviceBuffer,
     w_sh_gu: QscPair,
     w_sh_down: QscLinear,
@@ -2479,22 +2498,53 @@ impl Qwen4Weights {
             let ge_sc = read_nvfp4_expert_scales(bg, &pfx("ffn_gate_exps.weight"), n_exp)?;
             let ue_sc = read_nvfp4_expert_scales(bg, &pfx("ffn_up_exps.weight"), n_exp)?;
             let de_sc = read_nvfp4_expert_scales(bg, &pfx("ffn_down_exps.weight"), n_exp)?;
-            let experts = QscMoeExperts::upload_split_gate_up(
-                ctx,
-                bsc,
-                &pfx("ffn_gate_exps.weight"),
-                &pfx("ffn_up_exps.weight"),
-                ge_sc.as_deref(),
-                ue_sc.as_deref(),
-                &pfx("ffn_down_exps.weight"),
-                de_sc.as_deref(),
-                n_exp,
-                full_cfg.n_ff_exp as usize,
-                full_cfg.n_embd as usize,
-                b_rank,
-                b_tp,
-                b_dn,
-            )?;
+            let stream_bundle = if b_tp == 1 {
+                bsc.bundles().iter().find(|b| b.layer_idx as usize == il)
+            } else {
+                None
+            };
+            let experts = if let Some(grp) = stream_bundle {
+                let w13_exp_scale = if ge_sc.is_some() || ue_sc.is_some() {
+                    let mut both = Vec::with_capacity(2 * n_exp);
+                    if let Some(gs) = ge_sc.as_deref() {
+                        both.extend_from_slice(gs);
+                    } else {
+                        both.resize(n_exp, 1.0f32);
+                    }
+                    if let Some(us) = ue_sc.as_deref() {
+                        both.extend_from_slice(us);
+                    } else {
+                        both.resize(2 * n_exp, 1.0f32);
+                    }
+                    Some(upload_f32s(ctx, &both)?)
+                } else {
+                    None
+                };
+                let w2_exp_scale = de_sc.as_deref().map(|s| upload_f32s(ctx, s)).transpose()?;
+                DevMoeExperts::Streamed {
+                    layer_idx: il,
+                    w13_canonical: grp.w13_canon,
+                    w13_exp_scale,
+                    w2_exp_scale,
+                }
+            } else {
+                DevMoeExperts::Resident(QscMoeExperts::upload_split_gate_up(
+                    ctx,
+                    bsc,
+                    &pfx("ffn_gate_exps.weight"),
+                    &pfx("ffn_up_exps.weight"),
+                    ge_sc.as_deref(),
+                    ue_sc.as_deref(),
+                    &pfx("ffn_down_exps.weight"),
+                    de_sc.as_deref(),
+                    n_exp,
+                    full_cfg.n_ff_exp as usize,
+                    full_cfg.n_embd as usize,
+                    b_rank,
+                    b_tp,
+                    b_dn,
+                )?)
+            };
 
             let shexp_gate_w = upload_f32s(ctx, &gguf_f32(bg, &pfx("ffn_gate_inp_shexp.weight"))?)?;
             let (w_sh_gu, w_sh_down) = if b_tp == 1 {
@@ -3180,6 +3230,7 @@ pub struct Qwen4Cuda {
     pub last_prefix_hit: usize,
     pub ple_io_secs: f64,
     weights: Qwen4Weights,
+    moe_stream: Option<std::sync::Mutex<crate::moe_stream::CudaMoeStreamer>>,
     ple: Option<CudaPleStore>,
     scratch: Q4Scratch,
     tp_ep: Option<TpRankEndpoints>,
@@ -3463,9 +3514,10 @@ impl Qwen4Cuda {
             .filter(|t| t.name != "token_embd.weight")
             .map(|t| t.nbytes)
             .sum();
+        let is_moe_streaming = !sc.bundles().is_empty();
         let use_vram_ple = match (ple_file.as_ref(), ple_pref) {
             (Some(_), PleModePref::GpuVram) => true,
-            (Some(p), PleModePref::Auto) => {
+            (Some(p), PleModePref::Auto) if !is_moe_streaming => {
                 let ple_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                 should_auto_vram_ple_tp1(total_vram, eff_free_before, trunk_bytes, ple_bytes, ctx_len)
             }
@@ -3483,7 +3535,7 @@ impl Qwen4Cuda {
             crate::runtime::host_prefix_cache_budget_bytes_net(1, unique_pinned_embed_bytes);
         let per_rank_host_kv_budget = host_kv_budget_bytes_net(1, unique_pinned_embed_bytes);
         let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
-        Self::finish_open(
+        let mut q4 = Self::finish_open(
             dev,
             sm,
             ctx,
@@ -3504,11 +3556,13 @@ impl Qwen4Cuda {
             None,
             per_rank_host_kv_budget,
             HostKvMode::from_env(),
-        )
-        .map(|mut q4| {
-            q4.kv_snapshot = kv_snapshot::env_path(&g.path);
-            q4
-        })
+        )?;
+        q4.kv_snapshot = kv_snapshot::env_path(&g.path);
+        if is_moe_streaming {
+            let ms = crate::moe_stream::CudaMoeStreamer::new(&q4.ctx, &q4.dev, &q4.kernels, &q4.stream, g, sc)?;
+            q4.moe_stream = Some(std::sync::Mutex::new(ms));
+        }
+        Ok(q4)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4782,6 +4836,7 @@ impl Qwen4Cuda {
             last_prefix_hit: 0,
             ple_io_secs: 0.0,
             weights,
+            moe_stream: None,
             ple,
             scratch,
             tp_ep,
@@ -4907,6 +4962,10 @@ impl Qwen4Cuda {
 
     pub fn host_kv_bytes(&self) -> usize {
         self.host_kv_bytes
+    }
+
+    pub fn moe_stream_stats(&self) -> Option<crate::moe_stream::CudaMoeStreamStats> {
+        self.moe_stream.as_ref().and_then(|m| m.lock().ok().map(|s| s.stats()))
     }
 
     pub fn pos(&self) -> usize {
@@ -7372,7 +7431,7 @@ impl Qwen4Cuda {
                 QscPair::Merged(w) => Self::linear_needs_bf16_x(w),
                 QscPair::Split(wg, wu) => Self::linear_needs_bf16_x(wg) || Self::linear_needs_bf16_x(wu),
             }
-            || matches!(blk.experts.w13_canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16 | Canonical::Nvfp4);
+            || matches!(blk.experts.w13_canonical(), Canonical::F32 | Canonical::F16 | Canonical::Bf16 | Canonical::Nvfp4);
         self.launch_hc_mix(
             m,
             res_ptr,
@@ -7518,30 +7577,69 @@ impl Qwen4Cuda {
         end_mark(&mut prof, "moe_topk", t_rtr)?;
         let t_exps = mark(&mut prof)?;
 
-        blk.experts.launch_prequant(
-            &self.kernels,
-            &self.stream,
-            self.scratch.d_cur_bf16.ptr(),
-            self.scratch.d_cur_q8.ptr(),
-            self.scratch.d_cur_ds.ptr(),
-            self.scratch.d_dst2src.ptr(),
-            self.scratch.d_eoff.ptr(),
-            self.scratch.d_exp_wts.ptr(),
-            self.scratch.d_mid_q8.ptr(),
-            self.scratch.d_mid_ds.ptr(),
-            self.scratch.d_exp_partials.ptr(),
-            m,
-            self.full_cfg.n_expert_used as usize,
-            if m == 1 {
-                1 | 0x100
-            } else if m <= 8 || (m <= 16 && !use_top16_rtr) {
-                1 | 0x200
-            } else {
-                1
-            }, // M=1 direct / M=2..16 O(1) active-expert lookup!
-            0.0,
-            0.0,
-        )?;
+        let moe_act_kind = if m == 1 {
+            1 | 0x100
+        } else if m <= 8 || (m <= 16 && !use_top16_rtr) {
+            1 | 0x200
+        } else {
+            1
+        }; // M=1 direct / M=2..16 O(1) active-expert lookup!
+        match &blk.experts {
+            DevMoeExperts::Resident(experts) => {
+                experts.launch_prequant(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_bf16.ptr(),
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_dst2src.ptr(),
+                    self.scratch.d_eoff.ptr(),
+                    self.scratch.d_exp_wts.ptr(),
+                    self.scratch.d_mid_q8.ptr(),
+                    self.scratch.d_mid_ds.ptr(),
+                    self.scratch.d_exp_partials.ptr(),
+                    m,
+                    self.full_cfg.n_expert_used as usize,
+                    moe_act_kind,
+                    0.0,
+                    0.0,
+                )?;
+            }
+            DevMoeExperts::Streamed {
+                layer_idx,
+                w13_exp_scale,
+                w2_exp_scale,
+                ..
+            } => {
+                let mut ms = self
+                    .moe_stream
+                    .as_ref()
+                    .context("missing CudaMoeStreamer for streamed Qwen4 block")?
+                    .lock()
+                    .map_err(|_| anyhow!("CudaMoeStreamer lock poisoned"))?;
+                ms.launch_layer(
+                    *layer_idx,
+                    w13_exp_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                    w2_exp_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_cur_bf16.ptr(),
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_dst2src.ptr(),
+                    self.scratch.d_eoff.ptr(),
+                    self.scratch.d_exp_wts.ptr(),
+                    self.scratch.d_mid_q8.ptr(),
+                    self.scratch.d_mid_ds.ptr(),
+                    self.scratch.d_exp_partials.ptr(),
+                    m,
+                    self.full_cfg.n_expert_used as usize,
+                    moe_act_kind,
+                    0.0,
+                    0.0,
+                )?;
+            }
+        }
         end_mark(&mut prof, "moe_exps", t_exps)?;
         if use_aux {
             self.ev_join.wait_on(&self.stream)?;
@@ -9169,7 +9267,7 @@ impl Qwen4Cuda {
         self.ctx.bind()?;
         self.stage_trunk_inputs(&[tok], pos, false)?;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none();
         let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -9386,7 +9484,7 @@ impl Qwen4Cuda {
         self.stage_trunk_inputs(tokens, pos0, true)?;
         self.write_sample_verify_cfg(cfg, rng_seed, &tokens[1..m])?;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none();
         if use_graph {
             if m == self.batch_m {
                 if let Some(exec) = self.graph_batch_sample.as_ref() {
@@ -9769,7 +9867,7 @@ impl Qwen4Cuda {
         }
         let slot = usize::from(device_sample.is_some());
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none();
         if use_graph {
             if let Some(exec) = self.graph_m1_sample[slot].as_ref() {
                 exec.launch(&self.stream)?;
@@ -9897,7 +9995,7 @@ impl Qwen4Cuda {
         self.ctx.bind()?;
         self.stage_trunk_inputs(tokens, pos0, true)?;
 
-        let use_graph = !env_flag("QWEN4_NO_GRAPH");
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none();
         let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -10704,7 +10802,7 @@ impl Qwen4Cuda {
         ensure!(pos0 + m <= self.ctx_cap, "pos0+m {} exceeds ctx {}", pos0 + m, self.ctx_cap);
         self.ctx.bind()?;
         self.stage_trunk_inputs(tokens, pos0, true)?;
-        let use_graph = !env_flag("QWEN4_NO_GRAPH") && m < self.graph_row_sample_logits.len();
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none() && m < self.graph_row_sample_logits.len();
         if use_graph {
             let bit = 1u32 << m;
             if let Some(exec) = self.graph_row_sample_logits[m].as_ref() {
@@ -10881,7 +10979,7 @@ impl Qwen4Cuda {
                 .head
                 .as_ref()
                 .is_some_and(|h| h.w_output.is_q6kp() || h.w_output.is_q8p());
-        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.pp.pp_stages == 1 && m < 32;
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none() && self.pp.pp_stages == 1 && m < 32;
         if need_full_logits {
             let res_ptr = self.scratch.d_res_hc.ptr();
             if use_graph {

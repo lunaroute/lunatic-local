@@ -2341,7 +2341,12 @@ impl Engine {
                         )?;
                         if let Some(df_path) = df_cand {
                             let g_df = gguf::Gguf::open(model)?;
-                            let sc_df = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+                            let sc_df_path = if eng.moe_stream_stats().is_some() {
+                                sidecar::moe_sidecar_path(model)
+                            } else {
+                                model.with_extension("qsc")
+                            };
+                            let sc_df = sidecar::Sidecar::open(&sc_df_path)?;
                             if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
                                 eprintln!("lunatic-local serve CUDA: DFlash2 {} skipped: {e:#}", df_path.display());
                             }
@@ -2380,7 +2385,12 @@ impl Engine {
                         let mut eng = cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?;
                         if let Some(df_path) = df_cand {
                             let g_df = gguf::Gguf::open(model)?;
-                            let sc_df = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
+                            let sc_df_path = if eng.moe_stream_stats().is_some() {
+                                sidecar::moe_sidecar_path(model)
+                            } else {
+                                model.with_extension("qsc")
+                            };
+                            let sc_df = sidecar::Sidecar::open(&sc_df_path)?;
                             if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
                                 eprintln!("lunatic-local serve CUDA: DFlash {} skipped: {e:#}", df_path.display());
                             }

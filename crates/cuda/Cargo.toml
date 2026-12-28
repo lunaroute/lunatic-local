@@ -20,6 +20,7 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 gguf = { path = "../gguf" }
+moe-cache = { path = "../moe-cache" }
 prefix-cache = { path = "../prefix-cache" }
 model = { path = "../model", default-features = false }
 quant = { path = "../quant" }

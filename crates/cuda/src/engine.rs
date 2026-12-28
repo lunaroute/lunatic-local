@@ -2122,10 +2122,30 @@ impl CudaEngine {
             let eng = TpNGlimmer::open(devs, g_arc, &sc_path, ctx_len, eff_chunk, draft.as_deref())?;
             return Ok(Self::GlimmerTpN(Box::new(eng)));
         }
-        let sc = sidecar::Sidecar::open(&sc_path)
-            .with_context(|| format!("open sidecar {}", sc_path.display()))?;
-
         let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
+        let use_moe_stream = matches!(arch, "qwen4exp" | "qwen35moe")
+            && tp_size == 1
+            && pp_size_from_env() <= 1
+            && crate::moe_stream::should_stream_moe_gguf(
+                &g,
+                vram0 as u64,
+                (ctx_len as u64).saturating_mul(16_384),
+            );
+        if matches!(arch, "qwen4exp" | "qwen35moe")
+            && (tp_size > 1 || pp_size_from_env() > 1)
+            && crate::moe_stream::MoeStreamMode::from_env() == crate::moe_stream::MoeStreamMode::On
+        {
+            bail!(
+                "CUDA NVMe MoE streaming currently requires --tp 1 (got --tp {tp_size}, pp {})",
+                pp_size_from_env()
+            );
+        }
+        let sc = if use_moe_stream {
+            crate::moe_stream::open_or_build_moe_sidecar(&g, 4096)?
+        } else {
+            sidecar::Sidecar::open(&sc_path)
+                .with_context(|| format!("open sidecar {}", sc_path.display()))?
+        };
         if arch == "qwen4exp" {
             let ple_pref = PleModePref::from_env();
             let pp_size = pp_size_from_env();
@@ -2307,9 +2327,26 @@ impl CudaEngine {
         devices_spec: Option<&str>,
     ) -> Result<Self> {
         let g = gguf::Gguf::open(model_path)?;
-        let sc_path = model_path.with_extension("qsc");
-        let sc = sidecar::Sidecar::open(&sc_path)
-            .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        if (tp_size > 1 || pp_size > 1)
+            && crate::moe_stream::MoeStreamMode::from_env() == crate::moe_stream::MoeStreamMode::On
+        {
+            bail!("CUDA NVMe MoE streaming currently requires --tp 1 (got --tp {tp_size}, pp {pp_size})");
+        }
+        let vram0 = crate::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
+        let sc = if tp_size == 1
+            && pp_size <= 1
+            && crate::moe_stream::should_stream_moe_gguf(
+                &g,
+                vram0 as u64,
+                (ctx_len as u64).saturating_mul(16_384),
+            )
+        {
+            crate::moe_stream::open_or_build_moe_sidecar(&g, 4096)?
+        } else {
+            let sc_path = model_path.with_extension("qsc");
+            sidecar::Sidecar::open(&sc_path)
+                .with_context(|| format!("open sidecar {}", sc_path.display()))?
+        };
         Self::open_qwen4_pp_tp_from_loaded(
             &g,
             &sc,
@@ -2520,9 +2557,25 @@ impl CudaEngine {
         devices_spec: Option<&str>,
     ) -> Result<Self> {
         let g = gguf::Gguf::open(model_path)?;
-        let sc_path = model_path.with_extension("qsc");
-        let sc = sidecar::Sidecar::open(&sc_path)
-            .with_context(|| format!("open sidecar {}", sc_path.display()))?;
+        if tp_size > 1
+            && crate::moe_stream::MoeStreamMode::from_env() == crate::moe_stream::MoeStreamMode::On
+        {
+            bail!("CUDA NVMe MoE streaming currently requires --tp 1 (got --tp {tp_size})");
+        }
+        let vram0 = crate::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
+        let sc = if tp_size == 1
+            && crate::moe_stream::should_stream_moe_gguf(
+                &g,
+                vram0 as u64,
+                (ctx_len as u64).saturating_mul(16_384),
+            )
+        {
+            crate::moe_stream::open_or_build_moe_sidecar(&g, 4096)?
+        } else {
+            let sc_path = model_path.with_extension("qsc");
+            sidecar::Sidecar::open(&sc_path)
+                .with_context(|| format!("open sidecar {}", sc_path.display()))?
+        };
         Self::open_qwen35_from_loaded(&g, &sc, ctx_len, chunk, n_draft, tp_size, devices_spec)
     }
 
@@ -2725,8 +2778,9 @@ impl CudaEngine {
                 } else {
                     String::new()
                 };
+                let ms = if runner.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
                 format!(
-                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    "cuda {}, qwen4exp{ms} {}, ple={}, kv={}{hkv}",
                     self.device_summary(),
                     if let Some(ds) = runner.dflash_summary() {
                         ds
@@ -2784,19 +2838,22 @@ impl CudaEngine {
                 self.device_summary(),
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
-            Self::Qwen35Tp1 { runner, n_draft } => format!(
-                "cuda {}, {} {}, kv={}",
-                self.device_summary(),
-                if runner.full_cfg.routed.is_some() { "qwen35moe" } else { "qwen35" },
-                if let Some(ds) = runner.dflash_summary() {
-                    ds
-                } else if runner.has_mtp && *n_draft > 0 {
-                    format!("mtp n_draft={n_draft}")
-                } else {
-                    "plain m=1".into()
-                },
-                if runner.kv_q8 { "q8_0" } else { "f16" }
-            ),
+            Self::Qwen35Tp1 { runner, n_draft } => {
+                let ms = if runner.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
+                format!(
+                    "cuda {}, {}{ms} {}, kv={}",
+                    self.device_summary(),
+                    if runner.full_cfg.routed.is_some() { "qwen35moe" } else { "qwen35" },
+                    if let Some(ds) = runner.dflash_summary() {
+                        ds
+                    } else if runner.has_mtp && *n_draft > 0 {
+                        format!("mtp n_draft={n_draft}")
+                    } else {
+                        "plain m=1".into()
+                    },
+                    if runner.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
             Self::Qwen35Tp2(tp) => format!(
                 "cuda {}, {} {}, kv={}",
                 self.device_summary(),
@@ -3010,6 +3067,14 @@ impl CudaEngine {
             Self::Qwen4Tp2(tp) => tp.host_kv_bytes(),
             Self::Qwen4Pp(pp) => pp.host_kv_bytes,
             _ => 0,
+        }
+    }
+
+    pub fn moe_stream_stats(&self) -> Option<crate::moe_stream::CudaMoeStreamStats> {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.moe_stream_stats(),
+            Self::Qwen35Tp1 { runner, .. } => runner.moe_stream_stats(),
+            _ => None,
         }
     }
 

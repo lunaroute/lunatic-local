@@ -3498,7 +3498,47 @@ pub struct NeuAddRowsArgs {
 }
 const _: () = assert!(std::mem::size_of::<NeuAddRowsArgs>() == 40);
 
+/// `qsc_gather_slots`: batched VRAM-to-VRAM expert slot gather across up to 6 streams.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscGatherSlotsArgs {
+    pub src: [DPtr; 6],
+    pub dst: [DPtr; 6],
+    pub bytes: [i64; 6],
+    pub pairs: DPtr,
+    pub n_items: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscGatherSlotsArgs>() == 160);
+
+/// Per-projection descriptor for `qsc_split_raw_slots`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscSplitDesc {
+    pub src_off: u64,
+    pub dst_c_ptr: DPtr,
+    pub dst_p_ptr: DPtr,
+    pub n_blocks: i32,
+    pub c_len: i32,
+    pub p_len: i32,
+    pub params_first: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscSplitDesc>() == 40);
+
+/// `qsc_split_raw_slots`: GPU-side raw GGUF block deinterleaver into separate VRAM code/param pools.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscSplitRawArgs {
+    pub raw_base: DPtr,
+    pub descs: DPtr,
+    pub n_descs: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<QscSplitRawArgs>() == 24);
+
 impl_kargs!(
+    QscGatherSlotsArgs,
+    QscSplitRawArgs,
     NeuAttnProjArgs, NeuGateRouteArgs, NeuExpandArgs, NeuDepthArgs, NeuRotateArgs, NeuRotOutArgs, NeuNf4Args, NeuNf3Args, NeuNf5Args,
     NeuDenseArgs, NeuCorrectionArgs, NeuNormPairArgs, NeuMsgGateArgs, NeuResidualArgs,
     NeuUpdateKvArgs, NeuAttnDecArgs, NeuAttnPreArgs, NeuExpertGemvArgs, NeuExpertGemmArgs,

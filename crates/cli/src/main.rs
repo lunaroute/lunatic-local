@@ -1063,47 +1063,67 @@ fn main() -> Result<()> {
                                 model::config::ensure_loadable_arch(arch)?;
                             }
                         }
-                        #[cfg(feature = "vulkan")]
                         let skip_v1_for_moe_stream = {
                             let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                            let gpu = vk::Gpu::new().ok();
-                            #[cfg(target_os = "linux")]
-                            let deferred = gpu.as_ref().is_some_and(|d| d.is_integrated());
-                            #[cfg(not(target_os = "linux"))]
-                            let deferred = false;
-                            #[cfg(feature = "cuda")]
-                            let deferred = deferred && !cuda::runtime::has_cuda_gpu();
-                            let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
                             let sl = flag("--slots", 1);
-                            let kv_est = if arch == "nemochonk" {
-                                #[cfg(target_os = "macos")]
-                                {
-                                    model::nemochonk_config::NemoChonkConfig::from_gguf(&g)
-                                        .map(|c| {
-                                            model::nemochonk::estimate_gguf_non_weight_reserve(
-                                                &c,
-                                                ctx as usize,
-                                                chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
-                                                !kv_bf16,
-                                                true,
-                                            )
-                                        })
-                                        .unwrap_or(ctx * sl * 5_940)
-                                }
-                                #[cfg(not(target_os = "macos"))]
-                                {
-                                    ctx * sl * 5_940
-                                }
-                            } else {
-                                ctx * sl * 16_384
-                            };
-                            (matches!(arch, "qwen4exp" | "qwen35moe")
-                                || (cfg!(target_os = "macos") && arch == "nemochonk"))
+                            #[cfg(feature = "cuda")]
+                            let cuda_stream = cuda_loads
                                 && tp == 1
-                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, kv_est))
+                                && matches!(arch, "qwen4exp" | "qwen35moe")
+                                && {
+                                    let vram = cuda::runtime::min_device_total_vram_bytes(
+                                        1,
+                                        devices_spec.as_deref(),
+                                    ) as u64;
+                                    cuda::moe_stream::should_stream_moe_gguf(
+                                        &g,
+                                        vram,
+                                        ctx.saturating_mul(sl).saturating_mul(16_384),
+                                    )
+                                };
+                            #[cfg(not(feature = "cuda"))]
+                            let cuda_stream = false;
+                            #[cfg(feature = "vulkan")]
+                            let vk_stream = !cuda_loads && {
+                                let gpu = vk::Gpu::new().ok();
+                                #[cfg(target_os = "linux")]
+                                let deferred = gpu.as_ref().is_some_and(|d| d.is_integrated());
+                                #[cfg(not(target_os = "linux"))]
+                                let deferred = false;
+                                #[cfg(feature = "cuda")]
+                                let deferred = deferred && !cuda::runtime::has_cuda_gpu();
+                                let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
+                                let kv_est = if arch == "nemochonk" {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        model::nemochonk_config::NemoChonkConfig::from_gguf(&g)
+                                            .map(|c| {
+                                                model::nemochonk::estimate_gguf_non_weight_reserve(
+                                                    &c,
+                                                    ctx as usize,
+                                                    chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
+                                                    !kv_bf16,
+                                                    true,
+                                                )
+                                            })
+                                            .unwrap_or(ctx * sl * 5_940)
+                                    }
+                                    #[cfg(not(target_os = "macos"))]
+                                    {
+                                        ctx * sl * 5_940
+                                    }
+                                } else {
+                                    ctx * sl * 16_384
+                                };
+                                (matches!(arch, "qwen4exp" | "qwen35moe")
+                                    || (cfg!(target_os = "macos") && arch == "nemochonk"))
+                                    && tp == 1
+                                    && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, kv_est))
+                            };
+                            #[cfg(not(feature = "vulkan"))]
+                            let vk_stream = false;
+                            cuda_stream || vk_stream
                         };
-                        #[cfg(not(feature = "vulkan"))]
-                        let skip_v1_for_moe_stream = false;
                         if !skip_v1_for_moe_stream {
                             open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
                         }

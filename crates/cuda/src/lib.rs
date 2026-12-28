@@ -35,6 +35,8 @@ pub mod hunyuan;
 #[cfg(feature = "cuda")]
 pub mod kv_snapshot;
 #[cfg(feature = "cuda")]
+pub mod moe_stream;
+#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod nemochonk_runner;

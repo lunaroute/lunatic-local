@@ -684,13 +684,14 @@ pub struct MoeStreamingBudget {
 }
 
 /// Evaluate whether an oversized MoE GGUF (`qwen4exp`, `qwen35moe`, `nemochonk`) can run via NVMe expert streaming
-/// on Metal / UMA Vulkan (`pinned_trunk + kv + state + fixed + min_slot_pool <= limit_gib * 0.95`).
+/// on Metal, UMA Vulkan, or CUDA (`qwen4exp` / `qwen35moe` at TP=1) (`pinned_trunk + kv + state + fixed + min_slot_pool <= limit_gib * 0.95`).
 pub fn moe_streaming_budget(g: &Gguf, b: &Budget, is_cuda: bool) -> Option<MoeStreamingBudget> {
-    if is_cuda {
-        return None;
-    }
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
-    if !matches!(arch, "qwen4exp" | "qwen35moe" | "nemochonk") {
+    if is_cuda {
+        if !matches!(arch, "qwen4exp" | "qwen35moe") {
+            return None;
+        }
+    } else if !matches!(arch, "qwen4exp" | "qwen35moe" | "nemochonk") {
         return None;
     }
     const GIB: f64 = 1_073_741_824.0;

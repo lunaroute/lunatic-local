@@ -185,6 +185,7 @@ dependencies = [
  "libc",
  "memmap2",
  "model",
+ "moe-cache",
  "prefix-cache",
  "quant",
  "serde",

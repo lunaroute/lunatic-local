@@ -383,7 +383,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
-        summary: "16–128 GiB unified LPDDR5x, native FP4/FP8 MMA, resident UMA fit budgeting (no NVMe MoE streaming on CUDA)",
+        summary: "16–128 GiB unified LPDDR5x, native FP4/FP8 MMA, resident UMA fit budgeting + CUDA TP=1 NVMe MoE streaming (qwen4exp/qwen35moe)",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
