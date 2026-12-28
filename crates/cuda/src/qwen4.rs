@@ -5339,7 +5339,8 @@ impl Qwen4Cuda {
 
     /// One anchor per kind in eviction-priority order, newest first. Every anchor's KV is the
     /// dumped live cache (its tokens must prefix the live history), so bank-backed anchors are
-    /// saved too; ephemeral one-offs and anchors carrying a DFlash KV copy (not persisted) are not.
+    /// saved too; ephemeral one-offs are not. A DFlash KV copy is not persisted: the restored
+    /// anchor has none, so the engine resets the drafter for that restore (lossless, slower).
     fn kv_snapshot_anchor_slots(&self) -> Vec<usize> {
         use prefix_cache::{AnchorBacking, AnchorKind};
         let mut out = Vec::new();
@@ -5363,7 +5364,6 @@ impl Qwen4Cuda {
                         && a.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN
                         && self.tok_hist.starts_with(&a.tokens)
                         && !matches!(a.backing, AnchorBacking::Ephemeral)
-                        && self.prefix_slots.get(*si).is_some_and(|s| s.df_kv_copy.is_none())
                         && !out.contains(si)
                 })
                 .max_by_key(|(_, a)| a.last_used_tick)

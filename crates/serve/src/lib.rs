@@ -162,6 +162,43 @@ impl CudaGraph {
             Self::Neutrino(r) => r.reset(),
         }
     }
+    /// `--kv-snapshot`: only the Qwen4 engines (`TP = 1` GGUF and HF) persist a conversation;
+    /// every other engine reports it once when a snapshot path is configured.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Engine(r) => r.save_kv_snapshot(),
+            Self::Qwen4Hf(r) => r.save_kv_snapshot(),
+            other => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if cuda::kv_snapshot::env_path(Path::new("")).is_some()
+                    && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!("lunatic-local serve: kv snapshot ignored: {} does not support snapshots", other.engine_name());
+                }
+                Ok(false)
+            }
+        }
+    }
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Engine(r) => r.restore_kv_snapshot(),
+            Self::Qwen4Hf(r) => r.restore_kv_snapshot(),
+            _ => Ok(false),
+        }
+    }
+    fn engine_name(&self) -> &'static str {
+        match self {
+            Self::Engine(r) => r.engine_name(),
+            Self::Qwen4Hf(_) => "Qwen4 HF",
+            Self::Qwen4HfTp2(_) => "Qwen4 HF TP=2",
+            Self::NemoChonk(_) => "NemoChonk",
+            Self::Glimmer(_) => "Glimmer",
+            Self::NemotronH { .. } => "Nemotron-H",
+            Self::NemotronDecision(_) => "Nemotron Decision",
+            Self::Hunyuan(_) => "Hy-MT3",
+            Self::Dory2(_) => "Dory 2",
+        }
+    }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
         match self {
             Self::Engine(r) => r.reset_seq_slot(slot),
@@ -1248,6 +1285,10 @@ impl Engine {
     pub fn open(model: &Path, ctx: u32) -> Result<Self> {
         let (tp, devices) = Self::default_devices();
         Self::open_impl(model, None, None, ctx, None, false, false, false, tp, devices.as_deref(), None, false)
+            .map(|mut me| {
+                me.restore_kv_snapshot();
+                me
+            })
     }
 
     fn default_devices() -> (usize, Option<String>) {
@@ -1374,6 +1415,10 @@ impl Engine {
     ) -> Result<Self> {
         Self::open_impl(model, draft_path, Some(n_draft), ctx, chunk, bf16, kv_bf16, _kv_fp8_compat,
             tp_size, devices_spec, mmproj_path, no_mmproj)
+            .map(|mut me| {
+                me.restore_kv_snapshot();
+                me
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3239,9 +3284,21 @@ impl Engine {
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => Ok(false),
+            Backend::Cuda { graph, .. } => graph.save_kv_snapshot(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => Ok(false),
+        }
+    }
+
+    /// Reload the `--kv-snapshot` written by the previous process (CUDA engines; Metal and
+    /// Vulkan restore while opening). A missing or rejected file is an ordinary cold start.
+    fn restore_kv_snapshot(&mut self) {
+        #[cfg(feature = "cuda")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Cuda { graph, .. } = &mut self.backend {
+            if let Err(e) = graph.restore_kv_snapshot() {
+                eprintln!("lunatic-local serve: kv snapshot restore failed: {e:#}");
+            }
         }
     }
 

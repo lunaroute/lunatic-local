@@ -186,7 +186,7 @@ KEY `serve` OPTIONS:
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
   --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
   --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
-  --kv-snapshot <PATH>           Qwen4 GPU: save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
+  --kv-snapshot <PATH>           Qwen4 (Metal/Vulkan/CUDA): save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
                                   (off disables; or set LUNATIC_KV_SNAPSHOT_DIR for <dir>/<model name>.kv; proxy: kv_cache_dir + kv_cache)
 
 HTTP ENDPOINTS (`lunatic-local serve`):

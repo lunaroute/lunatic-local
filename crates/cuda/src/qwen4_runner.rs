@@ -1498,6 +1498,9 @@ impl Qwen4Cuda {
         let blocks = len.div_ceil(cfg.indexer_compress_ratio as usize);
         let mut w = Writer::new(&header);
         w.usize(len);
+        // `lookup` drops keys saved under other flags, so the flags travel with them.
+        w.bool(self.prefix.keys.scoring);
+        w.bool(self.prefix.keys.draft);
         w.tokens(ids);
         let slot = &self.slots[0];
         for q in &slot.qsa {
@@ -1573,6 +1576,9 @@ impl Qwen4Cuda {
         let mut r = Reader::new(bytes)?;
         let len = r.usize()?;
         ensure!(len >= 16 && len < self.slot_ctx_cap, "snapshot holds {len} tokens (slot ctx {})", self.slot_ctx_cap);
+        self.prefix.keys.scoring = r.bool()?;
+        self.prefix.keys.draft = r.bool()?;
+        ensure!(!self.prefix.keys.draft || self.has_draft(), "snapshot was written with a drafter; this run has none");
         let ids = r.tokens(len)?;
         let cfg = &self.cfg;
         let sc_row = if self.opts.kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 };
