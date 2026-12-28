@@ -67,6 +67,7 @@ fn main() {
         ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
         ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
         ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),
+        ("pee_attn_d128", "wmma", &["-DRDNA3_WMMA=1"]),
     ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
@@ -280,11 +281,20 @@ fn main() {
         }
     }
     // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` / `kernels::nemotron_h` (`use_w32` is false on Metal).
-    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma"] {
+    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma", "pee_attn_d128_wmma"] {
         let p = format!("{out}/{w}.spv");
         if !std::path::Path::new(&p).exists() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
+    }
+    // `pee_attn_d128` has an RDNA (`RDNA3_WMMA`) and a generic GLSL branch; Metal loads the
+    // native blob, so parse-check both branches here.
+    {
+        let src = std::fs::read_to_string(vk_shaders.join("pee_attn_d128.comp"))
+            .expect("pee_attn_d128.comp");
+        println!("cargo:rerun-if-changed={}", vk_shaders.join("pee_attn_d128.comp").display());
+        validate_vulkan_glsl_defines("pee_attn_d128", &src, &[]);
+        validate_vulkan_glsl_defines("pee_attn_d128_wmma", &src, &[("RDNA3_WMMA", Some("1"))]);
     }
     // Native Metal ASR shaders built separately from OWNED.
     for mshader in [

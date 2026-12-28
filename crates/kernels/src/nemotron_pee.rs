@@ -11,6 +11,9 @@ use vk::{Buf, Gpu, Pipe};
 
 pub const NEMOTRON_PEE_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_pee_ops.spv"));
 pub const PEE_ATTN_D128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pee_attn_d128.spv"));
+/// AMD RDNA 3/3.5 Wave32 (`16x16x16`) variant of the PEE attention; `PEE_ATTN_D128_SPV` is the
+/// generic threadwise kernel on Linux and the native Metal blob on macOS.
+pub const PEE_ATTN_D128_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pee_attn_d128_wmma.spv"));
 #[cfg(not(target_os = "macos"))]
 pub const PEE_MM_RNE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_mm_f16_rne_wmma.spv"));
 
@@ -133,8 +136,9 @@ pub fn pipe_pee_attn(gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, y: &Buf) -> Result<Pi
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let spv = if gpu.coopmat.f16_m == 16 { PEE_ATTN_D128_WMMA_SPV } else { PEE_ATTN_D128_SPV };
         gpu.new_pipe_sg(
-            PEE_ATTN_D128_SPV,
+            spv,
             &[q, k, v, y],
             std::mem::size_of::<PcWhisper>() as u32,
             64,

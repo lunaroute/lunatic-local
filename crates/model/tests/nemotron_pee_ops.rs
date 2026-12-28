@@ -209,7 +209,7 @@ fn pee_attn_d128_edge_cases_match_cpu() {
     const DH: usize = 128;
     let scale = 1.0f32 / (DH as f32).sqrt();
     let mut rng = Rng(23);
-    for (h_heads, t_len, keys_arg, d_arg) in [(2usize, 1usize, 0usize, 0usize), (2, 7, 5, 0), (2, 35, 29, 96)] {
+    for (h_heads, t_len, keys_arg, d_arg) in [(2usize, 1usize, 0usize, 0usize), (2, 7, 5, 0), (2, 17, 0, 0), (2, 35, 29, 96)] {
         let keys = if keys_arg == 0 { t_len } else { keys_arg };
         let d_out = if d_arg == 0 { DH } else { d_arg };
         let (bq, q) = buf_f16(&gpu, &rng.vec(h_heads * t_len * DH, -0.5, 0.5));
@@ -258,6 +258,57 @@ fn pee_attn_d128_edge_cases_match_cpu() {
         println!("pee_attn_d128 edge (L={t_len}, keys={keys}, d={d_out}) err {err:.3e} cos {cos:.6}");
         assert!(cos > 0.9999 && err < 4e-3, "L={t_len} keys={keys} d={d_out}: err={err} cos={cos}");
     }
+}
+
+/// Bidirectional PEE attention with the oracle's F16 storage points: unnormalized softmax weights
+/// rounded to F16 before P@V, normalized by the F32 weight sum, output rounded to F16.
+#[test]
+fn pee_attn_d128_f16_weights_match_emulation() {
+    let Some(gpu) = try_gpu() else { return };
+    let (h_heads, t_len, dh) = (10usize, 130usize, 128usize);
+    let scale = 1.0f32 / (dh as f32).sqrt();
+    let mut rng = Rng(29);
+    let (bq, q) = buf_f16(&gpu, &rng.vec(h_heads * t_len * dh, -0.5, 0.5));
+    let (bk, k) = buf_f16(&gpu, &rng.vec(h_heads * t_len * dh, -0.5, 0.5));
+    let (bv, v) = buf_f16(&gpu, &rng.vec(h_heads * t_len * dh, -0.5, 0.5));
+    let bout = buf_zero(&gpu, t_len * h_heads * dh * 2);
+    let pipe = pipe_pee_attn(&gpu, &bq, &bk, &bv, &bout).unwrap();
+    run(&gpu, &pipe, &whisp_push(t_len as u32, h_heads as u32, 0, 0, 0, 0, scale, 0.0), (t_len.div_ceil(32) as u32, h_heads as u32, 1));
+    let got = read_f16(&gpu, &bout, t_len * h_heads * dh);
+    let mut want = vec![0f32; t_len * h_heads * dh];
+    for h in 0..h_heads {
+        for qt in 0..t_len {
+            let mut scores = vec![0f32; t_len];
+            let mut mx = f32::NEG_INFINITY;
+            for kt in 0..t_len {
+                let mut s = 0f32;
+                for d in 0..dh {
+                    s += q[(h * t_len + qt) * dh + d] * k[(h * t_len + kt) * dh + d];
+                }
+                s *= scale;
+                scores[kt] = s;
+                mx = mx.max(s);
+            }
+            let mut sum_f32 = 0f32;
+            let mut w16 = vec![0f32; t_len];
+            for kt in 0..t_len {
+                let w = (scores[kt] - mx).exp();
+                sum_f32 += w;
+                w16[kt] = f16::from_f32(w).to_f32();
+            }
+            for d in 0..dh {
+                let mut acc = 0f32;
+                for kt in 0..t_len {
+                    acc += w16[kt] * v[(h * t_len + kt) * dh + d];
+                }
+                want[qt * (h_heads * dh) + h * dh + d] = f16::from_f32(acc / sum_f32).to_f32();
+            }
+        }
+    }
+    let err = max_abs(&got, &want);
+    let cos = cosine(&got, &want);
+    println!("pee_attn_d128 f16-weight emulation err {err:.3e} cos {cos:.6}");
+    assert!(cos > 0.9999 && err < 4e-3, "err={err} cos={cos}");
 }
 
 /// Speaker fusion: 8-frame sigmoid pool + threshold + LN(8) + LN(D) + diar kernel injection.
