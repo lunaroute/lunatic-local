@@ -948,6 +948,12 @@ impl NemotronHGpu {
         let n_cap = max_pf_cap.min(ctx as usize).max(16);
         let n_banks: usize = if has_20gb { 4 } else { 2 };
         let m_max = n_banks;
+        if std::env::var("NT_DEBUG").ok().as_deref() == Some("1") {
+            eprintln!(
+                "NT_PLAN: heap={:.2} GiB has_20gb={has_20gb} max_pf_cap={max_pf_cap} n_cap={n_cap} banks={n_banks} m_max={m_max}",
+                gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64
+            );
+        }
 
         // Embeddings (host mmap/bytes copy for O(1) slice embed_token)
         let emb_t = trunk_g

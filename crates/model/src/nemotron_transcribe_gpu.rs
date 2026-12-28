@@ -821,6 +821,12 @@ impl NemotronTranscribeGpu {
         let enc_ms = t_enc_s.elapsed().as_secs_f64() * 1e3;
         let e = self.llm_cfg.hidden_size;
         ensure!(audio_emb.len() == t_enc * e, "PEE embedding length {} != {t_enc}*{e}", audio_emb.len());
+        if let Ok(path) = std::env::var("NEMOTRON_PEE_DUMP") {
+            // Parity harness: raw little-endian f32 [t_enc, hidden] rows for
+            // tools/transcribe_reference/run_pee_reference.py --compare.
+            let bytes: Vec<u8> = audio_emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&path, &bytes).with_context(|| format!("write NEMOTRON_PEE_DUMP {path}"))?;
+        }
         let prompt_len = prefix_ids.len() + t_enc + suffix_ids.len();
         ensure!(prompt_len + 16 < self.max_ctx, "prompt length {prompt_len} exceeds max_ctx {}", self.max_ctx);
 
