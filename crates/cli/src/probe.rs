@@ -1799,6 +1799,25 @@ mod tests {
     }
 
     #[test]
+    fn qwen35_nvfp4_runnable_on_intel_arc() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        let row = |id: &str, quant: &str| {
+            rows.iter()
+                .find(|e| e.model.id == id && e.quant.name == quant)
+                .unwrap_or_else(|| panic!("{id}/{quant} must be listed on Intel Arc"))
+        };
+        let e = row("qwen35-9b", "NVFP4");
+        assert!(e.status.runnable(), "qwen35-9b/NVFP4 on Intel Arc: {:?}", e.status);
+        let e = row("qwen35-27b", "NVFP4");
+        assert!(e.status.runnable(), "qwen35-27b/NVFP4 on Intel Arc: {:?}", e.status);
+    }
+
+    #[test]
     fn transcribe_30b_probe_on_apple_silicon() {
         let mac64 = mock_mac(64.0, 48.0);
         let opts_all = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
