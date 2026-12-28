@@ -1826,10 +1826,10 @@ fn glimmer_multislot_batched_tree_c16_wave_matches_single_slot() -> Result<()> {
 }
 
 #[test]
-fn glimmer_multislot_batched_tree_mixed_greedy_and_sampled_falls_back_cleanly() -> Result<()> {
+fn glimmer_multislot_batched_tree_sampled_and_mixed_parity() -> Result<()> {
     let _guard = ENV_LOCK.lock().unwrap();
     if !has_cuda_gpu() {
-        eprintln!("skipping glimmer_multislot_batched_tree_mixed_greedy_and_sampled_falls_back_cleanly: no CUDA GPU");
+        eprintln!("skipping glimmer_multislot_batched_tree_sampled_and_mixed_parity: no CUDA GPU");
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
@@ -1862,29 +1862,53 @@ fn glimmer_multislot_batched_tree_mixed_greedy_and_sampled_falls_back_cleanly() 
 
     let p0 = make_prompt(45, 301, vocab);
     let p1 = make_prompt(55, 302, vocab);
-    let samps = vec![
-        None,
-        Some((
-            CudaSampleCfg {
-                temp: 0.7,
-                top_k: 8,
-                top_p: 0.95,
-                min_p: 0.0,
-            },
-            42u64,
-        )),
-    ];
+    let samp_cfg = CudaSampleCfg {
+        temp: 0.7,
+        top_k: 8,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let samps_mix = [None, Some((samp_cfg, 42u64))];
+    let samps_pure = [Some((samp_cfg, 42u64)), Some((samp_cfg, 99u64))];
+    let prompts = vec![p0.clone(), p1.clone()];
+    let n_gen = 24usize;
+    let exp0 = run_single_slot_greedy(&mut single, &p0, n_gen)?;
+
+    // Reference multi-slot linear-chain (`LUNATIC_NO_BATCH_TREE=1`) seeded outputs:
+    let (ref_mix, ref_pure) = {
+        let _no_tree = ScopedEnvVar::set("LUNATIC_NO_BATCH_TREE", "1");
+        let (rm, _, _) = run_multislot_spec_batch(&mut multi, &[0, 2], &prompts, &samps_mix, n_gen)?;
+        let (rp, _, _) = run_multislot_spec_batch(&mut multi, &[0, 2], &prompts, &samps_pure, n_gen)?;
+        (rm, rp)
+    };
+
+    // 1. Mixed greedy + sampled batch runs batched tree and matches exact greedy + depth-seeded linear outputs
     multi.reset_seq_slot(0)?;
     multi.reset_seq_slot(2)?;
-    let first = multi.prefill_ragged_slots(&[(0, p0.as_slice(), samps[0]), (2, p1.as_slice(), samps[1])])?;
-    let step_out = multi.step_batched_spec_slots_with_samples(&[0, 2], &first, &[p0.len(), p1.len()], &samps)?;
+    let first = multi.prefill_ragged_slots(&[(0, p0.as_slice(), samps_mix[0]), (2, p1.as_slice(), samps_mix[1])])?;
+    let _ = multi.step_batched_spec_slots_with_samples(&[0, 2], &first, &[p0.len(), p1.len()], &samps_mix)?;
     assert!(
-        !multi.last_batch_spec_used_tree(),
-        "mixed greedy+sampled batch must fall back to linear Viterbi, not tree"
+        multi.last_batch_spec_used_tree(),
+        "mixed greedy+sampled batch must use batched tree on Blackwell"
     );
-    let mut got0 = vec![first[0]];
-    got0.extend_from_slice(&step_out[0]);
-    let exp0 = run_single_slot_greedy(&mut single, &p0, got0.len())?;
-    assert_eq!(got0, exp0, "greedy slot 0 in mixed batch != single-slot greedy");
+    let (got_mix_fwd, _, _) = run_multislot_spec_batch(&mut multi, &[0, 2], &prompts, &samps_mix, n_gen)?;
+    let (got_mix_rev, _, _) = run_multislot_spec_batch(&mut multi, &[2, 0], &prompts, &samps_mix, n_gen)?;
+    assert_eq!(got_mix_fwd[0], exp0, "greedy slot 0 in mixed tree batch != single-slot greedy");
+    assert_eq!(got_mix_fwd, got_mix_rev, "mixed tree batch must be slot-order invariant");
+    assert_eq!(got_mix_fwd, ref_mix, "mixed tree batch diverged from depth-seeded linear reference");
+
+    // 2. Pure-sampled batch runs batched tree and matches depth-seeded linear reference
+    multi.reset_seq_slot(0)?;
+    multi.reset_seq_slot(2)?;
+    let first_p = multi.prefill_ragged_slots(&[(0, p0.as_slice(), samps_pure[0]), (2, p1.as_slice(), samps_pure[1])])?;
+    let _ = multi.step_batched_spec_slots_with_samples(&[0, 2], &first_p, &[p0.len(), p1.len()], &samps_pure)?;
+    assert!(
+        multi.last_batch_spec_used_tree(),
+        "pure-sampled batch must use batched tree on Blackwell"
+    );
+    let (got_pure_fwd, _, _) = run_multislot_spec_batch(&mut multi, &[0, 2], &prompts, &samps_pure, n_gen)?;
+    let (got_pure_rev, _, _) = run_multislot_spec_batch(&mut multi, &[2, 0], &prompts, &samps_pure, n_gen)?;
+    assert_eq!(got_pure_fwd, got_pure_rev, "pure-sampled tree batch must be slot-order invariant");
+    assert_eq!(got_pure_fwd, ref_pure, "pure-sampled tree batch diverged from depth-seeded linear reference");
     Ok(())
 }

@@ -2405,7 +2405,7 @@ impl GlimmerDFlash2Cuda {
             self.mask_embed_ready = true;
         }
 
-        let frame = [pos as u32, anchor, pos as u32, 0u32];
+        let frame = [pos as u32, anchor, pos as u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
         let use_graph = !env_flag("INK_NO_GRAPH") && matches!(block_m, 8 | 16);
@@ -2493,6 +2493,28 @@ impl GlimmerDFlash2Cuda {
         Ok(())
     }
 
+    fn tree_calibration_params() -> (f32, f32, f32) {
+        let beta0 = std::env::var("LUNATIC_GLIMMER_TREE_BETA0")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 10.0);
+        let beta_deep = std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 10.0);
+        let gamma = std::env::var("LUNATIC_GLIMMER_TREE_GAMMA")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.1, 1.0);
+        (beta0, beta_deep, gamma.ln())
+    }
+
     /// Enqueue a zero-sync `16`-, `32`-, `48`-, or `64`-node best-first DFlash-2 tree proposal directly into
     /// target `dst_tokens_ptr` (`[tree_nodes] u32`) and `dst_frame_ptr` (`frame[2] == 1` or `2`).
     #[allow(clippy::too_many_arguments)]
@@ -2560,7 +2582,17 @@ impl GlimmerDFlash2Cuda {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(default_tree_temp);
-        let frame = [cur_pos as u32, anchor, cur_pos as u32, tree_temp.to_bits()];
+        let (beta0, beta_deep, log_gamma) = Self::tree_calibration_params();
+        let frame = [
+            cur_pos as u32,
+            anchor,
+            cur_pos as u32,
+            tree_temp.to_bits(),
+            beta0.to_bits(),
+            beta_deep.to_bits(),
+            log_gamma.to_bits(),
+            0x5452_4545u32,
+        ];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
         let dst_key = (
@@ -3858,6 +3890,7 @@ impl GlimmerDFlash2Cuda {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(default_tree_temp);
+                let (beta0, beta_deep, log_gamma) = Self::tree_calibration_params();
                 let mut trans_args = GlimmerDf2Args {
                     p0: batch_anc_ptr,
                     p1: self.d_sel_h.ptr(),
@@ -3869,6 +3902,9 @@ impl GlimmerDFlash2Cuda {
                     i1: self.cfg.selector_rank as i32,
                     i2: top_k,
                     i3: block_w as i32,
+                    i4: 1,
+                    f0: beta0,
+                    f1: beta_deep,
                     ..Default::default()
                 };
                 kernels.launch(
@@ -3888,6 +3924,7 @@ impl GlimmerDFlash2Cuda {
                     i2: top_k,
                     i3: tree_nodes as i32,
                     f0: tree_temp,
+                    f1: log_gamma,
                     ..Default::default()
                 };
                 kernels.launch(

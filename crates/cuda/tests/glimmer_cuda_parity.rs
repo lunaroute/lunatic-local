@@ -6710,3 +6710,198 @@ fn tiled_q4k_engine_refuses_nvfp4_targets() -> Result<()> {
     assert!(msg.contains("per-tensor `.scale`"), "unexpected error: {msg}");
     Ok(())
 }
+
+/// Verifies zero-sync depth-seeded `T > 0` sampled tree verification (Tree-16, Tree-32, Tree-64)
+/// and `LUNATIC_GLIMMER_TREE_{BETA0,BETA_DEEP,GAMMA}` calibration (including explicit `0.0` beta).
+#[test]
+fn glimmer_tree16_tree32_tree64_sampled_and_beta_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_tree16_tree32_tree64_sampled_and_beta_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_tree16_tree32_tree64_sampled_and_beta_parity: requires sm_120+");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let tgt_p = tmp.path().join("glimmer_tsamp.gguf");
+    let tgt_qsc_p = tmp.path().join("glimmer_tsamp.qsc");
+    let df_p = tmp.path().join("dflash_tsamp.gguf");
+    let df_qsc_p = tmp.path().join("dflash_tsamp.qsc");
+
+    let sample_cfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 20,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let seed = 42_042u64;
+    let prompt: Vec<u32> = (0..36u32).map(|i| (i * 5 + 3) % 200).collect(); // len 36 > n_swa=32
+
+    // Baseline target to get exact 24-token seeded T=0.6 sequence
+    write_controlled_markov_pair(&tgt_p, &df_p, 256, &[], -15.0, &[], &[], [0.0; 4])?;
+    let g0 = Gguf::open(&tgt_p)?;
+    sidecar::build(&g0, &tgt_qsc_p, 4096)?;
+    let sc0 = Sidecar::open(&tgt_qsc_p)?;
+    let (plain_sampled, ref_follow) = {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        let mut plain = GlimmerCuda::open_default(&g0, &sc0, 256, 64, true, None, 0, Some(0))?;
+        let (ids, st) = plain.generate_stream(&prompt, 24, Some((&sample_cfg, seed)), &mut |_| true)?;
+        assert_eq!(st.drafted, 0);
+        let follow = plain.step_m1(*ids.last().unwrap(), plain.pos())?;
+        (ids, follow)
+    };
+    assert_eq!(plain_sampled.len(), 24);
+    drop(sc0);
+    drop(g0);
+
+    // Place `plain_sampled[1]` at physical node `>= 16` via 14 decoys + 1 sharp depth-2 decoy `d[0] -> d[1]`,
+    // and `plain_sampled[2]` as a sharp child of `plain_sampled[1]` (`+12.0` transition).
+    let used: HashSet<u32> = plain_sampled.iter().copied().collect();
+    let decoys: Vec<u32> = (20u32..240).filter(|t| !used.contains(t)).take(14).collect();
+    let (t0, t1, t2) = (plain_sampled[0], plain_sampled[1], plain_sampled[2]);
+    let mut unary: Vec<(u32, f32)> = decoys
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d, 4.40 - (i as f32) * 0.02))
+        .collect();
+    unary.push((t1, 4.00));
+    if t2 != t1 {
+        unary.push((t2, 3.90));
+    }
+    let mut preds = vec![
+        (decoys[0], [12.0, 0.0, 0.0, 0.0]),
+        (t1, [0.0, 12.0, 0.0, 0.0]),
+    ];
+    if t0 != t1 && t0 != decoys[0] {
+        preds.push((t0, [0.0, 0.0, 0.0, 0.0]));
+    }
+    let mut succs = vec![(decoys[1], [1.0, 0.0, 0.0, 0.0])];
+    if t2 == t1 {
+        succs.push((t1, [0.0, 1.0, 0.0, 0.0]));
+    } else {
+        succs.push((t2, [0.0, 1.0, 0.0, 0.0]));
+    }
+    write_controlled_markov_pair(&tgt_p, &df_p, 256, &unary, -2.0, &preds, &succs, [0.0; 4])?;
+    let g = Gguf::open(&tgt_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&g, &tgt_qsc_p, 4096)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let sc = Sidecar::open(&tgt_qsc_p)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    // 1. Check explicit `BETA_DEEP=0.0` vs `1.0` actually alters the proposed tree (not silently 1.0!)
+    {
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let embed_w = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bytes)?;
+        let w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", None, false)?;
+        let d_dummy_taps = cuda::runtime::DeviceBuffer::alloc(&ctx, 64 * 1024)?;
+        let d_dst_toks = cuda::runtime::DeviceBuffer::alloc(&ctx, 256)?;
+        let d_dst_frame = cuda::runtime::DeviceBuffer::alloc(&ctx, 256)?;
+        let mut df2 = GlimmerDFlash2Cuda::open(&dg, &dsc, &g, &ctx, &stream, &w_out, 32, d_dummy_taps.ptr(), None)?;
+        let mut blk_b1 = Vec::new();
+        let mut par_b1 = vec![0u32; 32];
+        let mut blk_b0 = Vec::new();
+        let mut par_b0 = vec![0u32; 32];
+        {
+            unsafe {
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA0", "1.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA_DEEP", "1.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_TEMP", "1.0");
+            }
+            let _g0 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA0");
+            let _g1 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA_DEEP");
+            let _g2 = EnvVarGuard("LUNATIC_GLIMMER_TREE_TEMP");
+            df2.enqueue_propose_tree_block(
+                &kernels, &stream, &embed_w, &w_out, t0, prompt.len(), 32,
+                d_dst_toks.ptr(), d_dst_frame.ptr(),
+            )?;
+            stream.synchronize()?;
+            df2.read_proposed_tree(32, &mut blk_b1, &mut par_b1)?;
+        }
+        {
+            unsafe {
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA0", "1.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA_DEEP", "0.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_TEMP", "1.0");
+            }
+            let _g0 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA0");
+            let _g1 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA_DEEP");
+            let _g2 = EnvVarGuard("LUNATIC_GLIMMER_TREE_TEMP");
+            df2.enqueue_propose_tree_block(
+                &kernels, &stream, &embed_w, &w_out, t0, prompt.len(), 32,
+                d_dst_toks.ptr(), d_dst_frame.ptr(),
+            )?;
+            stream.synchronize()?;
+            df2.read_proposed_tree(32, &mut blk_b0, &mut par_b0)?;
+        }
+        assert_ne!(
+            (&blk_b1, &par_b1),
+            (&blk_b0, &par_b0),
+            "BETA_DEEP=0.0 must alter the proposed tree vs BETA_DEEP=1.0"
+        );
+    }
+
+    // 2. Verify T=0.6 seeded exact 24/24 parity across TREE=0 (linear), 16, 32, 64, and calibrated beta/gamma;
+    //    and confirm TREE=32 catches `t1` (placed at physical node >= 16) + `t2` on round 1!
+    unsafe {
+        std::env::set_var("LUNATIC_SUFFIX", "0");
+        std::env::set_var("LUNATIC_GLIMMER_TREE_TEMP", "1.0");
+    }
+    let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+    let _g_tt = EnvVarGuard("LUNATIC_GLIMMER_TREE_TEMP");
+
+    let mut acc_linear = 0usize;
+    let mut acc_tree16 = 0usize;
+    let mut acc_tree32 = 0usize;
+    for &(tree_env, b0, bd, gam) in &[
+        ("0", "1.0", "1.0", "1.0"),
+        ("16", "1.0", "1.0", "1.0"),
+        ("32", "1.0", "1.0", "1.0"),
+        ("64", "1.0", "1.0", "1.0"),
+        ("32", "0.5", "0.5", "0.9"),
+        ("32", "0.0", "0.0", "1.0"),
+    ] {
+        unsafe {
+            std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env);
+            std::env::set_var("LUNATIC_GLIMMER_TREE_BETA0", b0);
+            std::env::set_var("LUNATIC_GLIMMER_TREE_BETA_DEEP", bd);
+            std::env::set_var("LUNATIC_GLIMMER_TREE_GAMMA", gam);
+        }
+        let _gt = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+        let _gb0 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA0");
+        let _gbd = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA_DEEP");
+        let _gg = EnvVarGuard("LUNATIC_GLIMMER_TREE_GAMMA");
+
+        let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+        let (got, st) = eng.generate_stream(&prompt, 24, Some((&sample_cfg, seed)), &mut |_| true)?;
+        let follow = eng.step_m1(*got.last().unwrap(), eng.pos())?;
+        assert_eq!(
+            got, plain_sampled,
+            "T=0.6 seeded 24/24 parity failed for TREE={tree_env} beta=({b0},{bd}) gamma={gam}"
+        );
+        assert_eq!(
+            follow, ref_follow,
+            "post-compaction step_m1 diverged for TREE={tree_env} beta=({b0},{bd}) gamma={gam}"
+        );
+        if tree_env == "0" {
+            acc_linear = st.accepted;
+        } else if tree_env == "16" {
+            acc_tree16 = st.accepted;
+        } else if tree_env == "32" && b0 == "1.0" {
+            acc_tree32 = st.accepted;
+        }
+    }
+    assert!(
+        acc_tree32 >= 2 && acc_tree32 > acc_linear && acc_tree32 > acc_tree16,
+        "sampled Tree-32 must accept >=2 tokens from slot >= 16 missed by linear/Tree-16: tree32={acc_tree32} tree16={acc_tree16} linear={acc_linear}"
+    );
+    Ok(())
+}
