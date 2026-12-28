@@ -92,7 +92,7 @@ Anchor transcripts (greedy, default SALM prompt) are **byte-identical to the RDN
   `2.08e-3` / `1.57e-4`.
 - **MTP losslessness:** identical transcripts with MTP on and off on `en_us-1671`, `en_us-1852` and
   the 102.7 s long clip.
-- **Long-form:** 102.7 s (five PEE context windows, 1355-token prompt) completes with no device
+- **Long-form:** 102.7 s (three PEE context windows of 550/600/335 frames, 1355-token prompt) completes with no device
   reset; 1 s silence returns a finite 2-token transcript.
 - **Kernel unit tests** (`cargo test --release --locked -p model --test nemotron_pee_ops`): 9/9 on
   this device, including the generic F16 GEMM (bit-exact vs CPU on `1280×64×5120`, `192×17×1280`,
@@ -143,3 +143,5 @@ NEMOTRON_PEE_DUMP=/tmp/clip.pee.f32 ./target/release/perf_nemotron_transcribe \
   line.
 - `perf_nemotron_transcribe --parity` / `--dflash` are CUDA-only; the Vulkan path uses inline MTP.
 - `--diarizer` / `--speaker-model` attachments are not available for this model.
+
+Implementation design and task plan: [design spec](../../docs/superpowers/specs/2026-12-27-nemotron-transcribe-intel-arc-design.md) · [implementation plan](../../docs/superpowers/plans/2026-12-27-nemotron-transcribe-intel-arc.md). Benchmarks table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#nemotron-35-transcribe-30b-a4b-on-intel-arc-b390-xmx-vulkan).
