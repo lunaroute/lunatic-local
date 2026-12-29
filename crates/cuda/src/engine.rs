@@ -1102,7 +1102,7 @@ enum Q35Rank1Cmd {
     AttachDFlashWorker { max_b: usize },
     GenerateGreedy { ids: Vec<u32>, max_new: usize, gate: Arc<TpSinkGate> },
     GenerateMtp { ids: Vec<u32>, max_new: usize, n_draft: usize, gate: Arc<TpSinkGate> },
-    GenerateDFlash { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
+    GenerateDFlash { ids: Vec<u32>, max_new: usize, tree_sync: Arc<crate::qwen35::TpQ35TreeSync> },
     EvalLogitsMm { segs: Vec<OwnedSegment> },
     PrefillMm { segs: Vec<OwnedSegment> },
     GenerateMmGreedy { segs: Vec<OwnedSegment>, max_new: usize, gate: Arc<TpSinkGate> },
@@ -1202,8 +1202,8 @@ impl Tp2Qwen35 {
                                 })
                                 .map(|_| Q35Rank1Ack::Ok)
                         }
-                        Q35Rank1Cmd::GenerateDFlash { ids, max_new, draft_sync } => rank1
-                            .generate_stream_dflash_synced(&ids, max_new, (&draft_sync, false), &mut |_| true)
+                        Q35Rank1Cmd::GenerateDFlash { ids, max_new, tree_sync } => rank1
+                            .generate_stream_dflash_tree_synced(&ids, max_new, (&tree_sync, false), &mut |_| true)
                             .map(|_| Q35Rank1Ack::Ok),
                         Q35Rank1Cmd::VramUsed => Ok(Q35Rank1Ack::Vram(rank1.vram_used_bytes())),
                     };
@@ -4461,22 +4461,22 @@ impl CudaEngine {
                     return Ok((out, stats));
                 }
                 if tp.rank0.has_dflash() && !crate::runner::env_flag("LUNATIC_NO_DFLASH") {
-                    let draft_sync = Arc::new(crate::qwen4::TpDraftSync::new());
+                    let tree_sync = Arc::new(crate::qwen35::TpQ35TreeSync::new());
                     tp.cmd_tx.send(Q35Rank1Cmd::GenerateDFlash {
                         ids: ids.to_vec(),
                         max_new,
-                        draft_sync: Arc::clone(&draft_sync),
+                        tree_sync: Arc::clone(&tree_sync),
                     })?;
-                    let r0 = tp.rank0.generate_stream_dflash_synced(
+                    let r0 = tp.rank0.generate_stream_dflash_tree_synced(
                         ids,
                         max_new,
-                        (&draft_sync, true),
+                        (&tree_sync, true),
                         &mut |t| {
                             out.push(t);
                             sink(t)
                         },
                     );
-                    draft_sync.abort();
+                    tree_sync.abort();
                     let r1 = tp.wait_ok();
                     r1?;
                     return Ok((out, r0?));

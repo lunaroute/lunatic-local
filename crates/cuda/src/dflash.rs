@@ -1386,6 +1386,42 @@ impl DFlashCuda {
         )
     }
 
+    /// Run one parallel proposal pass returning `(proposal, Some(parents))` when a DFlash-2 bilinear
+    /// Markov selector is loaded (`df_selector_tree`), or `(proposal, None)` for DFlash v1 top-2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_block_tree(
+        &mut self,
+        kernels: &Kernels,
+        stream: &Stream,
+        g_tgt: Option<&Gguf>,
+        target_lm_head: &QscLinear,
+        anchor_tok: u32,
+        anchor_emb_gpu: Option<(u64, bool)>,
+        pos0: usize,
+        block_len: usize,
+    ) -> Result<(DFlashProposal, Option<[u32; 16]>)> {
+        if self.selector.is_some() {
+            let mut parents = [0u32; 16];
+            let prop = self.propose_block_inner(
+                kernels,
+                stream,
+                g_tgt,
+                target_lm_head,
+                anchor_tok,
+                anchor_emb_gpu,
+                pos0,
+                block_len,
+                Some(&mut parents),
+            )?;
+            Ok((prop, Some(parents)))
+        } else {
+            let prop = self.propose_block_inner(
+                kernels, stream, g_tgt, target_lm_head, anchor_tok, anchor_emb_gpu, pos0, block_len, None,
+            )?;
+            Ok((prop, None))
+        }
+    }
+
     /// CUDA-Graph-captured parallel DFlash / DFlash 2 proposal pass using a fixed device embedding
     /// table base pointer `(embed_base_ptr, is_bf16)` and 8-byte device `d_round_args` `[anchor_tok, pos0]`.
     #[allow(clippy::too_many_arguments)]

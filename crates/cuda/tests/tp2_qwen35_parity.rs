@@ -644,3 +644,44 @@ fn qwen35_tp2_dflash_dense_and_moe_match_plain_tp2_and_early_stop() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn qwen35_calibrated_dflash_tree_matches_plain_m1_exact() -> Result<()> {
+    if Device::count().unwrap_or(0) == 0 {
+        eprintln!("skip: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let gg_path = tmp.path().join("toy-q35-tree.gguf");
+    let df_path = tmp.path().join("dflash-q35-tree.gguf");
+    build_toy_qwen35(&gg_path, Head::Separate)?;
+    build_toy_dflash_for_q35(&df_path, 128, &[0, 2], 8)?;
+    let g = gguf::Gguf::open(&gg_path)?;
+    let sc_path = gg_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let prompt: Vec<u32> = vec![3, 7, 11, 19, 23, 29, 31, 37];
+    let mut plain = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+    let (plain_out, _) = plain.generate_stream(&prompt, 24, None, &mut |_| true)?;
+    drop(plain);
+
+    // Force multi-branch tree verification (`LUNATIC_Q35_TREE=4`, `LUNATIC_Q35_TREE_PMIN=0.0`).
+    unsafe {
+        std::env::set_var("LUNATIC_Q35_TREE", "4");
+        std::env::set_var("LUNATIC_Q35_TREE_PMIN", "0.0");
+    }
+    let res = (|| -> Result<()> {
+        let mut tree_eng = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
+        assert!(tree_eng.attach_dflash(&df_path, &g, &sc)?);
+        let (tree_out, tree_stats) = tree_eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
+        assert_eq!(tree_out, plain_out, "Qwen35 calibrated 4-branch DFlash tree diverged from plain M=1");
+        assert!(tree_stats.drafted > 0, "expected tree to draft tokens");
+        Ok(())
+    })();
+    unsafe {
+        std::env::remove_var("LUNATIC_Q35_TREE");
+        std::env::remove_var("LUNATIC_Q35_TREE_PMIN");
+    }
+    res
+}

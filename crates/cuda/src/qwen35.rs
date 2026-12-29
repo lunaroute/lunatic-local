@@ -1176,7 +1176,7 @@ impl Qwen35Scratch {
 
         Ok(Self {
             d_tokens: alloc(max_rows * 4)?,
-            d_frame: alloc((8 + max_rows * 3) * 4)?,
+            d_frame: alloc(((8 + max_rows * 3).max(64)) * 4)?,
             d_h: alloc(max_rows * e * 4)?,
             d_xn_bf16: alloc(max_rows * e * 2)?,
             d_xn_q8: alloc(max_rows * e)?,
@@ -1258,6 +1258,307 @@ struct Q35BatchSlotCache {
     gdn_copy: DeviceBuffer,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Q35DraftTree {
+    pub tokens: Vec<u32>,
+    pub parent: [i32; 16],
+    pub depth: [u32; 16],
+    pub anc_mask: [u32; 16],
+    pub save_mask: u32,
+}
+
+/// Lockstep mailbox for `TP=2` DFlash / calibrated tree verification between Rank 0 and Rank 1.
+pub struct TpQ35TreeSync {
+    seq: std::sync::atomic::AtomicU64,
+    post_seq: std::sync::atomic::AtomicU64,
+    aborted: std::sync::atomic::AtomicBool,
+    step_slot: std::sync::Mutex<Option<Q35TreeStepMsg>>,
+    post_slot: std::sync::Mutex<Option<Q35TreePostMsg>>,
+}
+
+#[derive(Clone)]
+enum Q35TreeStepMsg {
+    M1(u32),
+    Linear(Vec<u32>),
+    Tree(Q35DraftTree),
+}
+
+#[derive(Clone)]
+struct Q35TreePostMsg {
+    path: Vec<usize>,
+    acc_toks: Vec<u32>,
+    is_linear_full: bool,
+    done: bool,
+}
+
+impl Default for TpQ35TreeSync {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TpQ35TreeSync {
+    pub fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            post_seq: std::sync::atomic::AtomicU64::new(0),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            step_slot: std::sync::Mutex::new(None),
+            post_slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn abort(&self) {
+        self.aborted.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn publish_step(&self, round: u64, msg: Q35TreeStepMsg) {
+        *self.step_slot.lock().unwrap() = Some(msg);
+        self.seq.store(round, std::sync::atomic::Ordering::Release);
+    }
+
+    fn wait_step(&self, round: u64) -> Option<Q35TreeStepMsg> {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.seq.load(Ordering::Acquire) >= round {
+                return self.step_slot.lock().unwrap().take();
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                if self.seq.load(Ordering::Acquire) >= round {
+                    return self.step_slot.lock().unwrap().take();
+                }
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn publish_post(&self, round: u64, msg: Q35TreePostMsg) {
+        *self.post_slot.lock().unwrap() = Some(msg);
+        self.post_seq.store(round, std::sync::atomic::Ordering::Release);
+    }
+
+    fn wait_post(&self, round: u64) -> Option<Q35TreePostMsg> {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.post_seq.load(Ordering::Acquire) >= round {
+                return self.post_slot.lock().unwrap().take();
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                if self.post_seq.load(Ordering::Acquire) >= round {
+                    return self.post_slot.lock().unwrap().take();
+                }
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Parse `LUNATIC_Q35_TREE` max-branch count (default `4`; `0` / `off` disables tree mode for linear chain).
+fn q35_tree_max_branches() -> usize {
+    match std::env::var("LUNATIC_Q35_TREE").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false") => 0,
+        Some("1" | "on" | "true") | None => 4,
+        Some(s) => s.parse::<usize>().ok().unwrap_or(4).clamp(0, 16),
+    }
+}
+
+/// Convert raw `(anchor_tok, draft_toks[0..n-1], parents[1..n])` from DFlash-2 `df_selector_tree`
+/// into DFS-ordered `Q35DraftTree` (maximizing `parent[i] == i - 1` GDN register hits).
+fn build_q35_tree_from_selector_parents(
+    anchor_tok: u32,
+    draft_toks: &[u32],
+    raw_parents: &[u32; 16],
+    max_nodes: usize,
+) -> Q35DraftTree {
+    let n = (1 + draft_toks.len()).min(max_nodes).clamp(2, 16);
+    let mut tokens = Vec::with_capacity(n);
+    tokens.push(anchor_tok);
+    tokens.extend_from_slice(&draft_toks[..n - 1]);
+    let mut parent = [-1i32; 16];
+    let mut depth = [0u32; 16];
+    for i in 1..n {
+        let p = (raw_parents[i] as usize).min(i - 1);
+        parent[i] = p as i32;
+        depth[i] = depth[p] + 1;
+    }
+    dfs_reorder_q35_tree(&tokens, &parent, &depth)
+}
+
+fn dfs_reorder_q35_tree(tokens: &[u32], parent: &[i32; 16], depth: &[u32; 16]) -> Q35DraftTree {
+    let n = tokens.len();
+    let mut children: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+    for i in 1..n {
+        children[parent[i] as usize].push(i);
+    }
+    let mut dfs_order = Vec::with_capacity(n);
+    let mut stack = vec![0usize];
+    while let Some(u) = stack.pop() {
+        dfs_order.push(u);
+        for &ch in children[u].iter().rev() {
+            stack.push(ch);
+        }
+    }
+    let mut old_to_new = [0usize; 16];
+    for (new_i, &old_i) in dfs_order.iter().enumerate() {
+        old_to_new[old_i] = new_i;
+    }
+    let mut new_tokens = Vec::with_capacity(n);
+    let mut new_parent = [-1i32; 16];
+    let mut new_depth = [0u32; 16];
+    let mut new_anc_mask = [0u32; 16];
+    for (new_i, &old_i) in dfs_order.iter().enumerate() {
+        new_tokens.push(tokens[old_i]);
+        new_depth[new_i] = depth[old_i];
+        if new_i == 0 {
+            new_parent[0] = -1;
+            new_anc_mask[0] = 1u32;
+        } else {
+            let np = old_to_new[parent[old_i] as usize];
+            new_parent[new_i] = np as i32;
+            new_anc_mask[new_i] = new_anc_mask[np] | (1u32 << new_i);
+        }
+    }
+    let mut save_mask = 0u32;
+    for v in 1..n {
+        let p = new_parent[v] as usize;
+        if v != p + 1 {
+            save_mask |= 1u32 << p;
+        }
+    }
+    Q35DraftTree {
+        tokens: new_tokens,
+        parent: new_parent,
+        depth: new_depth,
+        anc_mask: new_anc_mask,
+        save_mask,
+    }
+}
+
+/// Build a calibrated best-first draft tree (`2 <= m <= 16`, topological `parent[i] < i`) from
+/// DFlash v1 top-2 `(tokens, p1, top2, p2)` probabilities.
+/// - Confident predictions (`p1 >> p2`) naturally collapse into the full linear chain (`save_mask == 0`).
+/// - Uncertain positions automatically branch up to `max_branches` leaves while keeping `m <= max_nodes`.
+fn build_q35_best_first_tree(
+    anchor_tok: u32,
+    prop: &crate::dflash::DFlashProposal,
+    max_nodes: usize,
+    max_depth: usize,
+    max_branches: usize,
+) -> Q35DraftTree {
+    let beta0: f32 = std::env::var("LUNATIC_Q35_TREE_BETA0")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f32| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 10.0);
+    let beta_deep: f32 = std::env::var("LUNATIC_Q35_TREE_BETA_DEEP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f32| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 10.0);
+    let gamma: f32 = std::env::var("LUNATIC_Q35_TREE_GAMMA")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f32| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 1.0);
+    let ln_gamma = gamma.ln();
+
+    let cap = max_nodes.clamp(2, 16);
+    let steps = prop.tokens.len().min(max_depth).min(15);
+    let mut tokens = Vec::with_capacity(cap);
+    let mut parent = [-1i32; 16];
+    let mut depth = [0u32; 16];
+    let mut anc_mask = [0u32; 16];
+    tokens.push(anchor_tok);
+    anc_mask[0] = 1u32;
+
+    // Candidate extensions: `(cum_logp, parent_node, child_depth, tok, is_branch)`
+    #[derive(Clone, Copy)]
+    struct Cand {
+        score: f32,
+        par: usize,
+        dep: usize,
+        tok: u32,
+        is_branch: bool,
+    }
+    let mut cands: Vec<Cand> = Vec::with_capacity(32);
+    let push_children = |cands: &mut Vec<Cand>, par: usize, par_score: f32, next_d: usize| {
+        if next_d == 0 || next_d > steps {
+            return;
+        }
+        let s = next_d - 1;
+        let beta = if s == 0 { beta0 } else { beta_deep };
+        let p1 = prop.p1[s].clamp(1e-6, 1.0);
+        cands.push(Cand {
+            score: par_score + beta * p1.ln() + ln_gamma,
+            par,
+            dep: next_d,
+            tok: prop.tokens[s],
+            is_branch: false,
+        });
+        let p2 = prop.p2.get(s).copied().unwrap_or(0.0);
+        let t2 = prop.top2.get(s).copied().unwrap_or(prop.tokens[s]);
+        if t2 != prop.tokens[s] && p2 > 0.05 {
+            cands.push(Cand {
+                score: par_score + beta * p2.clamp(1e-6, 1.0).ln() + ln_gamma,
+                par,
+                dep: next_d,
+                tok: t2,
+                is_branch: true,
+            });
+        }
+    };
+    push_children(&mut cands, 0, 0.0, 1);
+
+    let p_min: f32 = std::env::var("LUNATIC_Q35_TREE_PMIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f32| v.is_finite())
+        .unwrap_or(0.15)
+        .clamp(0.0, 0.99);
+    let min_log_score = if p_min > 0.0 { p_min.ln() } else { f32::NEG_INFINITY };
+
+    let mut branches_used = 1usize;
+    while tokens.len() < cap && !cands.is_empty() {
+        let mut best_i: Option<usize> = None;
+        for (i, c) in cands.iter().enumerate() {
+            if c.is_branch && branches_used >= max_branches {
+                continue;
+            }
+            if best_i.is_none_or(|bi| c.score > cands[bi].score) {
+                best_i = Some(i);
+            }
+        }
+        let Some(bi) = best_i else { break };
+        // Once `tokens.len() > 8`, the target GEMMs already run the fixed 16-row `IMMA.16832` tile
+        // (`m16_tc`), so filling slots `9..16` with calibrated branches costs almost zero extra GEMM time!
+        let eff_min_log = if tokens.len() > 8 {
+            min_log_score.min(0.03f32.ln())
+        } else {
+            min_log_score
+        };
+        if tokens.len() >= 2 && cands[bi].score < eff_min_log {
+            break;
+        }
+        let c = cands.swap_remove(bi);
+        if c.is_branch {
+            branches_used += 1;
+        }
+        let idx = tokens.len();
+        tokens.push(c.tok);
+        parent[idx] = c.par as i32;
+        depth[idx] = c.dep as u32;
+        anc_mask[idx] = anc_mask[c.par] | (1u32 << idx);
+        push_children(&mut cands, idx, c.score, c.dep + 1);
+    }
+
+    dfs_reorder_q35_tree(&tokens, &parent, &depth)
+}
+
 struct Q35DFlashState {
     /// `Some(DFlashCuda)` on Rank 0 (owns drafter weights + KV); `None` on Rank 1 TP worker
     /// (which only allocates the verify/replay scratch buffers below).
@@ -1271,9 +1572,15 @@ struct Q35DFlashState {
     // Compact GDN replay inputs saved during read-only verify (`~16 MiB` vs 2.3 GiB for 16 full GDN state banks!)
     d_replay_qkv: DeviceBuffer,  // [n_gdn, max_b, qkv_row_floats] F32
     d_replay_ba: DeviceBuffer,   // [n_gdn, max_b, 2 * nv] F32
+    /// Single-layer temporary GDN state scratch (`[16, nv, 128, 128]`, shared across all GDN layers!)
+    /// for calibrated best-first tree verification (`~25–50 MiB` total).
+    d_tree_gdn_scratch: Option<DeviceBuffer>,
+    /// Device buffer holding winning tree path `path[0..16]` (`i32`) for `q4_qsa_commit_tree_kv`.
+    d_tree_path: DeviceBuffer,
     qkv_row_bytes: usize,
     ba_row_bytes: usize,
     verify_graphs: std::collections::HashMap<usize, GraphExec>,
+    verify_tree_graphs: std::collections::HashMap<usize, GraphExec>,
     verify_sample_graphs: std::collections::HashMap<usize, GraphExec>,
 }
 
@@ -1367,6 +1674,7 @@ enum Head {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Q35Arena {
     C1,
+    C1Tree,
     Batch,
     BatchRows,
 }
@@ -1977,6 +2285,13 @@ impl Qwen35Cuda {
         let n_gdn = self.local_cfg.n_gdn_layers().max(1);
         let lv = self.weights.local_vocab;
         let align = |n: usize| (n.max(1) + 255) & !255;
+        let tree_gdn_bytes = 16 * nv * 128 * 128 * if self.gdn_fp16 { 2 } else { 4 };
+        let d_tree_gdn_scratch = if q35_tree_max_branches() >= 2 {
+            Some(DeviceBuffer::alloc(&self.ctx, align(tree_gdn_bytes))?)
+        } else {
+            None
+        };
+        let d_tree_path = DeviceBuffer::alloc(&self.ctx, 256)?;
         self.dflash = Some(Q35DFlashState {
             dflash,
             dflash_w_out,
@@ -1987,9 +2302,12 @@ impl Qwen35Cuda {
             d_argmax: DeviceBuffer::alloc(&self.ctx, align(max_b * 4))?,
             d_replay_qkv: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * qkv_row_bytes))?,
             d_replay_ba: DeviceBuffer::alloc(&self.ctx, align(n_gdn * max_b * ba_row_bytes))?,
+            d_tree_gdn_scratch,
+            d_tree_path,
             qkv_row_bytes,
             ba_row_bytes,
             verify_graphs: std::collections::HashMap::new(),
+            verify_tree_graphs: std::collections::HashMap::new(),
             verify_sample_graphs: std::collections::HashMap::new(),
         });
         Ok(())
@@ -2359,14 +2677,15 @@ impl Qwen35Cuda {
         arena: Q35Arena,
     ) -> Result<()> {
         let (conv_state, gdn_state, kv_cache) = match arena {
-            Q35Arena::C1 => (self.d_conv_state.ptr(), self.d_gdn_state.ptr(), self.d_kv_cache.ptr()),
+            Q35Arena::C1 | Q35Arena::C1Tree => (self.d_conv_state.ptr(), self.d_gdn_state.ptr(), self.d_kv_cache.ptr()),
             Q35Arena::Batch | Q35Arena::BatchRows => (
                 self.d_conv_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
                 self.d_gdn_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
                 self.d_kv_batch.as_ref().expect("LUNATIC_SLOTS batched arena").ptr(),
             ),
         };
-        let batched = arena != Q35Arena::C1;
+        let tree_mode = arena == Q35Arena::C1Tree;
+        let batched = matches!(arena, Q35Arena::Batch | Q35Arena::BatchRows);
         let row_wise = arena == Q35Arena::BatchRows;
         let kv_slot_stride = if batched { self.kv_slot_stride_batch } else { 0 };
         // A row-wise wave addresses each row's slot and logical position per row; every other call passes
@@ -2530,7 +2849,27 @@ impl Qwen35Cuda {
                     };
                     // Row-wise waves always run the fused m1 pair (`grid.y = m` rows); `0x40000` tells it
                     // the prequant `ba` rows are `[m, nv]` beta + `[m, nv]` alpha rather than `[m, 2 * nv]`.
-                    if m == 1 || row_wise {
+                    if tree_mode {
+                        let tree_scratch = self
+                            .dflash
+                            .as_ref()
+                            .and_then(|d| d.d_tree_gdn_scratch.as_ref())
+                            .context("tree_mode requires d_tree_gdn_scratch")?
+                            .ptr();
+                        unsafe {
+                            self.kernels.launch("q4_gdn_conv_silu_tree", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                            ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
+                            self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            ga.d_state = 128 | fp16_flag;
+                            ga.row_slot = tree_scratch;
+                            self.kernels.launch("q4_gdn_state_step_tree", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            ga.row_slot = 0;
+                            ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
+                            ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 };
+                            ga.eps = -eps;
+                            self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        }
+                    } else if m == 1 || row_wise {
                         unsafe {
                             ga.d_state |= if split_ba { 0x40000 } else { 0 };
                             self.kernels.launch("q4_gdn_prep_m1", &pdl_cfg([(2 * nk + nv + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut ga)?;
@@ -2651,8 +2990,17 @@ impl Qwen35Cuda {
                     let gqa_rep = nh / nkv;
                     unsafe {
                         self.kernels.launch("q4_qsa_prep", &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut qa)?;
-                        // Row-wise rows are independent sequences: never the consecutive-token `prefill_tc`.
-                        if !row_wise && m > 4 {
+                        // Tree verify uses GQA-shared `q4_qsa_decode_gqa_part_v3` (6x-8x less KV BW) when `gqa_rep <= 8`.
+                        if tree_mode {
+                            let sk = Q35_SPLIT_K;
+                            qa.split_k_and_flags = (sk as i32) | if self.kv_q8 { 0x10000 } else { 0 };
+                            if gqa_rep <= 8 {
+                                self.kernels.launch("q4_qsa_decode_gqa_part_v3", &LaunchConfig::new([nkv as u32, sk as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
+                            } else {
+                                self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, sk as u32, m as u32], [256, 1, 1], &self.stream), &mut qa)?;
+                            }
+                            self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa)?;
+                        } else if !row_wise && m > 4 {
                             self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa)?;
                         } else if gqa_rep <= 8 {
                             // Split-K shrinks with `m` so a row-wise wave keeps the CTA count flat.
@@ -4686,6 +5034,136 @@ impl Qwen35Cuda {
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
 
+        // Calibrated best-first DFlash tree speculation (`LUNATIC_Q35_TREE=2|4|16`, greedy, 1D RoPE).
+        let tree_max_br = q35_tree_max_branches();
+        if tree_max_br >= 2
+            && sampling.is_none()
+            && self.mrope_delta == 0
+            && self.tp_ep.is_none()
+            && self.has_dflash()
+            && self.dflash.as_ref().is_some_and(|d| d.d_tree_gdn_scratch.is_some())
+        {
+            let e = self.full_cfg.n_embd as usize;
+            let cfg_bs = self.dflash.as_ref().unwrap().dflash.as_ref().unwrap().cfg.block_size;
+            let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(cfg_bs)
+                .clamp(2, cfg_bs.min(16));
+
+            while emitted < max_new && pos < self.ctx_cap {
+                let rem_ctx = self.ctx_cap - pos;
+                let rem_gen = max_new - emitted;
+                let max_nodes = req_bs.min(rem_ctx).min(16);
+                if max_nodes < 2 || rem_gen == 0 {
+                    let tv = std::time::Instant::now();
+                    next_tok = self.step_m1(next_tok, pos)?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    if !sink(next_tok) {
+                        break;
+                    }
+                    continue;
+                }
+
+                let td = std::time::Instant::now();
+                let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
+                let (prop, sel_parents) = {
+                    let head_wo = &self.weights.w_output;
+                    let df_st = self.dflash.as_mut().unwrap();
+                    let w_out = df_st.dflash_w_out.as_ref().unwrap_or(head_wo);
+                    df_st.dflash.as_mut().unwrap().propose_block_tree(
+                        &self.kernels,
+                        &self.stream,
+                        None,
+                        w_out,
+                        next_tok,
+                        Some((anc_ptr, true)),
+                        pos,
+                        max_nodes,
+                    )?
+                };
+                stats.draft_secs += td.elapsed().as_secs_f64();
+
+                let tree = if let Some(ref sp) = sel_parents {
+                    build_q35_tree_from_selector_parents(next_tok, &prop.tokens, sp, max_nodes)
+                } else {
+                    build_q35_best_first_tree(next_tok, &prop, max_nodes, rem_gen, tree_max_br)
+                };
+                let tv = std::time::Instant::now();
+                let is_linear = tree.save_mask == 0;
+                let preds = if is_linear {
+                    self.verify_dflash(&tree.tokens, pos)?
+                } else {
+                    self.verify_dflash_tree(&tree, pos)?
+                };
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+
+                // Walk exact verified path from root (`node = 0`).
+                let mut path = Vec::with_capacity(16);
+                let mut acc_toks = Vec::with_capacity(16);
+                let mut cur = 0usize;
+                path.push(0);
+                acc_toks.push(tree.tokens[0]);
+                let bonus = loop {
+                    let target_tok = preds[cur];
+                    let next_child = (cur + 1..tree.tokens.len())
+                        .find(|&c| tree.parent[c] == cur as i32 && tree.tokens[c] == target_tok);
+                    if let Some(c) = next_child {
+                        path.push(c);
+                        acc_toks.push(target_tok);
+                        cur = c;
+                    } else {
+                        break target_tok;
+                    }
+                };
+                let n_acc = path.len() - 1;
+
+                let mut stopped_at: Option<usize> = None;
+                for (j, &dt) in acc_toks[1..].iter().enumerate() {
+                    emitted += 1;
+                    if !sink(dt) || emitted >= max_new {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                }
+                let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                if is_linear && eff_keep == tree.tokens.len() {
+                    // O(1) full-accept swap when tree collapsed to a linear chain!
+                    self.live_slot = (self.live_slot + 1) % self.n_state_slots;
+                    let head_wo = &self.weights.w_output;
+                    if let Some(df_st) = &mut self.dflash {
+                        if let Some(df) = &mut df_st.dflash {
+                            let w_out = df_st.dflash_w_out.as_ref().unwrap_or(head_wo);
+                            df.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w_out, &acc_toks[..eff_keep])?;
+                            df.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+                        }
+                    }
+                } else {
+                    self.commit_dflash_tree_path(pos, &path[..eff_keep], &acc_toks[..eff_keep])?;
+                }
+                self.record_kv_written(pos, &acc_toks[..eff_keep]);
+                self.tok_hist.extend_from_slice(&acc_toks[..eff_keep]);
+                stats.rounds += 1;
+                stats.drafted += tree.tokens.len() - 1;
+                stats.accepted += n_acc;
+                pos += eff_keep;
+
+                if stopped_at.is_some() || emitted >= max_new {
+                    break;
+                }
+                emitted += 1;
+                next_tok = bonus;
+                if !sink(bonus) {
+                    break;
+                }
+            }
+            let _ = self.save_generation_prefix();
+            return Ok(stats);
+        }
+
         // Lossless external GGUF DFlash / DFlash 2 block speculative loop (`M = 2..=B`, O(1) full-accept swap + 0.25 ms replay!)
         if self.has_dflash() && self.tp_ep.is_none() && (sampling.is_none() || use_gpu_sample) {
             let e = self.full_cfg.n_embd as usize;
@@ -4976,6 +5454,489 @@ impl Qwen35Cuda {
                 break;
             }
         }
+        let _ = self.save_generation_prefix();
+        Ok(stats)
+    }
+
+    fn write_frame_tree(&self, pos0: usize, tree: &Q35DraftTree) -> Result<()> {
+        let mut fr = [0u32; 56];
+        fr[0] = pos0 as u32;
+        fr[1] = self.live_slot as u32;
+        fr[2] = self.n_state_slots as u32;
+        fr[3] = 2u32 | 8u32; // read-only scratch + tree mode
+        for i in 0..16 {
+            fr[4 + i] = tree.parent[i] as u32;
+            fr[20 + i] = tree.depth[i];
+            fr[36 + i] = tree.anc_mask[i];
+        }
+        fr[52] = tree.save_mask;
+        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
+    }
+
+    /// Read-only target verification over an arbitrary 2..=16-node draft tree (`Q35Arena::C1Tree`).
+    /// Returns target argmax `preds[0..m]` for every tree node (exact per-ancestor GDN + conv1d + RoPE + KV mask).
+    fn verify_dflash_tree(&mut self, tree: &Q35DraftTree, pos0: usize) -> Result<Vec<u32>> {
+        let m = tree.tokens.len();
+        ensure!((2..=16).contains(&m), "verify_dflash_tree m={m} out of 2..=16");
+        ensure!(pos0 + m <= self.ctx_cap, "verify_dflash_tree exceeds ctx_cap");
+        self.ctx.bind()?;
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&tree.tokens), &self.stream)?;
+        self.write_frame_tree(pos0, tree)?;
+        let use_graph = std::env::var("QWEN35_NO_GRAPH").ok().as_deref() != Some("1")
+            && self.moe_stream.is_none();
+        if use_graph {
+            let cached = self.dflash.as_ref().unwrap().verify_tree_graphs.contains_key(&m);
+            if !cached {
+                let cap = crate::runtime::Graph::begin_capture_relaxed(&self.stream)?;
+                self.launch_trunk_body_ex(m, Head::VerifyAll, false, false, true, true, Q35Arena::C1Tree)?;
+                let ge = cap.end()?.instantiate(0)?;
+                ge.upload(&self.stream)?;
+                self.dflash.as_mut().unwrap().verify_tree_graphs.insert(m, ge);
+            }
+            let ge = self.dflash.as_ref().unwrap().verify_tree_graphs.get(&m).unwrap();
+            ge.launch(&self.stream)?;
+        } else {
+            self.launch_trunk_body_ex(m, Head::VerifyAll, false, false, true, true, Q35Arena::C1Tree)?;
+        }
+        self.last_head_row0 = 0;
+        self.stream.synchronize()?;
+        let mut out = vec![0u32; m];
+        if m > 4 {
+            let df = self.dflash.as_ref().unwrap();
+            df.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        } else {
+            self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        }
+        Ok(out)
+    }
+
+    /// Commit winning tree path `path[0..eff_keep]` (`path[0] == 0`, strictly increasing):
+    /// 1. Compacts Attention KV `pos0 + path[r] -> pos0 + r` across all QSA layers.
+    /// 2. Replays GDN + conv1d state along `path[0..eff_keep]` into `live_slot`.
+    /// 3. Commits DFlash taps and updates dynamic shortlist for `accepted_toks[0..eff_keep]`.
+    fn commit_dflash_tree_path(&mut self, pos0: usize, path: &[usize], accepted_toks: &[u32]) -> Result<()> {
+        let eff_keep = path.len();
+        ensure!(eff_keep >= 1 && eff_keep == accepted_toks.len(), "invalid tree commit path");
+        let need_compact = eff_keep > 1 && path.iter().enumerate().any(|(r, &n)| r != n);
+        if need_compact {
+            let mut path_i32 = [0i32; 16];
+            for (r, &n) in path.iter().enumerate() {
+                path_i32[r] = n as i32;
+            }
+            let path_ptr = {
+                let df = self.dflash.as_ref().context("DFlash not attached")?;
+                df.d_tree_path.write_async(0, bytemuck::cast_slice(&path_i32[..eff_keep]), &self.stream)?;
+                df.d_tree_path.ptr()
+            };
+            self.write_frame_1d(pos0, 0)?;
+            let n_qsa = self
+                .weights
+                .layers
+                .iter()
+                .filter(|l| !matches!(l.attn, DevQ35Attn::Gdn { .. }))
+                .count() as i32;
+            let mut qa = Q4QsaArgs {
+                kv_cache: self.d_kv_cache.ptr(),
+                frame: self.scratch.d_frame.ptr(),
+                m: eff_keep as i32,
+                layer: n_qsa,
+                ctx: self.ctx_cap as i32,
+                n_kv: self.local_cfg.head_count_kv as i32,
+                split_k_and_flags: if self.kv_q8 { 0x10000 } else { 0 },
+                row_slot: path_ptr,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch(
+                    "q4_qsa_commit_tree_kv",
+                    &LaunchConfig::new([n_qsa as u32, 1, 1], [256, 1, 1], &self.stream),
+                    &mut qa,
+                )?;
+            }
+        }
+        if need_compact {
+            self.replay_gdn_tree_path(pos0, path)?;
+        } else {
+            self.replay_gdn_accepted(pos0, eff_keep)?;
+        }
+        {
+            let head_wo = &self.weights.w_output;
+            if let Some(df_st) = &mut self.dflash {
+                if let Some(df) = &mut df_st.dflash {
+                    let w_out = df_st.dflash_w_out.as_ref().unwrap_or(head_wo);
+                    df.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w_out, accepted_toks)?;
+                    if need_compact {
+                        for (r, &node) in path.iter().enumerate() {
+                            df.commit_taps_async(&self.kernels, &self.stream, pos0 + r, node, 1)?;
+                        }
+                    } else {
+                        df.commit_taps_async(&self.kernels, &self.stream, pos0, 0, eff_keep)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_gdn_tree_path(&mut self, pos0: usize, path: &[usize]) -> Result<()> {
+        let n_keep = path.len();
+        if n_keep == 0 {
+            return Ok(());
+        }
+        let df = self.dflash.as_ref().context("DFlash not attached")?;
+        let max_b = df.max_b;
+        let qkv_rb = df.qkv_row_bytes;
+        let ba_rb = df.ba_row_bytes;
+        let rqkv_ptr = df.d_replay_qkv.ptr();
+        let rba_ptr = df.d_replay_ba.ptr();
+        let nk = self.local_cfg.n_group as usize;
+        let nv = self.local_cfg.dt_rank as usize;
+        let cd = self.local_cfg.conv_dim();
+        let n_gdn = self.full_cfg.n_gdn_layers() as i32;
+        let eps = self.full_cfg.rms_eps;
+        let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
+
+        let path_ptr = df.d_tree_path.ptr();
+        let qkv_floats = qkv_rb / 4;
+
+        self.write_frame_1d(pos0, 0)?;
+        for lw in &self.weights.layers {
+            if let DevQ35Attn::Gdn { gdn_idx, w_qkvz, w_ba, conv_w, ssm_dt, ssm_a, ssm_norm, .. } = &lw.attn {
+                let gi = *gdn_idx as usize;
+                let split_qkvz = matches!(w_qkvz, DevQ35GdnQkvz::Split { .. });
+                let split_ba = matches!(w_ba, DevQ35GdnBa::Split { .. });
+                let qkv_src = rqkv_ptr + (gi * max_b * qkv_rb) as u64;
+                let ba_src = rba_ptr + (gi * max_b * ba_rb) as u64;
+
+                let mut gath = Q4GdnArgs {
+                    qkvz: qkv_src,
+                    qkv_silu: self.scratch.d_qkv.ptr(),
+                    ba: ba_src,
+                    gb: self.scratch.d_ba.ptr(),
+                    m: n_keep as i32,
+                    gdn_idx: max_b as i32,
+                    n_v_heads: nv as i32,
+                    d_state: (qkv_floats as i32) | if split_ba { 0x10000 } else { 0 },
+                    row_slot: path_ptr,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "q4_gdn_gather_replay_path",
+                        &LaunchConfig::new([n_keep as u32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut gath,
+                    )?;
+                }
+                let mut ga = Q4GdnArgs {
+                    qkvz: self.scratch.d_qkv.ptr(),
+                    ba: self.scratch.d_ba.ptr(),
+                    conv_w: conv_w.ptr(),
+                    conv_state: self.d_conv_state.ptr(),
+                    qkv_silu: self.scratch.d_qkv_silu.ptr(),
+                    ssm_dt: ssm_dt.ptr(),
+                    ssm_a: ssm_a.ptr(),
+                    gb: self.scratch.d_gb.ptr(),
+                    gdn_state: self.d_gdn_state.ptr(),
+                    delta_out: self.scratch.d_delta_out.ptr(),
+                    ssm_norm: ssm_norm.ptr(),
+                    out_bf16: self.scratch.d_gdn_bf16.ptr(),
+                    out_q8: self.scratch.d_gdn_q8.ptr(),
+                    out_ds: self.scratch.d_gdn_ds.ptr(),
+                    frame: self.scratch.d_frame.ptr(),
+                    m: n_keep as i32,
+                    gdn_idx: gi as i32,
+                    n_gdn,
+                    n_k_heads: nk as i32,
+                    n_v_heads: nv as i32,
+                    d_state: 128 | if split_qkvz { 0x10000 } else { 0 },
+                    eps,
+                    flags: 0,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_gdn_conv_silu", &LaunchConfig::new([(cd as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                    ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
+                    self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, n_keep as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    ga.d_state = 128 | fp16_flag;
+                    self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lockstep `TP=2` greedy DFlash / DFlash-2 speculative decoding with calibrated best-first tree
+    /// support (`LUNATIC_Q35_TREE=4` default, `0` = linear chain). Rank 0 owns `DFlashCuda` and
+    /// broadcasts either linear batches or DFS-ordered trees via `TpQ35TreeSync`; Rank 1 mirrors
+    /// verification, KV compaction, and GDN replay in exact lockstep.
+    pub fn generate_stream_dflash_tree_synced(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        tree_sync: (&TpQ35TreeSync, bool),
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let (sync, is_leader) = tree_sync;
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut next_tok = self.prefill(prompt, false)?;
+        let _ = self.save_generation_prefix();
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        if max_new == 0 {
+            if is_leader {
+                sync.abort();
+            }
+            return Ok(stats);
+        }
+        if is_leader && !sink(next_tok) {
+            sync.abort();
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        let mut round = 0u64;
+
+        if is_leader {
+            let e = self.full_cfg.n_embd as usize;
+            let cfg_bs = self
+                .dflash
+                .as_ref()
+                .and_then(|d| d.dflash.as_ref())
+                .context("Qwen35 DFlash not attached")?
+                .cfg
+                .block_size;
+            let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(cfg_bs)
+                .clamp(2, cfg_bs.min(16));
+            let tree_max_br = if self.mrope_delta == 0
+                && self.dflash.as_ref().is_some_and(|d| d.d_tree_gdn_scratch.is_some())
+            {
+                q35_tree_max_branches()
+            } else {
+                0
+            };
+            let p_min_lin: f32 = std::env::var("LUNATIC_DFLASH_PMIN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(if cfg_bs > 8 { 0.25 } else { 0.0 });
+
+            while emitted < max_new && pos < self.ctx_cap {
+                round += 1;
+                let rem_ctx = self.ctx_cap - pos;
+                let rem_gen = max_new - emitted;
+                let block_len = req_bs.min(rem_ctx).min(if tree_max_br >= 2 { 16 } else { rem_gen + 1 });
+                if block_len < 2 || rem_gen == 0 {
+                    sync.publish_step(round, Q35TreeStepMsg::M1(next_tok));
+                    let tv = std::time::Instant::now();
+                    next_tok = self.step_m1(next_tok, pos)?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    let done = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
+                    sync.publish_post(
+                        round,
+                        Q35TreePostMsg {
+                            path: vec![0],
+                            acc_toks: vec![next_tok],
+                            is_linear_full: false,
+                            done,
+                        },
+                    );
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+
+                let td = std::time::Instant::now();
+                let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
+                let (prop, sel_parents) = {
+                    let head_wo = &self.weights.w_output;
+                    let df_st = self.dflash.as_mut().unwrap();
+                    let w_out = df_st.dflash_w_out.as_ref().unwrap_or(head_wo);
+                    if tree_max_br >= 2 {
+                        df_st.dflash.as_mut().unwrap().propose_block_tree(
+                            &self.kernels,
+                            &self.stream,
+                            None,
+                            w_out,
+                            next_tok,
+                            Some((anc_ptr, true)),
+                            pos,
+                            block_len,
+                        )?
+                    } else {
+                        let p = df_st.dflash.as_mut().unwrap().propose_block(
+                            &self.kernels,
+                            &self.stream,
+                            None,
+                            w_out,
+                            next_tok,
+                            Some((anc_ptr, true)),
+                            pos,
+                            block_len,
+                        )?;
+                        (p, None)
+                    }
+                };
+                stats.draft_secs += td.elapsed().as_secs_f64();
+
+                let (tree, is_linear) = if tree_max_br >= 2 {
+                    let t = if let Some(ref sp) = sel_parents {
+                        build_q35_tree_from_selector_parents(next_tok, &prop.tokens, sp, block_len)
+                    } else {
+                        build_q35_best_first_tree(next_tok, &prop, block_len, rem_gen, tree_max_br)
+                    };
+                    let lin = t.save_mask == 0;
+                    (t, lin)
+                } else {
+                    let d_use = if p_min_lin > 0.0 {
+                        prop.p1.iter().take_while(|&&p| p >= p_min_lin).count().max(1)
+                    } else {
+                        prop.tokens.len()
+                    };
+                    let mut tokens = Vec::with_capacity(1 + d_use);
+                    tokens.push(next_tok);
+                    tokens.extend_from_slice(&prop.tokens[..d_use]);
+                    let mut parent = [-1i32; 16];
+                    let mut depth = [0u32; 16];
+                    let mut anc_mask = [0u32; 16];
+                    anc_mask[0] = 1u32;
+                    for i in 1..tokens.len() {
+                        parent[i] = (i - 1) as i32;
+                        depth[i] = i as u32;
+                        anc_mask[i] = anc_mask[i - 1] | (1u32 << i);
+                    }
+                    (Q35DraftTree { tokens, parent, depth, anc_mask, save_mask: 0 }, true)
+                };
+
+                if is_linear {
+                    sync.publish_step(round, Q35TreeStepMsg::Linear(tree.tokens.clone()));
+                } else {
+                    sync.publish_step(round, Q35TreeStepMsg::Tree(tree.clone()));
+                }
+
+                let tv = std::time::Instant::now();
+                let preds = if is_linear {
+                    self.verify_dflash(&tree.tokens, pos)?
+                } else {
+                    self.verify_dflash_tree(&tree, pos)?
+                };
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+
+                let mut path = Vec::with_capacity(16);
+                let mut acc_toks = Vec::with_capacity(16);
+                let mut cur = 0usize;
+                path.push(0);
+                acc_toks.push(tree.tokens[0]);
+                let bonus = loop {
+                    let target_tok = preds[cur];
+                    let next_child = (cur + 1..tree.tokens.len())
+                        .find(|&c| tree.parent[c] == cur as i32 && tree.tokens[c] == target_tok);
+                    if let Some(c) = next_child {
+                        path.push(c);
+                        acc_toks.push(target_tok);
+                        cur = c;
+                    } else {
+                        break target_tok;
+                    }
+                };
+                let n_acc = path.len() - 1;
+
+                let mut stopped_at: Option<usize> = None;
+                for (j, &dt) in acc_toks[1..].iter().enumerate() {
+                    emitted += 1;
+                    if !sink(dt) || emitted >= max_new {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                }
+                let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                let is_linear_full = is_linear && eff_keep == tree.tokens.len();
+                let done = if stopped_at.is_some() || emitted >= max_new {
+                    true
+                } else {
+                    emitted += 1;
+                    next_tok = bonus;
+                    !sink(bonus) || emitted >= max_new || pos + eff_keep >= self.ctx_cap
+                };
+                sync.publish_post(
+                    round,
+                    Q35TreePostMsg {
+                        path: path[..eff_keep].to_vec(),
+                        acc_toks: acc_toks[..eff_keep].to_vec(),
+                        is_linear_full,
+                        done,
+                    },
+                );
+                if is_linear_full {
+                    self.live_slot = (self.live_slot + 1) % self.n_state_slots;
+                    let head_wo = &self.weights.w_output;
+                    if let Some(df_st) = &mut self.dflash {
+                        if let Some(df) = &mut df_st.dflash {
+                            let w_out = df_st.dflash_w_out.as_ref().unwrap_or(head_wo);
+                            df.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w_out, &acc_toks[..eff_keep])?;
+                            df.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+                        }
+                    }
+                } else {
+                    self.commit_dflash_tree_path(pos, &path[..eff_keep], &acc_toks[..eff_keep])?;
+                }
+                self.record_kv_written(pos, &acc_toks[..eff_keep]);
+                self.tok_hist.extend_from_slice(&acc_toks[..eff_keep]);
+                stats.rounds += 1;
+                stats.drafted += tree.tokens.len() - 1;
+                stats.accepted += n_acc;
+                pos += eff_keep;
+                if done {
+                    break;
+                }
+            }
+            sync.abort();
+        } else {
+            loop {
+                round += 1;
+                let Some(step) = sync.wait_step(round) else {
+                    break;
+                };
+                match step {
+                    Q35TreeStepMsg::M1(tok) => {
+                        let _ = self.step_m1(tok, pos)?;
+                        pos += 1;
+                        let Some(post) = sync.wait_post(round) else { break };
+                        if post.done {
+                            break;
+                        }
+                        continue;
+                    }
+                    Q35TreeStepMsg::Linear(toks) => {
+                        let _ = self.verify_dflash(&toks, pos)?;
+                    }
+                    Q35TreeStepMsg::Tree(tree) => {
+                        let _ = self.verify_dflash_tree(&tree, pos)?;
+                    }
+                }
+                let Some(post) = sync.wait_post(round) else {
+                    break;
+                };
+                if post.is_linear_full {
+                    self.live_slot = (self.live_slot + 1) % self.n_state_slots;
+                } else {
+                    self.commit_dflash_tree_path(pos, &post.path, &post.acc_toks)?;
+                }
+                self.record_kv_written(pos, &post.acc_toks);
+                self.tok_hist.extend_from_slice(&post.acc_toks);
+                pos += post.path.len();
+                if post.done {
+                    break;
+                }
+            }
+        }
+
         let _ = self.save_generation_prefix();
         Ok(stats)
     }

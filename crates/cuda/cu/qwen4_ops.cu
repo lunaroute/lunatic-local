@@ -2190,6 +2190,45 @@ LF_KERNEL(q4_gdn_conv_silu, Q4GdnArgs) {
     }
 }
 
+// Read-only tree-aware causal `conv1d` (`kern = 4`) + SiLU for DFlash tree verification (`2 <= m <= 16`).
+// Reads `parent[0..16]` (`int32_t`) from `a.frame[4..20]`; never mutates `a.conv_state`.
+LF_KERNEL(q4_gdn_conv_silu_tree, Q4GdnArgs) {
+    int c = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    int d_state = a.d_state & 0xFFFF;
+    bool split_qkvz = (a.d_state & 0x10000) != 0;
+    int key_dim = a.n_k_heads * d_state;
+    int val_dim = a.n_v_heads * d_state;
+    int conv_dim = 2 * key_dim + val_dim;
+    int qkvz_dim = split_qkvz ? conv_dim : (conv_dim + val_dim);
+    if (c >= conv_dim || a.m <= 0 || a.m > 16) return;
+
+    uint32_t src_slot = a.frame[1];
+    int64_t snap_stride = (int64_t)a.n_gdn * conv_dim * 3;
+    int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)a.gdn_idx * conv_dim * 3 + (int64_t)c * 3;
+    float h0 = a.conv_state[sso + 0], h1 = a.conv_state[sso + 1], h2 = a.conv_state[sso + 2];
+    const float* cw = a.conv_w + (int64_t)c * 4;
+    float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+
+    for (int i = 0; i < a.m; ++i) {
+        int p1 = (int)a.frame[4 + i];
+        int p2 = (p1 >= 0) ? (int)a.frame[4 + p1] : -1;
+        int p3 = (p2 >= 0) ? (int)a.frame[4 + p2] : -1;
+        float x = a.qkvz[(int64_t)i * qkvz_dim + c];
+        float c0, c1, c2;
+        if (p1 < 0) {
+            c0 = h0; c1 = h1; c2 = h2;
+        } else if (p2 < 0) {
+            c0 = h1; c1 = h2; c2 = a.qkvz[(int64_t)p1 * qkvz_dim + c];
+        } else if (p3 < 0) {
+            c0 = h2; c1 = a.qkvz[(int64_t)p2 * qkvz_dim + c]; c2 = a.qkvz[(int64_t)p1 * qkvz_dim + c];
+        } else {
+            c0 = a.qkvz[(int64_t)p3 * qkvz_dim + c]; c1 = a.qkvz[(int64_t)p2 * qkvz_dim + c]; c2 = a.qkvz[(int64_t)p1 * qkvz_dim + c];
+        }
+        float y = c0 * w0 + c1 * w1 + c2 * w2 + x * w3;
+        a.qkv_silu[(int64_t)i * conv_dim + c] = lf_silu(y);
+    }
+}
+
 // Parallel M-tiled causal `conv1d` (`kern = 4`) + SiLU for prefill (`!ring`, `m >= 16`) -> 11x faster!
 // Stage 1 (`q4_gdn_conv_silu_par`): read-only `conv_state`, `grid = [ceil(conv_dim / 256), ceil(M / 16), 1]`, `block = [256, 1, 1]`.
 LF_KERNEL(q4_gdn_conv_silu_par, Q4GdnArgs) {
@@ -2368,6 +2407,99 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             q4_store_st4(a.gdn_state, (int64_t)dst_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, st[r], fp16_state);
+        }
+    }
+}
+
+// Read-only tree-aware GDN recurrence (`2 <= m <= 16`) for calibrated best-first DFlash tree verification.
+// Reads `parent[0..16]` from `a.frame[4..20]` and branch-point `save_mask` from `a.frame[52]`.
+// Uses `a.row_slot` as a single-layer temporary `tree_scratch` (`[16, n_v_heads, 128, 128]`), never mutating `a.gdn_state`.
+// On a linear chain (`save_mask == 0`, `parent[m] == m - 1`), incurs ZERO `tree_scratch` reads or writes.
+LF_KERNEL(q4_gdn_state_step_tree, Q4GdnArgs) {
+    int h = (int)blockIdx.x;
+    int chunk = (int)blockIdx.y; // 0..3
+    if (h >= a.n_v_heads || chunk >= 4 || (a.d_state & 0xFFFF) != 128 || a.m <= 0 || a.m > 16) return;
+
+    int lane = (int)threadIdx.x & 31;
+    int warp = (int)threadIdx.x >> 5; // 0..3
+    bool fp16_state = (a.d_state & 0x20000) != 0;
+    int khead = h % a.n_k_heads;
+    int key_dim = a.n_k_heads * 128;
+    int val_dim = a.n_v_heads * 128;
+    int conv_dim = 2 * key_dim + val_dim;
+    float scale = rsqrtf(128.f);
+
+    uint32_t src_slot = a.frame[1];
+    uint32_t save_mask = a.frame[52];
+    int64_t snap_stride4 = (int64_t)a.n_gdn * a.n_v_heads * 128 * 32;
+    int64_t head_base4 = ((int64_t)a.gdn_idx * a.n_v_heads + h) * 128 * 32;
+    int64_t tree_node_stride4 = (int64_t)a.n_v_heads * 128 * 32;
+    int64_t tree_head_off4 = (int64_t)h * 128 * 32;
+    void* tree_scratch = (void*)a.row_slot;
+
+    const float4* qkv4_all = (const float4*)a.qkv_silu;
+    int cd4 = conv_dim >> 2;
+    int qb4 = (khead * 128) >> 2;
+    int kb4 = (key_dim + khead * 128) >> 2;
+    int j_start = chunk * 32 + warp * 8;
+    int v_head_off = 2 * key_dim + h * 128;
+
+    float4 st[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        st[r] = q4_load_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, fp16_state);
+    }
+
+    int cur_node = -1;
+    for (int m = 0; m < a.m; ++m) {
+        int p = (int)a.frame[4 + m];
+        if (p != cur_node) {
+            if (p < 0) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    st[r] = q4_load_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, fp16_state);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    st[r] = q4_load_st4(tree_scratch, (int64_t)p * tree_node_stride4 + tree_head_off4 + (j_start + r) * 32 + lane, fp16_state);
+                }
+            }
+        }
+
+        float4 qv = qkv4_all[(int64_t)m * cd4 + qb4 + lane];
+        float4 kv = qkv4_all[(int64_t)m * cd4 + kb4 + lane];
+        float dec = __expf(a.gb[(int64_t)m * 2 * a.n_v_heads + h]);
+        float beta = a.gb[(int64_t)m * 2 * a.n_v_heads + a.n_v_heads + h];
+        const float* v_tok = a.qkv_silu + (int64_t)m * conv_dim + v_head_off;
+        float* o_tok = a.delta_out + (int64_t)m * val_dim + h * 128;
+
+        float4 v0 = __ldg((const float4*)(v_tok + j_start));
+        float4 v1 = __ldg((const float4*)(v_tok + j_start + 4));
+        float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        float o_arr[8];
+
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            st[r].x *= dec; st[r].y *= dec; st[r].z *= dec; st[r].w *= dec;
+            float dk = lf_warp_sum(st[r].x * kv.x + st[r].y * kv.y + st[r].z * kv.z + st[r].w * kv.w);
+            float dl = (v_arr[r] - dk) * beta;
+            st[r].x = fmaf(kv.x, dl, st[r].x);
+            st[r].y = fmaf(kv.y, dl, st[r].y);
+            st[r].z = fmaf(kv.z, dl, st[r].z);
+            st[r].w = fmaf(kv.w, dl, st[r].w);
+            o_arr[r] = lf_warp_sum(st[r].x * qv.x + st[r].y * qv.y + st[r].z * qv.z + st[r].w * qv.w) * scale;
+        }
+        if ((save_mask & (1u << m)) != 0u) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                q4_store_st4(tree_scratch, (int64_t)m * tree_node_stride4 + tree_head_off4 + (j_start + r) * 32 + lane, st[r], fp16_state);
+            }
+        }
+        cur_node = m;
+        if (lane == 0) {
+            *(float4*)(o_tok + j_start) = make_float4(o_arr[0], o_arr[1], o_arr[2], o_arr[3]);
+            *(float4*)(o_tok + j_start + 4) = make_float4(o_arr[4], o_arr[5], o_arr[6], o_arr[7]);
         }
     }
 }
@@ -3539,7 +3671,9 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
     int wid = tid >> 5;
     int lane = tid & 31;
     uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
-    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
+    bool tree_mode = !a.row_pos && ((a.frame[3] & 8u) != 0u);
+    uint32_t phys_pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
+    uint32_t rope_pos = tree_mode ? (a.frame[0] + a.frame[20 + m]) : phys_pos;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     bool kv_only = (a.split_k_and_flags & 0x20000) != 0;
 
@@ -3556,7 +3690,7 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
         float tot = (lane < 8) ? sm[lane] : 0.f;
         float sc = rsqrtf(lf_warp_sum(tot) * (1.f / 256.f) + a.eps);
         qv = qv * sc * a.qk_norms[tid];
-        qv = q4_apply_partial_imrope(qv, tid, q4_read_mrope_offset(a.frame, m, 0, pos), a.n_rot, a.rope_base, sm_rope);
+        qv = q4_apply_partial_imrope(qv, tid, q4_read_mrope_offset(a.frame, m, 0, rope_pos), a.n_rot, a.rope_base, sm_rope);
         a.q_out[out_base + tid] = qv;
     } else if (wg < a.n_head + a.n_kv) {
         int h = wg - a.n_head;
@@ -3576,19 +3710,19 @@ LF_KERNEL(q4_qsa_prep, Q4QsaArgs) {
         float tot = (lane < 8) ? sm[lane] : 0.f;
         float sc = rsqrtf(lf_warp_sum(tot) * (1.f / 256.f) + a.eps);
         kv = kv * sc * a.qk_norms[256 + tid];
-        kv = q4_apply_partial_imrope(kv, tid, q4_read_mrope_offset(a.frame, m, 0, pos), a.n_rot, a.rope_base, sm_rope);
+        kv = q4_apply_partial_imrope(kv, tid, q4_read_mrope_offset(a.frame, m, 0, rope_pos), a.n_rot, a.rope_base, sm_rope);
         if (!kv_q8) {
             float kv_hi = __shfl_xor_sync(0xffffffffu, kv, 1);
             float vv_hi = __shfl_xor_sync(0xffffffffu, vv, 1);
             if ((tid & 1) == 0) {
                 int64_t slot_stride = 2LL * a.n_kv * 128;
-                int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
+                int64_t base = ((int64_t)a.layer * a.ctx + phys_pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
                 a.kv_cache[base + (int64_t)h * 128 + (tid >> 1)] = q4_pack_half2(kv, kv_hi);
                 a.kv_cache[base + (int64_t)(a.n_kv + h) * 128 + (tid >> 1)] = q4_pack_half2(vv, vv_hi);
             }
         } else {
             int64_t slot_stride = 2LL * a.n_kv * 68;
-            int64_t base = ((int64_t)a.layer * a.ctx + pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
+            int64_t base = ((int64_t)a.layer * a.ctx + phys_pos) * slot_stride + (int64_t)sl * a.kv_slot_stride;
             q4_store_kv_q8(a.kv_cache + base + (int64_t)h * 68, kv, tid, wid, lane, sm_kv);
             q4_store_kv_q8(a.kv_cache + base + (int64_t)(a.n_kv + h) * 68, vv, tid, wid, lane, sm_kv);
         }
@@ -4163,7 +4297,10 @@ LF_KERNEL(q4_qsa_attn_splitk_part, Q4QsaArgs) {
     int lane = tid & 31;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
-    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
+    bool tree_mode = !a.row_pos && ((a.frame[3] & 8u) != 0u);
+    uint32_t pos0 = a.frame[0];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : pos0 + (uint32_t)m;
+    uint32_t tree_mask = tree_mode ? a.frame[36 + m] : 0u;
     int gqa_rep = a.n_head / a.n_kv;
     int kvh = h / gqa_rep;
     float qv = a.q_out[((int64_t)m * a.n_head + h) * 256 + tid] * a.kq_scale;
@@ -4179,12 +4316,15 @@ LF_KERNEL(q4_qsa_attn_splitk_part, Q4QsaArgs) {
     float acc = 0.f;
 
     uint32_t n_pool = (pos + 1u) >> 2;
-    if (n_pool <= (uint32_t)a.top_blk) {
-        uint32_t seq_len = pos + 1u;
+    if (tree_mode || n_pool <= (uint32_t)a.top_blk) {
+        uint32_t seq_len = tree_mode ? (pos0 + (uint32_t)a.m) : (pos + 1u);
         uint32_t per = (seq_len + (uint32_t)split_k - 1u) / (uint32_t)split_k;
         uint32_t p_lo = (uint32_t)sk * per;
         uint32_t p_hi = min(seq_len, p_lo + per);
         for (uint32_t p = p_lo; p < p_hi; ++p) {
+            if (tree_mode && p >= pos0 && ((tree_mask & (1u << (p - pos0))) == 0u)) {
+                continue;
+            }
             int64_t p_off = (int64_t)p * slot_stride;
             float kv = q4_load_kv_elem(k_base + p_off, tid, wid, kv_q8);
             float prod = lf_warp_sum(qv * kv);
@@ -5460,7 +5600,9 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
     int h = kvh * gqa_rep + wid;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     uint32_t sl = a.row_slot ? (uint32_t)__ldg(a.row_slot + m) : a.frame[1];
-    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : a.frame[0] + (uint32_t)m;
+    bool tree_mode = !a.row_pos && ((a.frame[3] & 8u) != 0u);
+    uint32_t pos0 = a.frame[0];
+    uint32_t pos = a.row_pos ? (uint32_t)__ldg(a.row_pos + m) : pos0 + (uint32_t)m;
 
     float q[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     if (wid < gqa_rep) {
@@ -5550,8 +5692,8 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
 
     uint32_t w4 = (uint32_t)(wid & 3);
     uint32_t n_pool = (pos + 1u) >> 2;
-    if (n_pool <= (uint32_t)a.top_blk) {
-        uint32_t seq_len = pos + 1u;
+    if (tree_mode || n_pool <= (uint32_t)a.top_blk) {
+        uint32_t seq_len = tree_mode ? pos0 : (pos + 1u);
         uint32_t per = (seq_len + (uint32_t)split_k - 1u) / (uint32_t)split_k;
         uint32_t p_lo = (uint32_t)sk * per;
         uint32_t p_hi = min(seq_len, p_lo + per);
@@ -5566,6 +5708,43 @@ LF_DEV void q4_qsa_decode_gqa_part_v3_impl(const Q4QsaArgs& a) {
             __syncthreads();
             if (n_tile == 4u) attend_tile4(buf); else attend_tail(buf, n_tile);
             buf ^= 1;
+        }
+        if (tree_mode && sk == split_k - 1) {
+            uint32_t mask = a.frame[36 + m];
+            uint32_t tp0 = 0u, tp1 = 0u, tp2 = 0u, tp3 = 0u;
+            uint32_t cnt = 0u;
+            for (int j = 0; j < a.m; ++j) {
+                if ((mask & (1u << j)) != 0u) {
+                    uint32_t p_cur = pos0 + (uint32_t)j;
+                    if (cnt == 0u) tp0 = p_cur;
+                    else if (cnt == 1u) tp1 = p_cur;
+                    else if (cnt == 2u) tp2 = p_cur;
+                    else tp3 = p_cur;
+                    cnt += 1u;
+                    if (cnt == 4u) {
+                        if (wid < 8) {
+                            uint32_t tp = (w4 == 0u) ? tp0 : ((w4 == 1u) ? tp1 : ((w4 == 2u) ? tp2 : tp3));
+                            int64_t off = (int64_t)tp * slot_stride;
+                            if (wid < 4) s_k[buf][w4][lane] = q4_warp_load_kv256_h8(k_base + off, lane, kv_q8);
+                            else         s_v[buf][w4][lane] = q4_warp_load_kv256_h8(v_base + off, lane, kv_q8);
+                        }
+                        __syncthreads();
+                        attend_tile4(buf);
+                        buf ^= 1;
+                        cnt = 0u;
+                    }
+                }
+            }
+            if (cnt > 0u) {
+                if (wid < 8 && w4 < cnt) {
+                    uint32_t tp = (w4 == 0u) ? tp0 : ((w4 == 1u) ? tp1 : ((w4 == 2u) ? tp2 : tp3));
+                    int64_t off = (int64_t)tp * slot_stride;
+                    if (wid < 4) s_k[buf][w4][lane] = q4_warp_load_kv256_h8(k_base + off, lane, kv_q8);
+                    else         s_v[buf][w4][lane] = q4_warp_load_kv256_h8(v_base + off, lane, kv_q8);
+                }
+                __syncthreads();
+                attend_tail(buf, cnt);
+            }
         }
     } else {
         uint32_t top_b = (uint32_t)a.top_blk;
@@ -7144,6 +7323,73 @@ LF_KERNEL(q4_argmax_stage2, Q4ArgmaxArgs) {
         int32_t out_i = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
         if (out_i < 0 || (a.vocab > 0 && out_i >= a.vocab)) out_i = 0;
         a.out_toks[m] = out_i;
+    }
+    lf_pdl_launch();
+}
+
+// Compact winning tree path KV slots `pos0 + path[r] -> pos0 + r` (`r = 1..a.m`, `path[r] >= r` strictly increasing)
+// across all `a.layer` (= `n_qsa_layers`) layers in ONE launch (`grid = [n_qsa_layers, 1, 1]`, `block = [256, 1, 1]`).
+// `a.frame[0] = pos0`, `a.frame[1] = live_slot`, `a.row_slot = const int32_t* path[0..a.m]`.
+LF_KERNEL(q4_qsa_commit_tree_kv, Q4QsaArgs) {
+    lf_pdl_wait();
+    int il = (int)blockIdx.x;
+    if (il >= a.layer || a.m <= 1) { lf_pdl_launch(); return; }
+    int tid = (int)threadIdx.x;
+    bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
+    int head_u32 = kv_q8 ? 68 : 128;
+    int64_t slot_stride = 2LL * a.n_kv * head_u32;
+    uint32_t pos0 = a.frame[0];
+    uint32_t sl = a.frame[1];
+    uint32_t* base = a.kv_cache + (int64_t)sl * a.kv_slot_stride + (int64_t)il * a.ctx * slot_stride;
+    for (int r = 1; r < a.m; ++r) {
+        int src_node = a.row_slot[r];
+        if (src_node != r) {
+            const uint32_t* sp = base + (int64_t)(pos0 + (uint32_t)src_node) * slot_stride;
+            uint32_t* dp = base + (int64_t)(pos0 + (uint32_t)r) * slot_stride;
+            for (int64_t i = tid; i < slot_stride; i += 256) {
+                dp[i] = sp[i];
+            }
+            __syncthreads();
+        }
+    }
+    lf_pdl_launch();
+}
+
+// Gather winning tree path `path[0..a.m]` rows from `d_replay_qkv` (`a.qkvz`) -> `d_qkv` (`a.qkv_silu`)
+// and `d_replay_ba` (`a.ba`) -> `d_ba` (`a.gb`) in ONE launch per GDN layer (`grid = [a.m, 1, 1], block = [256, 1, 1]`).
+// `a.row_slot = const int32_t* path`, `a.gdn_idx = max_b`, `a.d_state = qkv_row_floats | (split_ba ? 0x10000 : 0)`.
+LF_KERNEL(q4_gdn_gather_replay_path, Q4GdnArgs) {
+    lf_pdl_wait();
+    int r = (int)blockIdx.x;
+    if (r >= a.m) { lf_pdl_launch(); return; }
+    int tid = (int)threadIdx.x;
+    int node = a.row_slot[r];
+    int qkv_floats = a.d_state & 0xFFFF;
+    bool split_ba = (a.d_state & 0x10000) != 0;
+    int max_b = a.gdn_idx;
+    int nv = a.n_v_heads;
+
+    const float* qkv_src = a.qkvz + (int64_t)node * qkv_floats;
+    float* qkv_dst = a.qkv_silu + (int64_t)r * qkv_floats;
+    for (int i = tid; i < qkv_floats; i += 256) {
+        qkv_dst[i] = qkv_src[i];
+    }
+    if (split_ba) {
+        const float* b_src = a.ba + (int64_t)node * nv;
+        const float* a_src = a.ba + (int64_t)(max_b + node) * nv;
+        float* b_dst = a.gb + (int64_t)r * nv;
+        float* a_dst = a.gb + (int64_t)(a.m + r) * nv;
+        for (int i = tid; i < nv; i += 256) {
+            b_dst[i] = b_src[i];
+            a_dst[i] = a_src[i];
+        }
+    } else {
+        int ba_floats = 2 * nv;
+        const float* ba_src = a.ba + (int64_t)node * ba_floats;
+        float* ba_dst = a.gb + (int64_t)r * ba_floats;
+        for (int i = tid; i < ba_floats; i += 256) {
+            ba_dst[i] = ba_src[i];
+        }
     }
     lf_pdl_launch();
 }
