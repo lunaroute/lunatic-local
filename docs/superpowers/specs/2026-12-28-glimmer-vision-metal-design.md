@@ -68,6 +68,10 @@ vision.
    XMX. Deferred until we have real encode timings from (1).
 3. A Metal-only windowed attention kernel. Most work, no extra benefit yet.
 
+Decided with the user: only approach 1 in this change. No encode-time ceiling is
+imposed; the real-shape timing is recorded and approach 2 is a follow-up if the
+50-layer encode turns out impractical.
+
 ## Design (approach 1)
 
 ### A. Metal ViT ops — `crates/vk/metal_shaders/vit_ops.metal` + `crates/vk/shaders/vit_ops.comp`
@@ -112,9 +116,9 @@ vision.
 
 - `expected_proj_dim`: `ModelGraph::Glimmer(gl) => gl.n_embd() as u32`.
 - Drop the mac-only `bail!("MuseGlimmer vision is supported on CUDA")`.
-- `eval_logits_mm`: `ModelGraph::Glimmer(gl) => gl.eval_logits_mm(gpu, &segs)`.
+- `eval_logits_mm`: `ModelGraph::Glimmer(gl) => gl.eval_logits_mm(gpu, &segs).map(|(l, _)| (l, 0))`.
 - `chat_tokens_mm_with_cached`: `ModelGraph::Glimmer(gl) => gl.generate_stream_mm(gpu, &segs, max_new, sample, None, &[], sink)`
-  and publish the returned cached hit via `publish_cached_out`.
+  with `publish_cached_out(cached_out, 0)` before generation, as the `GlimmerVk` arm does.
 - Everything else (mmproj discovery, lazy `VisionSlot`, `split_prompt_with_images`,
   box decode, decisions mm loop) is shared with the other mac vision engines.
 
@@ -136,8 +140,23 @@ vision.
   `vocab`-length logits row; the same image twice hits the prefix bank while a
   different image misses; `generate_stream_mm` emits tokens and never touches the
   drafter.
+- Real-checkpoint check on this 16 GiB M4 with the files in `models/muse-glimmer/`
+  (`Muse-Glimmer-1.5-30B-IQ2_XXS.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`):
+  `serve` materialises the real 50L ViT (`E=1536, 16H×96D`) on the first image,
+  answers an image-only question, and the same prompt without the image differs.
+  There is no CUDA/Vulkan Mac host to diff against, so this is a smoke plus the
+  synthetic FP32-oracle parity above.
 - `cargo check --workspace --tests --locked --features metal` plus the Vit test on a
   mac host.
+
+## Resolved during the builder check
+
+- **Memory:** accept the same lazy footprint as Vulkan (Q8_0 ViT ≈ 1.6 GiB +
+  ≈ 1.45 GiB scratch, materialised on the first image). No new UMA headroom gate;
+  `LUNATIC_GLIMMER_MAX_IMAGE_TOKENS` stays the clamp.
+- **Multimodal cache reporting:** mirror Vulkan — `chat_tokens_mm_with_cached`
+  publishes `0` and `eval_logits_mm` returns `cached = 0`, keeping the two Vulkan
+  arms identical (and matching the other mac vision engines).
 
 ## What is left to the builder
 
