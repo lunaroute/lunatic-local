@@ -58,9 +58,12 @@ const uint VIT_OP_QUANT_Q8           = 8u;
 
 shared float sm0[8];
 shared float sm1[8];
+shared uint sm_lo[8];
+shared uint sm_hi[8];
 // Tiled K/V cache for bidirectional attention: BK=32 keys x max d_head=80 = 2560 floats each (20 KiB total!)
 const uint ATTN_BK = 32u;
-const uint ATTN_SD = 80u;
+// Tiled K/V cache for bidirectional attention: BK=32 keys x max d_head=96 (Qwen3VL 72, MuseGlimmer 96).
+const uint ATTN_SD = 96u;
 shared float sh_k[ATTN_BK * ATTN_SD];
 shared float sh_v[ATTN_BK * ATTN_SD];
 
@@ -250,11 +253,27 @@ void main() {
         float l_cur = 0.0;
         float sc[ATTN_BK];
 
+        uint row_lo = 0u;
+        uint row_hi = N;
+        if (pc.a3 != 0u && q_valid) {
+            row_lo = b4u.u[q_tok * 2u];
+            row_hi = b4u.u[q_tok * 2u + 1u];
+        }
+        // The K/V SLM staging barrier needs a workgroup-uniform tile range, so every warp walks the
+        // union of the 8 query rows' windows and masks its scores to its own `[row_lo, row_hi)`.
         uint k_begin = 0u;
         uint k_end = N;
-        if (pc.a3 != 0u && q_valid) {
-            k_begin = b4u.u[q_tok * 2u];
-            k_end = b4u.u[q_tok * 2u + 1u];
+        if (pc.a3 != 0u) {
+            if (lane == 0u) { sm_lo[warp] = row_lo; sm_hi[warp] = row_hi; }
+            barrier();
+            uint lo = sm_lo[0];
+            uint hi = sm_hi[0];
+            for (uint w = 1u; w < 8u; ++w) {
+                lo = min(lo, sm_lo[w]);
+                hi = max(hi, sm_hi[w]);
+            }
+            k_begin = lo & ~(ATTN_BK - 1u);
+            k_end = hi;
         }
 
         for (uint k_start = k_begin; k_start < k_end; k_start += ATTN_BK) {
@@ -280,6 +299,10 @@ void main() {
                     if (lane + 32u < D) { dot += q1 * sh_k[k_off + lane + 32u]; }
                     if (lane + 64u < D) { dot += q2 * sh_k[k_off + lane + 64u]; }
                     float s = warp_sum(dot);
+                    if (pc.a3 != 0u) {
+                        uint kr = k_start + ki;
+                        if (kr < row_lo || kr >= row_hi) { s = -3.4e38; }
+                    }
                     sc[ki] = s;
                     m_blk = max(m_blk, s);
                 }
@@ -289,7 +312,7 @@ void main() {
                 l_cur *= alpha;
                 m_cur = m_new;
                 for (uint ki = 0u; ki < k_len; ++ki) {
-                    float w = exp(sc[ki] - m_new);
+                    float w = (sc[ki] <= -1.0e30) ? 0.0 : exp(sc[ki] - m_new);
                     l_cur += w;
                     uint k_off = ki * ATTN_SD;
                     if (lane < D)       { o0 += w * sh_v[k_off + lane]; }

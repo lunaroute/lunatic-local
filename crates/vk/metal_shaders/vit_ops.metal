@@ -27,9 +27,11 @@ constant uint VIT_OP_ATTN_BIDIR_F16     = 2u;
 constant uint VIT_OP_BIAS_LS_RES_LN_F16 = 3u;
 constant uint VIT_OP_BIAS_GELU_F16      = 4u;
 constant uint VIT_OP_MERGE_F16          = 5u;
+constant uint VIT_OP_PIXSHUFFLE_F16     = 6u;
+constant uint VIT_OP_RMSNORM_F32        = 7u;
 
 constant uint ATTN_BK = 32u;
-constant uint ATTN_SD = 80u;
+constant uint ATTN_SD = 96u;
 
 inline float warp_sum(float v) {
     v += simd_shuffle_xor(v, 16u);
@@ -94,6 +96,8 @@ kernel void main0(
 
     threadgroup float sm0[8];
     threadgroup float sm1[8];
+    threadgroup uint sm_lo[8];
+    threadgroup uint sm_hi[8];
     threadgroup float sh_k[ATTN_BK * ATTN_SD];
     threadgroup float sh_v[ATTN_BK * ATTN_SD];
 
@@ -246,8 +250,30 @@ kernel void main0(
         float l_cur = 0.0;
         float sc[ATTN_BK];
 
-        for (uint k_start = 0u; k_start < N; k_start += ATTN_BK) {
-            uint k_len = min(ATTN_BK, N - k_start);
+        uint row_lo = 0u;
+        uint row_hi = N;
+        if (pc.a3 != 0u && q_valid) {
+            row_lo = b4u[q_tok * 2u];
+            row_hi = b4u[q_tok * 2u + 1u];
+        }
+        // The K/V SLM staging barrier needs a workgroup-uniform tile range, so every warp walks the
+        // union of the 8 query rows' windows and masks its scores to its own `[row_lo, row_hi)`.
+        uint k_begin = 0u;
+        uint k_end = N;
+        if (pc.a3 != 0u) {
+            if (lane == 0u) { sm_lo[warp] = row_lo; sm_hi[warp] = row_hi; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint lo = sm_lo[0];
+            uint hi = sm_hi[0];
+            for (uint w = 1u; w < 8u; ++w) {
+                lo = min(lo, sm_lo[w]);
+                hi = max(hi, sm_hi[w]);
+            }
+            k_begin = lo & ~(ATTN_BK - 1u);
+            k_end = hi;
+        }
+        for (uint k_start = k_begin; k_start < k_end; k_start += ATTN_BK) {
+            uint k_len = min(ATTN_BK, k_end - k_start);
             // Cooperatively load BK x D of K and V into threadgroup memory across all 256 threads!
             uint total_kv = k_len * D;
             for (uint idx = t; idx < total_kv; idx += 256u) {
@@ -269,6 +295,10 @@ kernel void main0(
                     if (lane + 32u < D) { dot += q1 * sh_k[k_off + lane + 32u]; }
                     if (lane + 64u < D) { dot += q2 * sh_k[k_off + lane + 64u]; }
                     float s = warp_sum(dot);
+                    if (pc.a3 != 0u) {
+                        uint kr = k_start + ki;
+                        if (kr < row_lo || kr >= row_hi) { s = -3.4e38; }
+                    }
                     sc[ki] = s;
                     m_blk = max(m_blk, s);
                 }
@@ -278,7 +308,7 @@ kernel void main0(
                 l_cur *= alpha;
                 m_cur = m_new;
                 for (uint ki = 0u; ki < k_len; ++ki) {
-                    float w = exp(sc[ki] - m_new);
+                    float w = (sc[ki] <= -1.0e30) ? 0.0 : exp(sc[ki] - m_new);
                     l_cur += w;
                     uint k_off = ki * ATTN_SD;
                     if (lane < D)       { o0 += w * sh_v[k_off + lane]; }
@@ -396,6 +426,48 @@ kernel void main0(
         uint src_tok = skip + y * nx + x;
         uint i0 = p_in * 2u;
         b1u[out_tok * out_E2 + p] = pack_f16x2(b0f[src_tok * E + i0], b0f[src_tok * E + i0 + 1u]);
+        return;
+    }
+
+    // 6: Channel-major 2x2 pixel shuffle for `muse-glimmer`: `b2u` holds the inverse permutation
+    // (raster row -> src row); `dst[y, c * 4 + s] = src[inv_perm[p_s], c]`.
+    // Dispatch: (ceil(E / 256), n_out, 1). b0u=src_f16 [N, E/2 u32], b1u=dst_f16 [n_out, 2*E u32], b2u=inv_perm [N] u32.
+    // Push: a0=E, a1=gw (patch columns), a2=out_w (gw / 2).
+    if (op == VIT_OP_PIXSHUFFLE_F16) {
+        uint y = wg_id.y;
+        uint E = pc.a0, gw = pc.a1, out_w = pc.a2;
+        uint c = wg_id.x * 256u + t;
+        if (c >= E) { return; }
+        uint ty = y / out_w;
+        uint tx = y - ty * out_w;
+        uint p00 = (2u * ty) * gw + 2u * tx;
+        uint p_src[4] = { p00, p00 + 1u, p00 + gw, p00 + gw + 1u };
+        uint E2 = E >> 1u;
+        float v[4];
+        for (uint s = 0u; s < 4u; ++s) {
+            uint row = b2u[p_src[s]];
+            half2 hp = as_type<half2>(b0u[row * E2 + (c >> 1u)]);
+            v[s] = ((c & 1u) == 0u) ? float(hp.x) : float(hp.y);
+        }
+        uint obase = y * 2u * E + 2u * c;
+        b1u[obase] = pack_f16x2(v[0], v[1]);
+        b1u[obase + 1u] = pack_f16x2(v[2], v[3]);
+        return;
+    }
+
+    // 7: Weightless RMSNorm: y = x * inversesqrt(mean(x^2) + eps), F32 in -> F32 out.
+    // Dispatch: (1, N, 1). b0f=x [N, D], b1f=y [N, D]. Push: a0=D, f0=eps.
+    if (op == VIT_OP_RMSNORM_F32) {
+        uint tok = wg_id.y;
+        uint D = pc.a0;
+        uint base = tok * D;
+        float sq = 0.0;
+        for (uint i = t; i < D; i += 256u) { sq += b0f[base + i] * b0f[base + i]; }
+        sq = warp_sum(sq);
+        if (lane == 0u) { sm0[warp] = sq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(D) + pc.f0);
+        for (uint i = t; i < D; i += 256u) { b1f[base + i] = b0f[base + i] * inv; }
         return;
     }
 }

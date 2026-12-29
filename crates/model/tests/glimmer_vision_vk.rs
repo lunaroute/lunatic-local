@@ -504,8 +504,12 @@ fn make_test_png(height: u32, width: u32, seed: u64) -> Vec<u8> {
 
 fn check_parity(dm: &Dims, force_int8: bool) {
     let Ok(gpu) = vk::Gpu::new() else { return };
-    if !kernels::vision::use_vit_wmma(&gpu) {
+    if !kernels::vision::use_vit_wmma(&gpu) && !cfg!(target_os = "macos") {
         eprintln!("skipping: MuseGlimmer vision on Vulkan needs Wave32 WMMA");
+        return;
+    }
+    if force_int8 && !kernels::vision::use_vit_wmma(&gpu) {
+        eprintln!("skipping: W8A8 int8 ViT GEMMs need RDNA WMMA");
         return;
     }
     if force_int8 {
