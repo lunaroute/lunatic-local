@@ -6660,7 +6660,8 @@ impl Qwen4Cuda {
         kv_only: bool,
         use_tp: bool,
     ) -> Result<()> {
-        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false)
+        let sp = self.single_slot_ptrs();
+        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false, &sp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6681,6 +6682,7 @@ impl Qwen4Cuda {
         mut prof: Option<&mut Vec<(&'static str, Event, Event)>>,
         capture_taps: bool,
         save_replay: bool,
+        sp: &crate::qwen4_slots::SlotPtrs,
     ) -> Result<()> {
         let e = self.full_cfg.n_embd as usize;
         let hc = self.full_cfg.hc_mult as usize;
@@ -6840,7 +6842,7 @@ impl Qwen4Cuda {
                 res_hc: res_ptr,
                 norms_cat: ple_w.norms_cat.ptr(),
                 conv_w: ple_w.conv_w.ptr(),
-                conv_state: self.d_ple_conv.ptr(),
+                conv_state: sp.ple_hist,
                 gated: self.scratch.d_ple_gated.ptr(),
                 normed: self.scratch.d_ple_normed.ptr(),
                 frame: frame_ptr,
@@ -7293,7 +7295,7 @@ impl Qwen4Cuda {
                         && idx_hd == 128
                         && self.kernels.sm.has_imma_s8()
                         && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
-                    let n_pool_max_host = (self.tok_hist.len() + m) / 4;
+                    let n_pool_max_host = (sp.hist_len + m) / 4;
                 end_mark(&mut prof, "qsa_proj", t_qproj)?;
                     let t_is = mark(&mut prof)?;
                     unsafe {
@@ -7346,7 +7348,7 @@ impl Qwen4Cuda {
                     end_mark(&mut prof, "qsa_idx_tk", t_tk)?;
                 }
                 let gqa_rep = nh / nkv;
-                let dense_tc = m > 16 && self.kernels.sm.has_imma_s8() && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
+                let dense_tc = m > 16 && self.kernels.sm.has_imma_s8() && (sp.hist_len + m) <= (top_blk as usize) * 4;
                 let sparse_tc = !dense_tc
                     && m > 16
                     && hd == 256
@@ -7357,7 +7359,7 @@ impl Qwen4Cuda {
                 // During non-graphed prefill (`m > 16`), stage this single layer's `[0..staged_len)` into VRAM
                 // to eliminate 6x PCIe read amplification across query rows (zero kernel edits: `layer = 0`).
                 if self.host_kv_enabled && !kv_only && m > 16 && (dense_tc || sparse_tc) {
-                    let staged_len = self.tok_hist.len() + m;
+                    let staged_len = sp.hist_len + m;
                     let tok_bytes = 2 * (nkv as usize) * if self.kv_q8 { 68 } else { (hd as usize) / 2 } * 4;
                     if let Some(ref stage) = self.d_kv_stage {
                         if staged_len <= self.kv_stage_tok_cap && staged_len * tok_bytes <= stage.len() {
@@ -8029,6 +8031,7 @@ impl Qwen4Cuda {
         skip_ple_scatter: bool,
         tag: &str,
     ) -> Result<()> {
+        let sp = self.single_slot_ptrs();
         let mut prof: Vec<(&'static str, Event, Event)> = Vec::with_capacity(420);
         let ev_tot0 = Event::new_timed(&self.ctx)?;
         ev_tot0.record(&self.stream)?;
@@ -8065,6 +8068,7 @@ impl Qwen4Cuda {
                 Some(&mut prof),
                 self.has_dflash(),
                 false,
+                &sp,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8122,6 +8126,7 @@ impl Qwen4Cuda {
         capture_taps: bool,
         save_replay: bool,
     ) -> Result<()> {
+        let sp = self.single_slot_ptrs();
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -8156,6 +8161,7 @@ impl Qwen4Cuda {
                 None,
                 capture_taps,
                 save_replay,
+                &sp,
             )?;
         }
 
@@ -8175,6 +8181,7 @@ impl Qwen4Cuda {
     }
 
     fn launch_trunk_body_sampled_ex(&self, m: usize, compute_head: bool, allow_dma: bool, skip_ple_scatter: bool) -> Result<()> {
+        let sp = self.single_slot_ptrs();
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -8208,6 +8215,7 @@ impl Qwen4Cuda {
                 None,
                 false,
                 false,
+                &sp,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8221,6 +8229,7 @@ impl Qwen4Cuda {
     }
 
     fn launch_trunk_body_sample_verify(&self, m: usize) -> Result<()> {
+        let sp = self.single_slot_ptrs();
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -8254,6 +8263,7 @@ impl Qwen4Cuda {
                 None,
                 false,
                 false,
+                &sp,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8594,6 +8604,7 @@ impl Qwen4Cuda {
         kv_only: bool,
         mut prof: Option<&mut Vec<(&'static str, Event, Event)>>,
     ) -> Result<()> {
+        let sp = self.single_slot_ptrs();
         let mtp = self.weights.mtp.as_ref().context("MTP not loaded")?;
         let mtp_kv = self.d_mtp_kv_cache.as_ref().context("MTP KV missing")?;
         let e = self.full_cfg.n_embd as i32;
@@ -8684,6 +8695,7 @@ impl Qwen4Cuda {
             prof.as_deref_mut(),
             false,
             false,
+                &sp,
         )?;
 
         if !kv_only {
