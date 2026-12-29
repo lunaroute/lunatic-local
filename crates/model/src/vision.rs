@@ -1329,15 +1329,18 @@ impl VisionEncoder {
             None
         };
 
+        // Coopmat bidirectional attention (Cohere encoder op, 64/96/160 head dims, optional window
+        // bounds in b4): AMD RDNA Wave32 WMMA, and Intel Arc XMX for Muse Glimmer (d_head = 96).
+        let use_cohere_attn = use_vit_wmma(gpu) || (is_glimmer && gpu.coopmat.f16_m == 8);
         let p_attn = push_p(
             &mut pipes,
-            if use_vit_wmma(gpu) {
+            if use_cohere_attn {
                 use kernels::cohere_asr::{pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
                 let dummy = &keep[i_dummy];
                 pipe_cohere_op_spec(gpu, COHERE_OP_ENC_ATTN, dh.next_multiple_of(32) as u32, 64,
                     &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], dummy, dummy, dummy)?
             } else if is_glimmer {
-                // D=96 + window bounds (`pc.a3`, `b4`) are outside `vit_fa_xmx` (D_PAD 80, no windows).
+                // Non-coopmat fallback: generic `vit_ops` op 2 with `pc.a3` + `b4` window bounds.
                 pipe_vit_op(gpu, VIT_OP_ATTN_BIDIR_F16, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], &keep[i_seg], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?
             } else if gpu.coopmat.supported {
                 pipe_vit_fa_xmx(gpu, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16])?
@@ -1348,7 +1351,7 @@ impl VisionEncoder {
         );
         // MuseGlimmer: same attention with per-row `[seg_start, seg_end)` window bounds in b4.
         let p_attn_win = if is_glimmer {
-            if use_vit_wmma(gpu) {
+            if use_cohere_attn {
                 use kernels::cohere_asr::{pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
                 let dummy = &keep[i_dummy];
                 Some(push_p(
@@ -1497,14 +1500,24 @@ impl VisionEncoder {
                 &mut pipes,
                 pipe_vit_op(gpu, VIT_OP_LAYERNORM_F16, &keep[i_h], &keep[i_ln1_w], &keep[i_ln1_b], &keep[i_xn_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
             );
+            // The coopmat attention kernel (`COHERE_OP_ENC_ATTN`, RDNA WMMA and Intel Arc XMX for
+            // Muse Glimmer) reads F16 head-major Q/K/V, written by `vit_rope_wmma.comp`.
             let p_rope = match &qkv {
                 VitQkv::Fused { .. } => push_p(
                     &mut pipes,
-                    pipe_vit_op(gpu, VIT_OP_BIAS_ROPE_QKV, &keep[i_big], &keep[i_qkv_b], &keep[i_pos_2d], &keep[i_dummy], &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_dummy])?,
+                    if use_cohere_attn {
+                        kernels::vision::pipe_vit_rope_f16(gpu, &keep[i_big], &keep[i_qkv_b], &keep[i_pos_2d], &keep[i_dummy], &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_dummy])?
+                    } else {
+                        pipe_vit_op(gpu, VIT_OP_BIAS_ROPE_QKV, &keep[i_big], &keep[i_qkv_b], &keep[i_pos_2d], &keep[i_dummy], &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_dummy])?
+                    },
                 ),
                 VitQkv::Split { .. } => push_p(
                     &mut pipes,
-                    pipe_vit_op(gpu, VIT_OP_BIAS_ROPE_QKV, &keep[i_sub], &keep[i_big], &keep[i_v_in], &keep[i_qkv_b], &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_pos_2d])?,
+                    if use_cohere_attn {
+                        kernels::vision::pipe_vit_rope_f16(gpu, &keep[i_sub], &keep[i_big], &keep[i_v_in], &keep[i_qkv_b], &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_pos_2d])?
+                    } else {
+                        pipe_vit_op(gpu, VIT_OP_BIAS_ROPE_QKV, &keep[i_sub], &keep[i_big], &keep[i_v_in], &keep[i_qkv_b], &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_pos_2d])?
+                    },
                 ),
             };
             let ls1_b = i_ls1.unwrap_or(i_dummy);
@@ -1756,12 +1769,14 @@ impl VisionEncoder {
             let windowed = self.glimmer.as_ref().filter(|_| {
                 !self.cfg.is_full_layer.get(il).copied().unwrap_or((il + 1) % 4 == 0 || il + 1 == self.layers.len())
             });
-            let (attn_pipe, attn_pc, rows) = if use_vit_wmma(gpu) {
-                let win = u32::from(windowed.is_some());
-                (windowed.map_or(self.p_attn, |gl| gl.p_attn_win),
+            let use_cohere_attn = use_vit_wmma(gpu) || (self.glimmer.is_some() && gpu.coopmat.f16_m == 8);
+            let (attn_pipe, attn_pc, rows) = if use_cohere_attn {
+                let dbg_nowin = std::env::var_os("VIT_DBG_NOWIN").is_some();
+                let win = if dbg_nowin { 0 } else { u32::from(windowed.is_some()) };
+                (if win != 0 { windowed.map_or(self.p_attn, |gl| gl.p_attn_win) } else { self.p_attn },
                     kernels::cohere_asr::cohere_push(n32, nh, dh, 0, win, 0, attn_scale, 0.0), 32)
             } else if self.glimmer.is_some() {
-                // `vit_fa_xmx` is D_PAD 80 without windows; the generic op 2 covers D=96 + `pc.a3`.
+                // Non-coopmat fallback: generic `vit_ops` op 2 covers D=96 + `pc.a3` window bounds.
                 (self.p_attn, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, u32::from(windowed.is_some()), 0, attn_scale, 0.0), 8)
             } else {
                 (self.p_attn, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, u32::from(windowed.is_some()), 0, attn_scale, 0.0),

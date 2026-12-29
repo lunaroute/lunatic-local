@@ -53,6 +53,24 @@ pub fn pipe_vit_op(
     )
 }
 
+/// QKV + bias + 2D RoPE written as head-major **F16** (`vit_rope_wmma.comp`) for a cooperative-matrix
+/// attention kernel (`COHERE_OP_ENC_ATTN` on RDNA WMMA and Intel Arc XMX, `vit_fa_xmx`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_vit_rope_f16(
+    gpu: &Gpu,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+    b6: &Buf,
+    b7: &Buf,
+) -> Result<Pipe> {
+    let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vit_rope_wmma.spv"));
+    gpu.new_pipe_sg(shader, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 64, &[], Some(32))
+}
+
 pub fn use_vit_wmma(gpu: &Gpu) -> bool {
     !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
 }

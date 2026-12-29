@@ -19,12 +19,20 @@ void main() {
     uint first = gx*32 + sg*16;
     if (first >= n) return;
     uint d = pc.a2 == 0 ? HEAD : pc.a2;
+    // pc.a4 != 0: windowed attention (Muse Glimmer ViT); u4 holds uint2 [start, end) key ranges per
+    // query row and each subgroup visits only the union of its 16 queries' windows.
+    bool windowed = pc.a4 != 0u;
     if (n < 16) {
         // Only one subgroup, no complete cooperative tile.
         for (uint t = 0; t < n; ++t) {
+            uvec2 sb = uvec2(0u, keys);
+            if (windowed) {
+                sb = uvec2(u4[2u * t], u4[2u * t + 1u]);
+            }
+            uint k_end = min(sb.y, keys);
             float peak = -3.402823e38, norm = 0.0, acc[HEAD/16];
             for (uint i = 0; i < HEAD/16; ++i) acc[i] = 0;
-            for (uint k = 0; k < keys; ++k) {
+            for (uint k = sb.x; k < k_end; ++k) {
                 float s = 0;
                 for (uint i = lane; i < HEAD; i += 16)
                     s += float(h0[base+t*HEAD+i])*float(h1[base+k*HEAD+i]);
@@ -42,6 +50,13 @@ void main() {
     }
 
     uint query = min(first,n-16), col = query+lane;
+    uvec2 sb = uvec2(0u, keys);
+    uint k_lo = 0u, k_hi = keys;
+    if (windowed) {
+        sb = uvec2(u4[2u * min(col, n - 1u)], u4[2u * min(col, n - 1u) + 1u]);
+        k_lo = subgroupMin(sb.x) & ~15u;
+        k_hi = min(subgroupMax(sb.y), keys);
+    }
     coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[TILES];
     [[unroll]] for (uint j = 0; j < TILES; ++j)
         acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
@@ -52,7 +67,7 @@ void main() {
         [[unroll]] for (uint j = 0; j < HEAD/16; ++j)
             coopMatLoad(q[j], h0, base+query*HEAD+16*j, HEAD, gl_CooperativeMatrixLayoutColumnMajor);
     }
-    for (uint p = 0; p < keys; p += 16) {
+    for (uint p = k_lo; p < k_hi; p += 16) {
         // Back up the last tile and mask keys already counted.
         uint key = min(p,n-16);
         coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
@@ -70,7 +85,9 @@ void main() {
         }
         float next = peak;
         [[unroll]] for (uint i = 0; i < 16; ++i) {
-            float v = key+i < p || key+i >= keys ? -3.402823e38 : s[i/8][i%8]*pc.f0;
+            uint kr = key + i;
+            bool mask = kr < p || kr >= keys || (windowed && (kr < sb.x || kr >= sb.y));
+            float v = mask ? -3.402823e38 : s[i/8][i%8]*pc.f0;
             s[i/8][i%8] = v;
             next = max(next,v);
         }

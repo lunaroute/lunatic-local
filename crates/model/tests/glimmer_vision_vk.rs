@@ -504,8 +504,8 @@ fn make_test_png(height: u32, width: u32, seed: u64) -> Vec<u8> {
 
 fn check_parity(dm: &Dims, force_int8: bool) {
     let Ok(gpu) = vk::Gpu::new() else { return };
-    if !kernels::vision::use_vit_wmma(&gpu) && !cfg!(target_os = "macos") {
-        eprintln!("skipping: MuseGlimmer vision on Vulkan needs Wave32 WMMA");
+    if !gpu.coopmat.supported && !cfg!(target_os = "macos") {
+        eprintln!("skipping: MuseGlimmer vision on Vulkan needs cooperative matrices (RDNA WMMA or Intel XMX)");
         return;
     }
     if force_int8 && !kernels::vision::use_vit_wmma(&gpu) {
@@ -572,7 +572,7 @@ fn glimmer_vision_vk_w8a8_matches_fp32_oracle() {
 #[ignore]
 fn glimmer_vision_vk_bench_real_dims() {
     let Ok(gpu) = vk::Gpu::new() else { return };
-    if !kernels::vision::use_vit_wmma(&gpu) && !cfg!(target_os = "macos") {
+    if !gpu.coopmat.supported {
         return;
     }
     let n_layer = std::env::var("GL_BENCH_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);

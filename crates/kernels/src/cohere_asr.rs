@@ -66,7 +66,7 @@ pub fn pipe_cohere_op_spec(
         if gpu.coopmat.f16_m == 8 {
             return gpu.new_pipe_sg(
                 include_bytes!(concat!(env!("OUT_DIR"), "/asr_attn_xmx.spv")),
-                &[b0, b1, b2, b3], std::mem::size_of::<PcCohereAsr>() as u32,
+                &[b0, b1, b2, b3, b4], std::mem::size_of::<PcCohereAsr>() as u32,
                 32, &[(0, op), (1, spec1), (2, 32)], 16,
             );
         }
