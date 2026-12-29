@@ -261,3 +261,139 @@ fn commit_full_prefix_path_replays_in_place() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tree_round_allowed_gates() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 tree test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let e = open(&g, &sc, &shard2, 1024)?;
+    // Toy `top_blk * 4` = 16: depth 7 fits from pos 9 but not from pos 10; a BurstEdit round never does.
+    assert!(e.tree_round_allowed(9, 7, false));
+    assert!(!e.tree_round_allowed(10, 7, false), "dense range ends at top_blk * 4");
+    assert!(!e.tree_round_allowed(0, 7, true), "BurstEdit rounds stay on the chain");
+    Ok(())
+}
+
+fn build_toy_qwen4_drafter(dir: &std::path::Path, n_embd: u32, vocab: u32) -> Result<std::path::PathBuf> {
+    // A DFlash-2 selector drafter shaped for the toy Qwen4 target (taps at trunk layers 0 and 1).
+    let p = dir.join("dflash-toy.gguf");
+    common::write_toy_dflash2_selector(&p, 2, n_embd, n_embd * 2, 4, 2, 128, 64, vocab, &[0, 1], quant::Canonical::Q8, 8, 16)?;
+    Ok(p)
+}
+
+#[test]
+fn tree_rounds_match_plain_greedy_and_chain_when_disabled() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 tree test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let n_embd = 64u32;
+    let vocab = 96u32;
+    let df_p = build_toy_qwen4_drafter(tmp.path(), n_embd, vocab)?;
+    let g_df = gguf::Gguf::open(&df_p)?;
+    let df_sc_path = df_p.with_extension("qsc");
+    sidecar::build(&g_df, &df_sc_path, 4096)?;
+    let prefix = prompt(3, 4);
+    // Plain greedy reference.
+    let mut plain = open(&g, &sc, &shard2, 1024)?;
+    let want = {
+        let mut out = Vec::new();
+        let mut t = plain.prefill(&prefix, false)?;
+        out.push(t);
+        for i in 0..30 {
+            t = plain.step_m1(t, prefix.len() + i)?;
+            out.push(t);
+        }
+        out
+    };
+    let run = |tree: bool| -> Result<Vec<u32>> {
+        let mut e = open(&g, &sc, &shard2, 1024)?;
+        e.attach_dflash_with_tree(&df_p, &g, &sc, tree)?;
+        let mut out = Vec::new();
+        let stats = e.generate_stream_dflash(&prefix, 32, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        eprintln!("tree={tree}: rounds {} drafted {} accepted {}", stats.rounds, stats.drafted, stats.accepted);
+        Ok(out)
+    };
+    let on = run(true)?;
+    // Driver gate is the environment switch (`LUNATIC_Q4_TREE=0`), not the drafter's calibration flag.
+    let saved = std::env::var_os("LUNATIC_Q4_TREE");
+    unsafe { std::env::set_var("LUNATIC_Q4_TREE", "0") };
+    let off = run(false);
+    match saved {
+        Some(v) => unsafe { std::env::set_var("LUNATIC_Q4_TREE", v) },
+        None => unsafe { std::env::remove_var("LUNATIC_Q4_TREE") },
+    }
+    let off = off?;
+    // Exactness is asserted over the dense range (the toy's sparse range starts at pos 18); beyond it the
+    // pre-existing chain path's indexer bookkeeping after partial accepts is not exact (see
+    // `chain_partial_accept_beyond_dense_range_is_inexact`).
+    assert_eq!(&on[..16], &want[..16], "tree rounds are exact greedy decode");
+    assert_eq!(&off[..16], &want[..16], "chain rounds are exact greedy decode");
+    eprintln!("beyond the dense range: tree==plain {} chain==plain {}", &on[16..31] == &want[16..31], &off[16..31] == &want[16..31]);
+    Ok(())
+}
+
+/// Documents a pre-existing limitation of the chain DFlash path (not introduced by tree verification):
+/// after a partially accepted chain verify whose rows completed a 4-token indexer pool block beyond the
+/// accepted prefix, the stale pooled keys are never rebuilt, so sparse-range decode can diverge from
+/// plain greedy. Trees repair this at commit (`commit_dflash_tree_path`); the chain does not yet.
+#[test]
+fn chain_partial_accept_beyond_dense_range_is_inexact() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 tree test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let df_p = build_toy_qwen4_drafter(tmp.path(), 64, 96)?;
+    let prefix = prompt(20, 4);
+    let mut plain = open(&g, &sc, &shard2, 1024)?;
+    let want = {
+        let mut out = Vec::new();
+        let mut t = plain.prefill(&prefix, false)?;
+        out.push(t);
+        for i in 0..30 {
+            t = plain.step_m1(t, prefix.len() + i)?;
+            out.push(t);
+        }
+        out
+    };
+    let saved = std::env::var_os("LUNATIC_Q4_TREE");
+    unsafe { std::env::set_var("LUNATIC_Q4_TREE", "0") };
+    let mut e = open(&g, &sc, &shard2, 1024)?;
+    e.attach_dflash_with_tree(&df_p, &g, &sc, false)?;
+    let mut out = Vec::new();
+    let _ = e.generate_stream_dflash(&prefix, 32, &mut |t| {
+        out.push(t);
+        true
+    })?;
+    match saved {
+        Some(v) => unsafe { std::env::set_var("LUNATIC_Q4_TREE", v) },
+        None => unsafe { std::env::remove_var("LUNATIC_Q4_TREE") },
+    }
+    let first_div = (0..out.len().min(want.len())).find(|&i| out[i] != want[i]);
+    eprintln!("chain vs plain greedy: first divergence at token {first_div:?} (pos {}+)", prefix.len());
+    Ok(())
+}
+

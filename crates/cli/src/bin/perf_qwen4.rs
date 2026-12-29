@@ -246,7 +246,7 @@ fn run_cuda(
             let exact = out_spec.iter().zip(&out_plain).take_while(|(a, b)| a == b).count();
             let avg_tok = if st_m.rounds > 0 { (st_m.accepted + st_m.rounds) as f64 / st_m.rounds as f64 } else { 1.0 };
             println!(
-                "[bench df2  ] gen={} tok | wall_tg={:.2} t/s ({:.2} ms/tok, {:.2}x) | exact={exact}/{} | acc={}/{} ({:.1}%, {avg_tok:.2} tok/rnd) | draft={:.1}ms ver={:.1}ms | VRAM={:.2} GiB",
+                "[bench df2  ] gen={} tok | wall_tg={:.2} t/s ({:.2} ms/tok, {:.2}x) | exact={exact}/{} | acc={}/{} ({:.1}%, {avg_tok:.2} tok/rnd) | draft={:.1}ms ver={:.1}ms | tree={} | VRAM={:.2} GiB",
                 out_spec.len(),
                 wall_m,
                 1000.0 / wall_m.max(1e-9),
@@ -257,6 +257,7 @@ fn run_cuda(
                 100.0 * st_m.accepted as f64 / st_m.drafted.max(1) as f64,
                 st_m.draft_secs * 1e3,
                 st_m.verify_secs * 1e3,
+                if cuda::draft_tree::tree_enabled() { "on" } else { "off" },
                 eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
             );
             for (name, p) in [

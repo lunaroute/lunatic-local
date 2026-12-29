@@ -5477,21 +5477,31 @@ impl Qwen4Cuda {
     }
 
     pub fn attach_dflash(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
+        self.attach_dflash_inner(draft_path, g_tgt, sc_tgt, false)
+    }
+
+    /// [`Self::attach_dflash`] with calibrated best-first tree proposals enabled on the drafter
+    /// (`LUNATIC_Q4_TREE=0` keeps tree rounds off at the driver regardless).
+    pub fn attach_dflash_with_tree(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar, tree: bool) -> Result<()> {
+        self.attach_dflash_inner(draft_path, g_tgt, sc_tgt, tree)
+    }
+
+    fn attach_dflash_inner(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar, tree: bool) -> Result<()> {
         ensure!(self.pp.pp_stages == 1, "Qwen4Cuda DFlash requires PP=1");
         self.ctx.bind()?;
         // Yield optional 1-layer prefill staging VRAM while loading DFlash so tight cards never OOM,
         // then re-allocate from actual remaining free VRAM afterward.
         self.d_kv_stage = None;
         self.kv_stage_tok_cap = 0;
-        let dflash = crate::dflash::DFlashCuda::open_from_path(
-            &self.ctx,
-            draft_path,
-            g_tgt,
-            sc_tgt,
-            self.full_cfg.vocab_size as usize,
-            self.ctx_cap,
-            self.chunk.max(16),
-        )?;
+        let dflash = if tree {
+            crate::dflash::DFlashCuda::open_from_path_with_tree(
+                &self.ctx, draft_path, g_tgt, sc_tgt, self.full_cfg.vocab_size as usize, self.ctx_cap, self.chunk.max(16), None,
+            )?
+        } else {
+            crate::dflash::DFlashCuda::open_from_path(
+                &self.ctx, draft_path, g_tgt, sc_tgt, self.full_cfg.vocab_size as usize, self.ctx_cap, self.chunk.max(16),
+            )?
+        };
         ensure!(
             dflash.cfg.n_embd == self.full_cfg.n_embd as usize,
             "DFlash H={} != Qwen4 H={}",
@@ -12344,6 +12354,57 @@ impl Qwen4Cuda {
             let mut suf_bypass = false;
             let mut suf_wide = false;
             let use_pred_burst = burst_ok && self.suffix.has_prediction_seed && burst_cooldown == 0 && block_len >= 4;
+            // Best-first tree round: greedy, TP=1, no BurstEdit round, drafter returns >= 2 nodes, dense range.
+            let block_size = self.dflash.as_ref().and_then(|d| d.dflash.as_ref().map(|x| x.cfg.block_size)).unwrap_or(8);
+            if row_sample.is_none()
+                && draft_sync.is_none()
+                && !use_pred_burst
+                && crate::draft_tree::tree_enabled()
+                && self.tree_round_allowed(pos, block_size.saturating_sub(1), false)
+            {
+                let td = std::time::Instant::now();
+                let e_embd = self.full_cfg.n_embd as u64;
+                let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * e_embd * 2;
+                let head_wo = &self.weights.head.as_ref().context("missing head")?.w_output;
+                let df_state = self.dflash.as_mut().unwrap();
+                let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
+                let (prop, parents) = df_state.dflash.as_mut().unwrap().propose_block_tree(
+                    &self.kernels, &self.stream, None, w_out, next_tok, Some((anc_ptr, true)), pos, block_len,
+                )?;
+                stats.draft_secs += td.elapsed().as_secs_f64();
+                let tree = parents.filter(|p| prop.tokens.len() >= 1 && p[1] != u32::MAX).map(|p| {
+                    let d = crate::draft_tree::build_q35_tree_from_selector_parents(next_tok, &prop.tokens, &p, crate::draft_tree::tree_max_nodes());
+                    TreeFrame::from_draft_tree(&d)
+                });
+                if let Some(tree) = tree.filter(|t| t.len() >= 2) {
+                    let tv = std::time::Instant::now();
+                    let preds = self.verify_dflash_tree(&tree, pos)?;
+                    let (path, acc) = accept_tree_path(&tree, &preds);
+                    // Rows to keep: anchor + accepted drafts (the bonus token has no row yet); stopping the
+                    // sink mid-path keeps only the rows before the stop.
+                    let mut stopped_at: Option<usize> = None;
+                    let mut eff_keep = path.len();
+                    for (j, &dt) in acc[1..=path.len()].iter().enumerate() {
+                        emitted += 1;
+                        if !sink(dt) || emitted >= max_new {
+                            stopped_at = Some(j);
+                            eff_keep = eff_keep.min(j);
+                            break;
+                        }
+                    }
+                    self.commit_dflash_tree_path(pos, &path[..eff_keep], &acc[..=eff_keep])?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    stats.drafted += tree.len() - 1;
+                    stats.accepted += eff_keep;
+                    pos += eff_keep;
+                    if stopped_at.is_some() || emitted >= max_new {
+                        break;
+                    }
+                    next_tok = acc[path.len()];
+                    continue;
+                }
+            }
             let (batch, d_use) = if use_pred_burst {
                 let mut suf_out = [0u32; 15];
                 let want_wide = wide_cap == 16;
