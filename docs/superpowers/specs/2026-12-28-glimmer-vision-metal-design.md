@@ -103,7 +103,9 @@ imposed; the real-shape timing is recorded and approach 2 is a follow-up if the
 - `fn mm_rows(&self, segs: &[InputSegment<'_>]) -> Result<(Vec<u32>, Vec<f32>)>`:
   text rows through the existing token-embedding + RMS-norm path; image rows
   RMS-normed with `self.eps` and their ids = FNV-1a digest of the embedding bytes
-  mod vocab (mirrors `crates/model/src/glimmer_gpu.rs::mm_rows`).
+  mod vocab (mirrors `crates/model/src/glimmer_gpu.rs::mm_rows`). Implemented
+  per row (not once per image) after review: a single whole-image id repeats
+  `n_tokens` times in the history and collides at ~1/vocab.
 - Thread `embs: Option<&[f32]>` through `prefill` / `run_projected`: when `Some`,
   rows `[pos*all_hidden..]` go to `buffers[1]` instead of `embed_tokens(ids)`.
 - `pub fn eval_logits_mm(&mut self, gpu: &Gpu, segs: &[InputSegment<'_>]) -> Result<(Vec<f32>, usize)>`.
