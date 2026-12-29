@@ -204,7 +204,7 @@ const fn glimmer_int8_profile(name: &'static str, weights_gib: f64) -> QuantEntr
         recommended: false,
         min_tp: 1,
         hardware_ids: GLIMMER_VK_INT8_HW,
-        notes: "AtomicChat GGUF; Vulkan prefill via gemm_kq_wmma INT8 WMMA (RDNA3/3.5); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
+        notes: "AtomicChat GGUF; verified on AMD RDNA 3.5 Vulkan (181–191 tok/s pp512, 11.9–15.4 tok/s DFlash-2 tree); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
     }
 }
 
@@ -1036,7 +1036,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW,
-            notes: "Meta QAD native INT4 GGUF (verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s, RTX 3090 CUDA TP=1|2|4, and CUDA TP=1 1..64 slots)",
+            notes: "Meta QAD native INT4 GGUF (verified on AMD RDNA 3.5 @ 185.5 tok/s pp512 / 18.4 tok/s DFlash-2 tree / 30.6 BurstEdit, RTX 3090 CUDA TP=1|2|4, and CUDA TP=1 1..64 slots)",
         },
         QuantEntry {
             name: "NVFP4",

@@ -508,7 +508,7 @@ fn build_hint(
         if (target_id == "nvidia-ampere" && quant.name == "Q4_K") || tp > 1 {
             parts.push("FP16 KV; greedy-only DFlash-2".into());
         }
-        if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M") {
+        if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M" | "Q8_0" | "IQ4_XS") {
             parts.push("estimated fit; full checkpoint unverified".into());
         }
     }
