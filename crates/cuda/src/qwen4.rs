@@ -389,7 +389,13 @@ impl Q4SuffixTable {
 
 pub const QWEN4_DEFAULT_CHUNK: usize = 512;
 const QSA_SPLIT_K: usize = 8;
-use crate::qwen4_slots::IDX_RAW_RING;
+use crate::qwen4_slots::{batch_slots_policy, BatchArena, BatchArenaDims, IDX_RAW_RING};
+
+/// `(max_logit_rows, decode_rows)` for the head/sampling and split-K partial scratch at `slots`
+/// batched rows: `(max_rows.min(16).max(4).max(slots), 16.max(slots))`. `slots = 1` is today's sizing.
+pub fn scratch_row_caps(max_rows: usize, slots: usize) -> (usize, usize) {
+    (max_rows.min(16).max(4).max(slots.max(1)), 16.max(slots.max(1)))
+}
 
 /// Default Qwen4 prefill chunk size by per-card VRAM and context length:
 /// - `>= 40 GiB` (A6000 / H100): `2048`
@@ -2927,6 +2933,7 @@ impl Q4Scratch {
         has_head_or_mtp: bool,
         idx_fp16_tc: bool,
         need_xn_bf16: bool,
+        slots: usize,
     ) -> Result<Self> {
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes.max(16)));
         let max_rows = max_rows.max(16);
@@ -2972,7 +2979,7 @@ impl Q4Scratch {
         let part_ml_elems = (part_rows * qsa_split_k * nh).max(qsa_split_k * full_nh);
         let mid_elems = (max_rows * top_k * inter).max(top_k * full_inter);
         let sh_elems = (max_rows * sh_inter).max(full_sh_inter);
-        let max_logit_rows = max_rows.min(16).max(4);
+        let (max_logit_rows, _) = scratch_row_caps(max_rows, slots);
         let logits_elems = if has_head_or_mtp {
             (max_logit_rows * local_vocab).max(mtp_vocab)
         } else {
@@ -3126,8 +3133,8 @@ impl Q4Scratch {
             d_q6kp_xabs: alloc(16 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(16 * 32)?,
             d_sample_cfg: alloc(64)?,
-            d_row_sample_temps: alloc(16 * 16)?,
-            d_row_sample_seeds: alloc(16 * 8)?,
+            d_row_sample_temps: alloc(max_logit_rows * 16)?,
+            d_row_sample_seeds: alloc(max_logit_rows * 8)?,
             d_mtp_tok: alloc(32)?,
             d_mtp_frame: alloc(128)?,
             d_mtp_tok_emb: alloc(e * 4)?,
@@ -3495,6 +3502,24 @@ impl Qwen4Cuda {
         ple_pref: PleModePref,
         load_mtp: bool,
     ) -> Result<Self> {
+        Self::open_on_device_with_slots(dev, g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp, 1)
+    }
+
+    /// [`Self::open_on_device`] with `--slots N` batched decode (`N > 1` allocates the batched arena;
+    /// rejected configurations are load errors, see `qwen4_slots::batch_slots_policy`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_on_device_with_slots(
+        dev: Device,
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        batch_m: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        load_mtp: bool,
+        slots: usize,
+    ) -> Result<Self> {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
         let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
@@ -3558,6 +3583,7 @@ impl Qwen4Cuda {
             None,
             per_rank_host_kv_budget,
             HostKvMode::from_env(),
+            slots,
         )?;
         q4.kv_snapshot = kv_snapshot::env_path(&g.path);
         if is_moe_streaming {
@@ -3742,6 +3768,7 @@ impl Qwen4Cuda {
             Some(cluster_free_after_w),
             per_rank_host_kv_budget,
             host_kv_mode,
+            1,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -3764,6 +3791,7 @@ impl Qwen4Cuda {
             Some(cluster_free_after_w),
             per_rank_host_kv_budget,
             host_kv_mode,
+            1,
         )?;
         Ok((r0, r1, comm))
     }
@@ -3964,6 +3992,7 @@ impl Qwen4Cuda {
                 Some(cluster_free_after_w),
                 per_rank_host_kv_budget,
                 host_kv_mode,
+                1,
             )?);
         }
         let [r0, r1, r2, r3]: [Self; 4] = runners.try_into().map_err(|_| anyhow!("TP=4 runner count mismatch"))?;
@@ -4413,6 +4442,7 @@ impl Qwen4Cuda {
                     Some(cluster_free_after_w),
                     per_rank_host_kv_budget,
                     host_kv_mode,
+                    1,
                 )?;
                 stage_ranks.push(eng);
             }
@@ -4477,6 +4507,7 @@ impl Qwen4Cuda {
         cluster_free_after_w: Option<usize>,
         per_rank_host_kv_budget: usize,
         host_kv_mode: HostKvMode,
+        slots: usize,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
@@ -4545,7 +4576,16 @@ impl Qwen4Cuda {
             && free_now > (1500usize << 20);
         let ext_m = if allow_ext8 { 8usize.max(m_cap) } else { m_cap };
         let ring_m = if allow_m4 { ext_m.max(4) } else { ext_m };
-        let max_rows = eff_chunk.max(ring_m);
+        let n_slots = batch_slots_policy(
+            slots,
+            if tp_ep.is_some() { 2 } else { 1 },
+            pp.pp_stages,
+            false,
+            false,
+            !matches!(ple, None | Some(CudaPleStore::VramSharded { .. })),
+            full_cfg.d_state as usize,
+        )?;
+        let max_rows = eff_chunk.max(ring_m).max(n_slots);
         let mtp_vocab = weights.mtp.as_ref().map_or(0, |m| m.w_mtp_output.rows);
 
         let kv_q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
@@ -4611,7 +4651,7 @@ impl Qwen4Cuda {
             &local_cfg,
             ctx_aligned,
             max_rows,
-            m_cap.max(8),
+            m_cap.max(8).max(n_slots),
             qsa_split_k,
             weights.local_vocab,
             mtp_vocab,
@@ -4619,6 +4659,7 @@ impl Qwen4Cuda {
             weights.head.is_some() || has_mtp,
             idx_fp16_tc,
             need_xn_bf16,
+            n_slots,
         )?;
 
         let idx_tail_bytes = (n_qsa_total.max(1) * 4 * idx_hd * 2).max(16);
@@ -4704,6 +4745,27 @@ impl Qwen4Cuda {
             avail_vram_for_kv,
             per_rank_host_kv_budget,
         )?;
+        // `Q4Scratch::allocate` ran before the KV tier was known; the batched arena needs the policy's
+        // final answer on host-RAM KV spill too.
+        batch_slots_policy(n_slots, 1, pp.pp_stages, false, use_host_kv, false, full_cfg.d_state as usize)?;
+        let batch = if n_slots > 1 {
+            let gdn_fp16 = std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() != Some("0");
+            let dims = BatchArenaDims {
+                n_qsa: n_qsa_trunk.max(1),
+                n_kv: nkv_full,
+                head_dim: hd,
+                n_gdn,
+                n_v_heads: nv,
+                d_state: ds,
+                conv_dim,
+                hc_dim,
+                idx_head_dim: idx_hd,
+                ple_hist: full_cfg.ple_conv_hist().max(1) as usize,
+            };
+            Some(BatchArena::allocate(&ctx, &dims, ctx_aligned, n_slots, kv_q8, gdn_fp16)?)
+        } else {
+            None
+        };
         let trunk_kv_len = (n_qsa_trunk.max(1) * ctx_aligned * kv_tok_bytes).max(16);
         let d_kv_cache = KvBuf::alloc(&ctx, trunk_kv_len, use_host_kv)?;
         let d_mtp_kv_cache = if has_mtp {
@@ -4874,7 +4936,7 @@ impl Qwen4Cuda {
             last_prefix_report: prefix_cache::PrefixReport::default(),
             kv_snapshot: None,
             tok_hist: Vec::new(),
-            batch: None,
+            batch,
             mrope_delta: 0,
             mtp_kv_len: 0,
             dflash: None,

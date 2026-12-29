@@ -2872,3 +2872,10 @@ fn batched_arena_bytes_matches_kernel_strides() {
     assert_eq!(q8.kv, 10 * 1024 * 2 * 2 * 68 * 4u64, "ctx rounds up to a multiple of 32; Q8_0 rows are 68 u32");
     assert_eq!(b.total, b.kv + b.gdn_state + b.gdn_conv + b.idx_raw + b.idx_pool + b.ple_hist);
 }
+
+#[test]
+fn scratch_row_caps_cover_slots() {
+    assert_eq!(cuda::qwen4::scratch_row_caps(2048, 1), (16, 16));
+    assert_eq!(cuda::qwen4::scratch_row_caps(4096, 64), (64, 64));
+    assert_eq!(cuda::qwen4::scratch_row_caps(16, 32), (32, 32));
+}
