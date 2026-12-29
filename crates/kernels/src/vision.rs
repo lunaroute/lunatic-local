@@ -67,8 +67,16 @@ pub fn pipe_vit_rope_f16(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
-    let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vit_rope_wmma.spv"));
-    gpu.new_pipe_sg(shader, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 64, &[], Some(32))
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (gpu, b0, b1, b2, b3, b4, b5, b6, b7);
+        anyhow::bail!("pipe_vit_rope_f16 is a Vulkan shader (macOS uses vit_ops.metal)")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vit_rope_wmma.spv"));
+        gpu.new_pipe_sg(shader, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 64, &[], Some(32))
+    }
 }
 
 pub fn use_vit_wmma(gpu: &Gpu) -> bool {
