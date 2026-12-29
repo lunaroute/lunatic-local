@@ -51,13 +51,13 @@ Shared: weights, projections, `Q6KP`/`Q8P` head, PLE table, `splitk_scratch`. Re
 
 Per slot (§2): GDN state, GDN conv, QSA KV (`n_qsa_trunk` layers; batched slots never run MTP), indexer raw ring + pool, PLE conv history.
 
-Load error (non-zero exit, message naming the flag) when `slots > 1` and any of: `tp_size > 1`, `pp_stages > 1`, active NVMe MoE streaming sidecar, `--host-kv`, any PLE store other than `VramSharded` (`HostPread` **and** `HostMmap`), `d_state != 128` (the per-row GDN kernels are `d_state == 128` only), `slots > 64`. No silent clamping of `slots`.
+Load error (non-zero exit, message naming the flag) for `slots > 1` with any of: `tp_size > 1`, `pp_stages > 1`, active NVMe MoE streaming sidecar, `use_host_kv` (explicit `--host-kv` **or** auto-enabled by `plan_gguf_kv_tier`), a `HostPread` or `HostMmap` PLE store (no PLE layer is fine), `d_state != 128` (the per-row GDN kernels are `d_state == 128` only), `slots > 64`. No silent clamping of `slots`: `serve` reads `LUNATIC_SLOTS` as a raw `usize` (error on `0`) and the policy (`batch_slots_policy`) runs before the TP/PP dispatch, so `--tp 2 --slots 4` errors instead of being ignored.
 
 `budget.rs`, `catalog.rs` (`batches_slots_on`, `state_bytes_per_slot`, `estimate_mem_gib`), `probe.rs` (slot cap) and `info <gguf> --ctx N --slots M` are updated in the same PR to count both arenas, per-slot `idx_raw`/`idx_pool`, KV and FP16 batched GDN state (maintainer lockstep rule).
 
 ### 2. Slot arenas (layout the kernels already address; one slot stride for GDN and KV)
 
-- KV: `[slots][n_qsa_trunk][ctx][2 * n_kv * head_u32]` u32, `kv_slot_stride = n_qsa_trunk * ctx * 2 * n_kv * head_u32`; FP16 or `Q8_0` rows as the single-slot arena (`QWEN4_KV_Q8` / `default_qwen4_kv_q8`).
+- KV: `[slots][n_qsa_trunk][ctx][2 * n_kv * head_u32]` u32, `kv_slot_stride: i64 = n_qsa_trunk * ctx * 2 * n_kv * head_u32` (`Q4QsaArgs.kv_slot_stride` is `i64`; the stride exceeds `u32` at 1M context); `ctx` is the aligned `ctx_len.next_multiple_of(32).max(64)` the engine uses; FP16 or `Q8_0` rows as the single-slot arena (`QWEN4_KV_Q8` / `default_qwen4_kv_q8`).
 - GDN state: `[slots][n_gdn * n_v_heads * 128 * 128]` values in the `fp16_state` layout (FP16 or FP32, §7); conv state `[slots][n_gdn * conv_dim * 3]` u32. `row_slot[m] = slot`.
 - Indexer: `idx_raw` ring and `idx_pool` as `[slots][single-slot layout]`; launched per slot with that slot's base pointer.
 - PLE conv history: `[slots][hc_dim * ple_hist]` f32.
@@ -76,14 +76,14 @@ Load error (non-zero exit, message naming the flag) when `slots > 1` and any of:
 1. Upload `tok_ids [B]`, `row_slot [B] = slot`, `row_pos [B] = positions`, `d_ple_rows [B * ple_n_heads]` (from each slot's `tok_hist`), and the frame `[0, 0, 1, 0, 0, 0, 0, 0]`.
 2. Trunk at `m = B` in the new batched mode of `launch_block_timed`: embeddings/HC as for any `m`; GDN layers always `q4_gdn_prep_m1` + `q4_gdn_state_norm_gate_m1` with `grid.y = B` and `row_slot` set (`q4_gdn_state_step_256` is never taken); QSA layers `q4_qsa_prep` with `row_slot`/`row_pos`/`kv_slot_stride`, attention always `q4_qsa_decode_gqa*_v3` (or `q4_qsa_attn_splitk_part` + reduce when `gqa_rep > 16`), never `dense_tc` / `sparse_tc` / `LUNATIC_QSA_ATTN_V3=0`; PLE inside `blk.ple` at its layer (`ple_layer`, Layer 1): `q4_ple_gather_vram`, `w_key`, `w_val`, `q4_qsc_ple_gate_norm` once at `m = B`, then `q4_qsc_ple_conv_add` once per row `bi` at `m = 1` with `res_hc` / `gated` / `normed` offset by `bi * hc_dim`, `conv_state` at `slot_ids[bi]`, frame `[0, 0, 1, 0]`; MoE, router, HC and norms exactly as the `m = B` prefill path runs them.
 3. Indexer per slot, inside each QSA layer and before attention: for `bi in 0..B`, `m = 1`, frame `[positions[bi], 0, 1, 0]` (one small per-row frame array), `idx_q = d_idx_q + bi * idx_n_head * idx_hd`, `idx_k_in = d_idx_k + bi * idx_hd`, `idx_raw` / `idx_pool` at slot `slot_ids[bi]`, `idx_sel + bi * top_blk` (so row `bi` of the batched attention finds it), `idx_scores = d_idx_scores`. Sequential on the main stream (no race with `d_exp_partials` aliasing).
-4. Head: greedy rows go through `Q6KP`/`Q8P` screened argmax in `<= 16`-row slabs; sampled rows compute full logits through the head in `<= 4`-row slabs (the `Q6KP` layout's limit) and sample per row with `Qwen35Cuda`'s `ink2_sample_rows_f32` pattern.
+4. Head (`launch_head_batched`, following `Qwen35Cuda`, `crates/cuda/src/qwen35.rs:4425–4465`): writes only to the engine's own `d_logits`/`d_am_*`/`d_argmax` scratch — never to the DFlash-2 drafter's buffers, which today's `launch_output_head` redirects to when a drafter is loaded; runs `launch_hc_mix` per contiguous slab; an all-greedy wave uses `<= 16`-row slabs (`Q6KP`/`Q8P` screened argmax, or `launch_prequant` + `q4_argmax_stage1/2` for a plain head); a wave containing a sampled row uses `<= 4`-row slabs (`<= 16` when the head is not `Q6KP`-repacked) through `launch_prequant` + `ink2_sample_rows_f32` with per-row temperature/seed, greedy rows riding along at `temp = 0` (no row gather).
 5. Each slot's position advances by one; one token per row returned.
 
 `ensure!` on `B == 0`, `B > n_slots`, slot out of range, `positions[i] + 1 >= slot_ctx_cap`.
 
 ### 5. `cuda::CudaEngine` / `serve` wiring
 
-`engine.rs`: `Qwen4Tp1` arms for `num_slots` (`runner.num_slots()`), `slot_ctx_cap`, `reset_seq_slot`, `prefill_ragged_slots` (serial `prefill_slot` per request), `step_batched_slots`, `can_batched_spec*` → `false`, `batched_sampling_with_draft()` → `true`. `serve` forwards through `Self::Engine(r)` unchanged.
+`engine.rs`: `Qwen4Tp1` arms for `num_slots` (`runner.num_slots()`), `reset_seq_slot`, `prefill_ragged_slots` (serial `prefill_slot` per request), `step_batched_slots`, and `batched_sampling_with_draft()` → `runner.num_slots() > 1` (the Qwen35 rule). `slot_ctx_cap` already has an arm; `can_batched_spec*` / `step_batched_spec_slots*` live on `serve`'s `CudaGraph` wrapper and already return `false` / `bail!` for this variant. `serve` forwards through `Self::Engine(r)` unchanged.
 
 ### 6. Which arena a request uses (matches the scheduler as it is)
 
