@@ -855,6 +855,8 @@ fn split_prompt_with_images_tokens(
 pub enum VisionSlot {
     Loaded(model::vision::VisionEncoder),
     Lazy(std::path::PathBuf),
+    /// Materializing the encoder evicted the loaded model from the Metal 4 residency set.
+    Failed(String),
 }
 
 #[cfg(feature = "cuda")]
@@ -3677,19 +3679,31 @@ impl Engine {
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { gpu, vision: Some(slot_mu), .. } = &self.backend {
             let mut guard = slot_mu.lock().unwrap();
+            if let VisionSlot::Failed(msg) = &*guard {
+                bail!("{msg}");
+            }
             if let VisionSlot::Lazy(path) = &*guard {
-                let enc = model::vision::VisionEncoder::open(path, gpu)?;
+                let path = path.clone();
+                let enc = model::vision::VisionEncoder::open(&path, gpu)?;
                 // Metal 4 reads imported weights by raw address: an encoder that pushes the trunk out
                 // of the residency set must not stay materialised, or every later text request reads
-                // zeros. Drop it, let the trunk's imports re-enter, and leave the slot lazy.
-                if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
-                    drop(enc);
-                    let _ = gpu.nonresident_import_bytes();
-                    bail!(
-                        "vision encoder {} does not fit beside the model in the Metal working set; \
-                         reduce --ctx or choose a smaller quantization",
-                        path.display()
-                    );
+                // zeros. Drop it, let the trunk's imports re-enter, and remember the failure so later
+                // image requests fail fast instead of reloading the encoder every time.
+                #[cfg(target_os = "macos")]
+                if gpu.has_metal4() {
+                    let missing = gpu.nonresident_import_bytes();
+                    if missing > 0 {
+                        drop(enc);
+                        let _ = gpu.nonresident_import_bytes();
+                        let msg = format!(
+                            "vision encoder {} ({:.0} MiB) does not fit beside the model in the Metal working set; \
+                             reduce --ctx, choose a smaller quantization, or run with LUNATIC_METAL4=0",
+                            path.display(),
+                            missing as f64 / (1u64 << 20) as f64
+                        );
+                        *guard = VisionSlot::Failed(msg.clone());
+                        bail!("{msg}");
+                    }
                 }
                 eprintln!(
                     "lunatic-local: materialized lazy vision encoder {} on first image request",

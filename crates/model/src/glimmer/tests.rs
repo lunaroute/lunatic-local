@@ -1803,6 +1803,9 @@ fn mm_rows_image_ids_are_per_row() {
     assert_ne!(ids[0], ids[1], "rows of one image should not share a digest id");
     assert_eq!(ids[0], (image_embedding_digest(&[3.0, 4.0, 0.0, 0.0]) % 1000) as u32);
     assert_eq!(ids[1], (image_embedding_digest(&[1.0, 0.0, 0.0, 0.0]) % 1000) as u32);
+    // Rows are RMS-normalized in place: [3,4,0,0] -> [1.2,1.6,0,0]; [1,0,0,0] -> [2,0,0,0].
+    assert_eq!(embs.len(), 8);
+    assert!((embs[0] - 1.2).abs() < 1e-5 && (embs[4] - 2.0).abs() < 1e-5);
     let same = enc(vec![1.0, 2.0, 1.0, 2.0], 2);
     let (ids2, _) = mm_rows(2, 1000, 16, 0.0, &[crate::vision::InputSegment::Image(&same)], &mut embed).unwrap();
     assert_eq!(ids2[0], ids2[1]);
@@ -2031,6 +2034,7 @@ fn mm_engine_image_prompt_paths() -> Result<()> {
     toy_glimmer(&path)?;
     let g = Gguf::open(&path)?;
     let mut model = Glimmer::new(&g, &gpu, 1024)?;
+    model.enable_auto_history_banks(&gpu);
     let h = model.hidden;
     // 300 image tokens > chunk (64..=256): the prompt spans several prefill chunks.
     let a = toy_image(h, 0.10, 300);
@@ -2040,13 +2044,35 @@ fn mm_engine_image_prompt_paths() -> Result<()> {
     let (l1, _) = model.eval_logits_mm(&gpu, &segs)?;
     assert_eq!(l1.len(), model.logits.len());
     assert!(l1.iter().all(|v| v.is_finite()));
-    // Same prompt again: identical logits regardless of how much a bank restored.
+    assert!(!model.bank_cache.banks.is_empty(), "history banks should be enabled for this test");
+    // Same prompt again: the bank restores the prefix and the logits are unchanged.
     let (l2, _) = model.eval_logits_mm(&gpu, &segs)?;
     assert!(l1.iter().zip(&l2).all(|(x, y)| (x - y).abs() < 1e-5));
-    // A different image at the same position has different digest ids and must change the answer.
+    // A different image at the same position has different digest ids: it must miss the bank of
+    // image `a` and match a cold run of its own prompt.
     let segs_b = [crate::vision::InputSegment::Text(&text), crate::vision::InputSegment::Image(&b)];
     let (l3, _) = model.eval_logits_mm(&gpu, &segs_b)?;
     assert!(l1.iter().zip(&l3).any(|(x, y)| (x - y).abs() > 1e-4), "different image gave identical logits");
+    model.reset();
+    let (cold_b, _) = model.eval_logits_mm(&gpu, &segs_b)?;
+    assert!(
+        l3.iter().zip(&cold_b).all(|(x, y)| (x - y).abs() < 1e-5),
+        "bank miss for a different image should reproduce the cold run"
+    );
+    // Switching back to image `a` plus one text token restores its bank and matches a cold run.
+    let text4 = [4u32];
+    let segs_a4 = [
+        crate::vision::InputSegment::Text(&text),
+        crate::vision::InputSegment::Image(&a),
+        crate::vision::InputSegment::Text(&text4),
+    ];
+    let (warm_a4, _) = model.eval_logits_mm(&gpu, &segs_a4)?;
+    model.reset();
+    let (cold_a4, _) = model.eval_logits_mm(&gpu, &segs_a4)?;
+    assert!(
+        warm_a4.iter().zip(&cold_a4).all(|(x, y)| (x - y).abs() < 1e-5),
+        "bank restore of an image prompt diverged from the cold run"
+    );
     // Two images in one prompt.
     let segs_2 = [
         crate::vision::InputSegment::Image(&a),
