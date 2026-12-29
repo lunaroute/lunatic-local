@@ -1154,6 +1154,63 @@ fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     wildcard.into_iter().next()
 }
 
+/// Lazy UMA vision residency on macOS: validate the projector header, its full tensor contract,
+/// `proj_dim`, and the coopmat capability now (<1 ms, 0 MB GPU wired memory); materialize the
+/// `VisionEncoder` buffers only when the first image request arrives. An explicit `--mmproj` that
+/// fails to open is an error; an auto-discovered sibling is skipped with a log line.
+#[cfg(feature = "vulkan")]
+fn mac_lazy_vision_slot(
+    gpu: &vk::Gpu,
+    mp: Option<std::path::PathBuf>,
+    explicit: bool,
+    expected_proj_dim: u32,
+) -> Result<Option<Mutex<VisionSlot>>> {
+    let Some(mp) = mp else { return Ok(None) };
+    let probe = (|| -> Result<model::vision::VisionConfig> {
+        if !gpu.coopmat.supported {
+            bail!("VisionEncoder requires VK_KHR_cooperative_matrix (Intel Xe2/Xe3 XMX)");
+        }
+        let vg = gguf::Gguf::open(&mp)?;
+        let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
+        vcfg.validate_contract(&vg)?;
+        Ok(vcfg)
+    })();
+    match probe {
+        Ok(vcfg) if expected_proj_dim == 0 || vcfg.proj_dim == expected_proj_dim as usize => {
+            eprintln!(
+                "lunatic-local: registered lazy vision encoder {} ({:?}, {}L, proj_dim={}, 0 MB UMA until first image)",
+                mp.display(),
+                vcfg.arch,
+                vcfg.n_layer,
+                vcfg.proj_dim
+            );
+            Ok(Some(Mutex::new(VisionSlot::Lazy(mp))))
+        }
+        Ok(vcfg) => {
+            if explicit {
+                bail!(
+                    "mmproj {} proj_dim={} does not match model n_embd={expected_proj_dim}",
+                    mp.display(),
+                    vcfg.proj_dim
+                );
+            }
+            eprintln!(
+                "lunatic-local: ignoring sibling {} (proj_dim={} != model n_embd={expected_proj_dim})",
+                mp.display(),
+                vcfg.proj_dim
+            );
+            Ok(None)
+        }
+        Err(e) => {
+            if explicit {
+                return Err(e);
+            }
+            eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn first_cuda_device_ordinal(devices_spec: Option<&str>) -> Option<usize> {
     devices_spec
@@ -2547,7 +2604,7 @@ impl Engine {
             #[cfg(target_os = "macos")]
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
                 {
-                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
+                    anyhow::ensure!(tp_size == 1, "native Glimmer is single-GPU only");
                     let auto_df = if draft_path.is_none() && n_draft > 0 {
                         model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, None)
                     } else {
@@ -2566,11 +2623,17 @@ impl Engine {
                         Err(err) => return Err(err),
                     };
                     glimmer.enable_auto_history_banks(&gpu);
+                    let mp = if no_mmproj {
+                        None
+                    } else {
+                        mmproj_path.map(Path::to_path_buf).or_else(|| discover_mmproj(model))
+                    };
+                    let vision = mac_lazy_vision_slot(&gpu, mp, mmproj_path.is_some(), glimmer.n_embd() as u32)?;
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let extra_stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
                     let graph = ModelGraph::Glimmer(Box::new(glimmer));
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
-                    return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g: Some(g) }, tok, model_name, max_model_len: ctx, extra_stops });
+                    return Ok(Self { backend: Backend::Vulkan { graph, vision, gpu, sc: None, g: Some(g) }, tok, model_name, max_model_len: ctx, extra_stops });
                 }
             }
             let gpu = vk::Gpu::new()?;
@@ -3049,60 +3112,12 @@ impl Engine {
 #[cfg(not(target_os = "macos"))]
                     ModelGraph::Dory2(_) => 0,
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) | ModelGraph::Neutrino(_) => 0,
+                    ModelGraph::Glimmer(gl) => gl.n_embd() as u32,
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) | ModelGraph::Neutrino(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
-                    // Lazy UMA vision residency: validate the projector header, its full tensor
-                    // contract, `proj_dim`, and the coopmat capability now (<1 ms, 0 MB GPU wired
-                    // memory); materialize `VisionEncoder` GPU buffers only when the first image
-                    // request arrives. An unopenable projector is rejected up front instead of
-                    // accepting it as `vision: true` and failing on every image request.
-                    let probe = (|| -> Result<model::vision::VisionConfig> {
-                        if !gpu.coopmat.supported {
-                            bail!("VisionEncoder requires VK_KHR_cooperative_matrix (Intel Xe2/Xe3 XMX)");
-                        }
-                        let vg = gguf::Gguf::open(mp)?;
-                        let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
-                        if vcfg.arch == model::vision::VisionArch::MuseGlimmer {
-                            bail!("MuseGlimmer vision is supported on CUDA");
-                        }
-                        vcfg.validate_contract(&vg)?;
-                        Ok(vcfg)
-                    })();
-                    match probe {
-                        Ok(vcfg) if expected_proj_dim == 0 || vcfg.proj_dim == expected_proj_dim as usize => {
-                            eprintln!(
-                                "lunatic-local: registered lazy vision encoder {} ({:?}, {}L, proj_dim={}, 0 MB UMA until first image)",
-                                mp.display(),
-                                vcfg.arch,
-                                vcfg.n_layer,
-                                vcfg.proj_dim
-                            );
-                            Some(Mutex::new(VisionSlot::Lazy(mp.clone())))
-                        }
-                        Ok(vcfg) => {
-                            if mmproj_path.is_some() {
-                                bail!(
-                                    "mmproj {} proj_dim={} does not match model n_embd={expected_proj_dim}",
-                                    mp.display(),
-                                    vcfg.proj_dim
-                                );
-                            }
-                            eprintln!(
-                                "lunatic-local: ignoring sibling {} (proj_dim={} != model n_embd={expected_proj_dim})",
-                                mp.display(),
-                                vcfg.proj_dim
-                            );
-                            None
-                        }
-                        Err(e) => {
-                            if mmproj_path.is_some() {
-                                return Err(e);
-                            }
-                            eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
-                            None
-                        }
-                    }
+                    mac_lazy_vision_slot(&gpu, Some(mp.clone()), mmproj_path.is_some(), expected_proj_dim)?
                 } else {
                     match model::vision::VisionEncoder::open(mp, &gpu) {
                         Ok(v) if expected_proj_dim == 0 || v.cfg.proj_dim == expected_proj_dim as usize => {
@@ -3747,7 +3762,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                 #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                ModelGraph::Glimmer(gl) => gl.eval_logits_mm(gpu, &segs).map(|(l, _)| (l, 0)),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
@@ -3823,7 +3838,7 @@ impl Engine {
                     #[cfg(target_os = "macos")]
                     ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                    ModelGraph::Glimmer(gl) => gl.generate_stream_mm(gpu, &segs, max_new, sample, None, &[], sink),
                     #[cfg(target_os = "macos")]
                     ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                     ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),

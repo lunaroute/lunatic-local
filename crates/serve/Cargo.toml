@@ -33,3 +33,4 @@ futures-core = "0.3"
 tempfile.workspace = true
 bytemuck.workspace = true
 half.workspace = true
+image.workspace = true
