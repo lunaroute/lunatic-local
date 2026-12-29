@@ -47,6 +47,14 @@ Measured live on GPU 2 (`NVIDIA GeForce RTX 3090`, CUDA `13.5`, driver `620.70.1
 | **Structured JSON** | `62.87 t/s` | **`168.08 t/s`** | **2.67×** | **`68.7%` (`10.50 tok/rnd` / 16)** | **64/64 exact** | **`17.74 GiB`** |
 | **Live HTTP `/v1/chat/completions`** (`128 tok` JSON) | `~2,100 ms` | **`813 ms` E2E (`157 t/s` HTTP!)** | **2.58×** | `qwen35 dflash bs=16` | includes prefill+HTTP | `17.74 GiB` |
 
+**`2×` RTX 3090 (`--tp 2 --devices 0,1`, `HostMappedPush`, `Qwen3.5-27B-DFlash.Q8_0.gguf`, `B = 16`, `256` tok, `--ctx 4096`):**
+
+| Workload (`256` tok, `2×` RTX 3090) | Plain (`TP=2`) | **DFlash `Q8_0` (`TP=2`, Graphed)** | Speedup | Accept / Tok per Round | Exact Parity | Max Rank VRAM |
+|---|---:|---:|---:|---|---|---:|
+| **Math** | `84.0 t/s` | **`184.2 t/s`** *(ungraphed `195.9`)* | **2.19×** *(2.33×)* | `62.0%` (`8.00 tok/rnd`) | **256/256 exact** | `11.81 GiB` |
+| **Code** | `84.0 t/s` | **`165.3 t/s`** *(ungraphed `169.7`)* | **1.97×** *(2.02×)* | `58.9%` (`6.24 tok/rnd`) | 172/256 (near-tie) | `11.81 GiB` |
+| **JSON** | `83.9 t/s` | **`268.0 t/s`** *(128-tok **`279.7`**)* | **3.20×** *(3.34×)* | **`79.0%` (`11.13 tok/rnd`)** | **256/256 exact** | **`11.81 GiB`** |
+
 ### 3. `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` (`IQ4_NL` + `F16` PEE) + `DFlash 2` (`BF16`, `B = 16`)
 
 | FLEURS Clip (`1×` RTX 3090, `--warmup 1 --runs 3`) | Plain (`M=1` Graphed) | **DFlash 2 `BF16` (`B=16`, Graphed)** | E2E Speedup | Accept / Tok per Round | Draft / Verify | VRAM |

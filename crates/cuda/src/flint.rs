@@ -661,6 +661,8 @@ struct FlintPrefixSlot {
 
 struct FlintDFlashState {
     dflash: crate::dflash::DFlashCuda,
+    /// Full unsharded `output.weight` on Rank 0 at `TP=2` (since `self.weights.w_output` is vocab-sharded).
+    dflash_w_out: Option<QscLinear>,
     graph_m1_tap: [Option<GraphExec>; 2],
     m1_tap_warmed: [bool; 2],
     graph_verify_tap: [Option<GraphExec>; 7],
@@ -954,27 +956,45 @@ impl FlintCuda {
     }
 
     pub fn attach_dflash(&mut self, draft_path: &std::path::Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
-        ensure!(self.tp_ep.is_none(), "FlintCuda DFlash requires TP=1");
         self.ctx.bind()?;
         let (free_b, _) = self.ctx.mem_info().unwrap_or((0, 0));
         check_flint_dflash_vram_headroom(free_b, env_flag("LUNATIC_FORCE_DFLASH"))?;
+        let lm_name = if sc_tgt.tensor("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let sc_f = g_tgt
+            .tensor_bytes(&format!("{lm_name}.scale"))
+            .ok()
+            .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         let was_q6kp = self.weights.w_output.is_q6kp();
         if was_q6kp {
-            let lm_name = if sc_tgt.tensor("output.weight").is_some() {
-                "output.weight"
+            self.weights.w_output = if self.tp_ep.is_some() {
+                QscLinear::upload_submatrix(
+                    &self.ctx,
+                    sc_tgt,
+                    lm_name,
+                    self.weights.vocab_offset,
+                    self.weights.local_vocab,
+                    0,
+                    self.full_cfg.n_embd as usize,
+                    sc_f,
+                    false,
+                )?
             } else {
-                "token_embd.weight"
+                QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?
             };
-            let sc_f = g_tgt
-                .tensor_bytes(&format!("{lm_name}.scale"))
-                .ok()
-                .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-            self.weights.w_output = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
             self.graph_m1 = [None, None];
             self.graph_verify = Default::default();
             self.m1_warmed = [false, false];
             self.verify_warmed = [false; 7];
         }
+        let dflash_w_out = if self.tp_ep.is_some() {
+            Some(QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?)
+        } else {
+            None
+        };
         let dflash = match crate::dflash::DFlashCuda::open_from_path(
             &self.ctx,
             draft_path,
@@ -1011,6 +1031,7 @@ impl FlintCuda {
         }
         self.dflash = Some(FlintDFlashState {
             dflash,
+            dflash_w_out,
             graph_m1_tap: [None, None],
             m1_tap_warmed: [false, false],
             graph_verify_tap: Default::default(),
@@ -1018,6 +1039,43 @@ impl FlintCuda {
             graph_verify_logits_tap: Default::default(),
             verify_logits_tap_warmed: [false; 7],
         });
+        Ok(())
+    }
+
+    /// Prepare Rank 1 of `Tp2Flint` for lockstep block-8 DFlash verification (0 drafter VRAM on Rank 1;
+    /// unpacks `w_output` if it was `Q6KP`-repacked so `m = 5..=8` verification runs cleanly).
+    pub fn attach_dflash_tp2_worker(&mut self, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
+        self.ctx.bind()?;
+        if self.weights.w_output.is_q6kp() {
+            let lm_name = if sc_tgt.tensor("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let sc_f = g_tgt
+                .tensor_bytes(&format!("{lm_name}.scale"))
+                .ok()
+                .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            self.weights.w_output = QscLinear::upload_submatrix(
+                &self.ctx,
+                sc_tgt,
+                lm_name,
+                self.weights.vocab_offset,
+                self.weights.local_vocab,
+                0,
+                self.full_cfg.n_embd as usize,
+                sc_f,
+                false,
+            )?;
+            self.graph_m1 = [None, None];
+            self.graph_verify = Default::default();
+            self.m1_warmed = [false, false];
+            self.verify_warmed = [false; 7];
+        }
+        for ps in &mut self.prefix_slots {
+            ps.tokens.clear();
+            ps.df_kv_copy = None;
+        }
         Ok(())
     }
 
@@ -1717,7 +1775,8 @@ impl FlintCuda {
                 self.launch_trunk_body_ex(1, head, true)?;
             }
             if let Some(df) = &mut self.dflash {
-                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.weights.w_output, &[tok])?;
+                let w_out = df.dflash_w_out.as_ref().unwrap_or(&self.weights.w_output);
+                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w_out, &[tok])?;
                 df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, 1)?;
             }
         } else if use_graph {
@@ -1882,7 +1941,8 @@ impl FlintCuda {
                 self.last_head_row0 = take - 1;
             }
             if let Some(df) = &mut self.dflash {
-                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, &self.weights.w_output, slice)?;
+                let w_out = df.dflash_w_out.as_ref().unwrap_or(&self.weights.w_output);
+                df.dflash.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w_out, slice)?;
                 df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, take)?;
             }
             self.stream.synchronize()?;
@@ -2011,16 +2071,20 @@ impl FlintCuda {
 
                 let td = std::time::Instant::now();
                 let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
-                let prop = self.dflash.as_mut().unwrap().dflash.propose_block(
-                    &self.kernels,
-                    &self.stream,
-                    None,
-                    &self.weights.w_output,
-                    next_tok,
-                    Some((anc_ptr, true)),
-                    pos,
-                    block_len,
-                )?;
+                let prop = {
+                    let df = self.dflash.as_mut().unwrap();
+                    let w_out = df.dflash_w_out.as_ref().unwrap_or(&self.weights.w_output);
+                    df.dflash.propose_block(
+                        &self.kernels,
+                        &self.stream,
+                        None,
+                        w_out,
+                        next_tok,
+                        Some((anc_ptr, true)),
+                        pos,
+                        block_len,
+                    )?
+                };
                 stats.draft_secs += td.elapsed().as_secs_f64();
 
                 let d_use = if sampling.is_none() && p_min > 0.0 {
@@ -2068,10 +2132,11 @@ impl FlintCuda {
                 }
                 let eff_keep = stopped_at.unwrap_or(n_acc + 1);
                 if let Some(df) = &mut self.dflash {
+                    let w_out = df.dflash_w_out.as_ref().unwrap_or(&self.weights.w_output);
                     df.dflash.ensure_shortlist_tokens_async(
                         &self.kernels,
                         &self.stream,
-                        &self.weights.w_output,
+                        w_out,
                         &batch[..eff_keep],
                     )?;
                     df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
@@ -2193,6 +2258,183 @@ impl FlintCuda {
                 break;
             }
         }
+        let _ = self.save_prefix_ckpt();
+        Ok(stats)
+    }
+
+    /// Lockstep `TP=2` greedy DFlash-2 speculative decoding: Rank 0 (`is_leader == true`) owns the
+    /// `DFlashCuda` drafter and broadcasts verified draft batches & commit lengths via `TpDraftSync`;
+    /// Rank 1 (`is_leader == false`) mirrors trunk verification and KV bookkeeping in exact lockstep.
+    pub fn generate_stream_dflash_synced(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        draft_sync: (&crate::qwen4::TpDraftSync, bool),
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let (sync, is_leader) = draft_sync;
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut next_tok = self.prefill(prompt)?;
+        let _ = self.save_prefix_ckpt();
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        if max_new == 0 {
+            if is_leader {
+                sync.abort();
+            }
+            return Ok(stats);
+        }
+        if is_leader && !sink(next_tok) {
+            sync.abort();
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        let mut round = 0u64;
+
+        if is_leader {
+            let e = self.full_cfg.n_embd as usize;
+            let cfg_bs = self.dflash.as_ref().context("Flint DFlash not attached")?.dflash.cfg.block_size;
+            let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(cfg_bs)
+                .clamp(2, cfg_bs);
+            let p_min: f32 = std::env::var("LUNATIC_DFLASH_PMIN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.45);
+
+            while emitted < max_new && pos < self.ctx_cap {
+                round += 1;
+                let rem_ctx = self.ctx_cap - pos;
+                let rem_gen = max_new - emitted;
+                let block_len = req_bs.min(rem_ctx).min(rem_gen + 1);
+                if block_len < 2 {
+                    sync.publish_batch(round, 1, 0, &[next_tok]);
+                    let tv = std::time::Instant::now();
+                    next_tok = self.step_m1(next_tok, pos)?;
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    let stop = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
+                    sync.publish_post(round, 1, next_tok as usize, stop);
+                    if stop {
+                        break;
+                    }
+                    continue;
+                }
+
+                let td = std::time::Instant::now();
+                let anc_ptr = self.weights.embed_w.ptr() + (next_tok as u64) * (e as u64) * 2;
+                let prop = {
+                    let df = self.dflash.as_mut().unwrap();
+                    let w_out = df.dflash_w_out.as_ref().unwrap_or(&self.weights.w_output);
+                    df.dflash.propose_block(
+                        &self.kernels,
+                        &self.stream,
+                        None,
+                        w_out,
+                        next_tok,
+                        Some((anc_ptr, true)),
+                        pos,
+                        block_len,
+                    )?
+                };
+                stats.draft_secs += td.elapsed().as_secs_f64();
+
+                let d_use = if p_min > 0.0 {
+                    prop.p1.iter().take_while(|&&p| p >= p_min).count().max(1)
+                } else {
+                    prop.tokens.len()
+                };
+                let mut batch = Vec::with_capacity(1 + d_use);
+                batch.push(next_tok);
+                batch.extend_from_slice(&prop.tokens[..d_use]);
+
+                sync.publish_batch(round, batch.len(), d_use, &batch);
+
+                let tv = std::time::Instant::now();
+                self.verify_dflash_tapped(&batch, pos, FlintHead::VerifyAll)?;
+                let mut preds = vec![0u32; batch.len()];
+                self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut preds))?;
+                let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                let bonus = preds[n_acc];
+                stats.verify_secs += tv.elapsed().as_secs_f64();
+
+                let mut stopped_at: Option<usize> = None;
+                for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                    emitted += 1;
+                    if !sink(dt) || emitted >= max_new {
+                        stopped_at = Some(j + 1);
+                        break;
+                    }
+                }
+                let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                if let Some(df) = &mut self.dflash {
+                    let w_out = df.dflash_w_out.as_ref().unwrap_or(&self.weights.w_output);
+                    df.dflash.ensure_shortlist_tokens_async(
+                        &self.kernels,
+                        &self.stream,
+                        w_out,
+                        &batch[..eff_keep],
+                    )?;
+                    df.dflash.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+                }
+                self.stream.synchronize()?;
+                self.record_kv_written(pos, &batch[..eff_keep]);
+                self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                stats.rounds += 1;
+                stats.drafted += d_use;
+                stats.accepted += n_acc;
+                pos += eff_keep;
+
+                let done = if stopped_at.is_some() || emitted >= max_new {
+                    true
+                } else {
+                    emitted += 1;
+                    next_tok = bonus;
+                    !sink(bonus) || emitted >= max_new || pos >= self.ctx_cap
+                };
+                sync.publish_post(round, eff_keep, bonus as usize, done);
+                if done {
+                    break;
+                }
+            }
+            sync.abort();
+        } else {
+            let mut batch = [0u32; 16];
+            loop {
+                round += 1;
+                let Some((verify_m, _d_use)) = sync.wait_batch(round, &mut batch) else {
+                    break;
+                };
+                if verify_m == 1 {
+                    let _ = self.step_m1(batch[0], pos)?;
+                    pos += 1;
+                    let Some((_keep, _bonus, done)) = sync.wait_post(round) else {
+                        break;
+                    };
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                let _ = self.verify_batch(&batch[..verify_m], pos)?;
+                let Some((eff_keep, _bonus, done)) = sync.wait_post(round) else {
+                    break;
+                };
+                self.record_kv_written(pos, &batch[..eff_keep]);
+                self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                pos += eff_keep;
+                if done {
+                    break;
+                }
+            }
+        }
+
         let _ = self.save_prefix_ckpt();
         Ok(stats)
     }

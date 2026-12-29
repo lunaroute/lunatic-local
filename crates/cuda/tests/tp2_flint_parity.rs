@@ -312,3 +312,139 @@ fn tp1_and_tp2_flint_nvfp4_scales_swa_prefix_cache_and_early_stop_match() -> Res
 
     Ok(())
 }
+
+fn put_kv_u32_arr(v: &mut Vec<u8>, k: &str, vals: &[u32]) {
+    put_str(v, k);
+    put_u32(v, 9);
+    put_u32(v, 4);
+    put_u64(v, vals.len() as u64);
+    for &x in vals {
+        put_u32(v, x);
+    }
+}
+
+fn pack_q8_0_local(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((vals.len() / 32) * 34);
+    for ch in vals.chunks_exact(32) {
+        let amax = ch.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let d = amax / 127.0;
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        for &v in ch {
+            out.push((v * inv).round().clamp(-127.0, 127.0) as i8 as u8);
+        }
+    }
+    out
+}
+
+fn build_toy_dflash_for_flint(path: &Path, h: usize, target_layers: &[u32], block_size: usize) -> Result<()> {
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 128usize;
+    let n_ff = 256usize;
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "dflash"));
+    kv!(put_kv_u32(&mut kv, "dflash.block_count", 1));
+    kv!(put_kv_u32(&mut kv, "dflash.embedding_length", h as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "dflash.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "dflash.rope.freq_base", 1_000_000.0));
+    kv!(put_kv_u32(&mut kv, "dflash.attention.sliding_window", 64));
+    kv!(put_kv_bool_arr(&mut kv, "dflash.attention.sliding_window_pattern", &[true]));
+    kv!(put_kv_u32(&mut kv, "dflash.block_size", block_size as u32));
+    kv!(put_kv_u32_arr(&mut kv, "dflash.target_layers", target_layers));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", 3));
+
+    let mut ts = Vec::new();
+    let mut sd = 7100u64;
+    let push_f32 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        *sd += 1;
+        let vals: Vec<f32> = gen_f32(ne, *sd, scale).into_iter().map(|v| v + bias).collect();
+        ts.push(TensorDef { name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() });
+    };
+    let push_q8 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        *sd += 1;
+        let vals = gen_f32(ne, *sd, scale);
+        ts.push(TensorDef { name, dims, ty: 8, bytes: pack_q8_0_local(&vals) });
+    };
+
+    let taps = target_layers.len() * h;
+    push_q8(&mut ts, &mut sd, "fc.weight".into(), vec![taps as u64, h as u64], 0.05);
+    push_f32(&mut ts, &mut sd, "enc.output_norm.weight".into(), vec![h as u64], 0.1, 1.0);
+    push_f32(&mut ts, &mut sd, "output_norm.weight".into(), vec![h as u64], 0.1, 1.0);
+    let pfx = |s: &str| format!("blk.0.{s}");
+    push_f32(&mut ts, &mut sd, pfx("attn_norm.weight"), vec![h as u64], 0.1, 1.0);
+    push_f32(&mut ts, &mut sd, pfx("ffn_norm.weight"), vec![h as u64], 0.1, 1.0);
+    push_f32(&mut ts, &mut sd, pfx("attn_q_norm.weight"), vec![hd as u64], 0.1, 1.0);
+    push_f32(&mut ts, &mut sd, pfx("attn_k_norm.weight"), vec![hd as u64], 0.1, 1.0);
+    push_q8(&mut ts, &mut sd, pfx("attn_q.weight"), vec![h as u64, (nh * hd) as u64], 0.05);
+    push_q8(&mut ts, &mut sd, pfx("attn_k.weight"), vec![h as u64, (nkv * hd) as u64], 0.05);
+    push_q8(&mut ts, &mut sd, pfx("attn_v.weight"), vec![h as u64, (nkv * hd) as u64], 0.05);
+    push_q8(&mut ts, &mut sd, pfx("attn_output.weight"), vec![(nh * hd) as u64, h as u64], 0.05);
+    push_q8(&mut ts, &mut sd, pfx("ffn_gate.weight"), vec![h as u64, n_ff as u64], 0.05);
+    push_q8(&mut ts, &mut sd, pfx("ffn_up.weight"), vec![h as u64, n_ff as u64], 0.05);
+    push_q8(&mut ts, &mut sd, pfx("ffn_down.weight"), vec![n_ff as u64, h as u64], 0.05);
+    write_gguf(path, &kv, n_kv, &ts)
+}
+
+#[test]
+fn flint_tp2_dflash_matches_plain_tp2_and_early_stop() -> Result<()> {
+    let n_dev = Device::count().unwrap_or(0);
+    if n_dev == 0 {
+        eprintln!("skip: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let gg_path = tmp.path().join("toy-flint.gguf");
+    let df_path = tmp.path().join("Flint-DFlash2-toy.gguf");
+    build_toy_flint(&gg_path)?;
+    build_toy_dflash_for_flint(&df_path, 128, &[0, 1], 8)?;
+    let g = gguf::Gguf::open(&gg_path)?;
+    let sc_path = gg_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let prompt: Vec<u32> = vec![3, 7, 11, 19, 23, 29, 31, 37];
+
+    // 1. Plain TP=2 baseline (real 2-GPU when available, else simulated single-GPU TP=2).
+    let mut plain_tp2 = if n_dev >= 2 {
+        CudaEngine::open_flint_from_loaded(&g, &sc, 128, 32, 2, Some("0,1"))?
+    } else {
+        CudaEngine::open_flint_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32)?
+    };
+    let (plain_out, _) = plain_tp2.generate_stream(&prompt, 20, None, &mut |_| true)?;
+    drop(plain_tp2);
+
+    // 2. TP=2 with DFlash-2 attached (rank-0 drafter + TpDraftSync).
+    let mut df_tp2 = if n_dev >= 2 {
+        CudaEngine::open_flint_from_loaded(&g, &sc, 128, 32, 2, Some("0,1"))?
+    } else {
+        CudaEngine::open_flint_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32)?
+    };
+    assert!(df_tp2.attach_dflash(&df_path, &g, &sc)?);
+    assert!(df_tp2.has_dflash());
+    assert!(df_tp2.backend_summary().contains("dflash"));
+
+    let (df_out, df_stats) = df_tp2.generate_stream(&prompt, 20, None, &mut |_| true)?;
+    assert_eq!(df_out, plain_out, "Flint TP=2 DFlash diverged from plain TP=2");
+    assert!(df_stats.drafted > 0, "expected Flint TP=2 DFlash to draft tokens");
+
+    // 3. Early client disconnect (`sink` returns false after 5 tokens) must not deadlock rank 1.
+    df_tp2.reset()?;
+    let mut seen = 0usize;
+    let (short_out, _) = df_tp2.generate_stream(&prompt, 20, None, &mut |_| {
+        seen += 1;
+        seen < 5
+    })?;
+    assert_eq!(short_out.len(), 5);
+    assert_eq!(short_out, plain_out[..5]);
+
+    Ok(())
+}
