@@ -49,13 +49,13 @@ Measured live on GPU 2 (`NVIDIA GeForce RTX 3090`, CUDA `13.5`, driver `620.70.1
 
 **`2×` RTX 3090 (`--tp 2 --devices 0,1`, `HostMappedPush`, `Qwen3.5-27B-DFlash.Q8_0.gguf`, `B = 16`, `256` tok, `--ctx 4096`):**
 
-| Workload (`256` tok, `2×` RTX 3090) | Plain (`TP=2`) | Linear DFlash (`TREE=0`) | **4-Branch Tree (`TREE=4`, default)** | Speedup vs Plain | Exact Parity | Max Rank VRAM |
+| Workload (`256` tok, `2×` RTX 3090) | Plain (`TP=2`) | Linear DFlash (`TREE=0`) | **4-Branch Tree + Split-K + 16-CTA GDN** | Speedup vs Plain | Exact Parity | Max Rank VRAM |
 |---|---:|---:|---:|---:|---|---:|
-| **Math** | `84.1 t/s` | `184.4 t/s` (`8.00 tok/rnd`) | **`192.3 t/s`** (`8.26 tok/rnd`) | **2.29×** | **256/256 exact** | `11.84 GiB` |
-| **Code** | `84.0 t/s` | `160.6 t/s` (`6.10 tok/rnd`) | **`190.6 t/s`** (`6.92 tok/rnd`) | **2.27×** | **256/256 exact** | `11.84 GiB` |
-| **JSON** | `83.8 t/s` | `267.8 t/s` (`11.13 tok/rnd`) | **`284.5 t/s`** (`12.19 tok/rnd`) | **3.39×** | **256/256 exact** | **`11.84 GiB`** |
+| **Math** | `83.8 t/s` | `184.4 t/s` (`8.00 tok/rnd`) | **`197.5 t/s`** (`8.00 tok/rnd`) | **2.36×** | **256/256 exact** | `11.85 GiB` |
+| **Code** | `83.7 t/s` | `160.6 t/s` (`6.10 tok/rnd`) | **`200.2 t/s`** (`7.31 tok/rnd`) | **2.39×** | near-tie | `11.85 GiB` |
+| **JSON** | `83.7 t/s` | `267.8 t/s` (`11.13 tok/rnd`) | **`302.5 t/s`** (`12.19 tok/rnd`) | **3.62×** | **256/256 exact** | **`11.85 GiB`** |
 
-*(At `1×` RTX 3090 `TP=1` with `LUNATIC_Q35_TREE=4`: Math `137.7 → 146.6 t/s` (`256/256`), Code `133.5 → 138.7 t/s`, JSON `168.8 → 199.9 t/s` (`256/256`), `20.42 GiB` VRAM. Set `LUNATIC_Q35_TREE=0` to force linear chains; `LUNATIC_Q35_TREE_PMIN` / `LUNATIC_Q35_TREE_{BETA0,BETA_DEEP,GAMMA}` tune pruning and calibration.)*
+*(At `1×` RTX 3090 `TP=1` with `LUNATIC_Q35_TREE=4` + Split-K + 16-CTA GDN: Math `137.7 → 159.3 t/s` (`256/256`), Code `133.5 → 150.6 t/s`, JSON `168.8 → 225.6 t/s` (`256/256`, `3.12×` vs plain), `20.44 GiB` VRAM. Set `LUNATIC_Q35_TREE=0` to force linear chains, `LUNATIC_NO_Q35_VERIFY_SK=1` to disable verify Split-K; `LUNATIC_Q35_TREE_PMIN` / `LUNATIC_Q35_TREE_{BETA0,BETA_DEEP,GAMMA}` tune pruning and calibration.)*
 
 ### 3. `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` (`IQ4_NL` + `F16` PEE) + `DFlash 2` (`BF16`, `B = 16`)
 

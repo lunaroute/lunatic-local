@@ -2411,14 +2411,14 @@ LF_KERNEL(q4_gdn_state_step, Q4GdnArgs) {
     }
 }
 
-// Read-only tree-aware GDN recurrence (`2 <= m <= 16`) for calibrated best-first DFlash tree verification.
+// Read-only 16-CTA tree-aware GDN recurrence (`2 <= m <= 16`, 2 rows/warp for 4x SM parallelism).
 // Reads `parent[0..16]` from `a.frame[4..20]` and branch-point `save_mask` from `a.frame[52]`.
 // Uses `a.row_slot` as a single-layer temporary `tree_scratch` (`[16, n_v_heads, 128, 128]`), never mutating `a.gdn_state`.
 // On a linear chain (`save_mask == 0`, `parent[m] == m - 1`), incurs ZERO `tree_scratch` reads or writes.
-LF_KERNEL(q4_gdn_state_step_tree, Q4GdnArgs) {
+extern "C" __global__ __launch_bounds__(128, 4) void q4_gdn_state_step_tree(const __grid_constant__ Q4GdnArgs a) {
     int h = (int)blockIdx.x;
-    int chunk = (int)blockIdx.y; // 0..3
-    if (h >= a.n_v_heads || chunk >= 4 || (a.d_state & 0xFFFF) != 128 || a.m <= 0 || a.m > 16) return;
+    int chunk = (int)blockIdx.y; // 0..15
+    if (h >= a.n_v_heads || chunk >= 16 || (a.d_state & 0xFFFF) != 128 || a.m <= 0 || a.m > 16) return;
 
     int lane = (int)threadIdx.x & 31;
     int warp = (int)threadIdx.x >> 5; // 0..3
@@ -2441,29 +2441,26 @@ LF_KERNEL(q4_gdn_state_step_tree, Q4GdnArgs) {
     int cd4 = conv_dim >> 2;
     int qb4 = (khead * 128) >> 2;
     int kb4 = (key_dim + khead * 128) >> 2;
-    int j_start = chunk * 32 + warp * 8;
+    int j_start = chunk * 8 + warp * 2;
     int v_head_off = 2 * key_dim + h * 128;
 
-    float4 st[8];
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        st[r] = q4_load_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, fp16_state);
-    }
+    int64_t live_off0 = (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + 0) * 32 + lane;
+    int64_t live_off1 = (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + 1) * 32 + lane;
+    float4 st0 = q4_load_st4(a.gdn_state, live_off0, fp16_state);
+    float4 st1 = q4_load_st4(a.gdn_state, live_off1, fp16_state);
 
     int cur_node = -1;
     for (int m = 0; m < a.m; ++m) {
         int p = (int)a.frame[4 + m];
         if (p != cur_node) {
             if (p < 0) {
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    st[r] = q4_load_st4(a.gdn_state, (int64_t)src_slot * snap_stride4 + head_base4 + (j_start + r) * 32 + lane, fp16_state);
-                }
+                st0 = q4_load_st4(a.gdn_state, live_off0, fp16_state);
+                st1 = q4_load_st4(a.gdn_state, live_off1, fp16_state);
             } else {
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    st[r] = q4_load_st4(tree_scratch, (int64_t)p * tree_node_stride4 + tree_head_off4 + (j_start + r) * 32 + lane, fp16_state);
-                }
+                int64_t tp0 = (int64_t)p * tree_node_stride4 + tree_head_off4 + (j_start + 0) * 32 + lane;
+                int64_t tp1 = (int64_t)p * tree_node_stride4 + tree_head_off4 + (j_start + 1) * 32 + lane;
+                st0 = q4_load_st4(tree_scratch, tp0, fp16_state);
+                st1 = q4_load_st4(tree_scratch, tp1, fp16_state);
             }
         }
 
@@ -2474,32 +2471,35 @@ LF_KERNEL(q4_gdn_state_step_tree, Q4GdnArgs) {
         const float* v_tok = a.qkv_silu + (int64_t)m * conv_dim + v_head_off;
         float* o_tok = a.delta_out + (int64_t)m * val_dim + h * 128;
 
-        float4 v0 = __ldg((const float4*)(v_tok + j_start));
-        float4 v1 = __ldg((const float4*)(v_tok + j_start + 4));
-        float v_arr[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-        float o_arr[8];
+        float2 vv = __ldg((const float2*)(v_tok + j_start));
 
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            st[r].x *= dec; st[r].y *= dec; st[r].z *= dec; st[r].w *= dec;
-            float dk = lf_warp_sum(st[r].x * kv.x + st[r].y * kv.y + st[r].z * kv.z + st[r].w * kv.w);
-            float dl = (v_arr[r] - dk) * beta;
-            st[r].x = fmaf(kv.x, dl, st[r].x);
-            st[r].y = fmaf(kv.y, dl, st[r].y);
-            st[r].z = fmaf(kv.z, dl, st[r].z);
-            st[r].w = fmaf(kv.w, dl, st[r].w);
-            o_arr[r] = lf_warp_sum(st[r].x * qv.x + st[r].y * qv.y + st[r].z * qv.z + st[r].w * qv.w) * scale;
-        }
+        st0.x *= dec; st0.y *= dec; st0.z *= dec; st0.w *= dec;
+        float dk0 = lf_warp_sum(st0.x * kv.x + st0.y * kv.y + st0.z * kv.z + st0.w * kv.w);
+        float dl0 = (vv.x - dk0) * beta;
+        st0.x = fmaf(kv.x, dl0, st0.x);
+        st0.y = fmaf(kv.y, dl0, st0.y);
+        st0.z = fmaf(kv.z, dl0, st0.z);
+        st0.w = fmaf(kv.w, dl0, st0.w);
+        float o0 = lf_warp_sum(st0.x * qv.x + st0.y * qv.y + st0.z * qv.z + st0.w * qv.w) * scale;
+
+        st1.x *= dec; st1.y *= dec; st1.z *= dec; st1.w *= dec;
+        float dk1 = lf_warp_sum(st1.x * kv.x + st1.y * kv.y + st1.z * kv.z + st1.w * kv.w);
+        float dl1 = (vv.y - dk1) * beta;
+        st1.x = fmaf(kv.x, dl1, st1.x);
+        st1.y = fmaf(kv.y, dl1, st1.y);
+        st1.z = fmaf(kv.z, dl1, st1.z);
+        st1.w = fmaf(kv.w, dl1, st1.w);
+        float o1 = lf_warp_sum(st1.x * qv.x + st1.y * qv.y + st1.z * qv.z + st1.w * qv.w) * scale;
+
         if ((save_mask & (1u << m)) != 0u) {
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                q4_store_st4(tree_scratch, (int64_t)m * tree_node_stride4 + tree_head_off4 + (j_start + r) * 32 + lane, st[r], fp16_state);
-            }
+            int64_t tm0 = (int64_t)m * tree_node_stride4 + tree_head_off4 + (j_start + 0) * 32 + lane;
+            int64_t tm1 = (int64_t)m * tree_node_stride4 + tree_head_off4 + (j_start + 1) * 32 + lane;
+            q4_store_st4(tree_scratch, tm0, st0, fp16_state);
+            q4_store_st4(tree_scratch, tm1, st1, fp16_state);
         }
         cur_node = m;
         if (lane == 0) {
-            *(float4*)(o_tok + j_start) = make_float4(o_arr[0], o_arr[1], o_arr[2], o_arr[3]);
-            *(float4*)(o_tok + j_start + 4) = make_float4(o_arr[4], o_arr[5], o_arr[6], o_arr[7]);
+            *(float2*)(o_tok + j_start) = make_float2(o0, o1);
         }
     }
 }

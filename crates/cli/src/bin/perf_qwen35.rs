@@ -128,14 +128,18 @@ fn main() -> Result<()> {
                 let df_tps = df_ids.len().saturating_sub(1) as f64 / wall_dec;
                 let exact = df_ids.iter().zip(&plain_outs[pi]).take_while(|(a, b)| a == b).count();
                 let avg_tok = if st.rounds > 0 { (st.accepted + st.rounds) as f64 / st.rounds as f64 } else { 1.0 };
+                let draft_ms = st.draft_secs * 1e3;
+                let verify_ms = st.verify_secs * 1e3;
+                let other_ms = (wall_dec * 1e3 - draft_ms - verify_ms).max(0.0);
                 println!(
-                    "DFlash Parity #{pi}: prefix_exact={exact}/{} | plain={:.2} tok/s | dflash={df_tps:.2} tok/s ({:.2}x) | acc={}/{} ({:.1}%, {avg_tok:.2} tok/rnd)",
+                    "DFlash Parity #{pi}: prefix_exact={exact}/{} | plain={:.2} tok/s | dflash={df_tps:.2} tok/s ({:.2}x) | acc={}/{} ({:.1}%, {avg_tok:.2} tok/rnd) | rnd={} draft={draft_ms:.1}ms verify={verify_ms:.1}ms commit={other_ms:.1}ms",
                     plain_outs[pi].len(),
                     plain_tps[pi],
                     df_tps / plain_tps[pi].max(1e-9),
                     st.accepted,
                     st.drafted,
                     100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
+                    st.rounds,
                 );
                 if exact < plain_outs[pi].len() {
                     println!("  plain[..32] = {:?}", &plain_outs[pi][..plain_outs[pi].len().min(32)]);

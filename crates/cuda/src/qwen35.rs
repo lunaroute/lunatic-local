@@ -1129,6 +1129,8 @@ struct Qwen35Scratch {
     d_ffn_bf16: DeviceBuffer,
     d_ffn_q8: DeviceBuffer,
     d_ffn_ds: DeviceBuffer,
+    /// Scratch plane for deterministic `m = 2..=16` Split-K verify GEMM (`launch_verify_splitk`).
+    d_verify_sk: DeviceBuffer,
     // Output & argmax
     d_logits: DeviceBuffer,
     d_am_vals: DeviceBuffer,
@@ -1214,6 +1216,7 @@ impl Qwen35Scratch {
             d_ffn_bf16: alloc(max_rows * lff * 2)?,
             d_ffn_q8: alloc(max_rows * lff)?,
             d_ffn_ds: alloc(max_rows * (lff / 16).max(1) * 8)?,
+            d_verify_sk: alloc(8 * 16 * e.max(nh * 2 * hd).max(cd).max(2 * lff) * 4)?,
             // `batch_rows` rows: batched decode waves run up to `MAX_BATCH_ROWS` independent rows through
             // the head, screened argmax (chunked in 16-row screen chunks) and `ink2_sample_rows_f32`.
             d_logits: alloc(batch_rows * local_vocab * 4)?,
@@ -2658,6 +2661,51 @@ impl Qwen35Cuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
     }
 
+    /// Dispatch a dense projection during trunk execution, using deterministic Split-K (`launch_verify_splitk`)
+    /// at `2 <= m <= 16` whenever `rows / 64` under-fills the GPU's SMs (`sm_86` `rows = 512..5120`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_linear_trunk(
+        &self,
+        w: &QscLinear,
+        x_bf16: u64,
+        x_q8: u64,
+        x_ds: u64,
+        out: u64,
+        m: usize,
+        out_mode: i32,
+    ) -> Result<()> {
+        if (5..=16).contains(&m)
+            && w.rows >= 1024
+            && w.cols >= 1024
+            && !env_flag("LUNATIC_NO_Q35_VERIFY_SK")
+            && matches!(out_mode, 0 | 1)
+        {
+            let gn = w.rows.div_ceil(64).max(1);
+            let target_ctas = (self.kernels.sm_count as usize).saturating_mul(4);
+            if gn < target_ctas {
+                let mut sk = target_ctas.div_ceil(gn).clamp(2, 8);
+                let max_sk_buf = self.scratch.d_verify_sk.len() / (m * w.rows.max(1) * 4).max(1);
+                sk = sk.min(max_sk_buf);
+                if sk >= 2
+                    && w.launch_verify_splitk(
+                        &self.kernels,
+                        &self.stream,
+                        x_q8,
+                        x_ds,
+                        out,
+                        out_mode,
+                        self.scratch.d_verify_sk.ptr(),
+                        m,
+                        sk,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        w.launch_prequant(&self.kernels, &self.stream, x_bf16, x_q8, x_ds, out, m, out_mode, 0.0, 0)
+    }
+
     fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
         self.launch_trunk_body_ex(m, head, save_last_h, false, false, false, Q35Arena::C1)
     }
@@ -2774,12 +2822,12 @@ impl Qwen35Cuda {
                 } => {
                     let split_qkvz = match w_qkvz {
                         DevQ35GdnQkvz::Fused(w) => {
-                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1, 0.0, 0)?;
+                            self.launch_linear_trunk(w, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1)?;
                             false
                         }
                         DevQ35GdnQkvz::Split { w_qkv, w_gate } => {
-                            w_qkv.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1, 0.0, 0)?;
-                            w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_z.ptr(), m, 1, 0.0, 0)?;
+                            self.launch_linear_trunk(w_qkv, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_qkv.ptr(), m, 1)?;
+                            self.launch_linear_trunk(w_gate, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_z.ptr(), m, 1)?;
                             true
                         }
                     };
@@ -2862,7 +2910,7 @@ impl Qwen35Cuda {
                             self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             ga.d_state = 128 | fp16_flag;
                             ga.row_slot = tree_scratch;
-                            self.kernels.launch("q4_gdn_state_step_tree", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                            self.kernels.launch("q4_gdn_state_step_tree", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             ga.row_slot = 0;
                             ga.qkvz = if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() };
                             ga.d_state = 128 | if split_qkvz { 0x10000 } else { 0 };
@@ -2908,7 +2956,7 @@ impl Qwen35Cuda {
                             } else if use_chunk_tc {
                                 self.kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             } else {
-                                self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                                self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
                             }
                         }
                         // GDN norm + SiLU(z) gate (`eps = -eps` selects SiLU gate for qwen35!)
@@ -2948,13 +2996,13 @@ impl Qwen35Cuda {
                         self.ev_comm_done.wait_on(&self.stream)?;
                         attn_ar_done = true;
                     } else {
-                        w_ssm_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
+                        self.launch_linear_trunk(w_ssm_out, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode)?;
                     }
                 }
                 DevQ35Attn::FullAttn { attn_idx, w_q, w_k, w_v, qk_norms, w_o } => {
-                    w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q_gate.ptr(), m, 1, 0.0, 0)?;
-                    w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
-                    w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0)?;
+                    self.launch_linear_trunk(w_q, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q_gate.ptr(), m, 1)?;
+                    self.launch_linear_trunk(w_k, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1)?;
+                    self.launch_linear_trunk(w_v, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1)?;
 
                     let mut qa = Q4QsaArgs {
                         q_gate: self.scratch.d_q_gate.ptr(),
@@ -3050,7 +3098,7 @@ impl Qwen35Cuda {
                         self.ev_comm_done.wait_on(&self.stream)?;
                         attn_ar_done = true;
                     } else {
-                        w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode, 0.0, 0)?;
+                        self.launch_linear_trunk(w_o, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m, partial_mode)?;
                     }
                 }
             }
@@ -3082,12 +3130,12 @@ impl Qwen35Cuda {
                 let sub_out = down_out + (row0 * e * 2) as u64;
                 let fused_gu = match &lw.w_gu {
                     DevQ35Gu::Fused(w) => {
-                        w.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, 0.0, 0)?;
+                        self.launch_linear_trunk(w, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1)?;
                         true
                     }
                     DevQ35Gu::Split { w_gate, w_up } => {
-                        w_gate.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, 0.0, 0)?;
-                        w_up.launch_prequant(&self.kernels, &self.stream, x_bf, x_q8, x_ds, self.scratch.d_ffn_up.ptr(), m_sl, 1, 0.0, 0)?;
+                        self.launch_linear_trunk(w_gate, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1)?;
+                        self.launch_linear_trunk(w_up, x_bf, x_q8, x_ds, self.scratch.d_ffn_up.ptr(), m_sl, 1)?;
                         false
                     }
                 };
@@ -3106,7 +3154,7 @@ impl Qwen35Cuda {
                 unsafe {
                     self.kernels.launch("fl_swiglu_q8", &pdl_cfg([sw_gx, m_sl as u32, 1], [256, 1, 1], &self.stream, m_sl <= 4), &mut sw)?;
                 }
-                lw.w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, down_mode, 0.0, 0)
+                self.launch_linear_trunk(&lw.w_down, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, down_mode)
             };
 
             if let Some(routed) = &lw.routed {
@@ -4763,7 +4811,7 @@ impl Qwen35Cuda {
                     ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
                     self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, n_keep as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     ga.d_state = 128 | fp16_flag;
-                    self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
                 }
             }
         }
@@ -5658,7 +5706,7 @@ impl Qwen35Cuda {
                     ga.d_state = 128 | if split_ba { 0x10000 } else { 0 };
                     self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, n_keep as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     ga.d_state = 128 | fp16_flag;
-                    self.kernels.launch("q4_gdn_state_step", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
                 }
             }
         }
