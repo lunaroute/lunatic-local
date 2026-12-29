@@ -2445,7 +2445,7 @@ impl CudaEngine {
         devices_spec: Option<&str>,
         slots: usize,
     ) -> Result<Self> {
-        let moe_stream = crate::moe_stream::MoeStreamMode::from_env() == crate::moe_stream::MoeStreamMode::On && (tp_size > 1 || pp_size > 1);
+        let moe_stream = !sc.bundles().is_empty();
         let n_slots = crate::qwen4_slots::batch_slots_policy(slots, tp_size, pp_size, moe_stream, false, !matches!(ple_pref, PleModePref::GpuVram | PleModePref::Auto), crate::qwen4::Qwen4CudaConfig::from_gguf(g)?.d_state as usize)?;
         let load_mtp = n_draft > 0;
         let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };

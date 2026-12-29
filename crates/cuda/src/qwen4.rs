@@ -3290,6 +3290,10 @@ pub struct Qwen4Cuda {
     batch: Option<crate::qwen4_slots::BatchArena>,
     /// Request slot whose state the next single-sequence launch (prefill) addresses; `None` = the single-slot arena.
     active_slot: Option<usize>,
+    /// Rows every `[max_m, …]` scratch buffer holds (`max(chunk, ring_m, slots).max(16)`); bounds a batched step.
+    scratch_rows: usize,
+    /// Rows the head / sampling scratch holds (`scratch_row_caps(..).0`).
+    max_logit_rows: usize,
     mtp_kv_len: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q4DFlashState>,
@@ -3593,6 +3597,7 @@ impl Qwen4Cuda {
             per_rank_host_kv_budget,
             HostKvMode::from_env(),
             slots,
+            is_moe_streaming,
         )?;
         q4.kv_snapshot = kv_snapshot::env_path(&g.path);
         if is_moe_streaming {
@@ -3778,6 +3783,7 @@ impl Qwen4Cuda {
             per_rank_host_kv_budget,
             host_kv_mode,
             1,
+            false,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -3801,6 +3807,7 @@ impl Qwen4Cuda {
             per_rank_host_kv_budget,
             host_kv_mode,
             1,
+            false,
         )?;
         Ok((r0, r1, comm))
     }
@@ -4002,6 +4009,7 @@ impl Qwen4Cuda {
                 per_rank_host_kv_budget,
                 host_kv_mode,
                 1,
+                false,
             )?);
         }
         let [r0, r1, r2, r3]: [Self; 4] = runners.try_into().map_err(|_| anyhow!("TP=4 runner count mismatch"))?;
@@ -4452,6 +4460,7 @@ impl Qwen4Cuda {
                     per_rank_host_kv_budget,
                     host_kv_mode,
                     1,
+                    false,
                 )?;
                 stage_ranks.push(eng);
             }
@@ -4517,6 +4526,7 @@ impl Qwen4Cuda {
         per_rank_host_kv_budget: usize,
         host_kv_mode: HostKvMode,
         slots: usize,
+        moe_streaming: bool,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
@@ -4589,7 +4599,7 @@ impl Qwen4Cuda {
             slots,
             if tp_ep.is_some() { 2 } else { 1 },
             pp.pp_stages,
-            false,
+            moe_streaming,
             false,
             !matches!(ple, None | Some(CudaPleStore::VramSharded { .. })),
             full_cfg.d_state as usize,
@@ -4947,6 +4957,8 @@ impl Qwen4Cuda {
             tok_hist: Vec::new(),
             batch,
             active_slot: None,
+            scratch_rows: max_rows.max(16),
+            max_logit_rows: scratch_row_caps(max_rows, n_slots).0,
             mrope_delta: 0,
             mtp_kv_len: 0,
             dflash: None,
@@ -7330,7 +7342,6 @@ impl Qwen4Cuda {
                     // `idx_sel` row, slot indexer arena). Single-slot: the original single launch with `mr = m`.
                     let mr = if batch.is_some() { 1 } else { m };
                     let mut qa_row = qa_idx;
-                    let hist_len = sp.hist_len;
                     if let Some(b) = batch {
                         let spi = self.batch.as_ref().unwrap().slot_ptrs(b.slot_ids[bi], 0);
                         qa_row.frame = b.slot_frame + (bi * 32) as u64;
@@ -10635,6 +10646,7 @@ impl Qwen4Cuda {
                     &self.stream,
                 )?;
             }
+            self.ev_stage_dma.record(&self.stream)?;
             self.stage_dma_pending = true;
         }
         Ok(())
@@ -10652,7 +10664,6 @@ impl Qwen4Cuda {
             b,
         };
         self.launch_stage_entry_ex(b, false, true, false)?;
-        // DEBUG b=1 compat: run slot 0's single row exactly like the single-slot kernels (no row_slot/row_pos).
 
         for (il, blk) in self.weights.blocks.iter().enumerate() {
             let kv_layer = match &blk.mixer {
@@ -10709,7 +10720,7 @@ impl Qwen4Cuda {
     fn launch_head_batched(&self, rows: usize, res_ptr: u64, samples: &[(CudaSampleCfg, u64)]) -> Result<()> {
         let head = self.weights.head.as_ref().context("output head missing on last stage")?;
         ensure!(self.tp_ep.is_none(), "batched head is TP=1 only");
-        ensure!(rows <= self.scratch.d_argmax.len() / 4, "batched rows {rows} exceed the head scratch");
+        ensure!(rows <= self.max_logit_rows, "batched rows {rows} exceed the head scratch ({})", self.max_logit_rows);
         ensure!(samples.is_empty() || samples.len() == rows, "head samples length mismatch");
         let (q6kp, q8p) = (head.w_output.is_q6kp(), head.w_output.is_q8p());
         let sampled = !samples.is_empty() && samples.iter().any(|(c, _)| c.temp > 0.0);
@@ -10761,7 +10772,7 @@ impl Qwen4Cuda {
 
     /// Rows of the head / sampling scratch (`max(16, slots)`).
     fn scratch_row_cap(&self) -> usize {
-        self.scratch.d_argmax.len() / 4
+        self.max_logit_rows
     }
 
     /// Per-row seeded sampling of `m` logits rows (`ink2_sample_rows_f32`): `temp <= 0` rows are greedy.
@@ -10827,7 +10838,7 @@ impl Qwen4Cuda {
         let b = slot_ids.len();
         ensure!(b > 0 && b <= self.num_slots(), "invalid batch size {b} (n_slots={})", self.num_slots());
         ensure!(toks.len() == b && positions.len() == b && samples.len() == b, "batched step argument length mismatch");
-        ensure!(b <= self.chunk.max(1), "batched step of {b} rows exceeds the {max} scratch rows", max = self.chunk.max(1));
+        ensure!(b <= self.scratch_rows, "batched step of {b} rows exceeds the {max} scratch rows", max = self.scratch_rows);
         for (&slot, &pos) in slot_ids.iter().zip(positions) {
             ensure!(slot < self.num_slots(), "slot {slot} out of range");
             ensure!(pos < self.ctx_cap, "pos {pos} exceeds ctx {}", self.ctx_cap);
@@ -10851,7 +10862,10 @@ impl Qwen4Cuda {
         let arena = self.batch.as_mut().unwrap();
         for (bi, &slot) in slot_ids.iter().enumerate() {
             let st = &mut arena.slots[slot];
-            st.tok_hist.push(toks[bi]);
+            if st.tok_hist.len() <= positions[bi] {
+                st.tok_hist.resize(positions[bi] + 1, 0);
+            }
+            st.tok_hist[positions[bi]] = toks[bi];
             st.pos = positions[bi] + 1;
         }
         Ok(toks_out)
@@ -10870,7 +10884,11 @@ impl Qwen4Cuda {
 
     /// Clears batched request `slot` (admission / cancellation).
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
-        let b = self.batch.as_mut().context("reset_seq_slot on a single-slot engine")?;
+        if self.batch.is_none() {
+            ensure!(slot == 0, "slot {slot} out of range (1)");
+            return self.reset();
+        }
+        let b = self.batch.as_mut().unwrap();
         ensure!(slot < b.n_slots, "slot {slot} out of range ({})", b.n_slots);
         crate::qwen4_slots::reset_slot_all(b, slot, &self.stream)?;
         self.stream.synchronize()?;
@@ -10906,7 +10924,9 @@ impl Qwen4Cuda {
     fn prefill_slot_inner(&mut self, slot: usize, ids: &[u32], sample: Option<(CudaSampleCfg, u64)>) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty prompt");
         ensure!(self.tp_ep.is_none() && self.pp.pp_stages <= 1, "prefill_slot is TP=1 / PP=1 only");
-        let hist_len = self.batch.as_ref().context("prefill_slot on a single-slot engine")?.slots[slot].pos;
+        ensure!(self.batch.is_some(), "prefill_slot on a single-slot engine");
+        ensure!(slot < self.num_slots(), "slot {slot} out of range ({})", self.num_slots());
+        let hist_len = self.batch.as_ref().unwrap().slots[slot].pos;
         ensure!(hist_len + ids.len() <= self.ctx_cap, "prompt len {} at pos {hist_len} exceeds ctx {}", ids.len(), self.ctx_cap);
         self.ctx.bind()?;
         let (saved_live, saved_banks, saved_mrope) = (self.live_slot, self.n_state_slots, self.mrope_delta);
@@ -10943,7 +10963,13 @@ impl Qwen4Cuda {
         self.live_slot = saved_live;
         self.n_state_slots = saved_banks;
         self.mrope_delta = saved_mrope;
-        res?;
+        if let Err(e) = res {
+            // Keep `tok_hist.len() == pos` for the slot if a later chunk failed.
+            let b = self.batch.as_mut().unwrap();
+            b.slots[slot].tok_hist.truncate(hist_len);
+            b.slots[slot].pos = hist_len;
+            return Err(e);
+        }
         if let Some((cfg, seed)) = sample.filter(|(c, _)| c.temp > 0.0) {
             // The greedy head left the last row's mixed hidden in `d_cur_*`; project it and sample.
             let head = self.weights.head.as_ref().context("output head missing")?;

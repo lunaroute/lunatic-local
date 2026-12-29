@@ -72,14 +72,33 @@ fn reset_seq_slot_leaves_other_slots_untouched() -> Result<()> {
     let mut single = open(&g, &sc, &shard2, 1024, 1)?;
     let want_d = single.prefill(&d, false)?;
 
+    let c = prompt(33, 2);
+    // Uninterrupted reference: three slots stepped together.
+    let mut ref3 = open(&g, &sc, &shard2, 1024, 3)?;
+    let r0 = ref3.prefill_slot(0, &a)?;
+    let r1 = ref3.prefill_slot(1, &b)?;
+    let r2 = ref3.prefill_slot(2, &c)?;
+    let want = ref3.step_batched_slots(&[0, 1, 2], &[r0, r1, r2], &[24, 9, 33], &[None, None, None])?;
+    let want_lg = ref3.read_rows_logits(3)?;
+
     let mut batch = open(&g, &sc, &shard2, 1024, 3)?;
-    batch.prefill_slot(0, &a)?;
-    batch.prefill_slot(1, &b)?;
+    let f0 = batch.prefill_slot(0, &a)?;
+    let f1 = batch.prefill_slot(1, &b)?;
+    let f2 = batch.prefill_slot(2, &c)?;
+    assert_eq!((f0, f1, f2), (r0, r1, r2));
     batch.reset_seq_slot(1)?;
     assert_eq!(batch.slot_pos(1), 0, "reset returns the slot to position 0");
+    // Slot 1's reset must not have touched slots 0 / 2 device state: step 0 and 2 (row order kept via
+    // a 3-row step whose middle row is slot 1 after a fresh prefill of D into it).
     let got_d = batch.prefill_slot(1, &d)?;
     assert_eq!(got_d, want_d, "a reset slot prefilled with D must match a fresh single-slot prefill of D");
-    assert_eq!((batch.slot_pos(0), batch.slot_pos(2)), (24, 0), "other slots untouched");
+    let got = batch.step_batched_slots(&[0, 1, 2], &[f0, got_d, f2], &[24, d.len(), 33], &[None, None, None])?;
+    let lg = batch.read_rows_logits(3)?;
+    assert_eq!((got[0], got[2]), (want[0], want[2]), "slots 0 and 2 decode identically after resetting slot 1");
+    for (bi, ri) in [(0usize, 0usize), (2, 2)] {
+        let dmax = lg[bi].iter().zip(&want_lg[ri]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert_eq!(dmax, 0.0, "row {bi}: slot {ri} logits bit-identical to the uninterrupted run");
+    }
     Ok(())
 }
 
@@ -345,5 +364,30 @@ fn qwen4_tp1_engine_exposes_slots() -> Result<()> {
     assert_eq!(step.len(), 2);
     let e = cuda::qwen4_slots::batch_slots_policy(4, 2, 1, false, false, false, 128).unwrap_err().to_string();
     assert!(e.contains("--tp"), "{e}");
+    Ok(())
+}
+
+#[test]
+fn batched_step_allows_rows_above_the_chunk() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let dev = cuda::runtime::Device::get(0)?;
+    // chunk 16 < slots 20: scratch is sized for `max(chunk, slots)` rows, so a 18-row batch must run.
+    let mut batch = Qwen4Cuda::open_on_device_with_slots(dev, &g, &sc, 1024, 16, 1, Some(&shard2), PleModePref::GpuVram, false, 20)?;
+    let slots: Vec<usize> = (0..18).collect();
+    let mut toks = Vec::new();
+    for &s in &slots {
+        toks.push(batch.prefill_slot(s, &prompt(6, s as u32 + 1))?);
+    }
+    let got = batch.step_batched_slots(&slots, &toks, &vec![6; 18], &vec![None; 18])?;
+    assert_eq!(got.len(), 18);
     Ok(())
 }

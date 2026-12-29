@@ -7,6 +7,7 @@ pub mod config;
 pub mod host;
 pub use model::nemochonk_config;
 pub mod qwen4_config;
+#[cfg(feature = "cuda")]
 pub mod qwen4_slots;
 pub use model::safetensors;
 pub mod toy_ckpt;

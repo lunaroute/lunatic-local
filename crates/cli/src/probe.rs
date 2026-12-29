@@ -241,11 +241,7 @@ impl Default for ProbeOptions {
 }
 
 /// Evaluate every catalog `(model, quant)` against a detected `HostInfo`.
-pub fn is_cuda_target(target_id: &str) -> bool {
-    MODELS.iter().find(|m| m.arch == "qwen4exp").map_or(false, |m| m.batches_slots_on(target_id, 1))
-}
-
-fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
+pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
     let mut out = Vec::new();
     let gpu_asr = host.primary_gpus().first().is_some_and(|gpu| gpu.supports_asr);
 
@@ -285,9 +281,9 @@ fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     continue;
                 }
                 // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; every other target is single-slot.
-                // Qwen35/Qwen36 and the Qwen4 GGUF CUDA engine batch `--slots 1..64` on CUDA `TP = 1`;
+                // Qwen35/Qwen36 and the Qwen4 GGUF CUDA engine batch `--slots 1..64` on CUDA `TP = 1` only;
                 // Qwen4 GGUF rows on other targets (Metal M5+, Vulkan) keep their own slot accounting.
-                let batches_here = model.batches_slots_on(target_id, 1) && is_cuda_target(target_id);
+                let batches_here = model.batches_slots_on(target_id, 1);
                 if opts.slots > 1
                     && (matches!(model.arch, "qwen35" | "qwen35moe") || (model.arch == "qwen4exp" && batches_here))
                     && !(opts.slots as usize <= QWEN35_MAX_SLOTS && tp_degrees.contains(&1) && batches_here)
@@ -309,9 +305,9 @@ fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     let mut best: Option<FitEntry> = None;
                     for &tp in &tp_degrees {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
-                            matches!(tp, 1 | 2)
+                            matches!(tp, 1 | 2) && !(opts.slots > 1 && is_cuda && tp > 1)
                         } else if model.arch == "qwen4exp" {
-                            matches!(tp, 1 | 2 | 4)
+                            matches!(tp, 1 | 2 | 4) && !(opts.slots > 1 && is_cuda && tp > 1)
                         } else if model.arch == "muse-glimmer" {
                             if opts.slots > 1 {
                                 tp == 1
@@ -353,6 +349,8 @@ fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else if tp == 1
                             && (target_id == "apple-silicon" || uma || is_cuda)
                             && matches!(model.arch, "qwen4exp" | "qwen35moe" | "nemochonk")
+                            // `--slots > 1` cannot combine with NVMe expert streaming (load error on CUDA).
+                            && !(model.arch == "qwen4exp" && is_cuda && opts.slots > 1)
                             && !matches!(quant.name, "MXFP8" | "MXFP4+MXFP8")
                             && !(model.arch == "nemochonk" && target_id != "apple-silicon")
                         {
@@ -1583,6 +1581,19 @@ fn read_amd_ttm_limit_gib() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4exp_cuda_rows_with_slots_are_tp1_only_and_never_streaming() {
+        let pair = mock_cuda_pair("NVIDIA GeForce RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        let opts = ProbeOptions { ctx: 4096, slots: 8, show_all: true, ..Default::default() };
+        let rows: Vec<_> = evaluate_fit(&pair, &opts).into_iter().filter(|e| e.model.arch == "qwen4exp").collect();
+        assert!(rows.iter().all(|e| e.tp == 1), "TP>1 rows must be dropped for --slots > 1: {:?}", rows.iter().map(|e| e.tp).collect::<Vec<_>>());
+        // An oversized Q8_0 on a 16 GB card would stream at slots=1; with slots>1 it is a load error instead.
+        let small = mock_cuda_pair("NVIDIA GeForce RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 1);
+        let one = ProbeOptions { ctx: 4096, slots: 1, show_all: true, ..Default::default() };
+        assert!(evaluate_fit(&small, &one).iter().any(|e| e.model.arch == "qwen4exp" && e.status == FitStatus::StreamingMoe));
+        assert!(!evaluate_fit(&small, &opts).iter().any(|e| e.model.arch == "qwen4exp" && e.status == FitStatus::StreamingMoe));
+    }
 
     #[test]
     fn qwen4exp_cuda_rows_follow_the_batched_slot_cap() {

@@ -480,7 +480,8 @@ pub fn report_gguf_tp_backend_with_family(
         let kv_mul = if !is_cuda && !cfg!(target_os = "macos") && slots > 1 { slots + 1 } else { slots } as f64;
         // CUDA `--slots N` (GGUF batched arena): batched slots carry trunk KV and their own indexer
         // pool + raw ring; the MTP KV bank belongs to the single-slot arena only.
-        let idx_per_slot_gib = if is_cuda && slots > 1 {
+        let cuda_batched = is_cuda && tp == 1 && slots > 1;
+        let idx_per_slot_gib = if cuda_batched {
             let ctx_aligned = (ctx as u64).next_multiple_of(32).max(64);
             let n_qsa = cfg.n_qsa_layers() as u64;
             let idx_u32 = (cfg.idx_head_dim as u64 / 2) * 4;
@@ -488,8 +489,10 @@ pub fn report_gguf_tp_backend_with_family(
         } else {
             0.0
         };
-        let (trunk_mul, mtp_mul) = if is_cuda && slots > 1 { (kv_mul, 1.0) } else { (kv_mul, kv_mul) };
-        let kv_gib = (trunk_kv * trunk_mul + mtp_kv * mtp_mul) / GIB + idx_per_slot_gib * (kv_mul - 1.0);
+        // Two arenas on CUDA `TP = 1`: the single-slot arena keeps its own KV, MTP bank and FP32 GDN ring;
+        // each batched slot adds trunk KV + indexer and one FP16 GDN bank (+ conv, PLE history).
+        let (trunk_mul, mtp_mul, idx_mul) = if cuda_batched { (1.0 + kv_mul, 1.0, kv_mul) } else { (kv_mul, kv_mul, 0.0) };
+        let kv_gib = (trunk_kv * trunk_mul + mtp_kv * mtp_mul) / GIB + idx_per_slot_gib * idx_mul;
         #[cfg(target_os = "macos")]
         let kv_gib = if !is_cuda {
             let exact_verify = macos_qwen4_exact_verify(
@@ -511,7 +514,16 @@ pub fn report_gguf_tp_backend_with_family(
         } else {
             kv_gib
         };
-        let state_gib = gdn_state * kv_mul / GIB;
+        let state_gib = if cuda_batched {
+            // Single-slot FP32 ring + per batched slot: one FP16 GDN bank, conv state, PLE conv history.
+            let n_gdn = cfg.n_gdn_layers() as f64;
+            let per_slot = n_gdn * cfg.d_inner as f64 * cfg.d_state as f64 * 2.0
+                + n_gdn * cfg.conv_dim() as f64 * 3.0 * 4.0
+                + cfg.hc_dim() as f64 * cfg.ple_conv_hist() as f64 * 4.0;
+            (gdn_state + kv_mul * per_slot) / GIB
+        } else {
+            gdn_state * kv_mul / GIB
+        };
         let fixed_gib = DRIVER_GIB;
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
         return Ok(Budget {
@@ -1335,15 +1347,57 @@ fn qwen4_cuda_batched_slots_budget_counts_per_slot_indexer_arena() {
     let one = report_gguf_tp_backend(&g, 32_768, 1, 1, 128.0, true).unwrap();
     let eight = report_gguf_tp_backend(&g, 32_768, 8, 1, 128.0, true).unwrap();
     let ctx_aligned = 32_768u64;
-    // Each extra CUDA batched slot: its KV rows plus its indexer pool (`ctx/4` blocks) and raw ring.
-    let n_qsa = cfg.n_qsa_layers() as u64;
-    let idx_hd = cfg.idx_head_dim as u64;
-    let idx_per_slot = n_qsa * (ctx_aligned / 4) * (idx_hd / 2) * 4 + n_qsa * 4096 * (idx_hd / 2) * 4;
-    let kv_per_slot = n_qsa as f64 * ctx_aligned as f64 * 2.0 * cfg.head_count_kv as f64 * (cfg.head_dim as f64 * 2.0);
-    let want_extra = 7.0 * (kv_per_slot + idx_per_slot as f64) / GIB;
+    // Each extra CUDA batched slot: its KV rows plus its indexer pool (`ctx/4` blocks) and raw ring;
+    // its GDN state is one FP16 bank (plus conv and PLE history) beside the single-slot FP32 ring.
+    let n_qsa = cfg.n_qsa_layers() as f64;
+    let idx_hd = cfg.idx_head_dim as f64;
+    let ctx_aligned = ctx_aligned as f64;
+    let kv_per_slot = n_qsa * ctx_aligned * 2.0 * cfg.head_count_kv as f64 * (cfg.head_dim as f64 * 2.0);
+    let idx_per_slot = n_qsa * ctx_aligned / 4.0 * (idx_hd / 2.0) * 4.0 + n_qsa * 4096.0 * (idx_hd / 2.0) * 4.0;
     let got_extra = eight.kv_gib - one.kv_gib;
+    // The batched arena holds all `8` slots beside the single-slot arena (not 7 extra).
+    let want_extra = 8.0 * (kv_per_slot + idx_per_slot) / GIB;
     assert!((got_extra - want_extra).abs() < 1e-6, "extra KV+indexer per slot: got {got_extra:.6} want {want_extra:.6}");
     assert!(eight.total_gib > one.total_gib);
     // GB10-class parts keep FP16 KV at 32K (mirrors `default_qwen4_kv_q8`).
-    assert!((eight.kv_gib - one.kv_gib) / 7.0 * GIB / (n_qsa as f64 * ctx_aligned as f64 * 2.0 * cfg.head_count_kv as f64 * 4.0) >= 128.0);
+    assert!((eight.kv_gib - one.kv_gib) / 8.0 * GIB / (kv_per_slot + idx_per_slot) >= 128.0 / 256.0);
+    // Per-slot GDN state: one FP16 bank (not 3 FP32 ring banks) + conv + PLE history.
+    let n_gdn = cfg.n_gdn_layers() as f64;
+    let state_per_slot = n_gdn * cfg.d_inner as f64 * cfg.d_state as f64 * 2.0 + n_gdn * cfg.conv_dim() as f64 * 3.0 * 4.0 + cfg.hc_dim() as f64 * cfg.ple_conv_hist() as f64 * 4.0;
+    let got_state = eight.state_gib - one.state_gib;
+    assert!((got_state - 8.0 * state_per_slot / GIB).abs() < 1e-6, "extra state per slot: got {got_state:.6} want {}", 8.0 * state_per_slot / GIB);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_cuda_batched_slots_budget_matches_the_engine_arena_formula() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("synth-qwen4-slots-cuda.gguf");
+    write_synth_qwen4_gguf(&path, 256);
+    let g = Gguf::open(&path).unwrap();
+    let cfg = model::qwen4::Qwen4Config::from_gguf(&g).unwrap();
+    const GIB: f64 = 1_073_741_824.0;
+    let one = report_gguf_tp_backend(&g, 8192, 1, 1, 128.0, true).unwrap();
+    let four = report_gguf_tp_backend(&g, 8192, 4, 1, 128.0, true).unwrap();
+    let arena = cuda::qwen4_slots::batched_arena_bytes(
+        cfg.n_qsa_layers() as usize,
+        cfg.head_count_kv as usize,
+        cfg.head_dim as usize,
+        cfg.n_gdn_layers() as usize,
+        cfg.dt_rank as usize,
+        cfg.d_state as usize,
+        cfg.conv_dim() as usize,
+        cfg.hc_dim() as usize,
+        cfg.idx_head_dim as usize,
+        cfg.ple_conv_hist() as usize,
+        8192,
+        4,
+        false,
+        true,
+    );
+    // The batched arena's KV + indexer and its FP16 state/conv/PLE are exactly what `info` adds per slot.
+    let kv_idx = (arena.kv + arena.idx_raw + arena.idx_pool) as f64 / GIB;
+    let state = (arena.gdn_state + arena.gdn_conv + arena.ple_hist) as f64 / GIB;
+    assert!((four.kv_gib - one.kv_gib - kv_idx).abs() < 1e-9, "KV+indexer: {} vs arena {kv_idx}", four.kv_gib - one.kv_gib);
+    assert!((four.state_gib - one.state_gib - state).abs() < 1e-9, "state: {} vs arena {state}", four.state_gib - one.state_gib);
 }
