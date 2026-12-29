@@ -802,7 +802,9 @@ use model::flint::dequant_gguf_row;
 #[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
 #[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
-use model::glimmer_gpu::GlimmerGpu;
+use model::glimmer_gpu::{pad_df2_tree, walk_df2_tree_greedy, GlimmerGpu};
+use model::qwen4_dflash2_gpu::Df2DraftTree;
+use model::qwen4_spec::{DraftPolicy, StepCosts};
 #[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
 #[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
@@ -1013,6 +1015,13 @@ fn main() -> Result<()> {
         let mut out_ids = vec![first_tok];
         df2.observe_tokens(&gpu, &sc, &[first_tok])?;
 
+        // LUNATIC_GLIMMER_TREE: 0 = linear chain, 8 = 8-node tree (default), 16 = 16-node tree
+        let tree_width: usize = std::env::var("LUNATIC_GLIMMER_TREE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(if verify_n > 8 || eng.lm_canon == quant::Canonical::Q8 { 16 } else { 8 });
+        let policy = DraftPolicy::new(StepCosts::untimed(true), false);
+        let mut tree = Df2DraftTree::default();
         let mut anchor = first_tok;
         let mut anchor_emb = vec![0.0f32; h];
         let mut block = Vec::with_capacity(16);
@@ -1026,47 +1035,75 @@ fn main() -> Result<()> {
         while out_ids.len() < n_gen {
             if anchor == 200001 { break; }
             dequant_gguf_row(&g, "token_embd.weight", anchor as usize, &mut anchor_emb)?;
-            let tp0 = Instant::now();
-            df2.propose_block(&gpu, anchor, &anchor_emb, eng.pos, &mut block)?;
-            t_prop += tp0.elapsed().as_secs_f64();
-
             let old_pos = eng.pos;
-            let tv0 = Instant::now();
-            let (pred_vec, max_acc) = if verify_n <= 8 {
-                let mut blk8 = [0u32; 8];
-                blk8.copy_from_slice(&block[..8]);
-                (eng.verify_block8_greedy(&g, &gpu, &blk8)?.to_vec(), 7usize)
+
+            let (n_commit, emitted, bonus) = if tree_width >= 8 {
+                let max_drafts = if tree_width >= 16 { 15 } else { 7 };
+                let tp0 = Instant::now();
+                df2.propose_tree(&gpu, anchor, &anchor_emb, old_pos, max_drafts, &policy, true, true, None, &mut tree)?;
+                t_prop += tp0.elapsed().as_secs_f64();
+
+                let tv0 = Instant::now();
+                let pred_vec = if tree_width >= 16 {
+                    let (t16, m16, d16) = pad_df2_tree::<16>(&tree);
+                    eng.verify_tree16_greedy(&g, &gpu, &t16, &m16, &d16)?.to_vec()
+                } else {
+                    let (t8, m8, d8) = pad_df2_tree::<8>(&tree);
+                    eng.verify_tree8_greedy(&g, &gpu, &t8, &m8, &d8)?.to_vec()
+                };
+                t_ver += tv0.elapsed().as_secs_f64();
+
+                let (path, accepted_inputs, emitted, bonus) = walk_df2_tree_greedy(&tree, &pred_vec);
+                let n_commit = path.len();
+                let tc0 = Instant::now();
+                eng.compact_tree_kv(&gpu, old_pos, &path, &accepted_inputs)?;
+                let bytes = n_commit as u64 * tap_row_bytes;
+                gpu.run_items(&[Item::Copy(eng.verify_tap_f16_buf(), 0, df2.taps_buf(), 0, bytes)], 1)?;
+                df2.commit_staged_taps(&gpu, n_commit, old_pos)?;
+                t_com += tc0.elapsed().as_secs_f64();
+                (n_commit, emitted, bonus)
             } else {
-                let mut blk16 = [0u32; 16];
-                blk16.copy_from_slice(&block[..16]);
-                (eng.verify_block16_greedy(&g, &gpu, &blk16)?.to_vec(), 15usize)
+                let tp0 = Instant::now();
+                df2.propose_block(&gpu, anchor, &anchor_emb, old_pos, &mut block)?;
+                t_prop += tp0.elapsed().as_secs_f64();
+
+                let tv0 = Instant::now();
+                let (pred_vec, max_acc) = if verify_n <= 8 {
+                    let mut blk8 = [0u32; 8];
+                    blk8.copy_from_slice(&block[..8]);
+                    (eng.verify_block8_greedy(&g, &gpu, &blk8)?.to_vec(), 7usize)
+                } else {
+                    let mut blk16 = [0u32; 16];
+                    blk16.copy_from_slice(&block[..16]);
+                    (eng.verify_block16_greedy(&g, &gpu, &blk16)?.to_vec(), 15usize)
+                };
+                t_ver += tv0.elapsed().as_secs_f64();
+
+                let mut n_acc = 0usize;
+                while n_acc < max_acc && pred_vec[n_acc] == block[n_acc + 1] {
+                    n_acc += 1;
+                }
+                let n_commit = 1 + n_acc;
+                eng.set_pos(old_pos + n_commit as u32);
+
+                let tc0 = Instant::now();
+                let bytes = n_commit as u64 * tap_row_bytes;
+                gpu.run_items(&[Item::Copy(eng.verify_tap_f16_buf(), 0, df2.taps_buf(), 0, bytes)], 1)?;
+                df2.commit_staged_taps(&gpu, n_commit, old_pos)?;
+                t_com += tc0.elapsed().as_secs_f64();
+
+                let mut emitted = Vec::with_capacity(n_commit);
+                for k in 0..n_acc { emitted.push(block[1 + k]); }
+                let bonus = pred_vec[n_acc];
+                emitted.push(bonus);
+                (n_commit, emitted, bonus)
             };
-            t_ver += tv0.elapsed().as_secs_f64();
-
-            let mut n_acc = 0usize;
-            while n_acc < max_acc && pred_vec[n_acc] == block[n_acc + 1] {
-                n_acc += 1;
-            }
-            let n_commit = 1 + n_acc;
-            eng.set_pos(old_pos + n_commit as u32);
-
-            let tc0 = Instant::now();
-            let bytes = n_commit as u64 * tap_row_bytes;
-            gpu.run_items(&[Item::Copy(eng.verify_tap_f16_buf(), 0, df2.taps_buf(), 0, bytes)], 1)?;
-            df2.commit_staged_taps(&gpu, n_commit, old_pos)?;
-            t_com += tc0.elapsed().as_secs_f64();
 
             let mut step_emitted = Vec::with_capacity(n_commit);
-            for k in 0..n_acc {
-                let tk = block[1 + k];
+            for &tk in &emitted {
                 out_ids.push(tk);
                 step_emitted.push(tk);
                 if tk == 200001 || out_ids.len() >= n_gen { break; }
-            }
-            let bonus = pred_vec[n_acc];
-            if out_ids.len() < n_gen && out_ids.last().copied() != Some(200001) {
-                out_ids.push(bonus);
-                step_emitted.push(bonus);
             }
             df2.observe_tokens(&gpu, &sc, &step_emitted)?;
 

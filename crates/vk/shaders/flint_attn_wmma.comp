@@ -384,9 +384,10 @@ void main() {
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
             uint kp = k0 + lane;
+            bool tree_mode = (b4u.u[3] & 0x20000000u) != 0u;
             uint last_q_pos = pos0 + q_sg_loc + r_lim - 1u;
             uint sg_k_lo_last = (pc.n_swa > 0u && last_q_pos + 1u > pc.n_swa) ? (last_q_pos + 1u - pc.n_swa) : 0u;
-            bool is_interior = (k_len == 32u) && (k0 + 31u <= pos0 + q_sg_loc) && (pc.n_swa == 0u || k0 >= sg_k_lo_last);
+            bool is_interior = !tree_mode && (k_len == 32u) && (k0 + 31u <= pos0 + q_sg_loc) && (pc.n_swa == 0u || k0 >= sg_k_lo_last);
             bool any_rescale = false;
             for (uint r = 0u; r < 16u; ++r) {
                 float p_val = 0.0;
@@ -405,9 +406,24 @@ void main() {
                         l_row[r] = l_row[r] * alpha + row_sum;
                         m_row[r] = m_new;
                     } else {
-                        uint q_pos = pos0 + q_sg_loc + r;
-                        uint q_lo = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
-                        bool valid = (lane < k_len) && (kp >= q_lo) && (kp <= q_pos);
+                        bool valid;
+                        if (tree_mode) {
+                            uint q_row = q_sg_loc + r;
+                            uint q_pos = pos0 + b4u.u[24u + q_row];
+                            uint q_lo = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
+                            if (lane >= k_len) {
+                                valid = false;
+                            } else if (kp < pos0) {
+                                valid = (kp >= q_lo);
+                            } else {
+                                uint j = kp - pos0;
+                                valid = (j < 16u) && (((b4u.u[8u + q_row] >> j) & 1u) != 0u);
+                            }
+                        } else {
+                            uint q_pos = pos0 + q_sg_loc + r;
+                            uint q_lo = (pc.n_swa > 0u && q_pos + 1u > pc.n_swa) ? (q_pos + 1u - pc.n_swa) : 0u;
+                            valid = (lane < k_len) && (kp >= q_lo) && (kp <= q_pos);
+                        }
                         float sc = valid ? sh_s[sg][r * 32u + lane] : -3.4e38;
                         float row_max = subgroupMax(sc);
                         float m_new = max(m_row[r], row_max);

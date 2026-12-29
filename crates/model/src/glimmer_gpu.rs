@@ -211,7 +211,7 @@ impl GlDenseW {
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(2);
-                let nr = if has_asum == 1 && batch <= 8 && self.rows >= 1024 {
+                let nr = if has_asum == 1 && batch <= 16 && self.rows >= 1024 {
                     match req_nr {
                         4 => 4,
                         2 => 2,
@@ -309,6 +309,7 @@ struct GlPfLayerPipes {
     v_ff_gate: usize,
     v_ff_up: usize,
     v_ff_down: usize,
+    v_gx: [u32; 8],
     mm_q: usize,
     mm_k: usize,
     mm_v: usize,
@@ -371,6 +372,8 @@ pub struct GlimmerGpu {
     pf_lm_head_push: Vec<u8>,
     pf_lm_head_gx: u32,
     pf_logit_scale_pipe: usize,
+    tree_compact_pipe: usize,
+    slot_stride_u32: u32,
 
     host_emb: Vec<f32>,
     host_pf_emb: Vec<f32>,
@@ -706,14 +709,14 @@ impl GlimmerGpu {
             let kv_pool = if is_swa { i_kv_swa } else { i_kv_glob };
             let next_norm = if l + 1 < n_layer { layers[l + 1].i_attn_norm } else { i_out_norm };
 
-            let (v_q, _, _) = lw.wq.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_q_raw, VERIFY_B as u32)?;
-            let (v_k, _, _) = lw.wk.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_k_raw, VERIFY_B as u32)?;
-            let (v_v, _, _) = lw.wv.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_v_raw, VERIFY_B as u32)?;
-            let (v_gate, _, _) = lw.wgate.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_gate, VERIFY_B as u32)?;
-            let (v_o, _, _) = lw.wo.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
-            let (v_ff_gate, _, _) = lw.wff_gate.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_gate, VERIFY_B as u32)?;
-            let (v_ff_up, _, _) = lw.wff_up.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_up, VERIFY_B as u32)?;
-            let (v_ff_down, _, _) = lw.wff_down.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
+            let (v_q, _, v_q_gx) = lw.wq.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_q_raw, VERIFY_B as u32)?;
+            let (v_k, _, v_k_gx) = lw.wk.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_k_raw, VERIFY_B as u32)?;
+            let (v_v, _, v_v_gx) = lw.wv.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_v_raw, VERIFY_B as u32)?;
+            let (v_gate, _, v_gate_gx) = lw.wgate.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_gate, VERIFY_B as u32)?;
+            let (v_o, _, v_o_gx) = lw.wo.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
+            let (v_ff_gate, _, v_ff_gate_gx) = lw.wff_gate.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_gate, VERIFY_B as u32)?;
+            let (v_ff_up, _, v_ff_up_gx) = lw.wff_up.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_ff_up, VERIFY_B as u32)?;
+            let (v_ff_down, _, v_ff_down_gx) = lw.wff_down.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_y, VERIFY_B as u32)?;
 
             let mm_q = lw.wq.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw)?;
             let mm_k = lw.wk.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw)?;
@@ -774,6 +777,7 @@ impl GlimmerGpu {
 
             pf_layers.push(GlPfLayerPipes {
                 v_q, v_k, v_v, v_gate, v_o, v_ff_gate, v_ff_up, v_ff_down,
+                v_gx: [v_q_gx, v_k_gx, v_v_gx, v_gate_gx, v_o_gx, v_ff_gate_gx, v_ff_up_gx, v_ff_down_gx],
                 mm_q, mm_k, mm_v, mm_gate, mm_o, mm_ff_gate, mm_ff_up, mm_ff_down,
                 op_qk_rope, op_attn_pf, op_attn_gate_q, op_post_attn, op_swiglu_q, op_post_ffn,
                 pool_idx: pool_indices[l],
@@ -804,10 +808,10 @@ impl GlimmerGpu {
         for (l, pl) in pf_layers.iter().enumerate() {
             let lw = &layers[l];
             let kv_len = if pl.is_swa { swa_ring_len } else { ctx };
-            v_steps.push(GlStep(pl.v_q, lw.wq.gemv_m_push(), lw.wq.rows.div_ceil(8), 1, true));
-            v_steps.push(GlStep(pl.v_k, lw.wk.gemv_m_push(), lw.wk.rows.div_ceil(8), 1, false));
-            v_steps.push(GlStep(pl.v_v, lw.wv.gemv_m_push(), lw.wv.rows.div_ceil(8), 1, false));
-            v_steps.push(GlStep(pl.v_gate, lw.wgate.gemv_m_push(), lw.wgate.rows.div_ceil(8), 1, false));
+            v_steps.push(GlStep(pl.v_q, lw.wq.gemv_m_push(), pl.v_gx[0], 1, true));
+            v_steps.push(GlStep(pl.v_k, lw.wk.gemv_m_push(), pl.v_gx[1], 1, false));
+            v_steps.push(GlStep(pl.v_v, lw.wv.gemv_m_push(), pl.v_gx[2], 1, false));
+            v_steps.push(GlStep(pl.v_gate, lw.wgate.gemv_m_push(), pl.v_gx[3], 1, false));
 
             let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
             v_steps.push(GlStep(
@@ -823,14 +827,14 @@ impl GlimmerGpu {
             v_steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), 1, nh as u32, true));
             v_steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, asum_f, 0.0, 0.0), (q_dim / 256) as u32, vb, true));
 
-            v_steps.push(GlStep(pl.v_o, lw.wo.gemv_m_push(), lw.wo.rows.div_ceil(8), 1, true));
+            v_steps.push(GlStep(pl.v_o, lw.wo.gemv_m_push(), pl.v_gx[4], 1, true));
             v_steps.push(GlStep(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), vb, 1, true));
 
-            v_steps.push(GlStep(pl.v_ff_gate, lw.wff_gate.gemv_m_push(), lw.wff_gate.rows.div_ceil(8), 1, true));
-            v_steps.push(GlStep(pl.v_ff_up, lw.wff_up.gemv_m_push(), lw.wff_up.rows.div_ceil(8), 1, false));
+            v_steps.push(GlStep(pl.v_ff_gate, lw.wff_gate.gemv_m_push(), pl.v_gx[5], 1, true));
+            v_steps.push(GlStep(pl.v_ff_up, lw.wff_up.gemv_m_push(), pl.v_gx[6], 1, false));
             v_steps.push(GlStep(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, asum_f, 0.0, 0.0), (n_ff / 256) as u32, vb, true));
 
-            v_steps.push(GlStep(pl.v_ff_down, lw.wff_down.gemv_m_push(), lw.wff_down.rows.div_ceil(8), 1, true));
+            v_steps.push(GlStep(pl.v_ff_down, lw.wff_down.gemv_m_push(), pl.v_gx[7], 1, true));
             v_steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), vb, 1, true));
         }
         v_steps.push(GlStep(v_lm, v_lm_push, v_lm_gx, 1, true));
@@ -930,6 +934,14 @@ impl GlimmerGpu {
                 &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy],
             )?,
         );
+        let tree_compact_pipe = push_pipe(
+            &mut pipes,
+            pipe_glimmer_op(
+                gpu, GL_OP_TREE_COMPACT_KV, kv_q8,
+                &keep[i_kv_swa], &keep[i_kv_glob], &keep[i_tap_f16], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_pf_frame],
+            )?,
+        );
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -966,6 +978,8 @@ impl GlimmerGpu {
             pf_lm_head_push,
             pf_lm_head_gx,
             pf_logit_scale_pipe: p_sc,
+            tree_compact_pipe,
+            slot_stride_u32: slot_stride_u32 as u32,
             host_emb: vec![0.0f32; h],
             host_pf_emb: vec![0.0f32; PF_CHUNK * h],
             host_logits: vec![0.0f32; vocab],
@@ -1036,6 +1050,56 @@ impl GlimmerGpu {
         gpu.write_buf(&self.keep[self.i_pf_frame], bytemuck::cast_slice(&fr))
     }
 
+    fn write_pf_tree_frame(&self, gpu: &Gpu, pos0: u32, w: usize, anc_masks: &[u16], depths: &[u8]) -> Result<()> {
+        let mut fr = [0u32; 40];
+        fr[0] = pos0;
+        fr[1] = 0;
+        fr[2] = self.cfg.n_swa_layers() as u32;
+        fr[3] = (w as u32) | 0x2000_0000;
+        fr[4] = self.cfg.n_global_layers() as u32;
+        for i in 0..w.min(16) {
+            fr[8 + i] = anc_masks[i] as u32;
+            fr[24 + i] = depths[i] as u32;
+        }
+        gpu.write_buf(&self.keep[self.i_pf_frame], bytemuck::cast_slice(&fr))
+    }
+
+    /// Compact accepted tree KV slots & tap rows `[pos0 + path[k]] -> [pos0 + k]` and advance `pos`/`hist`.
+    pub fn compact_tree_kv(&mut self, gpu: &Gpu, pos0: u32, path: &[usize], accepted_inputs: &[u32]) -> Result<()> {
+        anyhow::ensure!(!path.is_empty() && path.len() == accepted_inputs.len() && path[0] == 0, "invalid tree path");
+        for w in path.windows(2) {
+            anyhow::ensure!(w[1] > w[0], "tree path must be strictly increasing topological order");
+        }
+        let needs_compact = path.iter().enumerate().any(|(i, &p)| i != p);
+        if needs_compact {
+            let mut fr = [0u32; 24];
+            fr[0] = pos0;
+            fr[2] = self.cfg.n_swa_layers() as u32;
+            fr[4] = self.cfg.n_global_layers() as u32;
+            for (k, &p) in path.iter().enumerate().take(16) {
+                fr[8 + k] = p as u32;
+            }
+            gpu.write_buf(&self.keep[self.i_pf_frame], bytemuck::cast_slice(&fr))?;
+            let tap_row_u32 = (self.target_layers.len().max(1) * self.cfg.n_embd as usize / 2) as u32;
+            let push = q4_op_push(
+                GL_OP_TREE_COMPACT_KV,
+                self.swa_ring_len,
+                self.ctx,
+                self.slot_stride_u32,
+                path.len() as u32,
+                tap_row_u32,
+                0.0,
+                0.0,
+            );
+            let gx = (self.cfg.n_swa_layers() + self.cfg.n_global_layers() + 1) as u32;
+            gpu.run_items(&[Item::Dispatch2(&self.pipes[self.tree_compact_pipe], &push, gx, 1, true)], 1)?;
+        }
+        self.pos = pos0 + path.len() as u32;
+        self.hist.truncate(pos0 as usize);
+        self.hist.extend_from_slice(accepted_inputs);
+        Ok(())
+    }
+
     pub fn step(&mut self, g: &Gguf, gpu: &Gpu, tok: u32) -> Result<&[f32]> {
         if self.pos >= self.ctx {
             bail!("GlimmerGpu: context full (pos={} >= ctx={})", self.pos, self.ctx);
@@ -1100,6 +1164,56 @@ impl GlimmerGpu {
         self.hist.truncate(self.pos as usize);
         self.hist.extend_from_slice(tokens);
         self.pos += VERIFY_B as u32;
+        let mut out = [0u32; VERIFY_B];
+        gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    /// Verify an 8-node speculative tree in one pass using `verify8_cmd` (same GPU time as linear `verify_block8`).
+    /// Caller must follow with [`Self::compact_tree_kv`] to keep the winning path in `[pos0..pos0+n_commit)`.
+    pub fn verify_tree8_greedy(
+        &mut self,
+        g: &Gguf,
+        gpu: &Gpu,
+        tokens: &[u32; 8],
+        anc_masks: &[u16; 8],
+        depths: &[u8; 8],
+    ) -> Result<[u32; 8]> {
+        if self.pos + 8 > self.ctx {
+            bail!("GlimmerGpu: context full in verify_tree8 (pos={} + 8 > ctx={})", self.pos, self.ctx);
+        }
+        let h = self.cfg.n_embd as usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_pf_emb[i * h..(i + 1) * h])?;
+        }
+        gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..8 * h]))?;
+        self.write_pf_tree_frame(gpu, self.pos, 8, anc_masks, depths)?;
+        gpu.submit_recorded(&self.verify8_cmd)?;
+        let mut out = [0u32; 8];
+        gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    /// Verify a 16-node speculative tree in one pass using `verify16_cmd`.
+    /// Caller must follow with [`Self::compact_tree_kv`] to keep the winning path in `[pos0..pos0+n_commit)`.
+    pub fn verify_tree16_greedy(
+        &mut self,
+        g: &Gguf,
+        gpu: &Gpu,
+        tokens: &[u32; VERIFY_B],
+        anc_masks: &[u16; VERIFY_B],
+        depths: &[u8; VERIFY_B],
+    ) -> Result<[u32; VERIFY_B]> {
+        if self.pos + VERIFY_B as u32 > self.ctx {
+            bail!("GlimmerGpu: context full in verify_tree16 (pos={} + 16 > ctx={})", self.pos, self.ctx);
+        }
+        let h = self.cfg.n_embd as usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            dequant_gguf_row(g, "token_embd.weight", tok as usize, &mut self.host_pf_emb[i * h..(i + 1) * h])?;
+        }
+        gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..VERIFY_B * h]))?;
+        self.write_pf_tree_frame(gpu, self.pos, VERIFY_B, anc_masks, depths)?;
+        gpu.submit_recorded(&self.verify16_cmd)?;
         let mut out = [0u32; VERIFY_B];
         gpu.read_buf(&self.keep[self.i_pf_argmax], bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
@@ -1542,92 +1656,163 @@ impl GlimmerGpu {
             }
             df.observe_tokens(gpu, sc, &[first])?;
 
+            let tree_width: usize = std::env::var("LUNATIC_GLIMMER_TREE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if self.lm_canon == Canonical::Q8 { 16 } else { 8 });
+            let policy = crate::qwen4_spec::DraftPolicy::new(crate::qwen4_spec::StepCosts::untimed(true), false);
+            let mut tree = crate::qwen4_dflash2_gpu::Df2DraftTree::default();
+            let mut drafter = ShadowBurstDrafter::new(prompt, prediction_tokens, shadow_views);
             let mut anchor = first;
             let mut anchor_emb = vec![0.0f32; h];
             let mut block = Vec::with_capacity(df.cfg.block_size);
             let mut ema_acc = 4.0f32;
             let mut use_16 = false;
             while out.len() < max_new && self.pos + 8 <= self.ctx {
-                dequant_gguf_row(g, "token_embd.weight", anchor as usize, &mut anchor_emb)?;
-                df.propose_block(gpu, anchor, &anchor_emb, self.pos, &mut block)?;
                 let old_pos = self.pos;
-                let w = if use_16 && self.pos + 16 <= self.ctx && block.len() >= 16 { 16usize } else { 8usize };
-                let mut padded = vec![*block.last().unwrap_or(&anchor); w];
-                padded[0] = anchor;
-                for i in 0..w.min(block.len()) {
-                    padded[i] = block[i];
-                }
-                let d = block.len().saturating_sub(1).min(w - 1);
-                let (n_acc, bonus, emitted) = if greedy {
-                    let pred = if w == 8 {
-                        let mut b = [0u32; 8];
-                        b.copy_from_slice(&padded);
-                        self.verify_block8_greedy(g, gpu, &b)?.to_vec()
+                let (path, accepted_inputs, emitted, bonus, is_tree) = if greedy && tree_width >= 8 {
+                    let rem = (max_new - out.len()).min((self.ctx - old_pos) as usize);
+                    let max_d = rem.saturating_sub(1).min(15);
+                    let bp = if max_d >= 2 { drafter.propose(anchor, max_d) } else { None };
+                    // Exact OpenAI "prediction" hit (BurstEdit): skip drafter propose (`0 ms`) and verify directly!
+                    if let Some(ref b) = bp.as_ref().filter(|b| b.from_prediction && b.tokens.len() >= 5) {
+                        let d = b.tokens.len().min(max_d);
+                        let w = if d + 1 > 8 && old_pos + 16 <= self.ctx { VERIFY_B } else { 8 };
+                        let d = d.min(w - 1);
+                        let mut padded = vec![anchor; w];
+                        padded[1..1 + d].copy_from_slice(&b.tokens[..d]);
+                        let pred = if w == 8 {
+                            let mut b8 = [0u32; 8];
+                            b8.copy_from_slice(&padded);
+                            self.verify_block8_greedy(g, gpu, &b8)?.to_vec()
+                        } else {
+                            let mut b16 = [0u32; VERIFY_B];
+                            b16.copy_from_slice(&padded);
+                            self.verify_block16_greedy(g, gpu, &b16)?.to_vec()
+                        };
+                        let mut a = 0usize;
+                        while a < d && pred[a] == padded[a + 1] {
+                            a += 1;
+                        }
+                        let bonus = pred[a];
+                        let n_commit = 1 + a;
+                        let mut emitted = Vec::with_capacity(n_commit);
+                        emitted.extend_from_slice(&padded[1..1 + a]);
+                        emitted.push(bonus);
+                        ((0..n_commit).collect::<Vec<_>>(), padded[..n_commit].to_vec(), emitted, bonus, false)
                     } else {
-                        let mut b = [0u32; VERIFY_B];
-                        b.copy_from_slice(&padded);
-                        self.verify_block16_greedy(g, gpu, &b)?.to_vec()
-                    };
-                    let mut a = 0usize;
-                    while a < d && pred[a] == padded[a + 1] {
-                        a += 1;
+                        dequant_gguf_row(g, "token_embd.weight", anchor as usize, &mut anchor_emb)?;
+                        let w = if tree_width >= 16 && old_pos + 16 <= self.ctx { VERIFY_B } else { 8 };
+                        let burst_alt = bp
+                            .as_ref()
+                            .filter(|b| !b.tokens.is_empty())
+                            .map(|b| (b.tokens.as_slice(), b.match_len));
+                        df.propose_tree(
+                            gpu, anchor, &anchor_emb, old_pos, w - 1, &policy, true, true, burst_alt, &mut tree,
+                        )?;
+                        let pred = if w == 8 {
+                            let (t8, m8, d8) = pad_df2_tree::<8>(&tree);
+                            self.verify_tree8_greedy(g, gpu, &t8, &m8, &d8)?.to_vec()
+                        } else {
+                            let (t16, m16, d16) = pad_df2_tree::<16>(&tree);
+                            self.verify_tree16_greedy(g, gpu, &t16, &m16, &d16)?.to_vec()
+                        };
+                        let (path, accepted_inputs, emitted, bonus) = walk_df2_tree_greedy(&tree, &pred);
+                        (path, accepted_inputs, emitted, bonus, true)
                     }
-                    let bonus = pred[a];
-                    let mut emitted = Vec::with_capacity(a + 1);
-                    emitted.extend_from_slice(&padded[1..1 + a]);
-                    emitted.push(bonus);
-                    (a, bonus, emitted)
                 } else {
-                    self.verify_block_logits(g, gpu, &padded, w)?;
-                    let (sc_cfg, rng) = rng_state.as_mut().unwrap();
-                    let scale = self.cfg.logit_scale;
-                    let cap = self.cfg.final_logit_softcapping;
-                    let mut a = 0usize;
-                    let mut bonus = 0u32;
-                    let mut emitted = Vec::with_capacity(w);
-                    for i in 0..w {
-                        let row = &mut self.host_pf_logits[i * vocab..(i + 1) * vocab];
-                        if scale != 1.0 || cap > 0.0 {
-                            for v in row.iter_mut() {
-                                let mut x = *v * scale;
-                                if cap > 0.0 {
-                                    x = cap * (x / cap).clamp(-10.0, 10.0).tanh();
+                    dequant_gguf_row(g, "token_embd.weight", anchor as usize, &mut anchor_emb)?;
+                    df.propose_block(gpu, anchor, &anchor_emb, old_pos, &mut block)?;
+                    let w = if use_16 && old_pos + 16 <= self.ctx && block.len() >= 16 { 16usize } else { 8usize };
+                    let mut padded = vec![*block.last().unwrap_or(&anchor); w];
+                    padded[0] = anchor;
+                    for i in 0..w.min(block.len()) {
+                        padded[i] = block[i];
+                    }
+                    let d = block.len().saturating_sub(1).min(w - 1);
+                    let (n_acc, bonus, emitted) = if greedy {
+                        let pred = if w == 8 {
+                            let mut b = [0u32; 8];
+                            b.copy_from_slice(&padded);
+                            self.verify_block8_greedy(g, gpu, &b)?.to_vec()
+                        } else {
+                            let mut b = [0u32; VERIFY_B];
+                            b.copy_from_slice(&padded);
+                            self.verify_block16_greedy(g, gpu, &b)?.to_vec()
+                        };
+                        let mut a = 0usize;
+                        while a < d && pred[a] == padded[a + 1] {
+                            a += 1;
+                        }
+                        let bonus = pred[a];
+                        let mut emitted = Vec::with_capacity(a + 1);
+                        emitted.extend_from_slice(&padded[1..1 + a]);
+                        emitted.push(bonus);
+                        (a, bonus, emitted)
+                    } else {
+                        self.verify_block_logits(g, gpu, &padded, w)?;
+                        let (sc_cfg, rng) = rng_state.as_mut().unwrap();
+                        let scale = self.cfg.logit_scale;
+                        let cap = self.cfg.final_logit_softcapping;
+                        let mut a = 0usize;
+                        let mut bonus = 0u32;
+                        let mut emitted = Vec::with_capacity(w);
+                        for i in 0..w {
+                            let row = &mut self.host_pf_logits[i * vocab..(i + 1) * vocab];
+                            if scale != 1.0 || cap > 0.0 {
+                                for v in row.iter_mut() {
+                                    let mut x = *v * scale;
+                                    if cap > 0.0 {
+                                        x = cap * (x / cap).clamp(-10.0, 10.0).tanh();
+                                    }
+                                    *v = x;
                                 }
-                                *v = x;
+                            }
+                            let token = sample_logits(row, sc_cfg, rng);
+                            if i < d && padded[i + 1] == token {
+                                a += 1;
+                                emitted.push(token);
+                            } else {
+                                bonus = token;
+                                emitted.push(token);
+                                break;
                             }
                         }
-                        let token = sample_logits(row, sc_cfg, rng);
-                        if i < d && padded[i + 1] == token {
-                            a += 1;
-                            emitted.push(token);
-                        } else {
-                            bonus = token;
-                            emitted.push(token);
-                            break;
-                        }
+                        (a, bonus, emitted)
+                    };
+                    let n_commit = 1 + n_acc;
+                    ema_acc = ema_acc * 0.65 + (n_commit as f32) * 0.35;
+                    if !use_16 && ema_acc >= 5.5 {
+                        use_16 = true;
+                    } else if use_16 && ema_acc < 4.5 {
+                        use_16 = false;
                     }
-                    (a, bonus, emitted)
+                    ((0..n_commit).collect::<Vec<_>>(), padded[..n_commit].to_vec(), emitted, bonus, false)
                 };
-                let n_commit = 1 + n_acc;
-                ema_acc = ema_acc * 0.65 + (n_commit as f32) * 0.35;
-                if !use_16 && ema_acc >= 5.5 {
-                    use_16 = true;
-                } else if use_16 && ema_acc < 4.5 {
-                    use_16 = false;
-                }
-                self.set_pos(old_pos + n_commit as u32);
-                let bytes = (n_commit as u64) * tap_row_bytes;
-                gpu.run_items(&[Item::Copy(self.verify_tap_f16_buf(), 0, df.taps_buf(), 0, bytes)], 1)?;
-                df.commit_staged_taps(gpu, n_commit, old_pos)?;
+
+                // Emit tokens first so `n_commit` never overshoots `max_new` or a stop token,
+                // keeping `self.pos == self.df_prefix_len` aligned with the client transcript for Turn-2 reuse!
                 let mut stop = false;
+                let mut kept = 0usize;
                 for &tk in &emitted {
                     out.push(tk);
+                    kept += 1;
                     if !on_tok(tk) || out.len() >= max_new {
                         stop = true;
                         break;
                     }
                 }
-                df.observe_tokens(gpu, sc, &emitted)?;
+                let n_commit = kept.min(path.len()).max(1);
+                if is_tree {
+                    self.compact_tree_kv(gpu, old_pos, &path[..n_commit], &accepted_inputs[..n_commit])?;
+                } else {
+                    self.set_pos(old_pos + n_commit as u32);
+                }
+                drafter.push_committed(&accepted_inputs[..n_commit]);
+                let bytes = (n_commit as u64) * tap_row_bytes;
+                gpu.run_items(&[Item::Copy(self.verify_tap_f16_buf(), 0, df.taps_buf(), 0, bytes)], 1)?;
+                df.commit_staged_taps(gpu, n_commit, old_pos)?;
+                df.observe_tokens(gpu, sc, &emitted[..kept])?;
                 anchor = bonus;
                 if stop {
                     break;
@@ -1783,6 +1968,57 @@ fn reusable_len(hist: &[u32], ids: &[u32], ring_slack: usize) -> usize {
         0
     } else {
         p
+    }
+}
+
+/// Pad a `Df2DraftTree` (`1..=W` nodes) to fixed width `W` for `verify_tree{8,16}_greedy`.
+pub fn pad_df2_tree<const W: usize>(tree: &crate::qwen4_dflash2_gpu::Df2DraftTree) -> ([u32; W], [u16; W], [u8; W]) {
+    let n = tree.tokens.len().min(W);
+    let root = tree.tokens.first().copied().unwrap_or(0);
+    let mut toks = [root; W];
+    let mut masks = [1u16; W];
+    let mut depths = [1u8; W];
+    for i in 0..n {
+        toks[i] = tree.tokens[i];
+        masks[i] = tree.anc_masks[i];
+        depths[i] = tree.depths[i];
+    }
+    for i in n..W {
+        masks[i] = 1u16 | (1u16 << i);
+    }
+    (toks, masks, depths)
+}
+
+/// Walk `tree` greedily against target predictions `pred[0..W]`, returning
+/// `(accepted_path_indices, accepted_input_tokens, emitted_tokens, bonus_tok)`.
+pub fn walk_df2_tree_greedy(
+    tree: &crate::qwen4_dflash2_gpu::Df2DraftTree,
+    pred: &[u32],
+) -> (Vec<usize>, Vec<u32>, Vec<u32>, u32) {
+    let n = tree.tokens.len().min(pred.len());
+    let mut path = Vec::with_capacity(n);
+    let mut inputs = Vec::with_capacity(n);
+    let mut emitted = Vec::with_capacity(n);
+    let mut cur = 0usize;
+    path.push(0);
+    inputs.push(tree.tokens[0]);
+    loop {
+        let tok = pred[cur];
+        let mut next_node = None;
+        for c in (cur + 1)..n {
+            if tree.parents[c] as usize == cur && tree.tokens[c] == tok {
+                next_node = Some(c);
+                break;
+            }
+        }
+        emitted.push(tok);
+        if let Some(c) = next_node {
+            path.push(c);
+            inputs.push(tok);
+            cur = c;
+        } else {
+            return (path, inputs, emitted, tok);
+        }
     }
 }
 

@@ -17,6 +17,7 @@ pub const GL_OP_SWIGLU_F16: u32 = 8;
 pub const GL_OP_LOGIT_SCALE_SOFTCAP: u32 = 9;
 pub const GL_OP_ARGMAX_ROWS: u32 = 10;
 pub const GL_OP_COPY_LAST: u32 = 11;
+pub const GL_OP_TREE_COMPACT_KV: u32 = 12;
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_glimmer_op(

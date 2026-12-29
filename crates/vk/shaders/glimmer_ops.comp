@@ -51,6 +51,7 @@ const uint GL_OP_SWIGLU_F16                 = 8u;
 const uint GL_OP_LOGIT_SCALE_SOFTCAP        = 9u;
 const uint GL_OP_ARGMAX_ROWS                = 10u;
 const uint GL_OP_COPY_LAST                  = 11u;
+const uint GL_OP_TREE_COMPACT_KV            = 12u;
 
 shared float sm0[8];
 shared float sm_f[128];
@@ -300,7 +301,9 @@ void main() {
         uint nkv = pc.a2 & 0xFFFFu;
         bool is_swa = (pc.a3 & 1u) != 0u;
         bool use_rope = (pc.a3 & 2u) != 0u;
-        uint pos = b7u.u[0] + tok;
+        uint pos_phys = b7u.u[0] + tok;
+        bool tree_mode = (b7u.u[3] & 0x20000000u) != 0u;
+        uint pos_rope = tree_mode ? (b7u.u[0] + b7u.u[24u + tok]) : pos_phys;
 
         if (wg < nh) {
             uint h = wg;
@@ -319,7 +322,7 @@ void main() {
                 float x1 = sm_f[2u * t + 1u];
                 if (use_rope) {
                     float freq = pow(pc.f1, -float(2u * t) / 128.0);
-                    float ang = float(pos) * freq;
+                    float ang = float(pos_rope) * freq;
                     float cs = cos(ang), sn = sin(ang);
                     float r0 = x0 * cs - x1 * sn;
                     float r1 = x0 * sn + x1 * cs;
@@ -345,7 +348,7 @@ void main() {
                 float x0 = sm_f[2u * t];
                 float x1 = sm_f[2u * t + 1u];
                 float freq = pow(pc.f1, -float(2u * t) / 128.0);
-                float ang = float(pos) * freq;
+                float ang = float(pos_rope) * freq;
                 float cs = cos(ang), sn = sin(ang);
                 sm_f[2u * t]      = x0 * cs - x1 * sn;
                 sm_f[2u * t + 1u] = x0 * sn + x1 * cs;
@@ -354,7 +357,7 @@ void main() {
 
             uint head_u32 = (KV_Q8 != 0u) ? 34u : 64u;
             uint slot_stride = 2u * nkv * head_u32;
-            uint sl = is_swa ? (pos % pc.a1) : pos;
+            uint sl = is_swa ? (pos_phys % pc.a1) : pos_phys;
             uint kb = (pc.a0 * pc.a1 + sl) * slot_stride + kh * head_u32;
             uint vb = kb + nkv * head_u32;
 
@@ -496,6 +499,61 @@ void main() {
         uint idx = gl_WorkGroupID.x * 256u + t;
         if (idx < pc.a0) {
             b1u.u[idx] = b0u.u[pc.a1 + idx];
+        }
+        return;
+    }
+
+    // 12: Compact accepted tree path `b7u[8..8+n_commit]` in SWA KV (b0u), Global KV (b1u) & taps (b2u).
+    // Requires monotonic topological path (`path[k] >= k`) so ascending k never clobbers unread sources.
+    // Push: a0 = swa_ring_len, a1 = ctx, a2 = slot_stride_u32, a3 = n_commit, a4 = tap_row_u32.
+    // grid = (n_swa_layers + n_glob_layers + 1, 1, 1)
+    if (op == GL_OP_TREE_COMPACT_KV) {
+        uint wg = gl_WorkGroupID.x;
+        uint pos0 = b7u.u[0];
+        uint n_swa = b7u.u[2];
+        uint n_glob = b7u.u[4];
+        uint n_commit = pc.a3;
+        if (wg < n_swa) {
+            uint layer_base = wg * pc.a0 * pc.a2;
+            for (uint k = 1u; k < n_commit; ++k) {
+                uint src_k = b7u.u[8u + k];
+                if (src_k != k) {
+                    uint dst_off = layer_base + ((pos0 + k) % pc.a0) * pc.a2;
+                    uint src_off = layer_base + ((pos0 + src_k) % pc.a0) * pc.a2;
+                    for (uint i = t; i < pc.a2; i += 256u) {
+                        b0u.u[dst_off + i] = b0u.u[src_off + i];
+                    }
+                }
+                memoryBarrierBuffer();
+                barrier();
+            }
+        } else if (wg < n_swa + n_glob) {
+            uint layer_base = (wg - n_swa) * pc.a1 * pc.a2;
+            for (uint k = 1u; k < n_commit; ++k) {
+                uint src_k = b7u.u[8u + k];
+                if (src_k != k) {
+                    uint dst_off = layer_base + (pos0 + k) * pc.a2;
+                    uint src_off = layer_base + (pos0 + src_k) * pc.a2;
+                    for (uint i = t; i < pc.a2; i += 256u) {
+                        b1u.u[dst_off + i] = b1u.u[src_off + i];
+                    }
+                }
+                memoryBarrierBuffer();
+                barrier();
+            }
+        } else if (wg == n_swa + n_glob && pc.a4 != 0u) {
+            for (uint k = 1u; k < n_commit; ++k) {
+                uint src_k = b7u.u[8u + k];
+                if (src_k != k) {
+                    uint dst_off = k * pc.a4;
+                    uint src_off = src_k * pc.a4;
+                    for (uint i = t; i < pc.a4; i += 256u) {
+                        b2u.u[dst_off + i] = b2u.u[src_off + i];
+                    }
+                }
+                memoryBarrierBuffer();
+                barrier();
+            }
         }
         return;
     }

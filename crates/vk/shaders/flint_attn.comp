@@ -419,12 +419,28 @@ void main() {
             barrier();
             if (sg_k == 1u) {
                 uint k_pos = k_start + col;
+                bool tree_mode = (b4u.u[3] & 0x20000000u) != 0u;
                 [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                     uint r = r0 + e;
-                    uint q_pos = log_q_pos0 + r;
-                    bool keep = (r < q_len) && (col < k_len) && (k_pos <= q_pos);
-                    if (pc.n_swa > 0u && keep) {
-                        keep = (k_pos + pc.n_swa > q_pos);
+                    bool keep;
+                    if (tree_mode) {
+                        uint q_row = q_local + r;
+                        uint q_pos = pos0 + b4u.u[24u + q_row];
+                        keep = (r < q_len) && (col < k_len);
+                        if (keep) {
+                            if (k_pos < pos0) {
+                                keep = (pc.n_swa == 0u) || (k_pos + pc.n_swa > q_pos);
+                            } else {
+                                uint j = k_pos - pos0;
+                                keep = (j < 16u) && (((b4u.u[8u + q_row] >> j) & 1u) != 0u);
+                            }
+                        }
+                    } else {
+                        uint q_pos = log_q_pos0 + r;
+                        keep = (r < q_len) && (col < k_len) && (k_pos <= q_pos);
+                        if (pc.n_swa > 0u && keep) {
+                            keep = (k_pos + pc.n_swa > q_pos);
+                        }
                     }
                     uint idx = r * SCF + col;
                     sh_s[idx] = keep ? (sh_s[idx] + s_tile[e]) : -3.4e38;

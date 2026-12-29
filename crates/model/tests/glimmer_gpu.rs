@@ -257,3 +257,110 @@ fn glimmer_gpu_q8_0_prefill_decode_verify() { check_quant(QUANT_Q8, "q8_0"); }
 
 #[test]
 fn glimmer_gpu_iq4xs_prefill_decode_verify() { check_quant(QUANT_IQ4XS, "iq4xs"); }
+
+/// Verify a branching 8-node tree (with SWA wrap + KV compaction on a non-linear winning branch)
+/// matches sequential `step_greedy` on every tree branch and follow-up steps.
+#[test]
+fn glimmer_gpu_tree_verify_and_compact_matches_decode() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let dir = std::env::temp_dir().join(format!("lunatic-glimmer-tree-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("toy.gguf");
+    let qsc_path = dir.join("toy.qsc");
+    let d = Dims { n_layer: 2, n_embd: 256, n_ff: 512, n_head: 4, n_kv: 1, hd: 128, vocab: 256 };
+    build_toy_glimmer(&gguf_path, QUANT_Q8, &d).unwrap();
+    let g = Gguf::open(&gguf_path).unwrap();
+    sidecar::build(&g, &qsc_path, 4096).unwrap();
+    let sc = sidecar::Sidecar::open(&qsc_path).unwrap();
+    let cfg = GlimmerConfig::from_gguf(&g).unwrap();
+
+    // Prefix length 20 > n_swa (16) so SWA ring wraps across prefix + tree slots!
+    let prefix: Vec<u32> = (0..20).map(|i| (i * 17 + 5) % d.vocab as u32).collect();
+
+    // 8-node branching tree:
+    //   0 (root, d=0)
+    //   ├── 1 (d=1) ── 3 (d=2) ── 6 (d=3)
+    //   │           └── 4 (d=2)
+    //   └── 2 (d=1) ── 5 (d=2) ── 7 (d=3)
+    let parents: [usize; 8] = [0, 0, 0, 1, 1, 2, 3, 5];
+    let depths: [u8; 8] = [0, 1, 1, 2, 2, 2, 3, 3];
+    let mut anc = [0u16; 8];
+    for i in 0..8 {
+        let mut m = 1u16 << i;
+        let mut cur = i;
+        while cur != 0 {
+            cur = parents[cur];
+            m |= 1u16 << cur;
+        }
+        anc[i] = m;
+    }
+    let toks: [u32; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+
+    let mut eng_t = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 128).unwrap();
+    eng_t.prefill(&g, &gpu, &prefix).unwrap();
+    let old_pos = eng_t.pos;
+    let pred = eng_t.verify_tree8_greedy(&g, &gpu, &toks, &anc, &depths).unwrap();
+
+    for node in 0..8 {
+        let mut path = Vec::new();
+        let mut cur = node;
+        path.push(cur);
+        while cur != 0 {
+            cur = parents[cur];
+            path.push(cur);
+        }
+        path.reverse();
+        let mut eng_ref = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 128).unwrap();
+        eng_ref.prefill(&g, &gpu, &prefix).unwrap();
+        let mut last_pred = 0u32;
+        for &n_idx in &path {
+            last_pred = eng_ref.step_greedy(&g, &gpu, toks[n_idx]).unwrap();
+        }
+        assert_eq!(pred[node], last_pred, "tree node {node} (path {path:?}) mismatch vs sequential decode");
+    }
+
+    // Compact the NON-LINEAR side branch [0, 2, 5, 7] and verify 4 follow-up decode steps match cold decode!
+    let win_path = [0usize, 2, 5, 7];
+    let win_inputs: Vec<u32> = win_path.iter().map(|&i| toks[i]).collect();
+    eng_t.compact_tree_kv(&gpu, old_pos, &win_path, &win_inputs).unwrap();
+
+    let mut eng_ref = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 128).unwrap();
+    eng_ref.prefill(&g, &gpu, &prefix).unwrap();
+    for &tk in &win_inputs {
+        eng_ref.step_greedy(&g, &gpu, tk).unwrap();
+    }
+    for extra in [91u32, 92, 93, 94] {
+        let a = eng_t.step_greedy(&g, &gpu, extra).unwrap();
+        let b = eng_ref.step_greedy(&g, &gpu, extra).unwrap();
+        assert_eq!(a, b, "post-compaction follow-up token {extra} mismatch");
+    }
+
+    // Also verify a 16-node branching tree (`verify_tree16_greedy`) matches sequential decode!
+    let p16: [usize; 16] = [0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let d16: [u8; 16]    = [0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,  4,  5];
+    let mut anc16 = [0u16; 16];
+    for i in 0..16 {
+        let mut m = 1u16 << i;
+        let mut cur = i;
+        while cur != 0 { cur = p16[cur]; m |= 1u16 << cur; }
+        anc16[i] = m;
+    }
+    let toks16: [u32; 16] = [11, 21, 31, 41, 51, 61, 71, 81, 91, 101, 111, 121, 131, 141, 151, 161];
+    let mut eng16 = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 128).unwrap();
+    eng16.prefill(&g, &gpu, &prefix).unwrap();
+    let pred16 = eng16.verify_tree16_greedy(&g, &gpu, &toks16, &anc16, &d16).unwrap();
+    for node in [0usize, 2, 6, 10, 14, 15] {
+        let mut path = Vec::new();
+        let mut cur = node;
+        path.push(cur);
+        while cur != 0 { cur = p16[cur]; path.push(cur); }
+        path.reverse();
+        let mut eng_r = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 128).unwrap();
+        eng_r.prefill(&g, &gpu, &prefix).unwrap();
+        let mut lp = 0u32;
+        for &n_idx in &path { lp = eng_r.step_greedy(&g, &gpu, toks16[n_idx]).unwrap(); }
+        assert_eq!(pred16[node], lp, "16-node tree node {node} (path {path:?}) mismatch");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
