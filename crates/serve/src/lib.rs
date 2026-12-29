@@ -1170,7 +1170,7 @@ fn mac_lazy_vision_slot(
     let Some(mp) = mp else { return Ok(None) };
     let probe = (|| -> Result<model::vision::VisionConfig> {
         if !gpu.coopmat.supported {
-            bail!("VisionEncoder requires VK_KHR_cooperative_matrix (Intel Xe2/Xe3 XMX)");
+            bail!("VisionEncoder requires cooperative-matrix GPU support (Metal simdgroup_matrix, AMD WMMA or Intel XMX)");
         }
         let vg = gguf::Gguf::open(&mp)?;
         let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;

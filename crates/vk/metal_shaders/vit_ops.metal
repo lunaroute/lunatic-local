@@ -225,11 +225,12 @@ kernel void main0(
     }
 
     // 2: Tiled bidirectional multi-head self-attention -> packed F16 [N, H*D/2 u32]!
-    // 1 WG = 8 warps = 8 Q-tokens x 1 head, tiling K/V in threadgroup memory (BK=16 -> 8x fewer K/V reads!).
-    // Works for ANY d_head <= 80 (d_head=64 for Inkling, d_head=72 for Qwen3VL!).
+    // 1 WG = 8 warps = 8 Q-tokens x 1 head, tiling K/V in threadgroup memory (BK=32).
+    // Works for ANY d_head <= 96 (64 Inkling, 72 Qwen3VL, 96 MuseGlimmer).
     // Dispatch: (ceil(N / 8), n_head, 1).
-    // b0f=Q [H, N, D], b1f=K [H, N, D], b2f=V [H, N, D], b3u=out_f16 [N, H*D/2 u32].
-    // Push: a0=N, a1=n_head, a2=d_head, f0=scale (1/sqrt(D)).
+    // b0f=Q [H, N, D], b1f=K [H, N, D], b2f=V [H, N, D], b3u=out_f16 [N, H*D/2 u32],
+    // b4u=opt seg_bounds [N*2 u32: (start, end) per query row].
+    // Push: a0=N, a1=n_head, a2=d_head, a3=windowed (seg_bounds in b4u), f0=scale (1/sqrt(D)).
     if (op == VIT_OP_ATTN_BIDIR_F16) {
         uint q0_blk = wg_id.x * 8u;
         uint h = wg_id.y;

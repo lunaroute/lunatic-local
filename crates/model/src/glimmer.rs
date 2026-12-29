@@ -2155,6 +2155,8 @@ impl Glimmer {
         self.generate_with_views(gpu, ids, max, sampling, None, &[], sink)
     }
 
+    /// Greedy/sampled generation; returns the cached-prefix hit length (`generate_stream_mm`
+    /// returns the number of emitted tokens instead).
     pub fn generate_with_views(
         &mut self,
         gpu: &Gpu,

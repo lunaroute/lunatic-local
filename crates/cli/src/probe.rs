@@ -496,7 +496,7 @@ fn build_hint(
         }
     }
     if model.arch == "muse-glimmer" {
-        if target_id == "apple-silicon" {
+        if target_id == "apple-silicon" && model.supports_vision_on(target_id) {
             parts.push("single slot; Metal mmproj vision (50L ViT, lazy ~1.6 GiB Q8_0 + ~1.45 GiB scratch on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
             parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
