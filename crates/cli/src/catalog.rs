@@ -473,9 +473,10 @@ impl ModelSpec {
     }
 
     /// True when `serve --slots 2..` batches `self` on hardware target `hw_id` at TP degree `tp`:
-    /// `Qwen35Cuda` at CUDA `TP = 1` only (Metal, Vulkan and `TP = 2` stay single-slot).
+    /// `Qwen35Cuda` and the Qwen4 GGUF CUDA engine at CUDA `TP = 1` only (`TP = 2` stays single-slot;
+    /// Metal/Vulkan Qwen4 slots are gated elsewhere).
     pub fn batches_slots_on(&self, hw_id: &str, tp: u32) -> bool {
-        matches!(self.arch, "qwen35" | "qwen35moe") && tp == 1 && CUDA_HW.contains(&hw_id)
+        matches!(self.arch, "qwen35" | "qwen35moe" | "qwen4exp") && tp == 1 && CUDA_HW.contains(&hw_id)
     }
 
     /// False for the speaker diariser and the speaker embedder, which produce no text.
@@ -1944,6 +1945,15 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4exp_batches_slots_on_cuda_tp1_only() {
+        let m = MODELS.iter().find(|m| m.arch == "qwen4exp").unwrap();
+        assert!(m.batches_slots_on("nvidia-dgx-spark", 1));
+        assert!(m.batches_slots_on("nvidia-ampere", 1));
+        assert!(!m.batches_slots_on("nvidia-dgx-spark", 2), "TP=2 stays single-slot");
+        assert!(!m.batches_slots_on("apple-silicon", 1), "catalog slot gating is the CUDA batched arena");
+    }
 
     #[test]
     fn caramel2_catalog_row_lists_apple_silicon_and_cuda() {

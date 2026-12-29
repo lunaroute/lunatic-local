@@ -241,7 +241,11 @@ impl Default for ProbeOptions {
 }
 
 /// Evaluate every catalog `(model, quant)` against a detected `HostInfo`.
-pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
+pub fn is_cuda_target(target_id: &str) -> bool {
+    MODELS.iter().find(|m| m.arch == "qwen4exp").map_or(false, |m| m.batches_slots_on(target_id, 1))
+}
+
+fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
     let mut out = Vec::new();
     let gpu_asr = host.primary_gpus().first().is_some_and(|gpu| gpu.supports_asr);
 
@@ -281,11 +285,12 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     continue;
                 }
                 // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; every other target is single-slot.
+                // Qwen35/Qwen36 and the Qwen4 GGUF CUDA engine batch `--slots 1..64` on CUDA `TP = 1`;
+                // Qwen4 GGUF rows on other targets (Metal M5+, Vulkan) keep their own slot accounting.
+                let batches_here = model.batches_slots_on(target_id, 1) && is_cuda_target(target_id);
                 if opts.slots > 1
-                    && matches!(model.arch, "qwen35" | "qwen35moe")
-                    && !(opts.slots as usize <= QWEN35_MAX_SLOTS
-                        && tp_degrees.contains(&1)
-                        && model.batches_slots_on(target_id, 1))
+                    && (matches!(model.arch, "qwen35" | "qwen35moe") || (model.arch == "qwen4exp" && batches_here))
+                    && !(opts.slots as usize <= QWEN35_MAX_SLOTS && tp_degrees.contains(&1) && batches_here)
                 {
                     continue;
                 }
@@ -510,7 +515,7 @@ fn build_hint(
             parts.push("estimated fit; full checkpoint unverified".into());
         }
     }
-    if matches!(model.arch, "qwen35" | "qwen35moe") {
+    if matches!(model.arch, "qwen35" | "qwen35moe" | "qwen4exp") && (model.arch != "qwen4exp" || model.batches_slots_on(target_id, tp)) {
         if model.batches_slots_on(target_id, tp) {
             parts.push(format!(
                 "CUDA TP=1 --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
@@ -1578,6 +1583,15 @@ fn read_amd_ttm_limit_gib() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4exp_cuda_rows_follow_the_batched_slot_cap() {
+        let spark = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        let ok = ProbeOptions { ctx: 8192, slots: 8, show_all: true, ..Default::default() };
+        assert!(evaluate_fit(&spark, &ok).iter().any(|e| e.model.arch == "qwen4exp"), "8 slots batch on GB10");
+        let too_many = ProbeOptions { ctx: 8192, slots: 65, show_all: true, ..Default::default() };
+        assert!(!evaluate_fit(&spark, &too_many).iter().any(|e| e.model.arch == "qwen4exp"), "65 slots is a load error, not a fit row");
+    }
 
     fn mock_mac(total_gib: f64, ws_gib: f64) -> HostInfo {
         HostInfo {

@@ -450,7 +450,8 @@ pub fn report_gguf_tp_backend_with_family(
                 })
                 .unwrap_or(0)
         };
-        let kv_q8 = (limit_gib < 20.0 && ctx > 2048) || ctx > 8192;
+        // Mirrors `cuda::qwen4::default_qwen4_kv_q8`: >= 80 GiB parts keep FP16 KV up to 128K.
+        let kv_q8 = if limit_gib >= 80.0 { ctx > 131_072 } else { (limit_gib < 20.0 && ctx > 2048) || ctx > 8192 };
         let kv_bytes_per_head = if kv_q8 { 68.0 * 4.0 } else { cfg.head_dim as f64 * 2.0 };
         let local_nkv = if tp >= 4 && cfg.head_count_kv == 2 {
             1.0
@@ -477,7 +478,18 @@ pub fn report_gguf_tp_backend_with_family(
         // Linux Vulkan Qwen4 `--slots N` (N > 1) runs N concurrent decode slots and keeps the
         // single-sequence scratch at region/state slot 0, so it allocates `slots + 1` of each.
         let kv_mul = if !is_cuda && !cfg!(target_os = "macos") && slots > 1 { slots + 1 } else { slots } as f64;
-        let kv_gib = (trunk_kv + mtp_kv) * kv_mul / GIB;
+        // CUDA `--slots N` (GGUF batched arena): batched slots carry trunk KV and their own indexer
+        // pool + raw ring; the MTP KV bank belongs to the single-slot arena only.
+        let idx_per_slot_gib = if is_cuda && slots > 1 {
+            let ctx_aligned = (ctx as u64).next_multiple_of(32).max(64);
+            let n_qsa = cfg.n_qsa_layers() as u64;
+            let idx_u32 = (cfg.idx_head_dim as u64 / 2) * 4;
+            (n_qsa * ctx_aligned / 4 * idx_u32 + n_qsa * 4096 * idx_u32) as f64 / GIB
+        } else {
+            0.0
+        };
+        let (trunk_mul, mtp_mul) = if is_cuda && slots > 1 { (kv_mul, 1.0) } else { (kv_mul, kv_mul) };
+        let kv_gib = (trunk_kv * trunk_mul + mtp_kv * mtp_mul) / GIB + idx_per_slot_gib * (kv_mul - 1.0);
         #[cfg(target_os = "macos")]
         let kv_gib = if !is_cuda {
             let exact_verify = macos_qwen4_exact_verify(
@@ -1137,7 +1149,7 @@ fn qwen35_budget_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
     assert!((tp2.state_gib - 4.0 * state_bank / GIB).abs() < 1e-9);
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 fn write_synth_qwen4_gguf(path: &std::path::Path, head_dim: u32) {
     fn put_u32(v: &mut Vec<u8>, x: u32) {
         v.extend_from_slice(&x.to_le_bytes());
@@ -1310,4 +1322,28 @@ fn qwen4_macos_slots_1_uses_nvfp4_and_single_live_cache() {
         "QWEN4_EXACT_VERIFY=0 must override Apple8 to NVFP4 ({expected_nvfp4:.6} GiB), got {:.6} GiB",
         b1_apple8_override.kv_gib
     );
+}
+
+#[test]
+fn qwen4_cuda_batched_slots_budget_counts_per_slot_indexer_arena() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("synth-qwen4-slots.gguf");
+    write_synth_qwen4_gguf(&path, 256);
+    let g = Gguf::open(&path).unwrap();
+    let cfg = model::qwen4::Qwen4Config::from_gguf(&g).unwrap();
+    const GIB: f64 = 1_073_741_824.0;
+    let one = report_gguf_tp_backend(&g, 32_768, 1, 1, 128.0, true).unwrap();
+    let eight = report_gguf_tp_backend(&g, 32_768, 8, 1, 128.0, true).unwrap();
+    let ctx_aligned = 32_768u64;
+    // Each extra CUDA batched slot: its KV rows plus its indexer pool (`ctx/4` blocks) and raw ring.
+    let n_qsa = cfg.n_qsa_layers() as u64;
+    let idx_hd = cfg.idx_head_dim as u64;
+    let idx_per_slot = n_qsa * (ctx_aligned / 4) * (idx_hd / 2) * 4 + n_qsa * 4096 * (idx_hd / 2) * 4;
+    let kv_per_slot = n_qsa as f64 * ctx_aligned as f64 * 2.0 * cfg.head_count_kv as f64 * (cfg.head_dim as f64 * 2.0);
+    let want_extra = 7.0 * (kv_per_slot + idx_per_slot as f64) / GIB;
+    let got_extra = eight.kv_gib - one.kv_gib;
+    assert!((got_extra - want_extra).abs() < 1e-6, "extra KV+indexer per slot: got {got_extra:.6} want {want_extra:.6}");
+    assert!(eight.total_gib > one.total_gib);
+    // GB10-class parts keep FP16 KV at 32K (mirrors `default_qwen4_kv_q8`).
+    assert!((eight.kv_gib - one.kv_gib) / 7.0 * GIB / (n_qsa as f64 * ctx_aligned as f64 * 2.0 * cfg.head_count_kv as f64 * 4.0) >= 128.0);
 }
