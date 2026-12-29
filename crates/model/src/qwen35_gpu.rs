@@ -1724,7 +1724,8 @@ impl Qwen35Gpu {
         let inline_mtp = cfg.has_mtp_block()
             && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
         let mut mtp_donor: Option<(Gguf, Sidecar, usize)> = None;
-        if load_mtp && !inline_mtp {
+        // External donors are a Linux Vulkan feature; the Metal engine path stays untouched.
+        if load_mtp && !inline_mtp && cfg!(not(target_os = "macos")) {
             if let Some(p) = crate::qwen35::discover_qwen35_external_mtp(&g.path, cfg.n_embd) {
                 let opened = (|| -> Result<(Gguf, Sidecar, usize)> {
                     let gm = Gguf::open(&p).with_context(|| format!("open {}", p.display()))?;

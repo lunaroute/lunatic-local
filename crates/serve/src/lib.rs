@@ -2966,7 +2966,8 @@ impl Engine {
                 // MTP availability: inline `blk.N.nextn.*` in the trunk, or an external donor GGUF
                 // (`mtp-*.gguf` sibling / `MTP/`) discovered header-only by the engine.
                 let mtp_avail = cfg.has_mtp_block()
-                    || model::qwen35::discover_qwen35_external_mtp(&g.path, cfg.n_embd).is_some();
+                    || (cfg!(not(target_os = "macos"))
+                        && model::qwen35::discover_qwen35_external_mtp(&g.path, cfg.n_embd).is_some());
                 let mtp_nd = if n_draft == usize::MAX {
                     if mtp_avail && !dense_iq4xs { 1 } else { 0 }
                 } else {

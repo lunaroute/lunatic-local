@@ -140,7 +140,7 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
 | Checkpoint (`ctx 4096`, `temperature: 0`) | Memory | Prefill (494 tok) | Decode (greedy) | Notes |
 |---|---:|---:|---:|---|
 | `qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP) | `5.07` w / `5.73` GiB | `837 ms` = `590 tok/s` | `~47 ms/tok` = **`21.2 tok/s`** (default / `--no-draft` / `--n-draft 1` = `47.2 / 47.3 / 47.1 ms/tok`) | greedy text identical with and without MTP; llama.cpp refuses the file (no `.scale`) |
-| `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`) | `17.66` w / `18.53` GiB | `3.30 s` = `150 tok/s` (882 tok in `4.93 s` = `179 tok/s`) | `--no-draft`: `~189 ms/tok` = **`5.3 tok/s`** (`101 GB/s`, 99% of the ceiling); **with the `mtp-Qwen3.8-27B-Q8_0.gguf` donor: `113 ms/tok` = `8.8 tok/s` (colors) / `95.6 ms/tok` = `10.5 tok/s` (counting), 100% accept** | external donor `mtp-*.gguf` auto-discovered; greedy text identical with and without MTP |
+| `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`) | `17.66` w / `18.53` GiB | `3.30 s` = `150 tok/s` (882 tok in `4.93 s` = `179 tok/s`) | `--no-draft`: `~189 ms/tok` = **`5.3 tok/s`** (`101 GB/s`, 99% of the ceiling); **with the `mtp-Qwen3.8-27B-Q8_0.gguf` donor: `113 ms/tok` = `8.8 tok/s` (colors) / `95.6 ms/tok` = `10.5 tok/s` (counting, 100% draft accept)** — same-session `--no-draft` `183` / `179 ms/tok` | external donor `mtp-*.gguf` auto-discovered; greedy text identical with and without MTP |
 
 - **Oracle:** `build-vulkan/bin/llama-server` (llama.cpp Vulkan `b50-e339c7d`, raw `/completion`,
   `temperature: 0`). On the 27B NVFP4 the greedy text is byte-identical to ours on two prompts:
@@ -174,9 +174,12 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
   `--no-draft` turns it off. Dense NVFP4 verify at `m = 2 / 4` reads the weights once
   (`gemv_nvfp4_id` `M = 1` + `EXTRA_ROWS`, the same trick Flint's Vulkan verify uses): with it the
   verify step is `186 ms` vs `285 ms` before, 100% draft acceptance (`LUNATIC_SPEC_PROFILE=1`), and
-  decode goes `5.3 -> 8.8-10.5 tok/s` (`1.62x` on the 3-activities prompt, `1.84x` counting).
-  A donor that fails to load (missing tensors, MoE block, allocation) logs one warning and the
-  model runs plain `M=1`.
+  decode of the 27B goes from `5.5-5.6` to `8.8-10.5 tok/s` (`1.62x` on the 3-activities prompt,
+  `1.84x` on the counting prompt where the single draft token was accepted 100% of the time; the
+  worst case at 0% acceptance is the 7 ms draft + 186 ms verify = `193 ms/tok`, ~5% slower than
+  `--no-draft`). A donor that fails to load (missing tensors, MoE block, allocation) logs one
+  warning and the model runs plain `M=1`. External donors are Linux Vulkan only — the Metal path
+  is unchanged.
 - Not wired on Vulkan:
   MoE `NVFP4` (`gemm_nvfp4_moe.comp` has no Intel XMX branch).
 
