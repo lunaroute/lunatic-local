@@ -628,3 +628,105 @@ pub fn qwen35_cpu_step(
     let hn = rms_norm(&h, &on_w, cfg.rms_eps);
     matvec_2d(g, cfg.output_weight_name(), &hn)
 }
+
+/// Index `i` of a `blk.{i}.nextn.eh_proj.weight` tensor with hidden dims `[2 * embd, embd]`
+/// (the MTP block signature used by both inline trunks and external `mtp-*.gguf` donors).
+fn find_qwen35_mtp_block_in(tensors: &[gguf::TensorInfo], embd: u32) -> Option<usize> {
+    let want = [2 * embd as u64, embd as u64];
+    tensors.iter().find_map(|t| {
+        let rest = t.name.strip_prefix("blk.")?;
+        let (idx, tail) = rest.split_once('.')?;
+        if tail != "nextn.eh_proj.weight" || t.dims.len() != 2 || t.dims[0] != want[0] || t.dims[1] != want[1] {
+            return None;
+        }
+        idx.parse::<usize>().ok()
+    })
+}
+
+/// [`find_qwen35_mtp_block_in`] for an opened GGUF.
+pub fn find_qwen35_mtp_block(g: &Gguf, embd: u32) -> Option<usize> {
+    find_qwen35_mtp_block_in(&g.tensors, embd)
+}
+
+/// Auto-discover a sibling or `MTP/` external Qwen3.5 MTP GGUF (`mtp*.gguf` / `*mtp*.gguf`) whose
+/// header carries a `blk.*.nextn.eh_proj.weight` matching `embd` (header-only check). Mirrors the
+/// CUDA rule in `crates/cuda/src/qwen35.rs`; the Vulkan engine loads the block from the donor.
+pub fn discover_qwen35_external_mtp(model_path: &std::path::Path, embd: u32) -> Option<std::path::PathBuf> {
+    let dir = model_path.parent()?;
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    for sd in [dir.to_path_buf(), dir.join("MTP")] {
+        let Ok(rd) = std::fs::read_dir(&sd) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p == model_path {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            if name.starts_with(".lunatic-") {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mtp") && lower.ends_with(".gguf") {
+                cands.push(p);
+            }
+        }
+    }
+    cands.sort();
+    cands.into_iter().find(|p| {
+        Gguf::open_header_only(p)
+            .map(|(_, ts, _)| find_qwen35_mtp_block_in(&ts, embd).is_some())
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+mod external_mtp_tests {
+    use super::*;
+
+    /// Minimal GGUF v3 header + tensor table (header-only reads need no data section).
+    fn write_gguf(path: &std::path::Path, tensors: &[(&str, Vec<u64>, u32)]) {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes()); // 0 kv
+        for (name, dims, ty) in tensors {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn find_mtp_block_matches_dims() {
+        let dir = std::env::temp_dir().join(format!("q35_mtp_block_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.gguf");
+        write_gguf(&p, &[("blk.64.nextn.eh_proj.weight", vec![2048, 1024], 0)]);
+        let (_, ts, _) = Gguf::open_header_only(&p).unwrap();
+        assert_eq!(find_qwen35_mtp_block_in(&ts, 1024), Some(64));
+        assert_eq!(find_qwen35_mtp_block_in(&ts, 512), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_picks_matching_donor() {
+        let dir = std::env::temp_dir().join(format!("q35_mtp_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let trunk = dir.join("Qwen3.8-27B-NVFP4.gguf");
+        write_gguf(&trunk, &[("blk.0.attn_q.weight", vec![5120, 5120], 0)]);
+        write_gguf(&dir.join("mtp-a-bogus.gguf"), &[("blk.64.nextn.eh_proj.weight", vec![10, 10], 0)]);
+        write_gguf(&dir.join("mtp-b-good.gguf"), &[("blk.64.nextn.eh_proj.weight", vec![10240, 5120], 0)]);
+        assert_eq!(discover_qwen35_external_mtp(&trunk, 5120), Some(dir.join("mtp-b-good.gguf")));
+        assert_eq!(discover_qwen35_external_mtp(&trunk, 998), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
