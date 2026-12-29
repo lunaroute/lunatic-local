@@ -516,7 +516,13 @@ fn check_parity(dm: &Dims, force_int8: bool) {
         model::vision::set_int8_min_tokens_override(1);
     }
     let (m, gb) = build_model_with(dm);
-    let dir = std::env::temp_dir().join(format!("lunatic-glimmer-vision-vk-{}", std::process::id()));
+    // Distinct per test case: `check_parity` runs multi-window / W8A8 variants in parallel.
+    static CASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let case = CASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "lunatic-glimmer-vision-vk-{}-{case}-{}-{}x{}-{}",
+        std::process::id(), dm.d, dm.pos_h, dm.pos_w, force_int8
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mmproj-glimmer-test.gguf");
     gb.write(&path);
@@ -558,6 +564,14 @@ fn check_parity(dm: &Dims, force_int8: bool) {
 #[test]
 fn glimmer_vision_vk_matches_fp32_oracle() {
     check_parity(&Dims { d: 192, n_head: 2, n_ff: 128, ps: 2, merge: 2, n_layer: 5, pos_h: 3, pos_w: 4, adapter_dim: 64, proj_dim: 32, is_full_from: 3 }, false);
+}
+
+/// Many small windows (2x3 patches -> 12 windows incl. 2-token partial ones) so a 16-query subgroup
+/// mixes several windows and their key ranges: exercises the window bounds in the coopmat attention
+/// (`COHERE_OP_ENC_ATTN`, RDNA WMMA and Intel XMX) beyond the 6-window 3x4 case above.
+#[test]
+fn glimmer_vision_vk_matches_fp32_oracle_multi_window() {
+    check_parity(&Dims { d: 192, n_head: 2, n_ff: 128, ps: 2, merge: 2, n_layer: 5, pos_h: 2, pos_w: 3, adapter_dim: 64, proj_dim: 32, is_full_from: 3 }, false);
 }
 
 /// W8A8 int8 GEMMs need `K % 256 == 0` (hidden 768 = 8H x 96D, FFN 512); forced on for the 60-patch image.

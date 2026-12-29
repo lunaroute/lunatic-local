@@ -138,6 +138,10 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
 | `/v1/decisions` (`input_image`) | `is_newspaper 0.9999`, `nytimes 0.9996` |
 | Prefix reuse (same image again) | chat `cached_tokens 463/464`, decisions `454/455`; warm image request first token `1.46 s` (was `3.56 s`) |
 
+- Multi-window images: the FP32-oracle parity test also runs a 12-window case (`pos 2×3`, partial
+  windows; `cos 0.999968`) and the real 50-layer model answers upscaled copies of the NYT front page
+  exactly — `784×560` (4 windows, 561 image tokens) and `1120×840` (6 windows, 1200 image tokens),
+  cold first token `8.9` / `17.4 s` incl. the lazy projector load and prefill.
 - **ViT is re-encoded on every image request** (`mm_rows` / `generate_stream_mm` take fresh
   embeddings): ~**1.3 s** per 640×488 image on the Arc after the XMX attention change (was ~3.5 s;
   GEMMs now dominate — `up_mm` 19 ms/layer at 1200 tokens); expect ~5.8 s for the first image
