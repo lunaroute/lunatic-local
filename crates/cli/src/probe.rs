@@ -496,7 +496,9 @@ fn build_hint(
         }
     }
     if model.arch == "muse-glimmer" {
-        if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
+        if target_id == "apple-silicon" {
+            parts.push("single slot; Metal mmproj vision (50L ViT, lazy ~1.6 GiB Q8_0 + ~1.45 GiB scratch on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+        } else if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
             parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if model.supports_vision_on(target_id) {
             parts.push("single slot; Vulkan mmproj vision on AMD RDNA Wave32 (50L ViT, ~1.6 GiB Q8_0 resident from startup; trunk stays K-quant/Q8_0/IQ4_XS GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
@@ -3175,7 +3177,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(mac_cat["hardware"][0]["models"]["llm"][0]["vision"], false);
+        assert_eq!(mac_cat["hardware"][0]["models"]["llm"][0]["vision"], true);
         // Vulkan mmproj vision is Wave32 WMMA (AMD RDNA) only; Intel XMX Glimmer stays text-only.
         for (target, vision) in [("amd-rdna-apu", true), ("amd-rdna-dgpu", true), ("intel-arc", false)] {
             let cat: Value = serde_json::from_str(&crate::catalog::render_catalog(&crate::catalog::CatalogFilter {

@@ -466,10 +466,12 @@ impl ModelSpec {
     }
 
     /// True when multimodal vision input is supported for `self` on hardware target `hw_id`.
-    /// Muse Glimmer: CUDA `TP=1` (lazy) or the Vulkan `mmproj` ViT on AMD RDNA Wave32 WMMA.
+    /// Muse Glimmer: CUDA `TP=1` (lazy), Apple Silicon Metal (`mmproj`, lazy) or the Vulkan
+    /// `mmproj` ViT on AMD RDNA Wave32 WMMA.
     pub fn supports_vision_on(&self, hw_id: &str) -> bool {
         self.supports_vision
-            || (self.arch == "muse-glimmer" && (CUDA_HW.contains(&hw_id) || GLIMMER_VISION_VK_HW.contains(&hw_id)))
+            || (self.arch == "muse-glimmer"
+                && (CUDA_HW.contains(&hw_id) || GLIMMER_VISION_VK_HW.contains(&hw_id) || hw_id == "apple-silicon"))
     }
 
     /// True when `serve --slots 2..` batches `self` on hardware target `hw_id` at TP degree `tp`:
@@ -1005,7 +1007,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: true,
-        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx, TP=1 1..64 slots w/ 256-tok paged Global KV & T>=0 batched DFlash-2), native CUDA TP=1 multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit",
+        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx, TP=1 1..64 slots w/ 256-tok paged Global KV & T>=0 batched DFlash-2), native CUDA TP=1 and macOS Metal multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,

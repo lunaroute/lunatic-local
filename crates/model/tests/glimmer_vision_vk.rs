@@ -572,7 +572,7 @@ fn glimmer_vision_vk_w8a8_matches_fp32_oracle() {
 #[ignore]
 fn glimmer_vision_vk_bench_real_dims() {
     let Ok(gpu) = vk::Gpu::new() else { return };
-    if !kernels::vision::use_vit_wmma(&gpu) {
+    if !kernels::vision::use_vit_wmma(&gpu) && !cfg!(target_os = "macos") {
         return;
     }
     let n_layer = std::env::var("GL_BENCH_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
