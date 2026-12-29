@@ -218,9 +218,10 @@ pub(crate) fn build_q35_best_first_tree(
     dfs_reorder_q35_tree(&tokens, &parent, &depth)
 }
 
-/// Whether best-first tree rounds are enabled for the Qwen4 GGUF engine (`LUNATIC_Q4_TREE`, default on).
+/// Whether best-first tree rounds are enabled for the Qwen4 GGUF engine (`LUNATIC_Q4_TREE=1`; default **off**: on
+/// GB10 trees verified exact but decoded slower than the linear chain, see the recipe).
 pub fn tree_enabled() -> bool {
-    !matches!(std::env::var("LUNATIC_Q4_TREE").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
+    matches!(std::env::var("LUNATIC_Q4_TREE").ok().as_deref().map(str::trim), Some("1" | "on" | "true"))
 }
 
 /// Maximum tree nodes for the Qwen4 GGUF engine (`LUNATIC_Q4_TREE_MAXNODES`, default 16, clamped 2..=16).

@@ -1,6 +1,6 @@
 # Qwen4 GGUF on CUDA: exact best-first DFlash-2 tree verification (DGX Spark `GB10` first)
 
-**Status:** revised after two reviews (builder check, fresh-eyes xhigh review) — the first draft's "one small kernel change" premise was wrong; this version is the implementable design.
+**Status:** PR 1 implemented on `feat/qwen4-gguf-cuda-dflash-tree`. **Measured outcome on GB10 (`UD-IQ4_XS`, 256-token generations): tree verification is exact but decodes 10–45% slower than the linear chain**, because on this MoE, bus-bound chip a wider verify row set activates more routed experts per pass (16 rows × 8 experts touch up to twice the expert weight traffic of 8 rows) and every tree round replays GDN/PLE/indexer state graphlessly. The +20–35% acceptance-per-round gain does not cover it. Trees therefore ship **opt-in (`LUNATIC_Q4_TREE=1`, default off)**; PR 2 (sparse range) and graph capture are not pursued on GB10 unless the per-round cost is reduced below the chain's. Numbers: recipe §4d.
 **Date:** 2026-12-29
 **Scope:** `crates/cuda/src/qwen4.rs` (GGUF `qwen4exp` engine, DFlash-2 path), `crates/cuda/src/qwen35.rs` (shared tree builders), `crates/cuda/src/dflash.rs` + `crates/cuda/cu/dflash_ops.cu` (16-node selector trees), `crates/cuda/cu/qwen4_ops.cu` (PLE tree conv-add; sparse-attention tree path in PR 2).
 

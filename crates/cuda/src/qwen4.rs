@@ -12392,13 +12392,15 @@ impl Qwen4Cuda {
                             break;
                         }
                     }
-                    self.commit_dflash_tree_path(pos, &path[..eff_keep], &acc[..=eff_keep])?;
+                    if eff_keep > 0 {
+                        self.commit_dflash_tree_path(pos, &path[..eff_keep], &acc[..=eff_keep])?;
+                    }
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     stats.drafted += tree.len() - 1;
                     stats.accepted += eff_keep;
                     pos += eff_keep;
-                    if stopped_at.is_some() || emitted >= max_new {
+                    if stopped_at.is_some() || emitted >= max_new || eff_keep == 0 {
                         break;
                     }
                     next_tok = acc[path.len()];
