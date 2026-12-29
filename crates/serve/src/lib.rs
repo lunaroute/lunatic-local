@@ -2963,8 +2963,12 @@ impl Engine {
                 let df = draft_path.filter(|_| allow_df);
                 let dense_iq4xs = !cfg.is_moe()
                     && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
+                // MTP availability: inline `blk.N.nextn.*` in the trunk, or an external donor GGUF
+                // (`mtp-*.gguf` sibling / `MTP/`) discovered header-only by the engine.
+                let mtp_avail = cfg.has_mtp_block()
+                    || model::qwen35::discover_qwen35_external_mtp(&g.path, cfg.n_embd).is_some();
                 let mtp_nd = if n_draft == usize::MAX {
-                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                    if mtp_avail && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
                 };
@@ -2991,14 +2995,14 @@ impl Engine {
                         }
                         Err(err) if draft_path.is_none() => {
                             eprintln!("lunatic-local: skipping auto-discovered DFlash {}: {err:#}", path.display());
-                            let load_mtp = mtp_nd > 0 && cfg.has_mtp_block();
+                            let load_mtp = mtp_nd > 0 && mtp_avail;
                             let batch_m = if load_mtp { mtp_nd + 1 } else { 1 };
                             (model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?, mtp_nd)
                         }
                         Err(err) => return Err(err),
                     }
                 } else {
-                    let load_mtp = mtp_nd > 0 && cfg.has_mtp_block();
+                    let load_mtp = mtp_nd > 0 && mtp_avail;
                     let batch_m = if load_mtp { mtp_nd + 1 } else { 1 };
                     (model::qwen35_gpu::Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp, None,
                         #[cfg(target_os = "linux")] plan.as_ref())?, mtp_nd)
