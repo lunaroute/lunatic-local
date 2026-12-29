@@ -2360,6 +2360,23 @@ impl CudaEngine {
         tp_size: usize,
         devices_spec: Option<&str>,
     ) -> Result<Self> {
+        Self::open_qwen4_pp_tp_with_slots(model_path, ctx_len, chunk, n_draft, ple_path, ple_pref, pp_size, tp_size, devices_spec, 1)
+    }
+
+    /// [`Self::open_qwen4_pp_tp`] with `--slots N` batched decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_pp_tp_with_slots(
+        model_path: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        pp_size: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+        slots: usize,
+    ) -> Result<Self> {
         let g = gguf::Gguf::open(model_path)?;
         if (tp_size > 1 || pp_size > 1)
             && crate::moe_stream::MoeStreamMode::from_env() == crate::moe_stream::MoeStreamMode::On
@@ -2381,7 +2398,7 @@ impl CudaEngine {
             sidecar::Sidecar::open(&sc_path)
                 .with_context(|| format!("open sidecar {}", sc_path.display()))?
         };
-        Self::open_qwen4_pp_tp_from_loaded(
+        Self::open_qwen4_pp_tp_from_loaded_with_slots(
             &g,
             &sc,
             ctx_len,
@@ -2392,6 +2409,7 @@ impl CudaEngine {
             pp_size,
             tp_size,
             devices_spec,
+            slots,
         )
     }
 
@@ -2408,13 +2426,34 @@ impl CudaEngine {
         tp_size: usize,
         devices_spec: Option<&str>,
     ) -> Result<Self> {
+        Self::open_qwen4_pp_tp_from_loaded_with_slots(g, sc, ctx_len, chunk, n_draft, ple_path, ple_pref, pp_size, tp_size, devices_spec, 1)
+    }
+
+    /// [`Self::open_qwen4_pp_tp_from_loaded`] with `--slots N` batched decode (TP=1 / PP=1 only; the
+    /// policy runs before the TP/PP dispatch so `--tp 2 --slots 4` is an error, not a silent ignore).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_pp_tp_from_loaded_with_slots(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        pp_size: usize,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+        slots: usize,
+    ) -> Result<Self> {
+        let moe_stream = crate::moe_stream::MoeStreamMode::from_env() == crate::moe_stream::MoeStreamMode::On && (tp_size > 1 || pp_size > 1);
+        let n_slots = crate::qwen4_slots::batch_slots_policy(slots, tp_size, pp_size, moe_stream, false, !matches!(ple_pref, PleModePref::GpuVram | PleModePref::Auto), crate::qwen4::Qwen4CudaConfig::from_gguf(g)?.d_state as usize)?;
         let load_mtp = n_draft > 0;
         let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
         if pp_size <= 1 {
             let devs = resolve_tp_devices(tp_size, devices_spec)?;
             if tp_size == 1 {
-                let runner = Qwen4Cuda::open_on_device(
-                    devs[0], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+                let runner = Qwen4Cuda::open_on_device_with_slots(
+                    devs[0], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp, n_slots,
                 )?;
                 return Ok(Self::Qwen4Tp1 {
                     runner: Box::new(runner),
@@ -3075,6 +3114,7 @@ impl CudaEngine {
     pub fn batched_sampling_with_draft(&self) -> bool {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.batched_sampling_with_draft(),
+            Self::Qwen4Tp1 { runner, .. } => runner.num_slots() > 1,
             _ => false,
         }
     }
@@ -3134,6 +3174,7 @@ impl CudaEngine {
             Self::InklingTp1(r) => r.num_slots(),
             Self::InklingTpN(tp) => tp.rank0.num_slots(),
             Self::Qwen35Tp1 { runner, .. } => runner.num_slots(),
+            Self::Qwen4Tp1 { runner, .. } => runner.num_slots(),
             _ => 1,
         }
     }
@@ -4616,6 +4657,7 @@ impl CudaEngine {
                 r0.and(r1)
             }
             Self::Qwen35Tp1 { runner, .. } => runner.reset_seq_slot(slot),
+            Self::Qwen4Tp1 { runner, .. } => runner.reset_seq_slot(slot),
             _ => self.reset(),
         }
     }
@@ -4638,7 +4680,8 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
-            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda and Qwen35Cuda"),
+            Self::Qwen4Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
+            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1)"),
         }
     }
 
@@ -4664,7 +4707,8 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
-            _ => bail!("multi-slot batched decode is only supported on InklingCuda and Qwen35Cuda"),
+            Self::Qwen4Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
+            _ => bail!("multi-slot batched decode is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1)"),
         }
     }
 }

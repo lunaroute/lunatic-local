@@ -2376,7 +2376,16 @@ impl Engine {
                             n_draft
                         };
                         let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(pp_size * tp_size, vram0, ctx_usize));
-                        let mut eng = cuda::CudaEngine::open_qwen4_pp_tp(
+                        // `--slots N` (GGUF Qwen4: batched decode on TP=1; errors name the conflicting flag).
+                        let n_slots: usize = match std::env::var("LUNATIC_SLOTS").ok().as_deref() {
+                            Some(raw) => raw
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|&n| n >= 1)
+                                .ok_or_else(|| anyhow::anyhow!("invalid LUNATIC_SLOTS={raw}"))?,
+                            None => 1,
+                        };
+                        let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_with_slots(
                             model,
                             ctx_usize,
                             eff_chunk,
@@ -2386,6 +2395,7 @@ impl Engine {
                             pp_size,
                             tp_size,
                             devices_spec,
+                            n_slots,
                         )?;
                         if let Some(df_path) = df_cand {
                             let g_df = gguf::Gguf::open(model)?;

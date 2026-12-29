@@ -314,3 +314,36 @@ fn sampled_prefill_slot_matches_single_slot_sampled_prefill() -> Result<()> {
     assert_eq!(got, again, "same seed must draw the same token");
     Ok(())
 }
+
+#[test]
+fn qwen4_tp1_engine_exposes_slots() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let single = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(&g, &sc, 1024, 32, 0, Some(&shard2), PleModePref::GpuVram, 1, 1, None, 1)?;
+    assert_eq!(single.num_slots(), 1);
+    assert!(!single.batched_sampling_with_draft());
+    let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(&g, &sc, 1024, 32, 0, Some(&shard2), PleModePref::GpuVram, 1, 1, None, 4)?;
+    assert_eq!(eng.num_slots(), 4, "--slots 4 on the GGUF engine");
+    assert!(eng.batched_sampling_with_draft(), "sampled rows may batch once another request is queued");
+    assert_eq!(eng.slot_ctx_cap(), 1024);
+    eng.reset_seq_slot(3)?;
+    let (a, b) = (prompt(24, 1), prompt(9, 5));
+    let mut oracle = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(&g, &sc, 1024, 32, 0, Some(&shard2), PleModePref::GpuVram, 1, 1, None, 1)?;
+    let want_a = oracle.prefill(&a, false)?;
+    let want_b = oracle.prefill(&b, false)?;
+    let got = eng.prefill_ragged_slots(&[(0, &a, None), (2, &b, None)])?;
+    assert_eq!(got, vec![want_a, want_b]);
+    let step = eng.step_batched_slots(&[0, 2], &got, &[24, 9], &[None, None])?;
+    assert_eq!(step.len(), 2);
+    let e = cuda::qwen4_slots::batch_slots_policy(4, 2, 1, false, false, false, 128).unwrap_err().to_string();
+    assert!(e.contains("--tp"), "{e}");
+    Ok(())
+}
