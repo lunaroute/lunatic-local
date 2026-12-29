@@ -1714,14 +1714,26 @@ and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-
 
 Dense `NVFP4` GGUFs run on the Arc B390 through the same Wave32/XMX `qwen35` Vulkan engine: decode `gemv_nvfp4_id.comp` (subgroup-32 pipe) and prefill `qwen4_mm` `FMT 7` with the `.scale` companion as `aux_in`. No kernel changes were needed — the dense NVFP4 XMX GEMM was already covered by `flint_ops` and `flint-v1.1`; the catalog simply did not list `intel-arc`.
 
-| Checkpoint (`ctx 4096`, `temperature: 0`) | Memory | Prefill | Decode | Oracle |
+| Checkpoint (`ctx 4096`, `temperature: 0`) | Memory | Prefill (494 tok) | Decode (greedy) | Oracle |
 |---|---:|---:|---:|---|
-| `FreedomAISVR/Qwen3.5-9B-MTP-NVFP4-GGUF:qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP, default) | `5.07` w / `5.73` GiB total | `232 ms` TTFT (9 tok) | `~46 ms/tok` = **`21.9 tok/s`** (`--no-draft`: `48.2 ms/tok` = `20.8 tok/s`) | same opening sentence as its `Q4_K_M`; greedy text identical with MTP and `--no-draft`; llama.cpp refuses the file (no `.scale`) |
-| `ggml-org/Qwen3.8-27B-GGUF:Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`, `--no-draft`) | `17.66` w / `18.53` GiB total | `882 tok` in `4.93 s` = `179 tok/s` | `~188 ms/tok` = **`5.3 tok/s`** | `17.66 GiB/tok` = `~101 GB/s` (≈99% of the 102 GB/s DRAM ceiling); greedy text **byte-identical to `llama.cpp` Vulkan** (`b50-e339c7d` `llama-server /completion`) on two prompts |
+| `FreedomAISVR/Qwen3.5-9B-MTP-NVFP4-GGUF:qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP) | `5.07` w / `5.73` GiB total | `837 ms` = `590 tok/s` | `~47 ms/tok` = **`21.2 tok/s`** (default / `--no-draft` / `--n-draft 1`: `47.2 / 47.3 / 47.1 ms/tok`, no measurable MTP gain) | same opening sentence as its `Q4_K_M`; greedy text identical with and without MTP; llama.cpp refuses the file (no `.scale`) |
+| `ggml-org/Qwen3.8-27B-GGUF:Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`, `--no-draft`) | `17.66` w / `18.53` GiB total | `3.30 s` = `150 tok/s` (`882 tok` in `4.93 s` = `179 tok/s`) | `~189 ms/tok` = **`5.3 tok/s`** (`17.66 GiB/tok` = `~101 GB/s`, 99% of the 102 GB/s DRAM ceiling) | greedy text **byte-identical to `llama.cpp` Vulkan** (`b50-e339c7d` `llama-server /completion`) on two prompts |
 
 - **Oracle:** `build-vulkan/bin/llama-server` (llama.cpp Vulkan, raw `/completion`, `temperature: 0`). 27B NVFP4: plain prompt `'The capital of France is'` → `' Paris.\nThe capital of Germany is Berlin.\nThe capital of Italy is Rome.\nThe'` and the ChatML prompt → `"The capital of France is **Paris**."`, identical in both engines (20 and 40 tokens). `llama-cli -st -p` is unusable as an oracle here: it wraps the prompt in the chat template and emits a `<think>` monologue on both NVFP4 and IQ4_XS.
 - The `FreedomAISVR` 9B file carries no `.scale` companions (implicit 1.0); llama.cpp refuses it ("tensor … of type nvfp4 requires a weight scale"), our engine applies 1.0 and answers coherently.
-- **MTP:** the 9B's inline `blk.*.nextn.*` block is loaded on Vulkan: greedy text identical with MTP and `--no-draft`, and MTP is ~5% faster (`21.9` vs `20.8 tok/s` — a dense 9B streams its 5.07 GiB per trunk step either way). The 27B's external `mtp-Qwen3.8-27B-Q8_0.gguf` sibling is **not** auto-discovered on Vulkan (external donor discovery is CUDA-only, `crates/cuda/src/qwen35.rs`), so the 27B runs plain `M=1`.
+- **MTP:** the 9B's inline `blk.*.nextn.*` block is loaded on Vulkan: greedy text identical with and without MTP, and on the Arc the toggle is speed-neutral (`--n-draft 1` `47.1`, default `47.2`, `--no-draft` `47.3 ms/tok`). The 27B's external `mtp-Qwen3.8-27B-Q8_0.gguf` sibling is **not** auto-discovered on Vulkan (external donor discovery is CUDA-only, `crates/cuda/src/qwen35.rs`), so the 27B runs plain `M=1`.
+- **Head-to-head vs `llama.cpp` Vulkan** (`b50-e339c7d` `llama-server`, same GGUF, same GPU, raw `/completion`, `temperature: 0`, `ctx 4096`; 494-token prompt for prefill, 64 greedy tokens for decode; ours from the `lunatic: done` log line, llama.cpp from its `timings`):
+
+| Model / engine | Prefill (494 tok) | Decode (greedy) |
+|---|---:|---:|
+| `Qwen3.8-27B-NVFP4` — lunatic-local Vulkan | `3.30 s` = `150 tok/s` | **`189 ms/tok` = `5.3 tok/s`** |
+| `Qwen3.8-27B-NVFP4` — llama.cpp Vulkan | `2.66 s` = `186 tok/s` | `201 ms/tok` = `5.0 tok/s` |
+| `Qwen3.5-9B-Q4_K_M` — lunatic-local Vulkan | `0.88 s` = `560 tok/s` | **`50.6 ms/tok` = `19.8 tok/s`** |
+| `Qwen3.5-9B-Q4_K_M` — llama.cpp Vulkan | `0.98 s` = `502 tok/s` | `57.2 ms/tok` = `17.5 tok/s` |
+| `Qwen3.5-9B-MTP-NVFP4` (FreedomAISVR) — lunatic-local Vulkan | `0.84–0.97 s` = `508–590 tok/s` | `47.1–47.3 ms/tok` = `21.1–21.2 tok/s` |
+
+Both engines sit on the same DRAM ceiling for the dense 27B (`~190–200 ms/tok`); lunatic-local is ~11–13% faster on the 9B `Q4_K_M` decode/prefill and ~7% faster on the 27B decode, llama.cpp is ~24% faster on the 27B prefill (larger tiles). Inline MTP on the 9B NVFP4 makes no measurable difference here (`--n-draft 1` = `47.1` vs `47.2 ms/tok`): a dense model streams its weights per trunk step either way.
+
 - An 882-token prompt (7 chunks of 128 on Intel dense `n_embd >= 4096`) prefills coherently with no device reset; at `--ctx 4096` the 27B is `18.53 / 23.16 GiB`.
 
 ### Nemotron-3-Diarization on Arc B390
