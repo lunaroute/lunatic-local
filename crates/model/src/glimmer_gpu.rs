@@ -1232,7 +1232,15 @@ impl GlimmerGpu {
             }
 
             let items: Vec<Item> = steps.iter().map(|s| Item::Dispatch2(&self.pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
-            gpu.run_items(&items, 1)?;
+            // Split long 52-layer prefill command lists into watchdog-sized batches so a single
+            // compute submission stays well under amdgpu's 2 s ring timeout.
+            const SUBMIT_ITEMS: usize = 160;
+            if items.len() <= SUBMIT_ITEMS {
+                gpu.run_items(&items, 1)?;
+            } else {
+                let chain = gpu.record_chain(&items, SUBMIT_ITEMS)?;
+                gpu.submit_chain(&chain)?;
+            }
             on_chunk(&self.keep[self.i_tap_f16], chunk, start_pos)?;
             self.pos += m;
             off += chunk;

@@ -565,8 +565,11 @@ impl Df2W {
         let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
         keep.push(cb);
         let ci = keep.len() - 1;
+        // Intel Xe XMX packs uniform Q4_K params into `Q4_MM_Q4K_UNIFORM`; on AMD RDNA 3/3.5
+        // (`coop_mat_i8_rdna3`), keep canonical Q4_K so `propose` and `commit` stay on Wave32 `gemv_kq`.
+        let xe_uniform_q4k = glimmer && !gpu.coop_mat_i8_rdna3 && e.canonical == Canonical::Q4K;
         let pi = if e.params_len > 0 {
-            let pb = if glimmer && e.canonical == Canonical::Q4K {
+            let pb = if xe_uniform_q4k {
                 #[cfg(target_os = "linux")]
                 let params = crate::glimmer_xe::upload_params(gpu, sc, e)?;
                 #[cfg(not(target_os = "linux"))]
@@ -585,7 +588,7 @@ impl Df2W {
             ci,
             pi,
             canon: e.canonical,
-            fmt: if glimmer && e.canonical == Canonical::Q4K && keep[pi].size * 2 == e.params_len {
+            fmt: if xe_uniform_q4k && keep[pi].size * 2 == e.params_len {
                 Q4_MM_Q4K_UNIFORM
             } else { mm_fmt_df2(e.canonical)? },
             k: e.dims[0] as u32,
@@ -1157,13 +1160,14 @@ impl Qwen4DFlash2Gpu {
                 && full_vocab == 202048 && dg.vocab.tokens == g_tgt.vocab.tokens
                 && dg.meta.get_bool("dflash.attention.causal") == Some(false),
                 "expected a matching Glimmer 1.5 DFlash2 draft and target vocabulary");
-        } else if let Some(bs_ov) = std::env::var("LUNATIC_DFLASH2_BS").ok().and_then(|s| s.parse::<usize>().ok()) {
+        }
+        if let Some(bs_ov) = std::env::var("LUNATIC_DFLASH2_BS").ok().and_then(|s| s.parse::<usize>().ok()) {
             if bs_ov >= 2 && bs_ov <= cfg.block_size {
                 cfg.block_size = bs_ov;
             }
-        } else if normal_rope && gpu.coop_mat_i8_rdna3 && cfg.block_size > 8 {
+        } else if xe_glimmer && gpu.coop_mat_i8_rdna3 && cfg.block_size > 8 {
             // On AMD RDNA 3/3.5 UMA, block_size=8 matches Meta's native-int4 `dflash_n_draft=7`
-            // (cuts propose from 34.6ms -> 27.6ms AND raises acceptance by avoiding noisy tail positions).
+            // (cuts propose latency AND raises acceptance by avoiding noisy tail positions).
             cfg.block_size = 8;
         }
         let kv_commit_flags = 1u32 | if normal_rope { 2u32 } else { 0u32 };
@@ -1951,7 +1955,7 @@ impl Qwen4DFlash2Gpu {
             let bm_prop = if cfg!(target_os = "macos") && !gpu.has_nax() { 32u32 } else { 64u32 };
             let bs32 = bs as u32;
 
-            let mut last_q8_src: Option<(usize, u32)> = None;
+            let mut last_q8_src: Option<(usize, u32, u32)> = None;
             let kq_layout = |fmt: u32| -> Option<(u32, u32, u32)> {
                 match fmt {
                     Q4_MM_Q2K => Some((3, 64, 20)),
@@ -1981,7 +1985,7 @@ impl Qwen4DFlash2Gpu {
                 // the `32x8` `simdgroup_matrix` tile runs directly on F16 inputs with zero `F16_TO_Q8`!
                 if cfg!(target_os = "macos") && !gpu.has_nax() && bs32 <= 8 && w.rows <= 1024 && w.k % 256 == 0 {
                     if let Some(canon) = kq_canon(w.fmt) {
-                        let need_q8 = bar || last_q8_src != Some((x_idx, w.k));
+                        let need_q8 = bar || last_q8_src != Some((x_idx, w.k, 0));
                         let mm_bar = if need_q8 {
                             let pq = push_pipe(
                                 pipes,
@@ -2000,7 +2004,7 @@ impl Qwen4DFlash2Gpu {
                             pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, 0, 0, 0, 0, 0.0, 0.0));
                             meta.push((pq, w.k / 256, bs32, 1, bar));
                             labels.push("f16_to_q8");
-                            last_q8_src = Some((x_idx, w.k));
+                            last_q8_src = Some((x_idx, w.k, 0));
                             true
                         } else {
                             false
@@ -2033,7 +2037,7 @@ impl Qwen4DFlash2Gpu {
                     if let Some((kq_fmt, cb, pb)) = kq_layout(w.fmt) {
                         if w.k % 256 == 0 {
                             let has_asum = u32::from(w.fmt == Q4_MM_Q4K);
-                            let need_q8 = bar || last_q8_src != Some((x_idx, w.k));
+                            let need_q8 = bar || last_q8_src != Some((x_idx, w.k, has_asum));
                             let mm_bar = if need_q8 {
                                 let pq = push_pipe(
                                     pipes,
@@ -2052,7 +2056,7 @@ impl Qwen4DFlash2Gpu {
                                 pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, has_asum, 0, 0, 0, 0.0, 0.0));
                                 meta.push((pq, w.k / 256, bs32, 1, bar));
                                 labels.push("f16_to_q8");
-                                last_q8_src = Some((x_idx, w.k));
+                                last_q8_src = Some((x_idx, w.k, has_asum));
                                 true
                             } else {
                                 false
@@ -2081,6 +2085,59 @@ impl Qwen4DFlash2Gpu {
                             labels.push(label);
                             return Ok(());
                         }
+                    } else if (w.fmt == Q4_MM_Q8 || w.fmt == Q4_MM_IQ4XS) && w.k % 256 == 0 {
+                        let need_q8 = bar || last_q8_src != Some((x_idx, w.k, 0));
+                        let mm_bar = if need_q8 {
+                            let pq = push_pipe(
+                                pipes,
+                                pipe_q4_op(
+                                    gpu,
+                                    Q4_OP_F16_TO_Q8,
+                                    1,
+                                    &keep[x_idx],
+                                    &keep[i_blk_q8],
+                                    &keep[i_blk_sa],
+                                    &keep[i_dummy],
+                                    &keep[i_dummy],
+                                    &keep[i_dummy],
+                                )?,
+                            );
+                            pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, 0, 0, 0, 0, 0.0, 0.0));
+                            meta.push((pq, w.k / 256, bs32, 1, bar));
+                            labels.push("f16_to_q8");
+                            last_q8_src = Some((x_idx, w.k, 0));
+                            true
+                        } else {
+                            false
+                        };
+                        if w.fmt == Q4_MM_Q8 {
+                            let p = push_pipe(
+                                pipes,
+                                kernels::inkling::pipe_q8_m_rows(
+                                    gpu, bs32, false,
+                                    &keep[w.ci], &keep[w.pi], &keep[i_blk_q8], &keep[i_blk_sa], &keep[y_idx],
+                                )?,
+                            );
+                            let pc = kernels::inkling::PcQ8 { n_rows: w.rows, n_blocks: w.k / 32, mode: 0 };
+                            pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                            meta.push((p, w.rows.div_ceil(8), 1, 1, mm_bar));
+                        } else {
+                            let nb = w.k / 256;
+                            let bufs = [
+                                &keep[w.ci], &keep[w.pi], &keep[i_blk_q8], &keep[i_blk_sa],
+                                &keep[y_idx], &keep[y_idx], &keep[y_idx], &keep[y_idx],
+                                &keep[y_idx], &keep[y_idx], &keep[y_idx], &keep[y_idx],
+                            ];
+                            let p = push_pipe(
+                                pipes,
+                                gpu.new_pipe_sg(kernels::L4T_SPV, &bufs, 8, 256, &[(0, bs32), (1, 0u32), (2, 1u32)], 32)?,
+                            );
+                            let pc = kernels::PcL4t { n_rows: w.rows, n_blocks: nb };
+                            pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                            meta.push((p, w.rows.div_ceil(8), 1, 1, mm_bar));
+                        }
+                        labels.push(label);
+                        return Ok(());
                     }
                 }
                 // On AMD RDNA 3 / 3.5, coalesced Wave32 BF16/F16 GEMV (`Q4_OP_GEMV_BF16`, TWO_ROWS)
@@ -2772,6 +2829,52 @@ impl Qwen4DFlash2Gpu {
                 let pc_lm = kernels::PcL4t { n_rows: sl_len as u32, n_blocks: nb };
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
                 meta.push((p_lm, (sl_len as u32).div_ceil(8 * nr), 1, 1, true));
+                labels.push("lm_head");
+            } else if gpu.coop_mat_i8_rdna3 && (lm_fmt == Q4_MM_Q8 || lm_fmt == Q4_MM_IQ4XS) && h % 256 == 0 {
+                let pq = push_pipe(
+                    &mut pipes,
+                    pipe_q4_op(
+                        gpu,
+                        Q4_OP_F16_TO_Q8,
+                        1,
+                        &keep[i_blk_norm_f16],
+                        &keep[i_blk_q8],
+                        &keep[i_blk_sa],
+                        &keep[i_dummy],
+                        &keep[i_dummy],
+                        &keep[i_dummy],
+                    )?,
+                );
+                pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, h as u32, 0, 0, 0, 0, 0.0, 0.0));
+                meta.push((pq, (h / 256) as u32, bs32, 1, true));
+                labels.push("lm_f16_to_q8");
+                let p_lm = if lm_fmt == Q4_MM_Q8 {
+                    let p = push_pipe(
+                        &mut pipes,
+                        kernels::inkling::pipe_q8_m_rows(
+                            gpu, bs32, false,
+                            &keep[i_lm_codes], &keep[i_lm_params], &keep[i_blk_q8], &keep[i_blk_sa], &keep[i_logits],
+                        )?,
+                    );
+                    let pc_lm = kernels::inkling::PcQ8 { n_rows: sl_len as u32, n_blocks: (h / 32) as u32, mode: 0 };
+                    pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                    p
+                } else {
+                    let nb = (h / 256) as u32;
+                    let bufs = [
+                        &keep[i_lm_codes], &keep[i_lm_params], &keep[i_blk_q8], &keep[i_blk_sa],
+                        &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],
+                        &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],
+                    ];
+                    let p = push_pipe(
+                        &mut pipes,
+                        gpu.new_pipe_sg(kernels::L4T_SPV, &bufs, 8, 256, &[(0, bs32), (1, 0u32), (2, 1u32)], 32)?,
+                    );
+                    let pc_lm = kernels::PcL4t { n_rows: sl_len as u32, n_blocks: nb };
+                    pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                    p
+                };
+                meta.push((p_lm, (sl_len as u32).div_ceil(8), 1, 1, true));
                 labels.push("lm_head");
             } else if cfg!(target_os = "macos")
                 && !flint
