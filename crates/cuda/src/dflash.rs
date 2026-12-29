@@ -712,6 +712,21 @@ impl DFlashCuda {
         Self::open_from_path_opts(ctx, draft_path, g_tgt, sc_tgt, target_vocab, ctx_cap, max_tap_rows, false, None)
     }
 
+    /// [`Self::open_from_path`] with calibrated-tree proposal enabled (`tree_inv_temp = None` keeps the
+    /// default inverse temperature; the `LUNATIC_DFLASH_TREE_*` / `LUNATIC_GLIMMER_TREE_*` knobs apply).
+    pub fn open_from_path_with_tree(
+        ctx: &Context,
+        draft_path: &Path,
+        g_tgt: &Gguf,
+        sc_tgt: &Sidecar,
+        target_vocab: usize,
+        ctx_cap: usize,
+        max_tap_rows: usize,
+        tree_inv_temp: Option<f32>,
+    ) -> Result<Self> {
+        Self::open_from_path_opts(ctx, draft_path, g_tgt, sc_tgt, target_vocab, ctx_cap, max_tap_rows, false, tree_inv_temp)
+    }
+
     /// Like [`Self::open_from_path`], optionally building tiled Q4_K copies of draft weights for faster
     /// `2 <= m <= 16` block-proposal GEMMs (standard copies remain for `m > 16` fallback).
     #[allow(clippy::too_many_arguments)]
@@ -885,8 +900,9 @@ impl DFlashCuda {
                 d_part_ids: DeviceBuffer::alloc(ctx, align256(bs * TOPK_CHUNKS * k * 4))?,
                 d_top_vals: DeviceBuffer::alloc(ctx, align256(bs * k * 4))?,
                 d_top_ids: DeviceBuffer::alloc(ctx, align256(bs * k * 4))?,
-                d_out_toks: DeviceBuffer::alloc(ctx, align256((bs + 1) * 4))?,
-                d_out_p1: DeviceBuffer::alloc(ctx, align256(bs * 4))?,
+                // Tree walks emit up to 16 nodes (15 edges + anchor) regardless of `block_size`.
+                d_out_toks: DeviceBuffer::alloc(ctx, align256(16 * 4))?,
+                d_out_p1: DeviceBuffer::alloc(ctx, align256(15 * 4))?,
             })
         } else {
             None
@@ -1933,24 +1949,24 @@ impl DFlashCuda {
             };
             let (a1, a2, a3, f0, f1) = if is_tree {
                 let default_inv_temp = self.tree_inv_temp.unwrap_or(1.0);
-                let inv_temp = std::env::var("LUNATIC_GLIMMER_TREE_TEMP")
+                let inv_temp = std::env::var("LUNATIC_DFLASH_TREE_TEMP").or_else(|_| std::env::var("LUNATIC_GLIMMER_TREE_TEMP"))
                     .ok()
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(default_inv_temp);
-                let beta0 = std::env::var("LUNATIC_GLIMMER_TREE_BETA0")
+                let beta0 = std::env::var("LUNATIC_DFLASH_TREE_BETA0").or_else(|_| std::env::var("LUNATIC_GLIMMER_TREE_BETA0"))
                     .ok()
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite())
                     .unwrap_or(1.0)
                     .clamp(0.0, 10.0);
-                let beta_deep = std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP")
+                let beta_deep = std::env::var("LUNATIC_DFLASH_TREE_BETA_DEEP").or_else(|_| std::env::var("LUNATIC_GLIMMER_TREE_BETA_DEEP"))
                     .ok()
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite())
                     .unwrap_or(1.0)
                     .clamp(0.0, 10.0);
-                let gamma = std::env::var("LUNATIC_GLIMMER_TREE_GAMMA")
+                let gamma = std::env::var("LUNATIC_DFLASH_TREE_GAMMA").or_else(|_| std::env::var("LUNATIC_GLIMMER_TREE_GAMMA"))
                     .ok()
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite())
@@ -2050,10 +2066,24 @@ impl DFlashCuda {
         if let Some(sel) = &self.selector {
             let mut out_i32 = vec![0i32; steps + 1];
             let mut out_p1 = vec![0.0f32; steps];
-            sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
             if let Some(parents) = parents {
-                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut parents[1..bs]))?;
-            } else {
+                // Tree walk: up to 16 nodes / 15 edges; `parent == u32::MAX` marks frontier exhaustion.
+                let mut toks16 = [0i32; 16];
+                let mut par15 = [0u32; 15];
+                sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut toks16))?;
+                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut par15))?;
+                let n = (1..16).find(|&i| par15[i - 1] == u32::MAX).unwrap_or(16).max(2);
+                let tokens: Vec<u32> = toks16[1..n].iter().map(|&x| x as u32).collect();
+                parents[0] = 0;
+                parents[1..n].copy_from_slice(&par15[..n - 1]);
+                for p in parents[n..].iter_mut() {
+                    *p = u32::MAX;
+                }
+                let n_tok = tokens.len();
+                return Ok(DFlashProposal { top2: tokens.clone(), p2: vec![0.0; n_tok], tokens, p1: vec![0.0; n_tok] });
+            }
+            sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+            {
                 sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut out_p1))?;
             }
             let tokens: Vec<u32> = out_i32[1..].iter().map(|&x| x as u32).collect();

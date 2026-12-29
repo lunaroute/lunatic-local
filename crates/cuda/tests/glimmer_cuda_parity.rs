@@ -120,6 +120,27 @@ fn write_glimmer_dflash2_gguf(
     target_layers: &[u32],
     canon: Canonical,
 ) -> Result<()> {
+    write_glimmer_dflash2_gguf_bs(path, n_layer, n_embd, n_ff, n_head, n_kv, head_dim, n_swa, vocab, target_layers, canon, 16, 16)
+}
+
+/// [`write_glimmer_dflash2_gguf`] with an explicit `dflash.block_size` / `dflash.selector_top_k`
+/// (Qwen4's DFlash-2 drafters are `block_size = 8`).
+#[allow(clippy::too_many_arguments)]
+fn write_glimmer_dflash2_gguf_bs(
+    path: &Path,
+    n_layer: u32,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_kv: u32,
+    head_dim: u32,
+    n_swa: u32,
+    vocab: u32,
+    target_layers: &[u32],
+    canon: Canonical,
+    block_size: u32,
+    selector_top_k: u32,
+) -> Result<()> {
     const ALIGN: u64 = 32;
     let rank = 256u32;
     let group_sz = 16u32;
@@ -155,7 +176,7 @@ fn write_glimmer_dflash2_gguf(
     n_kv_entries += 1;
     put_kv_f32(&mut kv, "dflash.attention.layer_norm_rms_epsilon", 1e-5);
     n_kv_entries += 1;
-    put_kv_u32(&mut kv, "dflash.block_size", 16);
+    put_kv_u32(&mut kv, "dflash.block_size", block_size);
     n_kv_entries += 1;
     put_kv_u32(&mut kv, "dflash.conv_kernel_size", kern);
     n_kv_entries += 1;
@@ -163,7 +184,7 @@ fn write_glimmer_dflash2_gguf(
     n_kv_entries += 1;
     put_kv_u32(&mut kv, "dflash.selector_rank", rank);
     n_kv_entries += 1;
-    put_kv_u32(&mut kv, "dflash.selector_top_k", 16);
+    put_kv_u32(&mut kv, "dflash.selector_top_k", selector_top_k);
     n_kv_entries += 1;
     put_kv_u32(&mut kv, "dflash.attention.sliding_window", n_swa);
     n_kv_entries += 1;
@@ -7098,5 +7119,71 @@ fn gl_commit_path_glob_q8_and_paged_match_cpu_oracle() -> Result<()> {
     d_pglob.read(0, bytemuck::cast_slice_mut(&mut hp_glob))?;
     assert_eq!(hp_swa, exp_p_swa, "paged SWA compaction mismatch");
     assert_eq!(hp_glob, exp_p_glob, "paged Q8_0 global KV compaction across page boundary mismatch");
+    Ok(())
+}
+
+fn open_toy_dflash(kernels: &Kernels, ctx: &Context, tmp: &std::path::Path, block_size: u32, top_k: u32) -> Result<(DFlashCuda, QscLinear, Gguf)> {
+    let tgt_p = tmp.join("tgt.gguf");
+    write_glimmer_gguf(&tgt_p, 8, 256, 512, 32, 2, 128, 64, 512, Canonical::Nvfp4, false)?;
+    let df_p = tmp.join("df.gguf");
+    write_glimmer_dflash2_gguf_bs(&df_p, 5, 256, 512, 32, 8, 128, 64, 512, &[1, 3, 5, 7, 8], Canonical::Nvfp4, block_size, top_k)?;
+    let tgt_qsc = tmp.join("tgt.qsc");
+    let g_tgt = Gguf::open(&tgt_p)?;
+    sidecar::build(&g_tgt, &tgt_qsc, 4096)?;
+    let sc_tgt = sidecar::Sidecar::open(&tgt_qsc)?;
+    let g_df = Gguf::open(&df_p)?;
+    let df_qsc = tmp.join("df.qsc");
+    sidecar::build(&g_df, &df_qsc, 4096)?;
+    let lm_head = cuda::qsc_cuda::QscLinear::upload_full(ctx, &sc_tgt, "output.weight", None, false)?;
+    let df = DFlashCuda::open_from_path_with_tree(ctx, &df_p, &g_tgt, &sc_tgt, 512, 1024, 64, None)?;
+    let _ = kernels;
+    Ok((df, lm_head, g_tgt))
+}
+
+#[test]
+fn selector_tree_emits_up_to_16_nodes_within_depth_cap() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let (mut df, lm_head, g_tgt) = open_toy_dflash(&kernels, &ctx, tmp.path(), 8, 16)?;
+    let (prop, parents) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 8)?;
+    let parents = parents.expect("selector drafter returns parents");
+    let n = prop.tokens.len() + 1;
+    assert!(n >= 2 && n <= 16, "nodes {n}");
+    assert!(n == 16, "a block_size-8 selector tree with top_k 16 fills 16 nodes");
+    let mut depth = [0u32; 16];
+    for i in 1..n {
+        let p = parents[i] as usize;
+        assert!(p < i, "node {i} parent {p} must precede it (DFS order)");
+        depth[i] = depth[p] + 1;
+        assert!(depth[i] <= 7, "depth {} exceeds block_size - 1", depth[i]);
+    }
+    Ok(())
+}
+
+#[test]
+fn selector_tree_exhaustion_yields_fewer_valid_nodes() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let (mut df, lm_head, g_tgt) = open_toy_dflash(&kernels, &ctx, tmp.path(), 8, 2)?;
+    let (prop, parents) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 8)?;
+    let parents = parents.expect("selector drafter returns parents");
+    let n = prop.tokens.len() + 1;
+    assert!((2..=16).contains(&n), "nodes {n}");
+    for i in 1..n {
+        let p = parents[i] as usize;
+        assert!(p < i, "node {i}: parent {p} must be a valid earlier node (no garbage nodes after frontier exhaustion)");
+    }
     Ok(())
 }
