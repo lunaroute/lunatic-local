@@ -2034,7 +2034,8 @@ fn mm_engine_image_prompt_paths() -> Result<()> {
     toy_glimmer(&path)?;
     let g = Gguf::open(&path)?;
     let mut model = Glimmer::new(&g, &gpu, 1024)?;
-    model.enable_auto_history_banks(&gpu);
+    // `enable_auto_history_banks` backs off under LUNATIC_SINGLE_BANK; force two banks for this test.
+    model.bank_cache.max_banks = 4;
     let h = model.hidden;
     // 300 image tokens > chunk (64..=256): the prompt spans several prefill chunks.
     let a = toy_image(h, 0.10, 300);
@@ -2044,22 +2045,26 @@ fn mm_engine_image_prompt_paths() -> Result<()> {
     let (l1, _) = model.eval_logits_mm(&gpu, &segs)?;
     assert_eq!(l1.len(), model.logits.len());
     assert!(l1.iter().all(|v| v.is_finite()));
-    assert!(!model.bank_cache.banks.is_empty(), "history banks should be enabled for this test");
-    // Same prompt again: the bank restores the prefix and the logits are unchanged.
-    let (l2, _) = model.eval_logits_mm(&gpu, &segs)?;
-    assert!(l1.iter().zip(&l2).all(|(x, y)| (x - y).abs() < 1e-5));
-    // A different image at the same position has different digest ids: it must miss the bank of
-    // image `a` and match a cold run of its own prompt.
+    assert_eq!(model.bank_cache.banks.len(), 1, "image prompt should open a history bank");
+    assert_eq!(model.bank_cache.banks[0].tokens.len(), text.len() + a.n_tokens);
+    // A different image at the same position has different digest ids: it shares only the text
+    // prefix, forks into a second bank, and changes the logits.
     let segs_b = [crate::vision::InputSegment::Text(&text), crate::vision::InputSegment::Image(&b)];
-    let (l3, _) = model.eval_logits_mm(&gpu, &segs_b)?;
-    assert!(l1.iter().zip(&l3).any(|(x, y)| (x - y).abs() > 1e-4), "different image gave identical logits");
-    model.reset();
-    let (cold_b, _) = model.eval_logits_mm(&gpu, &segs_b)?;
-    assert!(
-        l3.iter().zip(&cold_b).all(|(x, y)| (x - y).abs() < 1e-5),
-        "bank miss for a different image should reproduce the cold run"
-    );
-    // Switching back to image `a` plus one text token restores its bank and matches a cold run.
+    let (lb, _) = model.eval_logits_mm(&gpu, &segs_b)?;
+    assert!(l1.iter().zip(&lb).any(|(x, y)| (x - y).abs() > 1e-4), "different image gave identical logits");
+    assert_eq!(model.bank_cache.banks.len(), 2, "diverging image prompt should fork a new bank");
+    assert_eq!(model.active_bank, Some(1));
+    assert_eq!(model.bank_cache.banks[1].tokens.len(), text.len() + b.n_tokens);
+    // Back to image `a`: its bank is restored by a GPU copy (not a live hit) and reproduces l1.
+    let (l2, _) = model.eval_logits_mm(&gpu, &segs)?;
+    assert_eq!(model.active_bank, Some(0));
+    assert_eq!(model.bank_cache.banks.len(), 2, "restoring must not fork a third bank");
+    assert!(l1.iter().zip(&l2).all(|(x, y)| (x - y).abs() < 1e-5), "bank restore of image `a` diverged");
+    // And image `b` again restores its own bank.
+    let (lb2, _) = model.eval_logits_mm(&gpu, &segs_b)?;
+    assert_eq!(model.active_bank, Some(1));
+    assert!(lb.iter().zip(&lb2).all(|(x, y)| (x - y).abs() < 1e-5), "bank restore of image `b` diverged");
+    // Image `a` plus one text token continues from image `a`'s bank and matches a cold run.
     let text4 = [4u32];
     let segs_a4 = [
         crate::vision::InputSegment::Text(&text),
@@ -2071,7 +2076,7 @@ fn mm_engine_image_prompt_paths() -> Result<()> {
     let (cold_a4, _) = model.eval_logits_mm(&gpu, &segs_a4)?;
     assert!(
         warm_a4.iter().zip(&cold_a4).all(|(x, y)| (x - y).abs() < 1e-5),
-        "bank restore of an image prompt diverged from the cold run"
+        "continuing an image prompt diverged from the cold run"
     );
     // Two images in one prompt.
     let segs_2 = [

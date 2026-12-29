@@ -3696,10 +3696,10 @@ impl Engine {
                         drop(enc);
                         let _ = gpu.nonresident_import_bytes();
                         let msg = format!(
-                            "vision encoder {} ({:.0} MiB) does not fit beside the model in the Metal working set; \
+                            "vision encoder {} does not fit beside the model in the Metal 4 working set ({} MiB of model weights outside residency); \
                              reduce --ctx, choose a smaller quantization, or run with LUNATIC_METAL4=0",
                             path.display(),
-                            missing as f64 / (1u64 << 20) as f64
+                            missing.div_ceil(1 << 20)
                         );
                         *guard = VisionSlot::Failed(msg.clone());
                         bail!("{msg}");
