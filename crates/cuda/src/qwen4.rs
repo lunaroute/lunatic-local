@@ -3191,6 +3191,37 @@ fn dflash_head_slice_range(
     }
 }
 
+/// DFS-ordered draft tree for tree verification (`parent[i] < i`, root `-1`).
+#[derive(Clone, Debug)]
+pub struct TreeFrame {
+    pub tokens: Vec<u32>,
+    pub parent: [i32; 16],
+    pub depth: [u32; 16],
+    pub anc_mask: [u32; 16],
+    pub save_mask: u32,
+}
+
+impl TreeFrame {
+    pub fn new(tokens: &[u32]) -> Self {
+        let mut t = TreeFrame { tokens: tokens.to_vec(), parent: [-1; 16], depth: [0; 16], anc_mask: [0; 16], save_mask: 0 };
+        t.parent[0] = -1;
+        t.anc_mask[0] = 1;
+        t
+    }
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+    pub fn max_depth(&self) -> usize {
+        (0..self.len()).map(|i| self.depth[i] as usize).max().unwrap_or(0)
+    }
+    pub fn from_draft_tree(d: &crate::draft_tree::DraftTree) -> Self {
+        TreeFrame { tokens: d.tokens.clone(), parent: d.parent, depth: d.depth, anc_mask: d.anc_mask, save_mask: d.save_mask }
+    }
+}
+
 struct Q4DFlashState {
     dflash: Option<crate::dflash::DFlashCuda>,
     dflash_w_out: Option<QscLinear>,
@@ -3294,6 +3325,8 @@ pub struct Qwen4Cuda {
     scratch_rows: usize,
     /// Rows the head / sampling scratch holds (`scratch_row_caps(..).0`).
     max_logit_rows: usize,
+    /// `[16, n_v_heads, 128, 128]` GDN branch-point scratch for tree verification (lazy).
+    tree_scratch: Option<DeviceBuffer>,
     mtp_kv_len: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q4DFlashState>,
@@ -4959,6 +4992,7 @@ impl Qwen4Cuda {
             active_slot: None,
             scratch_rows: max_rows.max(16),
             max_logit_rows: scratch_row_caps(max_rows, n_slots).0,
+            tree_scratch: None,
             mrope_delta: 0,
             mtp_kv_len: 0,
             dflash: None,
@@ -6696,7 +6730,7 @@ impl Qwen4Cuda {
         use_tp: bool,
     ) -> Result<()> {
         let sp = self.single_slot_ptrs();
-        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false, &sp, None)
+        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false, &sp, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6719,6 +6753,7 @@ impl Qwen4Cuda {
         save_replay: bool,
         sp: &crate::qwen4_slots::SlotPtrs,
         batch: Option<&crate::qwen4_slots::BatchRows>,
+        tree: Option<&TreeFrame>,
     ) -> Result<()> {
         let e = self.full_cfg.n_embd as usize;
         let hc = self.full_cfg.hc_mult as usize;
@@ -6898,7 +6933,9 @@ impl Qwen4Cuda {
                 }
             }
             unsafe {
-                if let Some(b) = batch {
+                if let Some(_) = tree {
+                    self.kernels.launch("q4_qsc_ple_conv_add_tree", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
+                } else if let Some(b) = batch {
                     // One sequence per row: advance each row's own conv history against its slot.
                     for bi in 0..b.b {
                         let mut pr = pa;
@@ -7060,6 +7097,20 @@ impl Qwen4Cuda {
                     ga.row_slot = b.row_slot;
                     ga.row_pos = b.row_pos;
                 }
+                if let Some(t) = tree {
+                    // Read-only tree-aware GDN: conv1d along each node's parent chain, per-node state in the
+                    // tree scratch (branch points saved for replay), Qwen4's sigmoid gate (positive `eps`).
+                    ensure!(ds == 128 && m == t.len() && m <= 16, "tree verify needs d_state 128 and 2..=16 rows");
+                    let scratch = self.tree_scratch.as_ref().context("tree scratch missing")?.ptr();
+                    unsafe {
+                        self.kernels.launch("q4_gdn_conv_silu_tree", &LaunchConfig::new([(conv_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        ga.row_slot = scratch;
+                        self.kernels.launch("q4_gdn_state_step_tree", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        ga.row_slot = 0;
+                        self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    }
+                } else
                 // Batched rows always take the per-row `m = 1` kernels with `grid.y = m` (`row_slot` per row).
                 if (m == 1 || batch.is_some()) && ds == 128 {
                     unsafe {
@@ -7474,7 +7525,7 @@ impl Qwen4Cuda {
                         };
                         self.kernels.launch(sparse_k, &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_attn)?;
                     } else if gqa_rep <= 8 {
-                        let qsa_k = if batch.is_some() || std::env::var("LUNATIC_QSA_ATTN_V3").ok().as_deref() != Some("0") {
+                        let qsa_k = if batch.is_some() || tree.is_some() || std::env::var("LUNATIC_QSA_ATTN_V3").ok().as_deref() != Some("0") {
                             "q4_qsa_decode_gqa_part_v3"
                         } else {
                             "q4_qsa_decode_gqa_part"
@@ -8155,6 +8206,7 @@ impl Qwen4Cuda {
                 false,
                 &sp,
                 None,
+                None,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8198,7 +8250,7 @@ impl Qwen4Cuda {
     }
 
     fn launch_trunk_body_inner(&self, m: usize, compute_head_tail_rows: usize, allow_dma: bool, skip_ple_scatter: bool, skip_embed: bool) -> Result<()> {
-        self.launch_trunk_body_dflash(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, skip_embed, self.has_dflash(), false)
+        self.launch_trunk_body_dflash(m, compute_head_tail_rows, allow_dma, skip_ple_scatter, skip_embed, self.has_dflash(), false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8211,6 +8263,7 @@ impl Qwen4Cuda {
         skip_embed: bool,
         capture_taps: bool,
         save_replay: bool,
+        tree: Option<&TreeFrame>,
     ) -> Result<()> {
         let sp = self.single_slot_ptrs();
         if let Some(ep) = &self.tp_ep {
@@ -8249,6 +8302,7 @@ impl Qwen4Cuda {
                 save_replay,
                 &sp,
                 None,
+                tree,
             )?;
         }
 
@@ -8304,6 +8358,7 @@ impl Qwen4Cuda {
                 false,
                 &sp,
                 None,
+                None,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8352,6 +8407,7 @@ impl Qwen4Cuda {
                 false,
                 false,
                 &sp,
+                None,
                 None,
             )?;
         }
@@ -8785,6 +8841,7 @@ impl Qwen4Cuda {
             false,
             false,
                 &sp,
+                None,
                 None,
         )?;
 
@@ -10690,6 +10747,7 @@ impl Qwen4Cuda {
                 false,
                 &sp,
                 Some(&rows),
+                None,
             )?;
         }
         let any_sampled = samples.iter().any(|s| s.as_ref().is_some_and(|(c, _)| c.temp > 0.0));
@@ -10946,7 +11004,7 @@ impl Qwen4Cuda {
                 let slice = &ids[off..off + take];
                 let is_last = off + take == ids.len();
                 self.stage_trunk_inputs_ex(slice, pos, false, false)?;
-                self.launch_trunk_body_dflash(take, usize::from(is_last), false, false, false, false, false)?;
+                self.launch_trunk_body_dflash(take, usize::from(is_last), false, false, false, false, false, None)?;
                 // Later chunks' PLE rows need the tokens of earlier chunks in the slot history.
                 self.batch.as_mut().unwrap().slots[slot].tok_hist.extend_from_slice(slice);
                 pos += take;
@@ -11568,17 +11626,17 @@ impl Qwen4Cuda {
                 if let Some(ge) = self.dflash.as_ref().unwrap().verify_sample_graphs.get(&m) {
                     ge.launch(&self.stream)?;
                 } else if !warmed {
-                    self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true)?;
+                    self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
                     self.launch_output_logits_dflash(m, res_ptr)?;
                     self.dflash.as_mut().unwrap().verify_sample_warmed_mask |= bit;
                 } else if let Some(ge) = try_capture_graph(&self.stream, || {
-                    self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true)?;
+                    self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
                     self.launch_output_logits_dflash(m, res_ptr)
                 })? {
                     self.dflash.as_mut().unwrap().verify_sample_graphs.insert(m, ge);
                 }
             } else {
-                self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true)?;
+                self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
                 self.launch_output_logits_dflash(m, res_ptr)?;
             }
         } else if use_graph {
@@ -11587,15 +11645,15 @@ impl Qwen4Cuda {
             if let Some(ge) = self.dflash.as_ref().unwrap().verify_graphs.get(&m) {
                 ge.launch(&self.stream)?;
             } else if !warmed {
-                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)?;
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, None)?;
                 self.dflash.as_mut().unwrap().verify_warmed_mask |= bit;
             } else if let Some(ge) = try_capture_graph(&self.stream, || {
-                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, None)
             })? {
                 self.dflash.as_mut().unwrap().verify_graphs.insert(m, ge);
             }
         } else {
-            self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true)?;
+            self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, None)?;
         }
         let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
         if let Some((cfg, seed, start_out_idx)) = row_sample {
@@ -11614,6 +11672,125 @@ impl Qwen4Cuda {
         let mut out_i32 = vec![0i32; m];
         if use_df_head {
             let df = self.dflash.as_ref().unwrap();
+            df.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        } else {
+            self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        }
+        Ok(out_i32.into_iter().map(|x| x as u32).collect())
+    }
+
+    /// Per-node input staging for tree verification: tokens, the 56-word tree frame, and each node's
+    /// PLE n-gram rows computed from its own ancestor token path (not a chain ring).
+    fn stage_trunk_inputs_tree(&mut self, tree: &TreeFrame, pos0: usize) -> Result<()> {
+        let m = tree.len();
+        ensure!((2..=16).contains(&m), "tree verify needs 2..=16 nodes (got {m})");
+        self.stage_trunk_inputs_ex(&tree.tokens, pos0, false, true)?;
+        if let Some(_ple) = self.ple.as_ref() {
+            let prev_need = self.full_cfg.ple_ngram_size.saturating_sub(1) as usize;
+            let full_heads = self.full_cfg.ple_n_heads as usize;
+            self.scratch.tmp_ple_rows.resize(m * full_heads, 0);
+            let mut ring = [0u32; 16];
+            let mut rlen = (self.hist().len()).min(prev_need);
+            let hist = self.hist();
+            ring[..rlen].copy_from_slice(&hist[hist.len() - rlen..]);
+            for mi in 0..m {
+                // Ancestors of node `mi` (nearest first) up to `prev_need`, then the prompt tail.
+                // Chronological (oldest first): prompt tail, then the node's ancestors nearest-last.
+                let mut anc: Vec<u32> = Vec::with_capacity(prev_need);
+                let mut cur = tree.parent[mi];
+                while cur >= 0 && anc.len() < prev_need {
+                    anc.push(tree.tokens[cur as usize]);
+                    cur = tree.parent[cur as usize];
+                }
+                anc.reverse();
+                let mut tail: Vec<u32> = Vec::with_capacity(prev_need);
+                let need_hist = prev_need.saturating_sub(anc.len()).min(rlen);
+                tail.extend_from_slice(&ring[rlen - need_hist..rlen]);
+                tail.extend_from_slice(&anc);
+                self.full_cfg.ple_row_indices_into(
+                    tree.tokens[mi],
+                    &tail,
+                    &mut self.scratch.tmp_ple_rows[mi * full_heads..(mi + 1) * full_heads],
+                );
+            }
+            self.scratch.d_ple_rows.write(0, bytemuck::cast_slice(&self.scratch.tmp_ple_rows))?;
+        }
+        let mut fr = [0u32; 56];
+        fr[0] = pos0 as u32;
+        fr[1] = self.live_slot as u32;
+        fr[2] = self.n_state_slots as u32;
+        fr[3] = 2 | 8; // commit-ring bit kept for K/V staging parity; bit 3 = tree mode
+        for i in 0..16 {
+            fr[4 + i] = tree.parent[i] as u32;
+            fr[20 + i] = if i < m { tree.depth[i] } else { 0 };
+            fr[36 + i] = if i < m { tree.anc_mask[i] } else { 0 };
+        }
+        fr[52] = tree.save_mask;
+        self.scratch.h_frame.as_mut_slice()[..224].copy_from_slice(bytemuck::cast_slice(&fr));
+        unsafe {
+            self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 224, &self.stream)?;
+        }
+        self.ev_stage_dma.record(&self.stream)?;
+        self.stage_dma_pending = true;
+        Ok(())
+    }
+
+    fn ensure_tree_scratch(&mut self) -> Result<()> {
+        if self.tree_scratch.is_none() {
+            let nv = self.local_cfg.dt_rank as usize;
+            let bytes = 16 * nv * 128 * 128 * 4;
+            self.tree_scratch = Some(DeviceBuffer::alloc(&self.ctx, bytes)?);
+        }
+        Ok(())
+    }
+
+    /// Whether a tree round may run at `pos0` with `rows` nodes: single-slot TP=1/PP=1, plain RoPE,
+    /// `d_state == 128`, `gqa_rep <= 16`, and the dense attention range (`pos0 + max_depth <= top_blk * 4`).
+    pub fn tree_round_allowed(&self, pos0: usize, max_depth: usize, burst_round: bool) -> bool {
+        let top_blk = (self.full_cfg.idx_top_k / self.full_cfg.idx_kpool) as usize;
+        self.tp_ep.is_none()
+            && self.pp.pp_stages <= 1
+            && self.mrope_delta == 0
+            && self.local_cfg.d_state == 128
+            && self.local_cfg.dt_rank <= 128
+            && (self.local_cfg.head_count / self.local_cfg.head_count_kv.max(1)) <= 16
+            && !burst_round
+            && pos0 + max_depth <= top_blk * 4
+    }
+
+    /// Per-node full logits of the last tree verify (plain head path; tests).
+    #[doc(hidden)]
+    pub fn tree_logits(&self, m: usize) -> Result<Vec<Vec<f32>>> {
+        let v = self.weights.local_vocab;
+        let mut buf = vec![0f32; m * v];
+        self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut buf))?;
+        Ok((0..m).map(|r| buf[r * v..(r + 1) * v].to_vec()).collect())
+    }
+
+    /// Read-only greedy verification of a draft tree: returns the target's greedy argmax for every node
+    /// (exact per-ancestor GDN + conv1d + RoPE + KV masks; dense-range attention). Never touches live
+    /// state; the frame is fully re-staged, so later chain/plain steps are unaffected.
+    pub fn verify_dflash_tree(&mut self, tree: &TreeFrame, pos0: usize) -> Result<Vec<u32>> {
+        let m = tree.len();
+        ensure!((2..=16).contains(&m), "verify_dflash_tree m={m} out of 2..=16");
+        ensure!(pos0 + m <= self.ctx_cap, "verify_dflash_tree exceeds ctx_cap");
+        ensure!(self.tree_round_allowed(pos0, tree.max_depth(), false), "tree verify outside the dense range or on a TP/PP/multimodal path");
+        for i in 0..m {
+            ensure!(tree.parent[i] < i as i32, "tree node {i} must follow its parent (DFS order)");
+            ensure!(tree.anc_mask[i] & (1 << i) != 0, "tree node {i} must attend itself");
+        }
+        self.ctx.bind()?;
+        self.ensure_tree_scratch()?;
+        self.stage_trunk_inputs_tree(tree, pos0)?;
+        let cap_taps = self.has_dflash();
+        self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, Some(tree))?;
+        self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
+        // Same buffer choice as `launch_output_head` (which never redirects without a drafter).
+        let use_df_head = self.dflash.is_some() && (m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1));
+        let mut out_i32 = vec![0i32; m];
+        if let Some(df) = self.dflash.as_ref().filter(|_| use_df_head) {
             df.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
         } else {
             self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
