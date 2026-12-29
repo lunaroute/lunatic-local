@@ -793,6 +793,16 @@ Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Mistral 5 Nano `NemoChonk-Nano-95B-A7B-Preview`)
+
+Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills) on native consolidated `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`51.93 GiB` MXFP4+MXFP8, `TP=1`, zero env flags). Full recipe: [`recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-dgx-spark.md`](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-dgx-spark.md).
+
+- `BM = 64` grouped MXFP4 MoE prefill (`nc_moe_mxfp4_grouped_tc_m64`, bit-exact vs `16×64`, `4×` fewer expert weight reads), consistent `nc_gdp_h3_recur_s32` (`-38%` GDP prefill), hardware `cvt.rn.f16x2.e2m1x2` in `nc_moe_mxfp4_decode`, `Context::memory_for_slots()` UMA sizing (`59.5 / 121.7 GiB` @ 32K), and `nc_dsa_topk_gather` histogram-barrier race fix:
+  - **`pp4096`: `1,853.2 tok/s`** (`--chunk 2048`, `+31%` vs `1,413.6`) / **`1,956.6 tok/s`** (`--chunk 4096`, `+38%`) / **`2,037.0 tok/s`** (`--no-draft`), **`tg128`: `38.2 tok/s` plain / `48.8 tok/s` MTP-d3** (`+27.7%` MTP), **`32K` NIAH: PASS** (`1,921.1 tok/s` pf, `17.06 s`, `59.5 GiB` UMA).
+  - **Multi-turn agentic sweep (`16K–128K`, `60.2 / 121.7 GiB` UMA):** Cold prefill `1,906 / 1,911 / 1,758 / 1,590 tok/s` (`8.6 / 17.2 / 37.3 / 82.4 s`); hot append T2 (`81` tok delta) stays flat at **`208 / 214 / 217 / 227 ms`** (`41×–364×` faster than cold) with **`43.3–46.7 tok/s`** MTP decode; hot branch T3 (`243` tok delta) **`326 / 330 / 386 / 418 ms`** (`26×–197×` faster).
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).

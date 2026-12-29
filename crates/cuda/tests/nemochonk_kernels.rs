@@ -1443,6 +1443,80 @@ fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> 
     d_act_s.read(0, &mut got_s)?;
     assert!(got_s.iter().all(|&e| (1..=254).contains(&e)));
 
+    // 4. `nc_moe_build_expert_tiles_64` + `nc_moe_mxfp4_grouped_tc_m64` matches `16x64` bit-for-bit
+    // across full 64-token tiles and partial tail tiles (`m = 70`, `e_cnt = 4`, `top_k = 2`).
+    let (m64_toks, e64, k64, in64, out64) = (70usize, 4usize, 2usize, 128usize, 128usize);
+    let pairs64 = m64_toks * k64;
+    let act64_f: Vec<f32> = (0..m64_toks * in64).map(|i| ((i as f32) * 0.11).sin() * 2.5).collect();
+    let w64_u8: Vec<u8> = (0..e64 * out64 * (in64 / 2))
+        .map(|i| (((i * 37 + 13) & 0x0F) | (((i * 19 + 5) & 0x0F) << 4)) as u8)
+        .collect();
+    let s64_u8: Vec<u8> = (0..e64 * out64 * (in64 / 32)).map(|i| (124 + (i % 7)) as u8).collect();
+    let top64_ids: Vec<i32> = (0..pairs64).map(|i| if i % 5 == 0 { 0 } else { (i % e64) as i32 }).collect();
+    let d_a64 = DeviceBuffer::alloc(&h.ctx, act64_f.len() * 4)?;
+    d_a64.write(0, bytemuck::cast_slice(&act64_f))?;
+    let d_aq = DeviceBuffer::alloc(&h.ctx, m64_toks * in64)?;
+    let d_as = DeviceBuffer::alloc(&h.ctx, m64_toks * (in64 / 32))?;
+    let d_w64 = DeviceBuffer::alloc(&h.ctx, w64_u8.len())?;
+    d_w64.write(0, &w64_u8)?;
+    let d_s64 = DeviceBuffer::alloc(&h.ctx, s64_u8.len())?;
+    d_s64.write(0, &s64_u8)?;
+    let d_ids64 = DeviceBuffer::alloc(&h.ctx, top64_ids.len() * 4)?;
+    d_ids64.write(0, bytemuck::cast_slice(&top64_ids))?;
+    let d_off64 = DeviceBuffer::alloc(&h.ctx, (e64 + 1) * 4)?;
+    let d_srt64 = DeviceBuffer::alloc(&h.ctx, pairs64 * 4)?;
+    let d_til64 = DeviceBuffer::alloc(&h.ctx, (pairs64.div_ceil(16) + e64) * 8)?;
+    let d_nt64 = DeviceBuffer::alloc(&h.ctx, 4)?;
+    let d_out16 = DeviceBuffer::alloc(&h.ctx, pairs64 * out64 * 4)?;
+    let d_out64 = DeviceBuffer::alloc(&h.ctx, pairs64 * out64 * 4)?;
+    let mut qa64 = NcMoeActQuantArgs {
+        inp_f32: d_a64.ptr(),
+        out_e4m3: d_aq.ptr(),
+        out_ue8m0: d_as.ptr(),
+        rows: m64_toks as i32,
+        cols: in64 as i32,
+    };
+    let mut gb64 = NcMoeGroupBuildArgs {
+        top_ids: d_ids64.ptr(),
+        expert_offsets: d_off64.ptr(),
+        sorted_pairs: d_srt64.ptr(),
+        tile_map: d_til64.ptr(),
+        num_tiles_out: d_nt64.ptr(),
+        total_pairs: pairs64 as i32,
+        num_experts: e64 as i32,
+    };
+    let mut ma16 = NcMoeMxfp4Args {
+        inp_f32: d_a64.ptr(),
+        weights_u8: d_w64.ptr(),
+        scales_u8: d_s64.ptr(),
+        top_ids: d_ids64.ptr(),
+        sorted_pairs: d_srt64.ptr(),
+        expert_offsets: d_off64.ptr(),
+        tile_map: d_til64.ptr(),
+        num_tiles_ptr: d_nt64.ptr(),
+        out_f32: d_out16.ptr(),
+        act_e4m3: d_aq.ptr(),
+        act_ue8m0: d_as.ptr(),
+        num_tokens: m64_toks as i32,
+        top_k: k64 as i32,
+        out_dim: out64 as i32,
+        in_dim: in64 as i32,
+        is_w1: 1,
+        clamp_scale: 16.0,
+    };
+    let mut ma64 = NcMoeMxfp4Args { out_f32: d_out64.ptr(), ..ma16 };
+    unsafe {
+        h.kernels.launch("nc_moe_quant_act_mxfp8", &LaunchConfig::new([m64_toks as u32, 1, 1], [128, 1, 1], &h.stream), &mut qa64)?;
+        h.kernels.launch("nc_moe_build_expert_tiles", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &h.stream), &mut gb64)?;
+        h.kernels.launch("nc_moe_mxfp4_grouped_tc", &LaunchConfig::new([(out64 as u32).div_ceil(64), (pairs64.div_ceil(16) + e64) as u32, 1], [128, 1, 1], &h.stream), &mut ma16)?;
+        h.kernels.launch("nc_moe_build_expert_tiles_64", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &h.stream), &mut gb64)?;
+        h.kernels.launch("nc_moe_mxfp4_grouped_tc_m64", &LaunchConfig::new([(out64 as u32).div_ceil(64), (pairs64.div_ceil(64) + e64) as u32, 1], [128, 1, 1], &h.stream), &mut ma64)?;
+    }
+    h.stream.synchronize()?;
+    let ref16 = read_f32(&d_out16, pairs64 * out64)?;
+    let got64 = read_f32(&d_out64, pairs64 * out64)?;
+    assert_eq!(ref16, got64, "nc_moe_mxfp4_grouped_tc_m64 must match 16x64 bit-for-bit");
+
     // 4. `nc_bf16_qscale_to_mxfp8` GPU converter matches `quantize_bf16_qscale_to_mxfp8_cpu` bit-for-bit!
     let qb_rows = 7usize;
     let qb_cols = 96usize;

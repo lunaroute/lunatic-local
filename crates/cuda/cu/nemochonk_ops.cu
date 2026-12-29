@@ -3670,9 +3670,14 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_mxfp4_decode(NcMoeMxfp4
         ? (a.inp_f32 + (int64_t)tok * a.in_dim)
         : (a.inp_f32 + (int64_t)pair_idx * a.in_dim);
 
-    __shared__ __align__(16) bf16_t sm_x[4096];
+    __shared__ __align__(16) uint16_t sm_x[4096];
     for (int i = (int)threadIdx.x; i < a.in_dim; i += 128) {
+#if LF_ARCH >= 1200
+        __half h = __float2half_rn(x_src[i]);
+        sm_x[i] = *(const uint16_t*)&h;
+#else
         sm_x[i] = lf_f32_to_bf16(x_src[i]);
+#endif
     }
     __syncthreads();
 
@@ -3691,6 +3696,24 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_mxfp4_decode(NcMoeMxfp4
             uint4 v16 = nc_ld_evict_first_u4(w_row16 + g);
             const uint8_t* wb = (const uint8_t*)&v16;
             const uint4* x_u4 = (const uint4*)(sm_x + g * 32);
+#if LF_ARCH >= 1200
+            __half2 sub_h2 = __float2half2_rn(0.0f);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint4 xv = x_u4[q];
+                const __half2* xh2 = (const __half2*)&xv;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    uint32_t w_h2;
+                    uint16_t u16 = (uint16_t)wb[q * 4 + b];
+                    asm("{\n\t.reg .b8 bb;\n\tcvt.u8.u16 bb, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, bb;\n\t}"
+                        : "=r"(w_h2) : "h"(u16));
+                    sub_h2 = __hfma2(*(const __half2*)&w_h2, xh2[b], sub_h2);
+                }
+            }
+            float2 sf2 = __half22float2(sub_h2);
+            acc = fmaf(sf2.x + sf2.y, ws, acc);
+#else
             float sub = 0.0f;
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
@@ -3704,6 +3727,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_mxfp4_decode(NcMoeMxfp4
                 }
             }
             acc = fmaf(sub, ws, acc);
+#endif
         }
 
 #pragma unroll
@@ -3902,6 +3926,65 @@ extern "C" __global__ void __launch_bounds__(256) nc_moe_build_expert_tiles(NcMo
     }
 
     // Scatter pairs into `sorted_pairs`
+    for (int i = tid; i < a.total_pairs; i += 256) {
+        int32_t eid = a.top_ids[i];
+        if (eid >= 0 && eid < a.num_experts) {
+            int pos = atomicAdd(&sm_off[eid], 1);
+            a.sorted_pairs[pos] = i;
+        }
+    }
+}
+
+// Same as `nc_moe_build_expert_tiles`, but with `64`-token tile descriptors for `nc_moe_mxfp4_grouped_tc_m64`
+// (`4x` fewer expert weight reads during prefill on bandwidth-bound UMA like GB10).
+extern "C" __global__ void __launch_bounds__(256) nc_moe_build_expert_tiles_64(NcMoeGroupBuildArgs a) {
+    __shared__ int sm_cnt[512];
+    __shared__ int sm_off[512];
+    __shared__ int sm_tile_off[512];
+
+    int tid = (int)threadIdx.x;
+    for (int e = tid; e < a.num_experts; e += 256) {
+        sm_cnt[e] = 0;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < a.total_pairs; i += 256) {
+        int32_t eid = a.top_ids[i];
+        if (eid >= 0 && eid < a.num_experts) {
+            atomicAdd(&sm_cnt[eid], 1);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int run = 0;
+        int tiles = 0;
+        for (int e = 0; e < a.num_experts; ++e) {
+            int c = sm_cnt[e];
+            a.expert_offsets[e] = run;
+            sm_off[e] = run;
+            sm_tile_off[e] = tiles;
+            run += c;
+            tiles += (c + 63) >> 6;
+        }
+        a.expert_offsets[a.num_experts] = run;
+        a.num_tiles_out[0] = tiles;
+    }
+    __syncthreads();
+
+    for (int e = tid; e < a.num_experts; e += 256) {
+        int c = sm_cnt[e];
+        int base_off = a.expert_offsets[e];
+        int t_off = sm_tile_off[e];
+        int n_t = (c + 63) >> 6;
+        for (int ti = 0; ti < n_t; ++ti) {
+            int2 desc;
+            desc.x = e;
+            desc.y = base_off + ti * 64;
+            a.tile_map[t_off + ti] = desc;
+        }
+    }
+
     for (int i = tid; i < a.total_pairs; i += 256) {
         int32_t eid = a.top_ids[i];
         if (eid >= 0 && eid < a.num_experts) {
@@ -4201,6 +4284,129 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_mxfp4_grouped_tc(NcMoeM
     }
 }
 
+// Grouped `64 x 64` pre-quantized MXFP8 x MXFP4 prefill Tensor-Core kernel (`128` threads, 4 warps):
+// Each warp loads its two `N=8` weight subtiles ONCE per `kb` and reuses them across up to 4 `M=16`
+// subtiles (`BM=64`), cutting MoE expert weight reads `4x` on bandwidth-bound UMA like GB10!
+extern "C" __global__ void __launch_bounds__(128, 4) nc_moe_mxfp4_grouped_tc_m64(NcMoeMxfp4Args a) {
+    int tile_idx = (int)blockIdx.y;
+    if (tile_idx >= a.num_tiles_ptr[0]) return;
+
+    int2 desc = a.tile_map[tile_idx];
+    int eid = desc.x;
+    int start_off = desc.y;
+    int end_off = a.expert_offsets[eid + 1];
+    int valid_m = end_off - start_off;
+    if (valid_m > 64) valid_m = 64;
+    if (valid_m <= 0) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+
+    __shared__ int32_t sm_pairs[64];
+    __shared__ __align__(16) uint8_t sm_xq[64 * 32];
+    __shared__ uint8_t sm_xs[64];
+
+    if (tid < 64) {
+        sm_pairs[tid] = (tid < valid_m) ? a.sorted_pairs[start_off + tid] : -1;
+    }
+    __syncthreads();
+
+    int k32_blocks = a.in_dim >> 5;
+    int m_lim = (valid_m + 15) >> 4; // 1..4
+
+    lf_pdl_wait();
+    int n_base0 = (int)blockIdx.x * 64 + wid * 16;
+    int n_base1 = n_base0 + 8;
+    int row0 = n_base0 + g;
+    int row1 = n_base1 + g;
+    bool ok0 = (row0 < a.out_dim);
+    bool ok1 = (row1 < a.out_dim);
+    const uint8_t* w0 = ok0 ? (a.weights_u8 + ((int64_t)eid * a.out_dim + row0) * (a.in_dim >> 1)) : nullptr;
+    const uint8_t* s0 = ok0 ? (a.scales_u8 + ((int64_t)eid * a.out_dim + row0) * k32_blocks) : nullptr;
+    const uint8_t* w1 = ok1 ? (a.weights_u8 + ((int64_t)eid * a.out_dim + row1) * (a.in_dim >> 1)) : nullptr;
+    const uint8_t* s1 = ok1 ? (a.scales_u8 + ((int64_t)eid * a.out_dim + row1) * k32_blocks) : nullptr;
+
+    float d0[4][4] = {{0.0f}};
+    float d1[4][4] = {{0.0f}};
+    int q_m = tid >> 1;   // 0..63
+    int q_h = tid & 1;    // 0..1 (16 bytes = uint4 per thread)
+    int32_t pair_id = sm_pairs[q_m];
+    int act_row = (pair_id >= 0) ? (a.is_w1 ? (pair_id / a.top_k) : pair_id) : -1;
+
+    for (int kb = 0; kb < k32_blocks; ++kb) {
+        uint4 xq16 = make_uint4(0u, 0u, 0u, 0u);
+        if (act_row >= 0) {
+            xq16 = __ldg((const uint4*)(a.act_e4m3 + (int64_t)act_row * a.in_dim + kb * 32 + q_h * 16));
+            if (q_h == 0) {
+                sm_xs[q_m] = __ldg(a.act_ue8m0 + (int64_t)act_row * k32_blocks + kb);
+            }
+        } else if (q_h == 0) {
+            sm_xs[q_m] = 127u;
+        }
+        ((uint4*)(sm_xq + q_m * 32))[q_h] = xq16;
+        __syncthreads();
+
+        uint32_t rb0[2] = {0u, 0u};
+        uint32_t sfb0 = 127u;
+        if (ok0) {
+            const uint8_t* wp = w0 + kb * 16;
+            rb0[0] = nc_unpack_e2m1x4_to_e4m3x4(*(const uint16_t*)(wp + t0 * 2));
+            rb0[1] = nc_unpack_e2m1x4_to_e4m3x4(*(const uint16_t*)(wp + 8 + t0 * 2));
+            sfb0 = (uint32_t)s0[kb];
+        }
+        uint32_t rb1[2] = {0u, 0u};
+        uint32_t sfb1 = 127u;
+        if (ok1) {
+            const uint8_t* wp = w1 + kb * 16;
+            rb1[0] = nc_unpack_e2m1x4_to_e4m3x4(*(const uint16_t*)(wp + t0 * 2));
+            rb1[1] = nc_unpack_e2m1x4_to_e4m3x4(*(const uint16_t*)(wp + 8 + t0 * 2));
+            sfb1 = (uint32_t)s1[kb];
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            if (mi >= m_lim) break;
+            int m_off = mi * 16;
+            uint32_t ra[4];
+            ra[0] = *(const uint32_t*)(sm_xq + (m_off + g) * 32 + t0 * 4);
+            ra[1] = *(const uint32_t*)(sm_xq + (m_off + g + 8) * 32 + t0 * 4);
+            ra[2] = *(const uint32_t*)(sm_xq + (m_off + g) * 32 + 16 + t0 * 4);
+            ra[3] = *(const uint32_t*)(sm_xq + (m_off + g + 8) * 32 + 16 + t0 * 4);
+            uint32_t sfa = (t0 & 1) ? (uint32_t)sm_xs[m_off + g + 8] : (uint32_t)sm_xs[m_off + g];
+            ink2_mma_mxfp8_m16n8k32(d0[mi], ra, rb0, sfa, sfb0);
+            ink2_mma_mxfp8_m16n8k32(d1[mi], ra, rb1, sfa, sfb1);
+        }
+        __syncthreads();
+    }
+
+    int c00 = n_base0 + 2 * t0, c01 = c00 + 1;
+    int c10 = n_base1 + 2 * t0, c11 = c10 + 1;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        if (mi >= m_lim) break;
+        int m0 = mi * 16 + g;
+        int m1 = m0 + 8;
+        if (m0 < valid_m && sm_pairs[m0] >= 0) {
+            int64_t p0 = sm_pairs[m0];
+            if (c00 < a.out_dim) a.out_f32[p0 * a.out_dim + c00] = a.is_w1 ? nc_clamped_relu2_f32(d0[mi][0], a.clamp_scale) : d0[mi][0];
+            if (c01 < a.out_dim) a.out_f32[p0 * a.out_dim + c01] = a.is_w1 ? nc_clamped_relu2_f32(d0[mi][1], a.clamp_scale) : d0[mi][1];
+            if (c10 < a.out_dim) a.out_f32[p0 * a.out_dim + c10] = a.is_w1 ? nc_clamped_relu2_f32(d1[mi][0], a.clamp_scale) : d1[mi][0];
+            if (c11 < a.out_dim) a.out_f32[p0 * a.out_dim + c11] = a.is_w1 ? nc_clamped_relu2_f32(d1[mi][1], a.clamp_scale) : d1[mi][1];
+        }
+        if (m1 < valid_m && sm_pairs[m1] >= 0) {
+            int64_t p1 = sm_pairs[m1];
+            if (c00 < a.out_dim) a.out_f32[p1 * a.out_dim + c00] = a.is_w1 ? nc_clamped_relu2_f32(d0[mi][2], a.clamp_scale) : d0[mi][2];
+            if (c01 < a.out_dim) a.out_f32[p1 * a.out_dim + c01] = a.is_w1 ? nc_clamped_relu2_f32(d0[mi][3], a.clamp_scale) : d0[mi][3];
+            if (c10 < a.out_dim) a.out_f32[p1 * a.out_dim + c10] = a.is_w1 ? nc_clamped_relu2_f32(d1[mi][2], a.clamp_scale) : d1[mi][2];
+            if (c11 < a.out_dim) a.out_f32[p1 * a.out_dim + c11] = a.is_w1 ? nc_clamped_relu2_f32(d1[mi][3], a.clamp_scale) : d1[mi][3];
+        }
+    }
+    lf_pdl_launch();
+}
+
 extern "C" __global__ void __launch_bounds__(128) nc_moe_reduce_rmsnorm(NcMoeReduceNormArgs a) {
     int t = (int)blockIdx.x;
     if (t >= a.num_tokens) return;
@@ -4426,6 +4632,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_dsa_topk_gather(NcDsaTopkG
             cum += c;
         }
         // (serial scan by thread 0 would be 256 steps; every thread replicates it cheaply)
+        __syncthreads();
         for (int i = tid; i < 256; i += NT) sm_hist[i] = 0u;
         __syncthreads();
         for (int i = tid; i < valid_len; i += NT) {

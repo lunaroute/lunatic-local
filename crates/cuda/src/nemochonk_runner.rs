@@ -786,7 +786,10 @@ impl NemoChonkCuda {
 
         let ws = Self::alloc_workspace(&ctx, &cfg, &shard, max_ctx, chunk_size)?;
         ws.dsa_hist16.zero_async(&stream_main)?;
-        let (free_vram, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_vram = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let per_ring_slot = gdp_slots
             .iter()
             .map(|g| g.state.len() + g.conv_state.len())
@@ -1029,7 +1032,8 @@ impl NemoChonkCuda {
     }
 
     pub fn vram_used_and_total_bytes(&self) -> Result<(usize, usize)> {
-        let (free, total) = self.ctx.mem_info()?;
+        let (raw_free, total) = self.ctx.mem_info()?;
+        let free = self.ctx.memory_for_slots().unwrap_or(raw_free);
         Ok((total.saturating_sub(free), total))
     }
 
@@ -1515,7 +1519,9 @@ impl NemoChonkCuda {
                 &self.cfg_pdl([local_heads as u32, m as u32, 1], [128, 1, 1], &self.stream_main, m),
                 &mut p_args,
             )?;
-            if self.tp_is_tp() {
+            // Use `s32` consistently across all `m` on `Sm121a` (`s8` and `s32` store `gdp_state` in different
+            // per-lane layouts, so prefill and decode must use the same kernel).
+            if self.tp_is_tp() || self.sm == Sm::Sm121a {
                 self.kernels.launch(
                     "nc_gdp_h3_recur_s32",
                     &self.cfg_pdl([local_heads as u32, 32, 1], [32, 1, 1], &self.stream_main, m),
@@ -2149,7 +2155,23 @@ impl NemoChonkCuda {
                 )?;
             }
         } else {
-            let max_tiles = (m * top_k).div_ceil(16) + e_cnt;
+            let use_m64 = self.sm == Sm::Sm121a && m >= 32 && !env_flag("LUNATIC_NEMO_NO_M64");
+            let max_tiles = if use_m64 {
+                (m * top_k).div_ceil(64) + e_cnt
+            } else {
+                (m * top_k).div_ceil(16) + e_cnt
+            };
+            let tile_builder = if use_m64 {
+                "nc_moe_build_expert_tiles_64"
+            } else {
+                "nc_moe_build_expert_tiles"
+            };
+            let moe_tc_kernel = if use_m64 {
+                "nc_moe_mxfp4_grouped_tc_m64"
+            } else {
+                "nc_moe_mxfp4_grouped_tc"
+            };
+            let moe_tc_threads = 128u32;
             let mut gb = NcMoeGroupBuildArgs {
                 top_ids: self.ws.moe_top_ids.ptr(),
                 expert_offsets: self.ws.moe_offsets.ptr(),
@@ -2161,7 +2183,7 @@ impl NemoChonkCuda {
             };
             unsafe {
                 self.kernels.launch(
-                    "nc_moe_build_expert_tiles",
+                    tile_builder,
                     &LaunchConfig::new([1, 1, 1], [256, 1, 1], stream),
                     &mut gb,
                 )?;
@@ -2199,8 +2221,8 @@ impl NemoChonkCuda {
                     &mut qa1,
                 )?;
                 self.kernels.launch(
-                    "nc_moe_mxfp4_grouped_tc",
-                    &LaunchConfig::new([(hid as u32).div_ceil(64), max_tiles as u32, 1], [128, 1, 1], stream),
+                    moe_tc_kernel,
+                    &LaunchConfig::new([(hid as u32).div_ceil(64), max_tiles as u32, 1], [moe_tc_threads, 1, 1], stream),
                     &mut m1,
                 )?;
             }
@@ -2237,8 +2259,8 @@ impl NemoChonkCuda {
                     &mut qa2,
                 )?;
                 self.kernels.launch(
-                    "nc_moe_mxfp4_grouped_tc",
-                    &LaunchConfig::new([(lat as u32).div_ceil(64), max_tiles as u32, 1], [128, 1, 1], stream),
+                    moe_tc_kernel,
+                    &LaunchConfig::new([(lat as u32).div_ceil(64), max_tiles as u32, 1], [moe_tc_threads, 1, 1], stream),
                     &mut m2,
                 )?;
             }

@@ -1067,6 +1067,9 @@ impl NemoChonkWeights {
         };
 
         stream.synchronize()?;
+        if shard.rank + 1 == shard.n_ranks {
+            st.advise_dontneed_except(&[]);
+        }
         Ok(Self {
             tok_embeddings,
             final_read_logit,
