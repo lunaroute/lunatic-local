@@ -10641,7 +10641,7 @@ impl Qwen4Cuda {
     }
 
     /// Batched trunk: `b` rows, each an independent sequence (`BatchRows`), then the greedy head on all rows.
-    fn launch_trunk_body_batched(&self, b: usize, slot_ids: &[usize]) -> Result<()> {
+    fn launch_trunk_body_batched(&self, b: usize, slot_ids: &[usize], samples: &[Option<(CudaSampleCfg, u64)>]) -> Result<()> {
         let arena = self.batch.as_ref().context("batched trunk without a batch arena")?;
         let sp = arena.slot_ptrs(0, 0);
         let rows = crate::qwen4_slots::BatchRows {
@@ -10679,90 +10679,12 @@ impl Qwen4Cuda {
                 Some(&rows),
             )?;
         }
-        self.launch_output_head_scratch(b, self.scratch.d_res_hc.ptr())
-    }
-
-    /// [`Self::launch_output_head`] for batched rows: always into the engine's own scratch, never the
-    /// DFlash-2 drafter's buffers.
-    fn launch_output_head_scratch(&self, tail_rows: usize, res_ptr: u64) -> Result<()> {
-        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
-        ensure!(self.tp_ep.is_none(), "batched head is TP=1 only");
-        ensure!(tail_rows <= self.scratch.d_argmax.len() / 4, "batched rows {tail_rows} exceed the head scratch");
-        self.launch_hc_mix(
-            tail_rows,
-            res_ptr,
-            head.out_hc_norm.ptr(),
-            &head.w_out_hc_down,
-            &head.w_out_hc_up,
-            false,
-            false,
-            false,
-            Self::linear_needs_bf16_x(&head.w_output),
-        )?;
-        let (logits_ptr, am_vals_ptr, am_idxs_ptr, argmax_ptr) = (
-            self.scratch.d_logits.ptr(),
-            self.scratch.d_am_vals.ptr(),
-            self.scratch.d_am_idxs.ptr(),
-            self.scratch.d_argmax.ptr(),
-        );
-        if head.w_output.is_q6kp() {
-            ensure!(tail_rows <= 16, "Q6KP screened argmax handles at most 16 rows (got {tail_rows})");
-            return head.w_output.launch_q6kp_screened_argmax(
-                &self.kernels,
-                &self.stream,
-                self.scratch.d_cur_q8.ptr(),
-                self.scratch.d_cur_ds.ptr(),
-                self.scratch.d_q6kp_xabs.ptr(),
-                logits_ptr,
-                self.scratch.d_q6kp_meta.ptr(),
-                0,
-                argmax_ptr,
-                tail_rows,
-                0,
-            );
-        }
-        if head.w_output.is_q8p() {
-            ensure!(tail_rows <= 16, "Q8P screened argmax handles at most 16 rows (got {tail_rows})");
-            return head.w_output.launch_q8p_screened_argmax(
-                &self.kernels,
-                &self.stream,
-                self.scratch.d_cur_q8.ptr(),
-                self.scratch.d_cur_ds.ptr(),
-                self.scratch.d_q6kp_xabs.ptr(),
-                logits_ptr,
-                self.scratch.d_q6kp_meta.ptr(),
-                0,
-                argmax_ptr,
-                tail_rows,
-                0,
-            );
-        }
-        head.w_output.launch_prequant(
-            &self.kernels,
-            &self.stream,
-            self.scratch.d_cur_bf16.ptr(),
-            self.scratch.d_cur_q8.ptr(),
-            self.scratch.d_cur_ds.ptr(),
-            logits_ptr,
-            tail_rows,
-            1,
-            0.0,
-            0,
-        )?;
-        let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
-        let mut aa = Q4ArgmaxArgs {
-            logits: logits_ptr,
-            part_vals: am_vals_ptr,
-            part_idxs: am_idxs_ptr,
-            out_toks: argmax_ptr,
-            m: tail_rows as i32,
-            vocab: self.weights.local_vocab as i32,
-            num_parts,
-            _pad: 0,
-        };
-        unsafe {
-            self.kernels.launch("q4_argmax_stage1", &self.lcfg([num_parts as u32, tail_rows as u32, 1], [256, 1, 1], &self.stream, tail_rows), &mut aa)?;
-            self.kernels.launch("q4_argmax_stage2", &self.lcfg([1, tail_rows as u32, 1], [64, 1, 1], &self.stream, tail_rows), &mut aa)
+        let any_sampled = samples.iter().any(|s| s.as_ref().is_some_and(|(c, _)| c.temp > 0.0));
+        if any_sampled {
+            let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+            self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)
+        } else {
+            self.launch_output_head_scratch(b, self.scratch.d_res_hc.ptr())
         }
     }
 
@@ -10775,7 +10697,125 @@ impl Qwen4Cuda {
         Ok((0..m).map(|r| buf[r * v..(r + 1) * v].to_vec()).collect())
     }
 
-    /// Greedy batched decode step: one token per row. `samples` must be greedy (`None` or `temp <= 0`).
+    /// [`Self::launch_output_head`] for batched rows: always into the engine's own scratch, never the
+    /// DFlash-2 drafter's buffers. Greedy argmax for every row (screened heads in `<= 16`-row slabs).
+    fn launch_output_head_scratch(&self, tail_rows: usize, res_ptr: u64) -> Result<()> {
+        self.launch_head_batched(tail_rows, res_ptr, &[])
+    }
+
+    /// Batched head. `samples` empty = all rows greedy; otherwise one `(cfg, seed)` per row
+    /// (`temp <= 0` rows stay greedy). Any sampled row switches its slab to full logits + per-row
+    /// sampling (`<= 4` rows on a `Q6KP`-repacked head, `<= 16` otherwise), following `Qwen35Cuda`.
+    fn launch_head_batched(&self, rows: usize, res_ptr: u64, samples: &[(CudaSampleCfg, u64)]) -> Result<()> {
+        let head = self.weights.head.as_ref().context("output head missing on last stage")?;
+        ensure!(self.tp_ep.is_none(), "batched head is TP=1 only");
+        ensure!(rows <= self.scratch.d_argmax.len() / 4, "batched rows {rows} exceed the head scratch");
+        ensure!(samples.is_empty() || samples.len() == rows, "head samples length mismatch");
+        let (q6kp, q8p) = (head.w_output.is_q6kp(), head.w_output.is_q8p());
+        let sampled = !samples.is_empty() && samples.iter().any(|(c, _)| c.temp > 0.0);
+        let slab = if sampled {
+            if q6kp {
+                4
+            } else {
+                16.min(self.scratch_row_cap())
+            }
+        } else if q6kp || q8p {
+            16
+        } else {
+            rows
+        };
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let logits_ptr = self.scratch.d_logits.ptr();
+        let am_vals_ptr = self.scratch.d_am_vals.ptr();
+        let am_idxs_ptr = self.scratch.d_am_idxs.ptr();
+        let argmax_ptr = self.scratch.d_argmax.ptr();
+        let mut off = 0usize;
+        while off < rows {
+            let n = slab.min(rows - off);
+            self.launch_hc_mix(n, res_ptr + (off * hc_dim * 4) as u64, head.out_hc_norm.ptr(), &head.w_out_hc_down, &head.w_out_hc_up, false, false, false, Self::linear_needs_bf16_x(&head.w_output))?;
+            let arg = argmax_ptr + (off * 4) as u64;
+            if !sampled && (q6kp || q8p) {
+                if q6kp {
+                    head.w_output.launch_q6kp_screened_argmax(&self.kernels, &self.stream, self.scratch.d_cur_q8.ptr(), self.scratch.d_cur_ds.ptr(), self.scratch.d_q6kp_xabs.ptr(), logits_ptr, self.scratch.d_q6kp_meta.ptr(), 0, arg, n, 0)?;
+                } else {
+                    head.w_output.launch_q8p_screened_argmax(&self.kernels, &self.stream, self.scratch.d_cur_q8.ptr(), self.scratch.d_cur_ds.ptr(), self.scratch.d_q6kp_xabs.ptr(), logits_ptr, self.scratch.d_q6kp_meta.ptr(), 0, arg, n, 0)?;
+                }
+                off += n;
+                continue;
+            }
+            head.w_output.launch_prequant(&self.kernels, &self.stream, self.scratch.d_cur_bf16.ptr(), self.scratch.d_cur_q8.ptr(), self.scratch.d_cur_ds.ptr(), logits_ptr, n, 1, 0.0, 0)?;
+            if !sampled {
+                let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
+                let mut aa = Q4ArgmaxArgs { logits: logits_ptr, part_vals: am_vals_ptr, part_idxs: am_idxs_ptr, out_toks: arg, m: n as i32, vocab: self.weights.local_vocab as i32, num_parts, _pad: 0 };
+                unsafe {
+                    self.kernels.launch("q4_argmax_stage1", &self.lcfg([num_parts as u32, n as u32, 1], [256, 1, 1], &self.stream, n), &mut aa)?;
+                    self.kernels.launch("q4_argmax_stage2", &self.lcfg([1, n as u32, 1], [64, 1, 1], &self.stream, n), &mut aa)?;
+                }
+            } else {
+                self.sample_rows_per_row_into(logits_ptr, n, &samples[off..off + n], arg)?;
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
+    /// Rows of the head / sampling scratch (`max(16, slots)`).
+    fn scratch_row_cap(&self) -> usize {
+        self.scratch.d_argmax.len() / 4
+    }
+
+    /// Per-row seeded sampling of `m` logits rows (`ink2_sample_rows_f32`): `temp <= 0` rows are greedy.
+    /// Writes one `i32` token per row to `out_ptr`.
+    fn sample_rows_per_row_into(&self, logits_ptr: u64, m: usize, samples: &[(CudaSampleCfg, u64)], out_ptr: u64) -> Result<()> {
+        ensure!((1..=16).contains(&m), "sample_rows_per_row_into m={m} out of 1..=16");
+        ensure!(samples.len() >= m, "sample rows {m} > samples {}", samples.len());
+        let mut params = [[0.0f32; 4]; 16];
+        let mut seeds = [0u64; 16];
+        for j in 0..m {
+            let (c, seed) = samples[j];
+            let temp = if c.temp > 0.0 { c.temp } else { 0.0 };
+            params[j] = [temp, c.top_p, c.min_p, crate::host::clamp_gpu_sample_top_k_f32(c.top_k)];
+            seeds[j] = seed;
+        }
+        self.scratch.d_row_sample_temps.write_async(0, bytemuck::cast_slice(&params[..m]), &self.stream)?;
+        self.scratch.d_row_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds[..m]), &self.stream)?;
+        let mut sa = Ink2VocabRedArgs {
+            logits: logits_ptr,
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: out_ptr,
+            temp_ptr: self.scratch.d_row_sample_temps.ptr(),
+            rng_ptr: self.scratch.d_row_sample_seeds.ptr(),
+            rows: m as i32,
+            vocab_size: self.weights.local_vocab as i32,
+            unpadded_vocab: self.full_cfg.vocab_size as i32,
+            num_parts: 0,
+        };
+        unsafe {
+            self.kernels.launch("ink2_sample_rows_f32", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut sa)?;
+        }
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    /// Seeded per-row sampling of host logits through the batched sampler (test oracle).
+    #[doc(hidden)]
+    pub fn sample_rows_f32_doc_hidden(&self, logits: &[f32], cfg: &CudaSampleCfg, seed: u64) -> Result<u32> {
+        self.ctx.bind()?;
+        let mut buf = vec![0u8; logits.len() * 4];
+        for (o, v) in buf.chunks_exact_mut(4).zip(logits) {
+            o.copy_from_slice(&v.to_le_bytes());
+        }
+        self.scratch.d_logits.write(0, &buf)?;
+        self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[(*cfg, seed)], self.scratch.d_argmax.ptr())?;
+        let mut id_bytes = [0u8; 4];
+        self.scratch.d_argmax.read(0, &mut id_bytes)?;
+        Ok(i32::from_le_bytes(id_bytes) as u32)
+    }
+
+    /// Batched decode step: one token per row. `samples[i]` = `None` / `temp <= 0` → greedy row, `Some((cfg, seed))` → seeded row.
     pub fn step_batched_slots(
         &mut self,
         slot_ids: &[usize],
@@ -10787,7 +10827,6 @@ impl Qwen4Cuda {
         let b = slot_ids.len();
         ensure!(b > 0 && b <= self.num_slots(), "invalid batch size {b} (n_slots={})", self.num_slots());
         ensure!(toks.len() == b && positions.len() == b && samples.len() == b, "batched step argument length mismatch");
-        ensure!(samples.iter().all(|s| s.as_ref().is_none_or(|(c, _)| c.temp <= 0.0)), "sampled batched rows are not supported yet");
         ensure!(b <= self.chunk.max(1), "batched step of {b} rows exceeds the {max} scratch rows", max = self.chunk.max(1));
         for (&slot, &pos) in slot_ids.iter().zip(positions) {
             ensure!(slot < self.num_slots(), "slot {slot} out of range");
@@ -10799,7 +10838,7 @@ impl Qwen4Cuda {
         self.live_slot = 0;
         self.n_state_slots = 1;
         self.mrope_delta = 0;
-        let r = self.launch_trunk_body_batched(b, slot_ids);
+        let r = self.launch_trunk_body_batched(b, slot_ids, samples);
         self.live_slot = saved.0;
         self.n_state_slots = saved.1;
         self.mrope_delta = saved.2;
@@ -10846,14 +10885,25 @@ impl Qwen4Cuda {
         ensure!(reqs.len() <= self.num_slots(), "{} requests exceed {} slots", reqs.len(), self.num_slots());
         for (slot, _, sample) in reqs {
             ensure!(*slot < self.num_slots(), "slot {slot} out of range");
-            ensure!(sample.as_ref().is_none_or(|(c, _)| c.temp <= 0.0), "sampled prefill into a batched slot is not supported yet");
         }
-        reqs.iter().map(|&(slot, ids, _)| self.prefill_slot(slot, ids)).collect()
+        reqs.iter().map(|&(slot, ids, sample)| match sample {
+            Some((c, s)) => self.prefill_slot_sampled(slot, ids, &c, s),
+            None => self.prefill_slot(slot, ids),
+        }).collect()
     }
 
     /// Chunked prefill of `ids` into batched request `slot` (plain path: no MTP/DFlash, no prefix
     /// anchors). Returns the greedy next token.
     pub fn prefill_slot(&mut self, slot: usize, ids: &[u32]) -> Result<u32> {
+        self.prefill_slot_inner(slot, ids, None)
+    }
+
+    /// [`Self::prefill_slot`] with a seeded first sample from the last prompt row (`temp <= 0` → greedy).
+    pub fn prefill_slot_sampled(&mut self, slot: usize, ids: &[u32], cfg: &CudaSampleCfg, seed: u64) -> Result<u32> {
+        self.prefill_slot_inner(slot, ids, Some((*cfg, seed)))
+    }
+
+    fn prefill_slot_inner(&mut self, slot: usize, ids: &[u32], sample: Option<(CudaSampleCfg, u64)>) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty prompt");
         ensure!(self.tp_ep.is_none() && self.pp.pp_stages <= 1, "prefill_slot is TP=1 / PP=1 only");
         let hist_len = self.batch.as_ref().context("prefill_slot on a single-slot engine")?.slots[slot].pos;
@@ -10894,6 +10944,15 @@ impl Qwen4Cuda {
         self.n_state_slots = saved_banks;
         self.mrope_delta = saved_mrope;
         res?;
+        if let Some((cfg, seed)) = sample.filter(|(c, _)| c.temp > 0.0) {
+            // The greedy head left the last row's mixed hidden in `d_cur_*`; project it and sample.
+            let head = self.weights.head.as_ref().context("output head missing")?;
+            head.w_output.launch_prequant(&self.kernels, &self.stream, self.scratch.d_cur_bf16.ptr(), self.scratch.d_cur_q8.ptr(), self.scratch.d_cur_ds.ptr(), self.scratch.d_logits.ptr(), 1, 1, 0.0, 0)?;
+            self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[(cfg, seed)], self.scratch.d_argmax.ptr())?;
+            let mut id_bytes = [0u8; 4];
+            self.scratch.d_argmax.read(0, &mut id_bytes)?;
+            last_pred = i32::from_le_bytes(id_bytes) as u32;
+        }
         let b = self.batch.as_mut().unwrap();
         b.slots[slot].pos = pos;
         Ok(last_pred)

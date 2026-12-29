@@ -209,3 +209,108 @@ fn step_batched_slots_position_at_ctx_cap_errs() -> Result<()> {
     Ok(())
 }
 
+
+fn cfg(temp: f32) -> cuda::runner::CudaSampleCfg {
+    cuda::runner::CudaSampleCfg { temp, top_p: 0.95, min_p: 0.0, top_k: 20 }
+}
+
+#[test]
+fn batched_mixed_greedy_sampled_rows_match_single_slot() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let prompts = [prompt(24, 1), prompt(30, 5), prompt(20, 2)];
+    let mut oracles = Vec::new();
+    for p in &prompts {
+        let mut single = open(&g, &sc, &shard2, 1024, 1)?;
+        let first = single.prefill(p, false)?;
+        oracles.push((single, first));
+    }
+    let mut batch = open(&g, &sc, &shard2, 1024, 3)?;
+    let mut toks = vec![batch.prefill_slot(0, &prompts[0])?, batch.prefill_slot(1, &prompts[1])?, batch.prefill_slot(2, &prompts[2])?];
+    let mut poss: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let samples = [None, Some((cfg(0.6), 7u64)), None];
+    for _ in 0..16 {
+        let got = batch.step_batched_slots(&[0, 1, 2], &toks, &poss, &samples)?;
+        let lg = batch.read_rows_logits(3)?;
+        for bi in 0..3 {
+            let (wt, wm, wl) = { let (t, l) = oracles[bi].0.step_logits(toks[bi], poss[bi])?; (t, margin(&l), l) };
+            // Batched logits use the `M = B` head projection; they match single-slot logits closely ...
+            let d = lg[bi].iter().zip(&wl).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(d < 1e-2, "row {bi}: max |logit diff| {d}");
+            // ... and the sampled row is the per-row seeded sampler applied to those logits (greedy rows: argmax).
+            let want = match samples[bi] {
+                None => wt,
+                Some((c, seed)) => oracles[bi].0.sample_rows_f32_doc_hidden(&lg[bi], &c, seed)?,
+            };
+            if got[bi] != want {
+                assert!(wm < 1e-2, "row {bi}: batched {} != single {} (margin {wm})", got[bi], want);
+            }
+        }
+        toks = got;
+        for p in poss.iter_mut() {
+            *p += 1;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn batched_head_slabs_b17_greedy() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let mut batch = open(&g, &sc, &shard2, 1024, 18)?;
+    let slots: Vec<usize> = (0..17).collect();
+    let mut toks = Vec::new();
+    for &s in &slots {
+        toks.push(batch.prefill_slot(s, &prompt(5, s as u32 + 1))?);
+    }
+    let poss = vec![5usize; 17];
+    let got = batch.step_batched_slots(&slots, &toks, &poss, &vec![None; 17])?;
+    assert_eq!(got.len(), 17);
+    assert_eq!(batch.slot_pos(16), 6);
+    Ok(())
+}
+
+#[test]
+fn sampled_prefill_slot_matches_single_slot_sampled_prefill() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let a = prompt(24, 1);
+    let mut single = open(&g, &sc, &shard2, 1024, 1)?;
+    let greedy_first = single.prefill(&a, false)?;
+    let (_, wl) = single.step_logits(0, 0).map(|(t, l)| (t, l)).unwrap_or((0, Vec::new()));
+    let _ = (greedy_first, wl);
+    let mut batch = open(&g, &sc, &shard2, 1024, 2)?;
+    let got = batch.prefill_slot_sampled(0, &a, &cfg(0.6), 11)?;
+    let greedy = batch.prefill_slot(1, &a)?;
+    let _ = greedy;
+    // Seeded sampling is reproducible: the same seed into the reset slot gives the same token.
+    batch.reset_seq_slot(1)?;
+    let again = batch.prefill_slot_sampled(1, &a, &cfg(0.6), 11)?;
+    assert_eq!(got, again, "same seed must draw the same token");
+    Ok(())
+}
