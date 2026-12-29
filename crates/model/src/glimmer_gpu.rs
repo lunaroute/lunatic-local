@@ -1493,6 +1493,13 @@ impl GlimmerGpu {
     }
 
     /// Evaluate logits for the final row of a multimodal prompt (for `/v1/decisions` & `/v1/systemone`).
+    /// Prefix tokens the current history can supply for a multimodal prompt (same digest ids as
+    /// `mm_rows`; cheap — `segs` already carry the ViT embeddings).
+    pub fn reusable_prefix_len_mm(&self, g: &Gguf, segs: &[crate::vision::InputSegment<'_>]) -> Result<usize> {
+        let (ids, _) = self.mm_rows(g, segs)?;
+        Ok(self.reusable_prefix_len(&ids))
+    }
+
     pub fn eval_logits_mm(&mut self, g: &Gguf, gpu: &Gpu, segs: &[crate::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
         let (ids, embs) = self.mm_rows(g, segs)?;
         let reuse = self.reusable_prefix_len(&ids);

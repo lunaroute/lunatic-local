@@ -106,3 +106,40 @@ cargo test --release --locked -p lunatic-local --test glimmer_xe -- --include-ig
 ```
 
 For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-dev Vulkan0 -ngl all -fa on -c 8192 -np 1 --no-mmproj --fit off`. For speculative runs add `--spec-type draft-dflash2 -md "$GLIMMER_DRAFT" -ngld all`. Submit verbatim token arrays to `/completion` with `temperature: 0`, `cache_prompt: false`, `return_tokens: true`, `ignore_eos: true`, `seed: 42`, `n_predict` equal to the row's output count. Confirm `cache_n: 0` and the full `prompt_n`. Compare against both plain and default speculative settings. [Meta Muse Inference](https://github.com/meta-models/muse-inference) lists Apple Silicon, NVIDIA CUDA and AMD ROCm, not Intel Vulkan. The B390 can run this Xe harness, but the results establish no speed advantage over Muse Inference.
+
+## Vulkan `mmproj` vision on Arc B390 (verified 2026-12-29)
+
+`serve` auto-discovers a sibling `mmproj*.gguf` and runs the 50-layer `muse_glimmer_vision` tower
+on Intel XMX through the generic `VIT_OP_ATTN_BIDIR_F16` attention (d_head 96, window bounds) and
+`pipe_q4_mm_acc` ViT GEMMs — no Wave32 WMMA needed. Verified with the local
+`models/Muse-Glimmer-1.5-30B-GGUF/` pair (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` +
+`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, `--ctx 8192`, 15.70 GiB trunk + ~1.6 GiB projector):
+
+```bash
+./target/release/lunatic-local serve models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --host 127.0.0.1 --port 18080 --ctx 8192
+# then POST /v1/chat/completions (image_url data URL), /v1/decisions (input_image) or
+# /v1/systemone with `TypeSafe-Danger-Zone-Images: true` + "images": ["data:image/jpeg;base64,..."]
+```
+
+Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MOON" front page,
+300 vision tokens, `temperature: 0`, `reasoning_effort: "none"`, `--no-draft`):
+
+| Check | Result |
+|---|---|
+| Chat, headline | `The newspaper name is **The New York Times** … **"MEN WALK ON MOON"**` (exact) |
+| Chat, date / sub-headline | `NEW YORK, MONDAY, JULY 21, 1969`; `ASTRONAUTS LAND ON PLAIN;\nCOLLECT ROCKS, PLANT FLAG` (exact) |
+| Vertically flipped copy | "An upside-down front page of The New York Times newspaper." (image-digest isolation) |
+| `/v1/systemone` (`noul`+`choice`+`box`) | `has_text 0.9998`, `nytimes 0.9995`, `box top 0.22 bottom 0.42 left 0.03 right 0.97` |
+| `/v1/decisions` (`input_image`) | `is_newspaper 0.9999`, `nytimes 0.9996` |
+| Prefix reuse (same image again) | chat `cached_tokens 463/464`, decisions `454/455` (3.6 s vs 7.9 s cold; the residual ~3.5 s is the ViT re-encode) |
+
+- **ViT is re-encoded on every image request** (`mm_rows` / `generate_stream_mm` take fresh
+  embeddings): ~**3.5 s** per 640×488 image on the Arc; expect ~8.9–11.2 s for the first image
+  request after startup (the projector materialises lazily, ~1.6 GiB Q8_0).
+- With `--no-draft` (no DFlash-2 attached) identical image prompts reuse the prefix. With DFlash-2
+  attached (the default) `reusable_prefix_len_with_draft` returns 0 unless the prefix equals
+  `df_prefix_len`, so repeated image prompts get no reuse — the engine's documented DFlash rule.
+- Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain.
+- Trunk quants with Vulkan Rust support on Intel Arc are still the K-quants `Q2_K`..`Q6_K`
+  (`Q8_0`/`IQ4_XS` need RDNA int8 WMMA); the INT4-Q4_K file is the right one here.

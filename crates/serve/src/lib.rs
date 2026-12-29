@@ -3794,7 +3794,7 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, _) => gl.eval_logits_mm(g.as_ref().expect("gguf"), gpu, &segs).map(|(l, _)| (l, 0)),
+                ModelGraph::GlimmerVk(gl, _) => gl.eval_logits_mm(g.as_ref().expect("gguf"), gpu, &segs),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                 #[cfg(target_os = "macos")]
@@ -3861,6 +3861,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, sc, .. } => {
                 publish_cached_out(cached_out, 0);
+                let mut mm_cached = 0usize;
                 let n = match graph {
                     ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
@@ -3869,6 +3870,8 @@ impl Engine {
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(gl, _) => {
                         let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
+                        mm_cached = gl.reusable_prefix_len_mm(g.as_ref().expect("gguf"), &segs)?;
+                        publish_cached_out(cached_out, mm_cached);
                         gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
                     }
                     #[cfg(target_os = "macos")]
@@ -3887,7 +3890,7 @@ impl Engine {
                         anyhow::bail!("model is a decision-only model and does not support vision or generation")
                     }
                 }?;
-                Ok((n, 0))
+                Ok((n, mm_cached))
             }
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => {
