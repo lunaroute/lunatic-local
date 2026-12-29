@@ -500,7 +500,7 @@ fn build_hint(
             parts.push("single slot; Metal mmproj vision (50L ViT, lazy ~1.6 GiB Q8_0 + ~1.45 GiB scratch on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
             parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
-        } else if model.supports_vision_on(target_id) {
+        } else if target_id.starts_with("amd-rdna") && model.supports_vision_on(target_id) {
             parts.push("single slot; Vulkan mmproj vision on AMD RDNA Wave32 (50L ViT, ~1.6 GiB Q8_0 resident from startup; trunk stays K-quant/Q8_0/IQ4_XS GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else {
             parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
@@ -2028,6 +2028,9 @@ mod tests {
         let q4k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K").unwrap();
         assert_eq!(q4k.tp, 2);
         assert!(q4k.status.runnable());
+        // CUDA TP>1 is text-only; it must not borrow the AMD RDNA Vulkan-vision hint.
+        assert!(!q4k.hint.contains("Vulkan mmproj vision"), "CUDA TP=2 hint: {}", q4k.hint);
+        assert!(q4k.hint.contains("text only"), "CUDA TP=2 hint: {}", q4k.hint);
         let q5k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q5_K_M").unwrap();
         assert_eq!(q5k.tp, 2);
         assert!(q5k.status.runnable());

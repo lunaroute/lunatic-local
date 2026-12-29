@@ -787,8 +787,8 @@ fn rmsnorm_row(row: &mut [f32], eps: f32) {
 
 /// Expand multimodal segments into history ids and embedding rows. Text rows embed via
 /// `embed_text`; image rows carry the projector output, RMS-normed like a token row, and enter
-/// the history as a digest of their embeddings (mod vocab), so prefix reuse never matches a
-/// different image at that position.
+/// the history as a per-row FNV-1a digest of the row (mod vocab), so prefix reuse never matches
+/// a different image at that position.
 fn mm_rows(
     hidden: usize,
     vocab: usize,
@@ -817,12 +817,14 @@ fn mm_rows(
                     img.embds.len(),
                     img.n_tokens
                 );
-                let id = (image_embedding_digest(&img.embds) % vocab as u64) as u32;
                 for i in 0..img.n_tokens {
-                    let mut r = img.embds[i * hidden..(i + 1) * hidden].to_vec();
-                    rmsnorm_row(&mut r, eps);
-                    embs.extend_from_slice(&r);
-                    ids.push(id);
+                    let row = &img.embds[i * hidden..(i + 1) * hidden];
+                    let at = embs.len();
+                    embs.extend_from_slice(row);
+                    rmsnorm_row(&mut embs[at..at + hidden], eps);
+                    // Per-row digest: the whole image shares one id under a whole-image hash, which
+                    // gives ~1/vocab collision odds and a run of equal ids in `history`.
+                    ids.push((image_embedding_digest(row) % vocab as u64) as u32);
                 }
             }
         }

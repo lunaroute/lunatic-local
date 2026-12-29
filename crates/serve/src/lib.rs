@@ -3679,6 +3679,18 @@ impl Engine {
             let mut guard = slot_mu.lock().unwrap();
             if let VisionSlot::Lazy(path) = &*guard {
                 let enc = model::vision::VisionEncoder::open(path, gpu)?;
+                // Metal 4 reads imported weights by raw address: an encoder that pushes the trunk out
+                // of the residency set must not stay materialised, or every later text request reads
+                // zeros. Drop it, let the trunk's imports re-enter, and leave the slot lazy.
+                if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+                    drop(enc);
+                    let _ = gpu.nonresident_import_bytes();
+                    bail!(
+                        "vision encoder {} does not fit beside the model in the Metal working set; \
+                         reduce --ctx or choose a smaller quantization",
+                        path.display()
+                    );
+                }
                 eprintln!(
                     "lunatic-local: materialized lazy vision encoder {} on first image request",
                     path.display()

@@ -1176,6 +1176,13 @@ impl VisionEncoder {
             anyhow::ensure!((64..=96).contains(&dh) && dh % 4 == 0 && e == nh*dh,
                 "unsupported Wave32 vision head layout: {nh} heads of width {dh}");
         }
+        if !use_vit_wmma(gpu) {
+            // Generic `VIT_OP_ATTN_BIDIR_F16` covers `d_head <= 96` (`ATTN_SD`) and packs F16 pairs.
+            anyhow::ensure!(
+                dh >= 2 && dh <= 96 && dh % 2 == 0 && e == nh * dh,
+                "unsupported vision head layout: {nh} heads of width {dh} (generic attention needs an even d_head <= 96)"
+            );
+        }
         let ff_pad = cfg.n_ff_pad;
         let m_dim = e * cfg.n_merge * cfg.n_merge;
         let ad_pad = cfg.adapter_dim.max(1).next_multiple_of(32);
@@ -1993,7 +2000,12 @@ impl VisionEncoder {
         let p_area = ps * ps;
         let kp = self.k_patch_pad;
         let align_corners = self.cfg.arch == VisionArch::Qwen3Vl;
-        let pos_grid = self.interp_pos_embd(nx_p, ny_p, align_corners);
+        // MuseGlimmer builds its own window-ordered `pos_init` below; skip the 4096-square table.
+        let pos_grid = if self.cfg.arch == VisionArch::MuseGlimmer {
+            Vec::new()
+        } else {
+            self.interp_pos_embd(nx_p, ny_p, align_corners)
+        };
         let pack_one = |yp: usize, xp: usize, dst: &mut [u16]| {
             for py in 0..ps {
                 let row_off = (yp * ps + py) * img_w + xp * ps;

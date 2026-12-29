@@ -1795,6 +1795,20 @@ fn mm_rows_image_rows_rmsnorm_and_digest() {
 }
 
 #[test]
+fn mm_rows_image_ids_are_per_row() {
+    let img = enc(vec![3.0, 4.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 2);
+    let mut embed = |_: u32, _: &mut [f32]| Ok(());
+    let (ids, embs) = mm_rows(4, 1000, 16, 0.0, &[crate::vision::InputSegment::Image(&img)], &mut embed).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "rows of one image should not share a digest id");
+    assert_eq!(ids[0], (image_embedding_digest(&[3.0, 4.0, 0.0, 0.0]) % 1000) as u32);
+    assert_eq!(ids[1], (image_embedding_digest(&[1.0, 0.0, 0.0, 0.0]) % 1000) as u32);
+    let same = enc(vec![1.0, 2.0, 1.0, 2.0], 2);
+    let (ids2, _) = mm_rows(2, 1000, 16, 0.0, &[crate::vision::InputSegment::Image(&same)], &mut embed).unwrap();
+    assert_eq!(ids2[0], ids2[1]);
+}
+
+#[test]
 fn mm_rows_two_images_get_distinct_ids() {
     assert_ne!(image_embedding_digest(&[1.0, 2.0]) % 1_000_000, image_embedding_digest(&[1.0, 3.0]) % 1_000_000);
     assert_eq!(image_embedding_digest(&[1.0, 2.0]), image_embedding_digest(&[1.0, 2.0]));
@@ -1818,7 +1832,8 @@ fn mm_rows_rejects_empty_and_over_ctx() {
 #[ignore = "set GLIMMER_GGUF and GLIMMER_MMPROJ"]
 fn mm_real_checkpoint_logits() -> Result<()> {
     let g = Gguf::open(std::path::Path::new(&std::env::var("GLIMMER_GGUF")?))?;
-    let gpu = Gpu::new()?;
+    // `Glimmer::open` picks the Metal 3 streaming device when the trunk is near the working set.
+    let (gpu, mut model) = Glimmer::open(&g, 1024, None, 0)?;
     let enc = crate::vision::VisionEncoder::open(
         std::path::Path::new(&std::env::var("GLIMMER_MMPROJ")?),
         &gpu,
@@ -1828,7 +1843,6 @@ fn mm_real_checkpoint_logits() -> Result<()> {
     image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageFormat::Png)?;
     let enc_img = enc.encode_image_bytes(&gpu, &png.into_inner())?;
     eprintln!("vision tokens: {} ({:.1} ms)", enc_img.n_tokens, enc_img.encode_ms);
-    let mut model = Glimmer::new(&g, &gpu, 1024)?;
     let segs = [crate::vision::InputSegment::Text(&[1u32, 2, 3]), crate::vision::InputSegment::Image(&enc_img)];
     let (a, _) = model.eval_logits_mm(&gpu, &segs)?;
     assert_eq!(a.len(), model.logits.len());
@@ -1836,5 +1850,241 @@ fn mm_real_checkpoint_logits() -> Result<()> {
     model.reset();
     let (b, _) = model.eval_logits_mm(&gpu, &segs)?;
     assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5));
+    Ok(())
+}
+
+// ── Engine-level multimodal paths on a synthetic Glimmer checkpoint ──────────
+
+struct ToyGguf {
+    kv: Vec<u8>,
+    n_kv: u64,
+    tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+}
+
+impl ToyGguf {
+    fn str_raw(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn new() -> Self {
+        Self { kv: Vec::new(), n_kv: 0, tensors: Vec::new() }
+    }
+    fn add_str(&mut self, k: &str, v: &str) {
+        Self::str_raw(&mut self.kv, k);
+        self.kv.extend_from_slice(&8u32.to_le_bytes());
+        Self::str_raw(&mut self.kv, v);
+        self.n_kv += 1;
+    }
+    fn add_u32(&mut self, k: &str, v: u32) {
+        Self::str_raw(&mut self.kv, k);
+        self.kv.extend_from_slice(&4u32.to_le_bytes());
+        self.kv.extend_from_slice(&v.to_le_bytes());
+        self.n_kv += 1;
+    }
+    fn add_f32(&mut self, k: &str, v: f32) {
+        Self::str_raw(&mut self.kv, k);
+        self.kv.extend_from_slice(&6u32.to_le_bytes());
+        self.kv.extend_from_slice(&v.to_le_bytes());
+        self.n_kv += 1;
+    }
+    fn add_bool_arr(&mut self, k: &str, vals: &[bool]) {
+        Self::str_raw(&mut self.kv, k);
+        self.kv.extend_from_slice(&9u32.to_le_bytes());
+        self.kv.extend_from_slice(&7u32.to_le_bytes());
+        self.kv.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        self.kv.extend(vals.iter().map(|&b| u8::from(b)));
+        self.n_kv += 1;
+    }
+    /// GGUF dims are `[k, rows]`; `ty` 0 = F32, 1 = F16.
+    fn add(&mut self, name: &str, dims: &[u64], ty: u32, data: &[f32]) {
+        let bytes: Vec<u8> = match ty {
+            0 => data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            1 => data.iter().flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes()).collect(),
+            _ => unreachable!(),
+        };
+        self.tensors.push((name.to_string(), dims.to_vec(), ty, bytes));
+    }
+    fn write(&self, path: &std::path::Path) -> Result<()> {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&0x4655_4747u32.to_le_bytes());
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&self.n_kv.to_le_bytes());
+        hdr.extend_from_slice(&self.kv);
+        let mut offsets = Vec::with_capacity(self.tensors.len());
+        let mut cur = 0usize;
+        for (_, _, _, bytes) in &self.tensors {
+            cur = (cur + 31) & !31;
+            offsets.push(cur as u64);
+            cur += bytes.len();
+        }
+        for ((name, dims, ty, _), &off) in self.tensors.iter().zip(&offsets) {
+            Self::str_raw(&mut hdr, name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+        }
+        while !hdr.len().is_multiple_of(32) {
+            hdr.push(0);
+        }
+        let base = hdr.len();
+        let mut out = hdr;
+        out.resize(base + cur, 0);
+        for ((_, _, _, bytes), &off) in self.tensors.iter().zip(&offsets) {
+            let s = base + off as usize;
+            out[s..s + bytes.len()].copy_from_slice(bytes);
+        }
+        std::fs::write(path, out)?;
+        Ok(())
+    }
+}
+
+fn lcg_vals(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+    let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((st >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+/// 52-layer, `h = ff = 256`, `heads = kv = 2`, `vocab = 64` Glimmer GGUF (~52 MB, F16 matrices).
+fn toy_glimmer(path: &std::path::Path) -> Result<()> {
+    const L: usize = 52;
+    const H: usize = 256;
+    const FF: usize = 256;
+    const HEADS: usize = 2;
+    const KV: usize = 2;
+    const VOCAB: usize = 64;
+    let mut b = ToyGguf::new();
+    b.add_str("general.architecture", "muse-glimmer");
+    b.add_u32("muse-glimmer.embedding_length", H as u32);
+    b.add_u32("muse-glimmer.feed_forward_length", FF as u32);
+    b.add_u32("muse-glimmer.attention.head_count", HEADS as u32);
+    b.add_u32("muse-glimmer.attention.head_count_kv", KV as u32);
+    b.add_u32("muse-glimmer.attention.sliding_window", WINDOW);
+    b.add_u32("muse-glimmer.block_count", L as u32);
+    b.add_u32("muse-glimmer.vocab_size", VOCAB as u32);
+    b.add_u32("muse-glimmer.context_length", 4096);
+    b.add_u32("muse-glimmer.attention.key_length", 128);
+    b.add_u32("muse-glimmer.attention.value_length", 128);
+    b.add_u32("muse-glimmer.rope.dimension_count", 128);
+    let pattern: Vec<bool> = (0..L).map(|i| i % 4 != 3).collect();
+    b.add_bool_arr("muse-glimmer.attention.sliding_window_pattern", &pattern);
+    b.add_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
+    b.add_f32("muse-glimmer.rope.freq_base_swa", 10_000.0);
+    b.add_f32("muse-glimmer.logit_scale", 1.0);
+    b.add_f32("muse-glimmer.final_logit_softcapping", 0.0);
+    let qd = (HEADS * 128) as u64;
+    let kd = (KV * 128) as u64;
+    let ones = |n: usize| vec![1.0f32; n];
+    let mut seed = 1u64;
+    let mut mat = |b: &mut ToyGguf, name: &str, k: u64, rows: u64| {
+        seed += 1;
+        b.add(name, &[k, rows], 1, &lcg_vals(seed, (k * rows) as usize, 0.02));
+    };
+    mat(&mut b, "token_embd.weight", H as u64, VOCAB as u64);
+    mat(&mut b, "output.weight", H as u64, VOCAB as u64);
+    b.add("output_norm.weight", &[H as u64], 0, &ones(H));
+    for i in 0..L {
+        let n = |k: &str| format!("blk.{i}.{k}.weight");
+        b.add(&n("attn_norm"), &[H as u64], 0, &ones(H));
+        mat(&mut b, &n("attn_q"), H as u64, qd);
+        mat(&mut b, &n("attn_k"), H as u64, kd);
+        mat(&mut b, &n("attn_v"), H as u64, kd);
+        mat(&mut b, &n("attn_gate"), H as u64, qd);
+        b.add(&n("attn_q_norm"), &[128], 0, &ones(128));
+        b.add(&n("attn_k_norm"), &[128], 0, &ones(128));
+        mat(&mut b, &n("attn_output"), qd, H as u64);
+        b.add(&n("post_attention_norm"), &[H as u64], 0, &ones(H));
+        b.add(&n("ffn_norm"), &[H as u64], 0, &ones(H));
+        mat(&mut b, &n("ffn_gate"), H as u64, FF as u64);
+        mat(&mut b, &n("ffn_up"), H as u64, FF as u64);
+        mat(&mut b, &n("ffn_down"), FF as u64, H as u64);
+        b.add(&n("post_ffw_norm"), &[H as u64], 0, &ones(H));
+    }
+    b.write(path)
+}
+
+fn toy_image(hidden: usize, seed: f32, n: usize) -> crate::vision::EncodedImage {
+    crate::vision::EncodedImage {
+        embds: (0..n * hidden).map(|i| seed + (i % 7) as f32 * 0.01).collect(),
+        nx: n,
+        ny: 1,
+        n_tokens: n,
+        is_mrope: false,
+        encode_ms: 0.0,
+    }
+}
+
+#[test]
+fn mm_engine_image_prompt_paths() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("toy-glimmer.gguf");
+    toy_glimmer(&path)?;
+    let g = Gguf::open(&path)?;
+    let mut model = Glimmer::new(&g, &gpu, 1024)?;
+    let h = model.hidden;
+    // 300 image tokens > chunk (64..=256): the prompt spans several prefill chunks.
+    let a = toy_image(h, 0.10, 300);
+    let b = toy_image(h, 0.90, 300);
+    let text = [1u32, 2, 3];
+    let segs = [crate::vision::InputSegment::Text(&text), crate::vision::InputSegment::Image(&a)];
+    let (l1, _) = model.eval_logits_mm(&gpu, &segs)?;
+    assert_eq!(l1.len(), model.logits.len());
+    assert!(l1.iter().all(|v| v.is_finite()));
+    // Same prompt again: identical logits regardless of how much a bank restored.
+    let (l2, _) = model.eval_logits_mm(&gpu, &segs)?;
+    assert!(l1.iter().zip(&l2).all(|(x, y)| (x - y).abs() < 1e-5));
+    // A different image at the same position has different digest ids and must change the answer.
+    let segs_b = [crate::vision::InputSegment::Text(&text), crate::vision::InputSegment::Image(&b)];
+    let (l3, _) = model.eval_logits_mm(&gpu, &segs_b)?;
+    assert!(l1.iter().zip(&l3).any(|(x, y)| (x - y).abs() > 1e-4), "different image gave identical logits");
+    // Two images in one prompt.
+    let segs_2 = [
+        crate::vision::InputSegment::Image(&a),
+        crate::vision::InputSegment::Text(&text),
+        crate::vision::InputSegment::Image(&b),
+    ];
+    let (l4, _) = model.eval_logits_mm(&gpu, &segs_2)?;
+    assert!(l4.iter().all(|v| v.is_finite()));
+    // Sampled generation with an image prompt is deterministic for a fixed seed.
+    let cfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.01 };
+    model.reset();
+    let mut t1 = Vec::new();
+    let n = model.generate_stream_mm(&gpu, &segs, 6, Some((&cfg, 7)), None, &[], &mut |t| {
+        t1.push(t);
+        true
+    })?;
+    assert_eq!((n, t1.len()), (6, 6));
+    model.reset();
+    let mut t2 = Vec::new();
+    model.generate_stream_mm(&gpu, &segs, 6, Some((&cfg, 7)), None, &[], &mut |t| {
+        t2.push(t);
+        true
+    })?;
+    assert_eq!(t1, t2);
+    // A text-only request right after a multimodal one matches a cold text run.
+    model.reset();
+    let (cold, _) = model.eval_logits(&gpu, &text)?;
+    let _ = model.eval_logits_mm(&gpu, &segs)?;
+    let (warm, _) = model.eval_logits(&gpu, &text)?;
+    assert!(
+        cold.iter().zip(&warm).all(|(x, y)| (x - y).abs() < 2e-2),
+        "text logits changed after an image prompt"
+    );
+    // Prompt filling the whole context: one token can still be emitted from the prefill logits.
+    let full = toy_image(h, 0.30, 1024 - text.len());
+    let segs_full = [crate::vision::InputSegment::Text(&text), crate::vision::InputSegment::Image(&full)];
+    model.reset();
+    let n = model.generate_stream_mm(&gpu, &segs_full, 4, None, None, &[], &mut |_| true)?;
+    assert_eq!(n, 1);
     Ok(())
 }

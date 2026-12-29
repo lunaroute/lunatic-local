@@ -255,9 +255,15 @@ void main() {
 
         uint row_lo = 0u;
         uint row_hi = N;
-        if (pc.a3 != 0u && q_valid) {
-            row_lo = b4u.u[q_tok * 2u];
-            row_hi = b4u.u[q_tok * 2u + 1u];
+        if (pc.a3 != 0u) {
+            if (q_valid) {
+                row_lo = b4u.u[q_tok * 2u];
+                row_hi = b4u.u[q_tok * 2u + 1u];
+            } else {
+                // Neutral identities for the workgroup min/max so a partial tail warp cannot widen it.
+                row_lo = N;
+                row_hi = 0u;
+            }
         }
         // The K/V SLM staging barrier needs a workgroup-uniform tile range, so every warp walks the
         // union of the 8 query rows' windows and masks its scores to its own `[row_lo, row_hi)`.
