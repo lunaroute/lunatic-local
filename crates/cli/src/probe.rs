@@ -502,7 +502,7 @@ fn build_hint(
         if target_id == "apple-silicon" && model.supports_vision_on(target_id) {
             parts.push("single slot; Metal mmproj vision (50L ViT, lazy ~1.6 GiB Q8_0 + ~1.45 GiB scratch on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if target_id == "intel-arc" && model.supports_vision_on(target_id) {
-            parts.push("single slot; Vulkan mmproj vision on Intel Arc XMX (50L ViT, ~1.6 GiB Q8_0 resident from startup, generic d_head-96 attention, ~3.5 s ViT encode per 640x488 image; trunk stays K-quant GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
+            parts.push("single slot; Vulkan mmproj vision on Intel Arc XMX (50L ViT, ~1.6 GiB Q8_0 resident from startup, XMX coopmat windowed attention, ~1.3 s ViT encode per 640x488 image; trunk stays K-quant GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
             parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if target_id.starts_with("amd-rdna") && model.supports_vision_on(target_id) {

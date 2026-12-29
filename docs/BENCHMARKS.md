@@ -1791,7 +1791,7 @@ Tried and rejected on Xe3 XMX: hoisting `cache_b[2]` into registers in `qwen4_mm
 
 ### Muse Glimmer 1.5 30B Vulkan `mmproj` vision on Arc B390
 
-The 50-layer `muse_glimmer_vision` tower runs on Intel XMX through the generic `VIT_OP_ATTN_BIDIR_F16` attention (d_head 96, window bounds) and `pipe_q4_mm_acc` ViT GEMMs. Measured with `models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`--ctx 8192`, 15.70 GiB trunk + ~1.6 GiB projector, 23.16 GiB heap), `temperature: 0`, `reasoning_effort: "none"`, `--no-draft`, 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (300 vision tokens):
+The 50-layer `muse_glimmer_vision` tower runs on Intel XMX: `pipe_q4_mm_acc` ViT GEMMs, `vit_rope_wmma.comp` F16 Q/K/V and XMX cooperative-matrix windowed attention (`COHERE_OP_ENC_ATTN` on `asr_attn_xmx.comp`, d_head 96, per-row window bounds). Profiling (`LUNATIC_PROFILE_VISION=1`, 4-layer real-shape bench) put the generic `VIT_OP_ATTN_BIDIR_F16` fallback at 76–86 % of the encode (32.7 ms/layer at 256 tokens, 129 ms at 1200); with XMX attention it is 1.1 ms / 3.9 ms (29–33×), so the encode is now GEMM-bound. Measured with `models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`--ctx 8192`, 15.70 GiB trunk + ~1.6 GiB projector, 23.16 GiB heap), `temperature: 0`, `reasoning_effort: "none"`, `--no-draft`, 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (300 vision tokens):
 
 | Check | Result |
 |---|---|
@@ -1801,7 +1801,7 @@ The 50-layer `muse_glimmer_vision` tower runs on Intel XMX through the generic `
 | `/v1/decisions` (`input_image`) | `is_newspaper 0.9999`, `nytimes 0.9996` |
 | Prefix reuse (repeat) | `cached_tokens` 463/464 (chat) and 454/455 (decisions); 3.6 s vs 7.9 s cold |
 
-- **ViT encode ~3.5 s per 640×488 image** — re-encoded on every request (no embedding cache); first image request after startup ~8.9–11.2 s (lazy ~1.6 GiB projector materialisation).
+- **ViT encode ~1.3 s per 640×488 image** (was ~3.5 s) — re-encoded on every request (no embedding cache); first image after startup ~5.8 s (lazy ~1.6 GiB projector materialisation); warm image request first token `1.46 s` (was `3.56 s`). Synthetic 4-layer real-shape bench (`glimmer_vision_vk_bench_real_dims`): 224×224 `27`, 448×448 `111`, 784×560 `246`, 1120×840 `503` ms (was `23 / 187 / 512 / 1512`). Parity vs the FP32 oracle after the change: `cos 0.999969`, `max_abs 0.023` (192 patches).
 - Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain. With DFlash-2 attached (default) repeated image prompts reuse nothing (`reusable_prefix_len_with_draft` rule); `--no-draft` uses the image-digest prefix.
 - Catalog / probe list `vision: true` for `muse-glimmer-1.5-30b` on `intel-arc` (`GLIMMER_VISION_VK_HW`); trunk quants stay K-quant `Q2_K`..`Q6_K` (`Q8_0`/`IQ4_XS` need RDNA int8 WMMA).
 

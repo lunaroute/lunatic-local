@@ -110,8 +110,12 @@ For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-
 ## Vulkan `mmproj` vision on Arc B390 (verified 2026-12-29)
 
 `serve` auto-discovers a sibling `mmproj*.gguf` and runs the 50-layer `muse_glimmer_vision` tower
-on Intel XMX through the generic `VIT_OP_ATTN_BIDIR_F16` attention (d_head 96, window bounds) and
-`pipe_q4_mm_acc` ViT GEMMs — no Wave32 WMMA needed. Verified with the local
+on Intel XMX: `pipe_q4_mm_acc` ViT GEMMs, head-major F16 Q/K/V from `vit_rope_wmma.comp`, and
+**XMX cooperative-matrix windowed attention** (`COHERE_OP_ENC_ATTN` / `asr_attn_xmx.comp`, d_head
+96, per-row `[seg_start, seg_end)` bounds) — no Wave32 WMMA needed. (The old generic
+`VIT_OP_ATTN_BIDIR_F16` fallback is still used on devices without cooperative matrices; a
+`LUNATIC_PROFILE_VISION=1` run on a 4-layer real-shape bench showed attention at 76–86 % of the
+encode — 32.7 ms/layer at 256 tokens, 129 ms at 1200 — now 1.1 ms / 3.9 ms, i.e. 29–33× faster.) Verified with the local
 `models/Muse-Glimmer-1.5-30B-GGUF/` pair (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` +
 `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, `--ctx 8192`, 15.70 GiB trunk + ~1.6 GiB projector):
 
@@ -132,11 +136,15 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
 | Vertically flipped copy | "An upside-down front page of The New York Times newspaper." (image-digest isolation) |
 | `/v1/systemone` (`noul`+`choice`+`box`) | `has_text 0.9998`, `nytimes 0.9995`, `box top 0.22 bottom 0.42 left 0.03 right 0.97` |
 | `/v1/decisions` (`input_image`) | `is_newspaper 0.9999`, `nytimes 0.9996` |
-| Prefix reuse (same image again) | chat `cached_tokens 463/464`, decisions `454/455` (3.6 s vs 7.9 s cold; the residual ~3.5 s is the ViT re-encode) |
+| Prefix reuse (same image again) | chat `cached_tokens 463/464`, decisions `454/455`; warm image request first token `1.46 s` (was `3.56 s`) |
 
 - **ViT is re-encoded on every image request** (`mm_rows` / `generate_stream_mm` take fresh
-  embeddings): ~**3.5 s** per 640×488 image on the Arc; expect ~8.9–11.2 s for the first image
-  request after startup (the projector materialises lazily, ~1.6 GiB Q8_0).
+  embeddings): ~**1.3 s** per 640×488 image on the Arc after the XMX attention change (was ~3.5 s;
+  GEMMs now dominate — `up_mm` 19 ms/layer at 1200 tokens); expect ~5.8 s for the first image
+  request after startup (the projector materialises lazily, ~1.6 GiB Q8_0). Synthetic 4-layer
+  real-shape bench (`glimmer_vision_vk_bench_real_dims`): 224×224 `27`, 448×448 `111`,
+  784×560 `246`, 1120×840 `503` ms (was `23 / 187 / 512 / 1512`). Warm image request first token
+  `1.46 s` (was `3.56 s`) with `cached_tokens 444/445`.
 - With `--no-draft` (no DFlash-2 attached) identical image prompts reuse the prefix. With DFlash-2
   attached (the default) `reusable_prefix_len_with_draft` returns 0 unless the prefix equals
   `df_prefix_len`, so repeated image prompts get no reuse — the engine's documented DFlash rule.

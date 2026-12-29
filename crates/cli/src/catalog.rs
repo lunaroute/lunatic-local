@@ -289,10 +289,10 @@ const NEMO_CONSOLIDATED_HW: &[&str] = &[
 ];
 
 // Muse Glimmer `mmproj` vision on Vulkan needs the Wave32 WMMA windowed-attention kernel.
-// Muse Glimmer Vulkan mmproj vision: AMD RDNA 3/3.5 Wave32 WMMA (windowed attention in the
-// Cohere encoder kernel) and Intel Arc XMX via the generic `VIT_OP_ATTN_BIDIR_F16` d_head-96
-// path (verified on Arc B390: INT4-Q4_K + `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, chat /
-// `/v1/decisions` / `/v1/systemone`, ~3.5 s ViT encode per 640x488 image).
+// Muse Glimmer Vulkan mmproj vision: AMD RDNA 3/3.5 Wave32 WMMA and Intel Arc XMX coopmat
+// attention (`COHERE_OP_ENC_ATTN` windowed, d_head 96; verified on Arc B390: INT4-Q4_K +
+// `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, chat / `/v1/decisions` / `/v1/systemone`,
+// ~1.3 s ViT encode per 640x488 image).
 const GLIMMER_VISION_VK_HW: &[&str] = &["amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"];
 
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere", "nvidia-dgx-spark", "nvidia-n1x"];
