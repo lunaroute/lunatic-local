@@ -3222,6 +3222,41 @@ impl TreeFrame {
     }
 }
 
+/// Per-node rows saved during a tree verify for the commit-time replay (works with or without a drafter).
+struct TreeReplay {
+    qkvz: DeviceBuffer,     // [n_gdn][16][qkvz_row_bytes]
+    ba: DeviceBuffer,       // [n_gdn][16][ba_row_bytes]
+    ple_norm: DeviceBuffer, // [16][hc_dim] f32
+    idx_k: DeviceBuffer,     // [n_qsa][16][idx_hd] f32
+    path: DeviceBuffer,     // i32[16]
+    qkvz_row_bytes: usize,
+    ba_row_bytes: usize,
+}
+
+/// Greedy acceptance walk over a verified tree: from the anchor, follow the child whose token equals the
+/// target's argmax at the current node; the argmax at the last visited node is emitted as the bonus token.
+/// Returns `(path, accepted)`: `path` = visited node indices (tokens with verified KV rows, `path[0] == 0`),
+/// `accepted` = emitted tokens (`path.len() + 1`, the last being the bonus).
+pub fn accept_tree_path(tree: &TreeFrame, preds: &[u32]) -> (Vec<usize>, Vec<u32>) {
+    let n = tree.len();
+    assert_eq!(preds.len(), n, "preds must cover every node");
+    let mut path = vec![0usize];
+    let mut accepted = vec![tree.tokens[0]];
+    let mut cur = 0usize;
+    loop {
+        let want = preds[cur];
+        let child = (cur + 1..n).find(|&c| tree.parent[c] == cur as i32 && tree.tokens[c] == want);
+        accepted.push(want);
+        match child {
+            Some(c) => {
+                path.push(c);
+                cur = c;
+            }
+            None => return (path, accepted),
+        }
+    }
+}
+
 struct Q4DFlashState {
     dflash: Option<crate::dflash::DFlashCuda>,
     dflash_w_out: Option<QscLinear>,
@@ -3327,6 +3362,8 @@ pub struct Qwen4Cuda {
     max_logit_rows: usize,
     /// `[16, n_v_heads, 128, 128]` GDN branch-point scratch for tree verification (lazy).
     tree_scratch: Option<DeviceBuffer>,
+    /// Per-node replay rows saved by the last tree verify (lazy).
+    tree_replay: Option<TreeReplay>,
     mtp_kv_len: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q4DFlashState>,
@@ -4993,6 +5030,7 @@ impl Qwen4Cuda {
             scratch_rows: max_rows.max(16),
             max_logit_rows: scratch_row_caps(max_rows, n_slots).0,
             tree_scratch: None,
+            tree_replay: None,
             mrope_delta: 0,
             mtp_kv_len: 0,
             dflash: None,
@@ -6734,6 +6772,10 @@ impl Qwen4Cuda {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn weights_qsa_idx(&self, il: usize) -> i32 {
+        self.weights.blocks[..il].iter().filter(|b| matches!(b.mixer, DevMixer::Qsa { .. })).count() as i32
+    }
+
     fn launch_block_timed(
         &self,
         il: usize,
@@ -6931,6 +6973,10 @@ impl Qwen4Cuda {
                 if let Some(df) = &self.dflash {
                     copy_dtod_async(df.d_replay_ple_norm.ptr(), self.scratch.d_ple_normed.ptr(), m * hc_dim * 4, &self.stream)?;
                 }
+                if tree.is_some() {
+                    let tr = self.tree_replay.as_ref().context("tree replay buffers missing")?;
+                    copy_dtod_async(tr.ple_norm.ptr(), self.scratch.d_ple_normed.ptr(), m * hc_dim * 4, &self.stream)?;
+                }
             }
             unsafe {
                 if let Some(_) = tree {
@@ -7059,6 +7105,12 @@ impl Qwen4Cuda {
                             &self.stream,
                         )?;
                     }
+                if save_replay && tree.is_some() {
+                    let tr = self.tree_replay.as_ref().context("tree replay buffers missing")?;
+                    let gi = *gdn_idx as usize;
+                    copy_dtod_async(tr.qkvz.ptr() + (gi * 16 * tr.qkvz_row_bytes) as u64, self.scratch.d_qkvz.ptr(), m * tr.qkvz_row_bytes, &self.stream)?;
+                    copy_dtod_async(tr.ba.ptr() + (gi * 16 * tr.ba_row_bytes) as u64, self.scratch.d_ba.ptr(), m * tr.ba_row_bytes, &self.stream)?;
+                }
                 }
                 let nk = b_cfg.n_group as i32;
                 let nv = b_cfg.dt_rank as i32;
@@ -7268,6 +7320,21 @@ impl Qwen4Cuda {
                     0,
                     aux_sk,
                 )?;
+                if save_replay && tree.is_some() {
+                    // Keep this layer's raw `idx_k` rows for the commit-time indexer repair.
+                    if let Some(tr) = self.tree_replay.as_ref() {
+                        let idx_hd = self.full_cfg.idx_head_dim as usize;
+                        let l = tr.idx_k.len() / (16 * idx_hd * 4);
+                        let qi = self.weights_qsa_idx(il);
+                        if (qi as usize) < l {
+                            if use_mixer_aux {
+                                self.ev_join.record(&self.stream_aux)?;
+                                self.ev_join.wait_on(&self.stream)?;
+                            }
+                            copy_dtod_async(tr.idx_k.ptr() + ((qi as usize) * 16 * idx_hd * 4) as u64, self.scratch.d_idx_k.ptr(), m * idx_hd * 4, &self.stream)?;
+                        }
+                    }
+                }
                 if !kv_only {
                     w_idx_q.launch_prequant_ex(
                         &self.kernels,
@@ -11741,6 +11808,228 @@ impl Qwen4Cuda {
             let bytes = 16 * nv * 128 * 128 * 4;
             self.tree_scratch = Some(DeviceBuffer::alloc(&self.ctx, bytes)?);
         }
+        if self.tree_replay.is_none() {
+            let nv = self.local_cfg.dt_rank as usize;
+            let ds = self.local_cfg.d_state as usize;
+            let qkvz_row_bytes = (self.local_cfg.conv_dim() as usize + nv * ds) * 4;
+            let ba_row_bytes = 2 * nv * 4;
+            let n_gdn = self.n_gdn_local;
+            let n_qsa = self.weights.blocks.iter().filter(|b| matches!(b.mixer, DevMixer::Qsa { .. })).count().max(1);
+            let idx_hd = self.full_cfg.idx_head_dim as usize;
+            let hc_dim = self.full_cfg.hc_dim() as usize;
+            self.tree_replay = Some(TreeReplay {
+                qkvz: DeviceBuffer::alloc(&self.ctx, n_gdn * 16 * qkvz_row_bytes)?,
+                ba: DeviceBuffer::alloc(&self.ctx, n_gdn * 16 * ba_row_bytes)?,
+                ple_norm: DeviceBuffer::alloc(&self.ctx, 16 * hc_dim * 4)?,
+                idx_k: DeviceBuffer::alloc(&self.ctx, n_qsa * 16 * idx_hd * 4)?,
+                path: DeviceBuffer::alloc(&self.ctx, 256)?,
+                qkvz_row_bytes,
+                ba_row_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Number of QSA (full-attention) layers.
+    pub fn num_qsa_layers(&self) -> usize {
+        self.weights.blocks.iter().filter(|b| matches!(b.mixer, DevMixer::Qsa { .. })).count()
+    }
+
+    #[doc(hidden)]
+    pub fn debug_live_slot(&self) -> usize {
+        self.live_slot
+    }
+
+    /// Raw KV bytes of `layer` for positions `[0, n_pos)` of the live slot (tests).
+    #[doc(hidden)]
+    pub fn debug_read_kv_layer(&self, layer: usize, n_pos: usize) -> Result<Vec<u8>> {
+        self.ctx.bind()?;
+        let head_u32 = if self.kv_q8 { 68 } else { self.full_cfg.head_dim as usize / 2 };
+        let tok_bytes = 2 * self.full_cfg.head_count_kv as usize * head_u32 * 4;
+        let mut buf = vec![0u8; n_pos * tok_bytes];
+        unsafe {
+            crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), self.d_kv_cache.ptr() + (layer * self.ctx_cap * tok_bytes) as u64, buf.len(), &self.stream)?;
+        }
+        self.stream.synchronize()?;
+        Ok(buf)
+    }
+
+    /// Commit an accepted tree path: compact KV, replay GDN/conv/PLE state in place along the path
+    /// (`live_slot` is never advanced), repair the indexer raw keys / pool blocks, commit DFlash taps.
+    pub fn commit_dflash_tree_path(&mut self, pos0: usize, path: &[usize], accepted_toks: &[u32]) -> Result<()> {
+        let k = path.len();
+        ensure!(k >= 1 && path[0] == 0, "invalid tree commit path");
+        ensure!(path.windows(2).all(|w| w[0] < w[1]), "tree commit path must strictly increase");
+        ensure!(accepted_toks.len() == k + 1 || (k == 1 && accepted_toks.len() == 2), "accepted tokens must be path + bonus");
+        ensure!(pos0 + k <= self.ctx_cap, "tree commit exceeds ctx_cap");
+        self.ctx.bind()?;
+        self.ensure_tree_scratch()?;
+        let e = self.full_cfg.n_embd as usize;
+        let hc = self.full_cfg.hc_mult as usize;
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let idx_hd = self.full_cfg.idx_head_dim as usize;
+        let eps = self.full_cfg.rms_eps;
+        let fp16_flag = if self.gdn_fp16 { 0x20000 } else { 0 };
+        let mut path_i32 = [0i32; 16];
+        for (r, &n) in path.iter().enumerate() {
+            path_i32[r] = n as i32;
+        }
+        {
+            let tr = self.tree_replay.as_ref().unwrap();
+            tr.path.write(0, bytemuck::cast_slice(&path_i32))?;
+        }
+        let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        self.scratch.h_frame.as_mut_slice()[..32].copy_from_slice(bytemuck::cast_slice(&frame));
+        unsafe {
+            self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
+        }
+        let need_compact = k > 1 && path.iter().enumerate().any(|(r, &n)| r != n);
+        let n_qsa = self.num_qsa_layers() as i32;
+        if need_compact {
+            let tr = self.tree_replay.as_ref().unwrap();
+            let mut qa = Q4QsaArgs {
+                kv_cache: self.d_kv_cache.ptr(),
+                frame: self.scratch.d_frame.ptr(),
+                m: k as i32,
+                layer: n_qsa,
+                ctx: self.ctx_cap as i32,
+                n_kv: self.full_cfg.head_count_kv as i32,
+                split_k_and_flags: if self.kv_q8 { 0x10000 } else { 0 },
+                row_slot: tr.path.ptr(),
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch("q4_qsa_commit_tree_kv", &LaunchConfig::new([n_qsa as u32, 1, 1], [256, 1, 1], &self.stream), &mut qa)?;
+            }
+        }
+        // Indexer repair: re-store the kept nodes' raw keys at `pos0 + r` and rebuild completed pool blocks.
+        if n_qsa > 0 && need_compact {
+            let tr = self.tree_replay.as_ref().unwrap();
+            let row = idx_hd * 4;
+            for qi in 0..n_qsa as usize {
+                for (r, &node) in path.iter().enumerate() {
+                    copy_dtod_async(self.scratch.d_idx_k.ptr() + (r * row) as u64, tr.idx_k.ptr() + ((qi * 16 + node) * row) as u64, row, &self.stream)?;
+                }
+                let mut qa = Q4QsaArgs {
+                    idx_k_in: self.scratch.d_idx_k.ptr(),
+                    idx_raw: self.d_idx_raw.ptr(),
+                    idx_pool: self.d_idx_pool.ptr(),
+                    frame: self.scratch.d_frame.ptr(),
+                    m: k as i32,
+                    layer: qi as i32,
+                    ctx: self.ctx_cap as i32,
+                    split_k_and_flags: 0x20000,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_qsa_idx_prep", &LaunchConfig::new([(self.full_cfg.idx_n_head + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut qa)?;
+                }
+            }
+        }
+        // GDN + conv + PLE replay along the path, in place in the live ring bank.
+        let tr = self.tree_replay.as_ref().unwrap();
+        for blk in &self.weights.blocks {
+            if let Some(ple_w) = &blk.ple {
+                let row = hc_dim * 4;
+                for (r, &node) in path.iter().enumerate() {
+                    copy_dtod_async(self.scratch.d_ple_normed.ptr() + (r * row) as u64, tr.ple_norm.ptr() + (node * row) as u64, row, &self.stream)?;
+                }
+                let mut pa = Q4QscPleArgs {
+                    ple_key: 0,
+                    ple_val: 0,
+                    res_hc: 0,
+                    norms_cat: ple_w.norms_cat.ptr(),
+                    conv_w: ple_w.conv_w.ptr(),
+                    conv_state: self.d_ple_conv.ptr(),
+                    gated: 0,
+                    normed: self.scratch.d_ple_normed.ptr(),
+                    frame: self.scratch.d_frame.ptr(),
+                    m: k as i32,
+                    n_embd: e as i32,
+                    hc: hc as i32,
+                    fmt_and_flags: 0,
+                    eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
+                }
+            }
+            if let DevMixer::Gdn { gdn_idx, conv_w, ssm_dt, ssm_a, ssm_norm, .. } = &blk.mixer {
+                let gi = *gdn_idx as usize;
+                let nk = self.local_cfg.n_group as i32;
+                let nv = self.local_cfg.dt_rank as i32;
+                let ds = self.local_cfg.d_state as i32;
+                let qkvz_src = tr.qkvz.ptr() + (gi * 16 * tr.qkvz_row_bytes) as u64;
+                let ba_src = tr.ba.ptr() + (gi * 16 * tr.ba_row_bytes) as u64;
+                let mut gath = Q4GdnArgs {
+                    qkvz: qkvz_src,
+                    qkv_silu: self.scratch.d_qkvz.ptr(),
+                    ba: ba_src,
+                    gb: self.scratch.d_ba.ptr(),
+                    m: k as i32,
+                    gdn_idx: 16,
+                    n_v_heads: nv,
+                    d_state: (tr.qkvz_row_bytes / 4) as i32,
+                    row_slot: tr.path.ptr(),
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_gdn_gather_replay_path", &LaunchConfig::new([k as u32, 1, 1], [256, 1, 1], &self.stream), &mut gath)?;
+                }
+                let mut ga = Q4GdnArgs {
+                    qkvz: self.scratch.d_qkvz.ptr(),
+                    ba: self.scratch.d_ba.ptr(),
+                    conv_w: conv_w.ptr(),
+                    conv_state: self.d_gdn_conv.ptr(),
+                    ssm_dt: ssm_dt.ptr(),
+                    ssm_a: ssm_a.ptr(),
+                    ssm_norm: ssm_norm.ptr(),
+                    qkv_silu: self.scratch.d_qkv_silu.ptr(),
+                    gb: self.scratch.d_gb.ptr(),
+                    gdn_state: self.d_gdn_state.ptr(),
+                    delta_out: self.scratch.d_delta_out.ptr(),
+                    out_bf16: self.scratch.d_attn_bf16.ptr(),
+                    out_q8: self.scratch.d_attn_q8.ptr(),
+                    out_ds: self.scratch.d_attn_ds.ptr(),
+                    frame: self.scratch.d_frame.ptr(),
+                    m: k as i32,
+                    gdn_idx: *gdn_idx as i32,
+                    n_gdn: self.n_gdn_local as i32,
+                    n_k_heads: nk,
+                    n_v_heads: nv,
+                    d_state: ds | fp16_flag,
+                    flags: 1,
+                    eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch("q4_gdn_prep_m4", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    self.kernels.launch("q4_gdn_state_step_256", &LaunchConfig::new([nv as u32, 16, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                }
+            }
+        }
+        // DFlash taps / shortlist for the accepted tokens (drafter present).
+        if let Some(df) = &mut self.dflash {
+            if let Some(d) = &mut df.dflash {
+                let w_out = df.dflash_w_out.as_ref().or_else(|| self.weights.head.as_ref().map(|h| &h.w_output));
+                if let Some(w) = w_out {
+                    d.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w, accepted_toks)?;
+                }
+                if need_compact {
+                    for (r, &node) in path.iter().enumerate() {
+                        d.commit_taps_async(&self.kernels, &self.stream, pos0 + r, node, 1)?;
+                    }
+                } else {
+                    d.commit_taps_async(&self.kernels, &self.stream, pos0, 0, k)?;
+                }
+            }
+        }
+        self.record_kv_written(pos0, &accepted_toks[..k], self.dflash.is_some());
+        self.tok_hist.extend_from_slice(&accepted_toks[..k]);
+        self.suffix.push_tokens(&accepted_toks[..k]);
+        self.stream.synchronize()?;
+        self.stage_dma_pending = false;
         Ok(())
     }
 

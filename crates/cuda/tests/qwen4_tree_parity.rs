@@ -146,3 +146,118 @@ fn chain_step_after_tree_verify_is_unchanged() -> Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn accept_tree_path_walks_matching_children() {
+    use cuda::qwen4::accept_tree_path;
+    // 0 -> 1 -> 2 -> 3 ; 1 -> 4 ; 0 -> 5
+    let mut tree = TreeFrame::new(&[10, 11, 12, 13, 14, 15]);
+    tree.parent = [-1, 0, 1, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+    // Target argmax at each node: at 0 -> 11 (matches child 1), at 1 -> 14 (matches child 4, not 2), at 4 -> 99 (no child) bonus.
+    let preds = [11, 14, 0, 0, 99, 0];
+    let (path, acc) = accept_tree_path(&tree, &preds);
+    assert_eq!(path, vec![0, 1, 4]);
+    assert_eq!(acc, vec![10, 11, 14, 99]);
+    // Root mismatch: bonus only.
+    let preds2 = [77, 0, 0, 0, 0, 0];
+    let (path, acc) = accept_tree_path(&tree, &preds2);
+    assert_eq!(path, vec![0]);
+    assert_eq!(acc, vec![10, 77]);
+}
+
+fn kv_bytes(e: &Qwen4Cuda, layer: usize, n_pos: usize) -> Result<Vec<u8>> {
+    e.debug_read_kv_layer(layer, n_pos)
+}
+
+#[test]
+fn branched_tree_commit_matches_fresh_sequential_engine() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 tree test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let prefix = prompt(2, 5);
+    let want = sequential(&g, &sc, &shard2, &prefix, 8)?;
+    let x = (want[1] + 7) % 90;
+    let toks = vec![want[0], want[1], x, want[2]];
+    let mut tree = TreeFrame::new(&toks);
+    // 0 -> 1 -> 2 (x, sibling) ; 1 -> 3 (continues the greedy path). Accepted path is 0,1,3 — not the DFS prefix.
+    tree.parent = [-1, 0, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+    tree.depth = [0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    tree.anc_mask = [1, 0b11, 0b111, 0b1011, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    tree.save_mask = 0b1111;
+    let mut e = open(&g, &sc, &shard2, 1024)?;
+    let first = e.prefill(&prefix, false)?;
+    assert_eq!(first, want[0]);
+    let preds = e.verify_dflash_tree(&tree, prefix.len())?;
+    assert_eq!(preds[1], want[2], "at node 1 the target wants the greedy continuation");
+    assert_eq!(preds[3], want[3]);
+    let (path, acc) = cuda::qwen4::accept_tree_path(&tree, &preds);
+    assert_eq!(path, vec![0, 1, 3], "the sibling x is rejected, the greedy child accepted");
+    assert_eq!(acc, vec![want[0], want[1], want[2], want[3]]);
+    e.commit_dflash_tree_path(prefix.len(), &path, &acc)?;
+    // Reference: a fresh engine that decoded the accepted tokens sequentially from the same prompt.
+    let mut r = open(&g, &sc, &shard2, 1024)?;
+    let mut p = prefix.clone();
+    p.extend_from_slice(&acc[..3]); // tokens with KV rows: anchor + 2 verified
+    let mut tok = r.prefill(&p, false)?;
+    assert_eq!(tok, acc[3], "bonus token equals the sequential argmax after the kept rows");
+    // Next steps agree token-for-token and the kept KV rows are byte-identical.
+    let mut next = acc[3];
+    for i in 0..4 {
+        let a = e.step_m1(next, prefix.len() + 3 + i)?;
+        let b = r.step_m1(next, p.len() + i)?;
+        assert_eq!(a, b, "post-commit decode step {i}");
+        next = a;
+    }
+    for layer in 0..e.num_qsa_layers() {
+        assert_eq!(kv_bytes(&e, layer, 6)?, kv_bytes(&r, layer, 6)?, "KV layer {layer} after commit");
+    }
+    Ok(())
+}
+
+#[test]
+fn commit_full_prefix_path_replays_in_place() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 tree test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let prefix = prompt(2, 5);
+    let want = sequential(&g, &sc, &shard2, &prefix, 6)?;
+    let tree = chain_tree(&want[..5]);
+    let mut e = open(&g, &sc, &shard2, 1024)?;
+    let first = e.prefill(&prefix, false)?;
+    let live = e.debug_live_slot();
+    let preds = e.verify_dflash_tree(&tree, prefix.len())?;
+    let (path, acc) = cuda::qwen4::accept_tree_path(&tree, &preds);
+    assert!(path.iter().enumerate().all(|(r, &n)| r == n), "chain tree accepts the DFS prefix");
+    e.commit_dflash_tree_path(prefix.len(), &path, &acc)?;
+    assert_eq!(e.debug_live_slot(), live, "a tree commit never swaps the ring bank");
+    let mut r = open(&g, &sc, &shard2, 1024)?;
+    let mut p = prefix.clone();
+    p.extend_from_slice(&acc[..path.len()]);
+    let mut tok = r.prefill(&p, false)?;
+    assert_eq!(tok, acc[path.len()]);
+    let _ = first;
+    for layer in 0..e.num_qsa_layers() {
+        assert_eq!(kv_bytes(&e, layer, 6)?, kv_bytes(&r, layer, 6)?, "KV layer {layer}");
+    }
+    for i in 0..3 {
+        let a = e.step_m1(tok, prefix.len() + path.len() + i)?;
+        let b = r.step_m1(tok, p.len() + i)?;
+        assert_eq!(a, b);
+        tok = a;
+    }
+    Ok(())
+}
