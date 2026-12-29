@@ -505,3 +505,112 @@ fn tp2_qwen4_host_kv_bank_pinned_base_and_mode_decoupling_bit_exact() -> Result<
     Ok(())
 }
 
+
+/// Regression test for the DFlash-2 `m = 8` partial-accept sparse-indexer bug:
+/// `q4_qsa_idx_prep_par` only populates `idx_raw` for the trailing 4 rows (`m >= a.m - 4`),
+/// so running it on speculative verify rounds (`m = 8..16`) leaves rows `0..m-5` unwritten
+/// in `idx_raw` and corrupts subsequent 4-token indexer pool blocks once generation enters
+/// the sparse attention regime (`pos > top_blk * 4`).
+#[test]
+fn qwen4_dflash_m8_preserves_idx_raw_across_sparse_boundary() -> Result<()> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if let Err(e) = init() {
+        if req { panic!("CUDA required: {e}"); }
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) == 0 {
+        if req { panic!("CUDA device required"); }
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    // Build a minimal block_size=8 DFlash drafter matching `build_toy_qwen4` (h=64, target_layers=[0,1]).
+    let df_path = tmp.path().join("dflash-toy-b8.gguf");
+    {
+        use common::{gen_f32, pack_q8_0, put_kv_bool_arr, put_kv_f32, put_kv_str, put_kv_u32, put_kv_u32_arr, write_gguf, TensorDef};
+        let (h, n_ff, nh, nkv, hd) = (64usize, 128usize, 2usize, 1usize, 128usize);
+        let target_layers = [0u32, 1u32];
+        let mut kv = Vec::new();
+        let mut n_kv = 0u64;
+        macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+        kv!(put_kv_str(&mut kv, "general.architecture", "dflash"));
+        kv!(put_kv_u32(&mut kv, "dflash.block_count", 1));
+        kv!(put_kv_u32(&mut kv, "dflash.embedding_length", h as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.head_count", nh as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.head_count_kv", nkv as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.rope.dimension_count", 64));
+        kv!(put_kv_f32(&mut kv, "dflash.rope.freq_base", 1_000_000.0));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.sliding_window", 64));
+        kv!(put_kv_bool_arr(&mut kv, "dflash.attention.sliding_window_pattern", &[true]));
+        kv!(put_kv_u32(&mut kv, "dflash.block_size", 8));
+        kv!(put_kv_u32_arr(&mut kv, "dflash.target_layers", &target_layers));
+        kv!(put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", 3));
+
+        let mut ts = Vec::new();
+        let mut sd = 7000u64;
+        macro_rules! add_q8 { ($name:expr, $rows:expr, $cols:expr) => {{
+            sd += 1;
+            let data = pack_q8_0(&gen_f32($rows * $cols, sd, 0.05));
+            ts.push(TensorDef { name: $name.into(), dims: vec![$cols as u64, $rows as u64], ty: 8, bytes: data });
+        }}; }
+        macro_rules! add_f32 { ($name:expr, $n:expr) => {{
+            sd += 1;
+            let v: Vec<f32> = gen_f32($n, sd, 0.05).into_iter().map(|x| x + 1.0).collect();
+            let mut data = Vec::with_capacity($n * 4);
+            for x in v { data.extend_from_slice(&x.to_le_bytes()); }
+            ts.push(TensorDef { name: $name.into(), dims: vec![$n as u64], ty: 0, bytes: data });
+        }}; }
+        add_q8!("fc.weight", h, target_layers.len() * h);
+        add_f32!("enc.output_norm.weight", h);
+        add_f32!("output_norm.weight", h);
+        add_f32!("blk.0.attn_norm.weight", h);
+        add_f32!("blk.0.ffn_norm.weight", h);
+        add_f32!("blk.0.attn_q_norm.weight", hd);
+        add_f32!("blk.0.attn_k_norm.weight", hd);
+        add_q8!("blk.0.attn_q.weight", nh * hd, h);
+        add_q8!("blk.0.attn_k.weight", nkv * hd, h);
+        add_q8!("blk.0.attn_v.weight", nkv * hd, h);
+        add_q8!("blk.0.attn_output.weight", h, nh * hd);
+        add_q8!("blk.0.ffn_gate.weight", n_ff, h);
+        add_q8!("blk.0.ffn_up.weight", n_ff, h);
+        add_q8!("blk.0.ffn_down.weight", h, n_ff);
+        write_gguf(&df_path, &kv, n_kv, &ts)?;
+        let g_df = gguf::Gguf::open(&df_path)?;
+        sidecar::build(&g_df, &df_path.with_extension("qsc"), 4096)?;
+    }
+
+    let prompt: Vec<u32> = (0..3).map(|i| (i * 7 + 4 * 13 + 3) % 90).collect();
+
+    // Plain M=1 greedy reference crossing the toy's dense/sparse boundary (top_blk * 4 = 16).
+    let mut plain = cuda::qwen4::Qwen4Cuda::open_on_device(
+        Device::get(0)?, &g, &sc, 1024, 32, 1, Some(&shard2), PleModePref::GpuVram, false,
+    )?;
+    let mut want = Vec::new();
+    let mut t = plain.prefill(&prompt, false)?;
+    want.push(t);
+    for i in 0..31 {
+        t = plain.step_m1(t, prompt.len() + i)?;
+        want.push(t);
+    }
+
+    // DFlash block_size=8 greedy decode over the exact same 32 tokens.
+    let mut df_eng = cuda::qwen4::Qwen4Cuda::open_on_device(
+        Device::get(0)?, &g, &sc, 1024, 32, 1, Some(&shard2), PleModePref::GpuVram, false,
+    )?;
+    df_eng.attach_dflash(&df_path, &g, &sc)?;
+    let mut got = Vec::new();
+    let _ = df_eng.generate_stream_dflash(&prompt, 32, &mut |tok| {
+        got.push(tok);
+        true
+    })?;
+    assert_eq!(got, want, "DFlash m=8 partial-accept decode must match plain M=1 across the sparse indexer boundary");
+    Ok(())
+}

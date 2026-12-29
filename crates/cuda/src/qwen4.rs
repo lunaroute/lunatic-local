@@ -7352,9 +7352,11 @@ impl Qwen4Cuda {
                         qa_row.idx_pool = spi.idx_pool;
                         qa_row.m = 1;
                     }
-                    // Indexer prep writes the row's raw key ring slot and pool block at `frame[0]`: per row here.
+                    // `q4_qsa_idx_prep_par` only writes the trailing 4 `idx_raw` slots (`m >= a.m - 4`),
+                    // so speculative verifies (`save_replay` or `m <= 16` MTP/BurstEdit) must use serial
+                    // `q4_qsa_idx_prep` so any partial prefix `0..eff_keep` keeps intact raw keys for pooling.
                     unsafe {
-                        if batch.is_none() && (8..=2048).contains(&m) && idx_hd == 128 && !use_par_topk {
+                        if batch.is_none() && !save_replay && (17..=2048).contains(&m) && idx_hd == 128 && !use_par_topk {
                             self.kernels.launch("q4_qsa_idx_prep_par", &self.lcfg([m as u32, (idx_h + 1) as u32, 1], [128, 1, 1], &self.stream, m), &mut qa_row)?;
                         } else {
                             self.kernels.launch("q4_qsa_idx_prep", &self.lcfg([(idx_h + 1) as u32, 1, 1], [128, 1, 1], &self.stream, mr), &mut qa_row)?;
