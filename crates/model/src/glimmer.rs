@@ -765,6 +765,77 @@ impl GlimmerHistoryCache {
     }
 }
 
+const MMPROJ_HASH_SEED: u64 = 0xcbf29ce484222325;
+const MMPROJ_HASH_PRIME: u64 = 0x100000001b3;
+
+/// FNV-1a over the embedding bytes; `mm_rows` takes it mod vocab so two images never share a
+/// history id.
+fn image_embedding_digest(embds: &[f32]) -> u64 {
+    let mut digest = MMPROJ_HASH_SEED;
+    for b in bytemuck::cast_slice::<f32, u8>(embds) {
+        digest = (digest ^ u64::from(*b)).wrapping_mul(MMPROJ_HASH_PRIME);
+    }
+    digest
+}
+
+fn rmsnorm_row(row: &mut [f32], eps: f32) {
+    let inv = (row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32 + eps).sqrt().recip();
+    for v in row {
+        *v *= inv;
+    }
+}
+
+/// Expand multimodal segments into history ids and embedding rows. Text rows embed via
+/// `embed_text`; image rows carry the projector output, RMS-normed like a token row, and enter
+/// the history as a digest of their embeddings (mod vocab), so prefix reuse never matches a
+/// different image at that position.
+fn mm_rows(
+    hidden: usize,
+    vocab: usize,
+    ctx: usize,
+    eps: f32,
+    segs: &[crate::vision::InputSegment<'_>],
+    embed_text: &mut dyn FnMut(u32, &mut [f32]) -> Result<()>,
+) -> Result<(Vec<u32>, Vec<f32>)> {
+    let mut ids = Vec::new();
+    let mut embs = Vec::new();
+    let mut row = vec![0.0f32; hidden];
+    for seg in segs {
+        match seg {
+            crate::vision::InputSegment::Text(toks) => {
+                for &tok in *toks {
+                    ensure!((tok as usize) < vocab, "invalid Glimmer token {tok}");
+                    embed_text(tok, &mut row)?;
+                    embs.extend_from_slice(&row);
+                    ids.push(tok);
+                }
+            }
+            crate::vision::InputSegment::Image(img) => {
+                ensure!(
+                    img.embds.len() == img.n_tokens * hidden,
+                    "Glimmer image embedding dim mismatch: {} vs {}*{hidden}",
+                    img.embds.len(),
+                    img.n_tokens
+                );
+                let id = (image_embedding_digest(&img.embds) % vocab as u64) as u32;
+                for i in 0..img.n_tokens {
+                    let mut r = img.embds[i * hidden..(i + 1) * hidden].to_vec();
+                    rmsnorm_row(&mut r, eps);
+                    embs.extend_from_slice(&r);
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ensure!(!ids.is_empty(), "empty multimodal prompt");
+    ensure!(
+        ids.len() <= ctx,
+        "Glimmer multimodal prompt len {} exceeds ctx {ctx}",
+        ids.len()
+    );
+    Ok((ids, embs))
+}
+
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
     decode_long: Option<RecordedCmd>,
@@ -804,6 +875,9 @@ pub struct Glimmer {
 }
 
 impl Glimmer {
+    pub fn n_embd(&self) -> usize {
+        self.hidden
+    }
     pub fn is_kv_q8(&self) -> bool {
         self.kv_q8
     }
@@ -1226,29 +1300,75 @@ impl Glimmer {
         };
     }
 
-    fn embed_tokens(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        let mut inputs = vec![0f32; ids.len() * self.hidden];
+    fn embed_row(&self, id: u32, row: &mut [f32]) -> Result<()> {
+        ensure!((id as usize) < self.logits.len(), "invalid Glimmer token");
         let bytes = self.hidden / self.emb_type.block_elems() as usize
             * self.emb_type.block_bytes() as usize;
+        let start = self.emb + id as usize * bytes;
+        quant::dequant_row(self.emb_type, &self.mapping[start..start + bytes], row);
+        rmsnorm_row(row, self.eps);
+        Ok(())
+    }
+
+    fn embed_tokens(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        let mut inputs = vec![0f32; ids.len() * self.hidden];
         for (&id, row) in ids.iter().zip(inputs.chunks_exact_mut(self.hidden)) {
-            ensure!((id as usize) < self.logits.len(), "invalid Glimmer token");
-            let start = self.emb + id as usize * bytes;
-            quant::dequant_row(self.emb_type, &self.mapping[start..start + bytes], row);
-            let inv = (row.iter().map(|v| v * v).sum::<f32>() / self.hidden as f32 + self.eps)
-                .sqrt()
-                .recip();
-            for v in row {
-                *v *= inv;
-            }
+            self.embed_row(id, row)?;
         }
         Ok(inputs)
+    }
+
+    /// Expand multimodal segments into history ids and embedding rows. Text rows embed via
+    /// `embed_row`; image rows are the projector output, RMS-normed like a token row, and enter
+    /// the history as an FNV-1a digest of their embeddings (mod vocab), so prefix reuse never
+    /// matches a different image at that position.
+    fn mm_rows(&self, segs: &[crate::vision::InputSegment<'_>]) -> Result<(Vec<u32>, Vec<f32>)> {
+        let (hidden, vocab, ctx, eps) = (self.hidden, self.logits.len(), self.ctx, self.eps);
+        let mut embed = |id: u32, row: &mut [f32]| self.embed_row(id, row);
+        mm_rows(hidden, vocab, ctx, eps, segs, &mut embed)
+    }
+
+    /// Evaluate logits for the final row of a multimodal prompt.
+    pub fn eval_logits_mm(
+        &mut self,
+        gpu: &Gpu,
+        segs: &[crate::vision::InputSegment<'_>],
+    ) -> Result<(Vec<f32>, usize)> {
+        let (ids, embs) = self.mm_rows(segs)?;
+        self.prefill(gpu, &ids, true, Some(&embs))?;
+        Ok((self.logits.clone(), 0))
+    }
+
+    /// Streaming multimodal generation; DFlash-2 is skipped for image prompts (the drafter embeds
+    /// by token id), draft-free `BurstEdit` still runs on the text. Returns the emitted count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_mm(
+        &mut self,
+        gpu: &Gpu,
+        segs: &[crate::vision::InputSegment<'_>],
+        max: usize,
+        sampling: Option<(&SampleCfg, u64)>,
+        prediction: Option<&[u32]>,
+        views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        let (ids, embs) = self.mm_rows(segs)?;
+        let mut emitted = 0usize;
+        {
+            let mut count = |t: u32| {
+                emitted += 1;
+                sink(t)
+            };
+            self.generate_inner(gpu, &ids, Some(&embs), max, sampling, prediction, views, &mut count)?;
+        }
+        Ok(emitted)
     }
 
     fn run_token(&mut self, gpu: &Gpu, token: u32, sampled: bool) -> Result<()> {
         // Q8 sampled verification uses the unsplit attention reduction even
         // past the long-context threshold. Plain steps must use it too.
         let split = self.history.len() >= 256 && !(sampled && self.kv_q8);
-        self.run_projected(gpu, &[token], true, VerifyMode::None, Projection::Decode, split)
+        self.run_projected(gpu, &[token], true, VerifyMode::None, Projection::Decode, split, None)
     }
     fn run_greedy_step(&mut self, gpu: &Gpu, token: u32) -> Result<u32> {
         let pos = self.history.len();
@@ -1271,7 +1391,7 @@ impl Glimmer {
         Ok(out[0])
     }
     fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: VerifyMode) -> Result<()> {
-        self.run_projected(gpu, ids, head, verify, Projection::for_rows(ids.len() as u32), false)
+        self.run_projected(gpu, ids, head, verify, Projection::for_rows(ids.len() as u32), false, None)
     }
     fn run_projected(
         &mut self,
@@ -1281,13 +1401,26 @@ impl Glimmer {
         verify: VerifyMode,
         projection: Projection,
         split: bool,
+        embs: Option<&[f32]>,
     ) -> Result<()> {
         let pos = self.history.len();
         ensure!(
             !ids.is_empty() && ids.len() <= self.chunk as usize && pos + ids.len() <= self.ctx,
             "Glimmer context exceeded"
         );
-        let inputs = self.embed_tokens(ids)?;
+        let inputs = match embs {
+            Some(rows) => {
+                ensure!(
+                    rows.len() == ids.len() * self.hidden,
+                    "Glimmer multimodal embedding length mismatch: {} vs {}*{}",
+                    rows.len(),
+                    ids.len(),
+                    self.hidden
+                );
+                rows.to_vec()
+            }
+            None => self.embed_tokens(ids)?,
+        };
         let n = ids.len() as u32;
         gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos as u32, n, 0, 0]))?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
@@ -1782,25 +1915,37 @@ impl Glimmer {
         Ok((live_hit, false))
     }
 
-    fn prefill(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<usize> {
+    fn prefill(&mut self, gpu: &Gpu, ids: &[u32], head: bool, embs: Option<&[f32]>) -> Result<usize> {
         ensure!(
             !ids.is_empty() && ids.len() <= self.ctx,
             "invalid Glimmer prompt length"
         );
+        if let Some(rows) = embs {
+            ensure!(
+                rows.len() == ids.len() * self.hidden,
+                "Glimmer multimodal embedding length mismatch: {} vs {}*{}",
+                rows.len(),
+                ids.len(),
+                self.hidden
+            );
+        }
+        let total = ids.len();
         let (hit, exact_ready) = self.restore_best_bank(gpu, ids, head)?;
         if exact_ready {
             return Ok(hit);
         }
-        while self.history.len() < ids.len() {
-            let remaining = &ids[self.history.len()..];
+        while self.history.len() < total {
+            let pos = self.history.len();
+            let remaining = &ids[pos..];
             let (n, projection) = if self.decode.len() == 1 {
-                prefill_span(self.history.len(), ids.len(), self.chunk as usize)
+                prefill_span(pos, total, self.chunk as usize)
             } else {
                 // Streaming needs a single pass to avoid a second page-in.
                 let n = remaining.len().min(self.chunk as usize);
                 (n, Projection::for_rows(n as u32))
             };
-            self.run_projected(gpu, &remaining[..n], head && n == remaining.len(), VerifyMode::None, projection, false)?;
+            let rows = embs.map(|e| &e[pos * self.hidden..(pos + n) * self.hidden]);
+            self.run_projected(gpu, &remaining[..n], head && n == remaining.len(), VerifyMode::None, projection, false, rows)?;
         }
         if head {
             self.live_saved_logits = Some((ids.to_vec(), self.oldest, self.logits.clone()));
@@ -1814,10 +1959,10 @@ impl Glimmer {
         if ids.is_empty() {
             return Ok(0);
         }
-        self.prefill(gpu, ids, false)
+        self.prefill(gpu, ids, false, None)
     }
     pub fn eval_logits(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
-        let hit = self.prefill(gpu, ids, true)?;
+        let hit = self.prefill(gpu, ids, true, None)?;
         Ok((self.logits.clone(), hit))
     }
 
@@ -2018,13 +2163,28 @@ impl Glimmer {
         views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
-        let hit = self.prefill(gpu, ids, true)?;
+        self.generate_inner(gpu, ids, None, max, sampling, prediction, views, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_inner(
+        &mut self,
+        gpu: &Gpu,
+        ids: &[u32],
+        embs: Option<&[f32]>,
+        max: usize,
+        sampling: Option<(&SampleCfg, u64)>,
+        prediction: Option<&[u32]>,
+        views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        let hit = self.prefill(gpu, ids, true, embs)?;
         let mut rng = Rng::new(sampling.map_or(1, |s| s.1));
         let count = max.min(self.ctx - ids.len() + 1);
         if count == 0 {
             return Ok(hit);
         }
-        if self.draft.is_some() {
+        if self.draft.is_some() && embs.is_none() {
             self.observe_draft_tokens(gpu, ids)?;
             if let Err(err) = self.speculate(gpu, count, sampling, prediction, views, sink) {
                 self.reset();

@@ -947,7 +947,7 @@ fn dflash_propose_and_verify_parity() -> Result<()> {
     let mut reference_rows = Vec::new();
     if plain.is_kv_q8() {
         plain.reset();
-        plain.prefill(&gpu_plain, &long_prompt, true)?;
+        plain.prefill(&gpu_plain, &long_prompt, true, None)?;
         for id in &seq_out[..11] {
             plain.run_token(&gpu_plain, *id, true)?;
             reference_rows.push(plain.logits.clone());
@@ -976,7 +976,7 @@ fn dflash_propose_and_verify_parity() -> Result<()> {
     assert!(prop2 > proposed && acc2 > accepted, "T=0.6 DFlash-2 made zero sampled progress");
     if drafted.is_kv_q8() {
         drafted.reset();
-        drafted.prefill(&gpu_draft, &long_prompt, true)?;
+        drafted.prefill(&gpu_draft, &long_prompt, true, None)?;
         // Recorded width and a dynamically dispatched tail, including their KV handoff.
         for range in [0..8, 8..11] {
             drafted.run_inner(&gpu_draft, &seq_out[range.clone()], true, VerifyMode::sampled(true))?;
@@ -1763,5 +1763,78 @@ fn tree_micro_bench() -> Result<()> {
         })?;
         eprintln!("  52L+5L KV compact {label} ({} copies): {ms:6.3} ms", copies.len());
     }
+    Ok(())
+}
+
+// ── Multimodal rows (`mm_rows`) ───────────────────────────────────────────────
+
+fn enc(embds: Vec<f32>, n_tokens: usize) -> crate::vision::EncodedImage {
+    crate::vision::EncodedImage { embds, nx: 1, ny: 1, n_tokens, is_mrope: false, encode_ms: 0.0 }
+}
+
+#[test]
+fn mm_rows_text_rows_match_embed_row() {
+    let mut embed = |id: u32, row: &mut [f32]| {
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = id as f32 + i as f32;
+        }
+        Ok(())
+    };
+    let (ids, embs) = mm_rows(4, 100, 16, 1e-6, &[crate::vision::InputSegment::Text(&[3, 4])], &mut embed).unwrap();
+    assert_eq!(ids, vec![3, 4]);
+    assert_eq!(embs, vec![3.0, 4.0, 5.0, 6.0, 4.0, 5.0, 6.0, 7.0]);
+}
+
+#[test]
+fn mm_rows_image_rows_rmsnorm_and_digest() {
+    let img = enc(vec![3.0, 4.0, 0.0, 0.0], 1);
+    let mut embed = |_: u32, _: &mut [f32]| Ok(());
+    let (ids, embs) = mm_rows(4, 1000, 16, 0.0, &[crate::vision::InputSegment::Image(&img)], &mut embed).unwrap();
+    assert_eq!(ids, vec![(image_embedding_digest(&img.embds) % 1000) as u32]);
+    assert!((embs[0] - 1.2).abs() < 1e-5 && (embs[1] - 1.6).abs() < 1e-5);
+}
+
+#[test]
+fn mm_rows_two_images_get_distinct_ids() {
+    assert_ne!(image_embedding_digest(&[1.0, 2.0]) % 1_000_000, image_embedding_digest(&[1.0, 3.0]) % 1_000_000);
+    assert_eq!(image_embedding_digest(&[1.0, 2.0]), image_embedding_digest(&[1.0, 2.0]));
+}
+
+#[test]
+fn mm_rows_rejects_bad_shape() {
+    let img = enc(vec![1.0, 2.0, 3.0], 2);
+    let mut embed = |_: u32, _: &mut [f32]| Ok(());
+    assert!(mm_rows(2, 10, 16, 1e-6, &[crate::vision::InputSegment::Image(&img)], &mut embed).is_err());
+}
+
+#[test]
+fn mm_rows_rejects_empty_and_over_ctx() {
+    let mut embed = |_: u32, _: &mut [f32]| Ok(());
+    assert!(mm_rows(2, 10, 16, 1e-6, &[], &mut embed).is_err());
+    assert!(mm_rows(2, 10, 2, 1e-6, &[crate::vision::InputSegment::Text(&[1, 2, 3])], &mut embed).is_err());
+}
+
+#[test]
+#[ignore = "set GLIMMER_GGUF and GLIMMER_MMPROJ"]
+fn mm_real_checkpoint_logits() -> Result<()> {
+    let g = Gguf::open(std::path::Path::new(&std::env::var("GLIMMER_GGUF")?))?;
+    let gpu = Gpu::new()?;
+    let enc = crate::vision::VisionEncoder::open(
+        std::path::Path::new(&std::env::var("GLIMMER_MMPROJ")?),
+        &gpu,
+    )?;
+    let img = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageFormat::Png)?;
+    let enc_img = enc.encode_image_bytes(&gpu, &png.into_inner())?;
+    eprintln!("vision tokens: {} ({:.1} ms)", enc_img.n_tokens, enc_img.encode_ms);
+    let mut model = Glimmer::new(&g, &gpu, 1024)?;
+    let segs = [crate::vision::InputSegment::Text(&[1u32, 2, 3]), crate::vision::InputSegment::Image(&enc_img)];
+    let (a, _) = model.eval_logits_mm(&gpu, &segs)?;
+    assert_eq!(a.len(), model.logits.len());
+    assert!(a.iter().all(|x| x.is_finite()));
+    model.reset();
+    let (b, _) = model.eval_logits_mm(&gpu, &segs)?;
+    assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5));
     Ok(())
 }
