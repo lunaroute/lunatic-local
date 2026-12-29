@@ -558,6 +558,60 @@ impl FlintWeights {
             local_vocab,
         })
     }
+
+    /// Repack every `NVFP4` projection into the warp-coalesced `sm_120a`/`sm_121a` MMA layout so the
+    /// `W4A16`/`W4A8`/`W4A4`/`MXFP8` kernels run instead of the generic `qsc_gemv`/`imma32_nvfp4` path.
+    fn enable_nvfp4_rep_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<()> {
+        for lw in &mut self.layers {
+            match &mut lw.w_qkv {
+                DevQkv::Fused(w) => {
+                    w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+                DevQkv::Split { w_q, w_k, w_v } => {
+                    w_q.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_k.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    w_v.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+            }
+            lw.w_o.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+            match &mut lw.ffn {
+                DevFlintFfn::Dense { w_gu, w_down } => {
+                    match w_gu {
+                        DevGu::Fused(w) => {
+                            w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                        }
+                        DevGu::Split { w_gate, w_up } => {
+                            w_gate.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                            w_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                        }
+                    }
+                    w_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+                DevFlintFfn::Moe { w_router, w_sh_gu, w_sh_down, .. } => {
+                    w_router.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                    match w_sh_gu {
+                        DevGu::Fused(w) => {
+                            w.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                        }
+                        DevGu::Split { w_gate, w_up } => {
+                            w_gate.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                            w_up.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                        }
+                    }
+                    w_sh_down.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+                }
+            }
+        }
+        self.w_output.enable_nvfp4_rep_sm120(ctx, kernels, stream)?;
+        Ok(())
+    }
+}
+
+/// Bytes for one stream's Split-K / `x`-quant scratch: the worst-case `x` is an MXFP8 quant
+/// (`<= 2 B/elem`) plus up to 4 FP32 Split-K partial planes of a `min(max_rows, 512) x rows_out`
+/// output (`split_k > 1` only exists while the grid is under `2 * sm_count` tiles, i.e. small `m`).
+fn splitk_scratch_bytes(max_rows: usize, cols: usize, rows_out: usize) -> usize {
+    max_rows.next_multiple_of(8) * cols * 2 + 65_536 + max_rows.min(512) * rows_out * 4 * 4
 }
 
 struct FlintScratch {
@@ -590,6 +644,11 @@ struct FlintScratch {
     d_am_vals: DeviceBuffer,
     d_am_idxs: DeviceBuffer,
     d_argmax: DeviceBuffer,
+    /// Main-stream scratch for the repacked NVFP4 `x` quant + Split-K partial planes.
+    d_splitk: DeviceBuffer,
+    /// Shared-expert (`stream_aux`) copy: the shared expert overlaps the router + routed MoE, so
+    /// the two streams never share Split-K partials.
+    d_splitk_aux: DeviceBuffer,
 }
 
 impl FlintScratch {
@@ -609,6 +668,23 @@ impl FlintScratch {
         let top_k = full_cfg.n_expert_used as usize;
         let lff_max = (local_cfg.n_ff as usize).max(local_cfg.n_ff_shexp as usize);
         let inter = local_cfg.n_ff_exp as usize;
+        // Split-K / `x`-quant scratch for the repacked NVFP4 path: the shared expert runs on
+        // `stream_aux` beside the router + routed MoE, so the two streams get separate buffers.
+        let max_cols = e
+            .max(local_cfg.n_ff as usize)
+            .max(local_cfg.n_ff_shexp as usize)
+            .max(local_cfg.n_ff_exp as usize);
+        let max_out = (2 * local_cfg.n_ff as usize)
+            .max((nh + 2 * nkv) * hd)
+            .max(e)
+            .max(2 * lff_max)
+            .max(2 * inter);
+        let splitk_bytes = splitk_scratch_bytes(max_rows, max_cols, max_out);
+        let splitk_aux_bytes = splitk_scratch_bytes(
+            max_rows,
+            e.max(local_cfg.n_ff_shexp as usize),
+            (2 * local_cfg.n_ff_shexp as usize).max(e),
+        );
 
         Ok(Self {
             d_tokens: alloc(max_rows * 4)?,
@@ -640,6 +716,8 @@ impl FlintScratch {
             d_am_vals: alloc(8 * 64 * 4)?,
             d_am_idxs: alloc(8 * 64 * 4)?,
             d_argmax: alloc(8 * 4)?,
+            d_splitk: alloc(splitk_bytes)?,
+            d_splitk_aux: alloc(splitk_aux_bytes)?,
         })
     }
 }
@@ -873,11 +951,15 @@ impl FlintCuda {
         cluster_total_vram: usize,
     ) -> Result<Self> {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
+        weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).max(16);
         let kv_q8 = match std::env::var("FLINT_KV_Q8").ok().as_deref() {
             Some("0") | Some("false") => false,
-            _ => true,
+            Some("1") | Some("true") => true,
+            // Lossless FP16 KV on >=80 GiB cards / 128 GB GB10 up to 128K (+22% 32K prefill);
+            // keep Q8_0 KV default on 16-48 GiB cards so 128K still fits a single 24 GiB GPU.
+            _ => !(cluster_total_vram >= 80 * (1usize << 30) && ctx_aligned <= 131_072),
         };
         let nkv = local_cfg.n_kv as usize;
         let hd = local_cfg.head_dim as usize;
@@ -1254,6 +1336,13 @@ impl FlintCuda {
         let is_tp = self.tp_ep.is_some();
         let partial_mode = if is_tp { 0 } else { 1 }; // BF16 partials for TP=2 AllReduce, F32 for TP=1!
         let use_pdl = m <= 4;
+        // Dedicated Split-K / `x`-quant scratch for the repacked NVFP4 `W4A4` / `W4A16` / `MXFP8` path.
+        let sk = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
+        // Shared-expert calls run on `stream_aux`, so they must not touch `d_splitk`.
+        let sk_aux = Some((self.scratch.d_splitk_aux.ptr(), self.scratch.d_splitk_aux.len()));
+        // On GB10 (`Sm121a`) `m >= 128` prefill, use `OMMA.SF.16864` `W4A4` on the repacked dense
+        // projections (2x tensor-core throughput and 0.5x activation traffic vs `MXFP8`).
+        let use_w4a4_pf = self.sm == Sm::Sm121a && m >= 128;
 
         // 1. Token embedding lookup -> d_h [M, e] + Layer 0 attn_norm -> d_xn_{bf16,q8,ds}
         let mut emb = FlintElemArgs {
@@ -1293,16 +1382,17 @@ impl FlintCuda {
                     }
                 }
             }
-            // Q, K, V projections (single fused launch when scales match!)
+            // Q, K, V projections (single fused launch when scales match; keep MXFP8/W4A16 on attention
+            // for prefix-cache parity across `m < 128` suffix vs `m >= 128` cold prefill).
             let fused_qkv = match &lw.w_qkv {
                 DevQkv::Fused(w_qkv) => {
-                    w_qkv.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
+                    w_qkv.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0, sk)?;
                     true
                 }
                 DevQkv::Split { w_q, w_k, w_v } => {
-                    w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0)?;
-                    w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
-                    w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0)?;
+                    w_q.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0, sk)?;
+                    w_k.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0, sk)?;
+                    w_v.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0, sk)?;
                     false
                 }
             };
@@ -1358,7 +1448,7 @@ impl FlintCuda {
             }
 
             // Output projection `W_o` (+ TP=2 AllReduce #1, fused with F32 residual + ffn_norm at M=1!)
-            lw.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_attn_out.ptr(), m, partial_mode, 0.0, 0)?;
+            lw.w_o.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_attn_out.ptr(), m, partial_mode, 0.0, 0, sk)?;
             if let Some(ep) = &self.tp_ep {
                 if m == 1 {
                     ep.launch_allreduce_bf16(
@@ -1428,12 +1518,12 @@ impl FlintCuda {
                     let lff = self.local_cfg.n_ff as usize;
                     let fused_gu = match w_gu {
                         DevGu::Fused(w) => {
-                            w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            w.launch_prequant_w4a4(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk)?;
                             true
                         }
                         DevGu::Split { w_gate, w_up } => {
-                            w_gate.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                            w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                            w_gate.launch_prequant_w4a4(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk)?;
+                            w_up.launch_prequant_w4a4(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk)?;
                             false
                         }
                     };
@@ -1451,7 +1541,7 @@ impl FlintCuda {
                     unsafe {
                         self.kernels.launch("fl_swiglu_q8", &pdl_cfg([(lff as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, use_pdl), &mut sw)?;
                     }
-                    w_down.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, partial_mode, 0.0, 0)?;
+                    w_down.launch_prequant_w4a4(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, partial_mode, 0.0, 0, use_w4a4_pf, sk)?;
                     if let Some(ep) = &self.tp_ep {
                         if m == 1 {
                             ep.launch_allreduce_bf16(
@@ -1520,15 +1610,18 @@ impl FlintCuda {
                         &self.stream
                     };
 
-                    w_router.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.moe.router.ptr(), m, 1, 0.0, 0)?;
+                    // Split-K only for prefills (`m > 16`): at verify widths (`m = 2..16`) the BF16
+                    // router must stay on the `M = 1`-identical GEMV/coalesced kernels or DFlash /
+                    // BurstVerify greedy parity flips near-tie tokens.
+                    w_router.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.moe.router.ptr(), m, 1, 0.0, 0, if m > 16 { sk } else { None })?;
                     let fused_gu = match w_sh_gu {
                         DevGu::Fused(w) => {
-                            w.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
+                            w.launch_prequant_w4a4(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk_aux)?;
                             true
                         }
                         DevGu::Split { w_gate, w_up } => {
-                            w_gate.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0)?;
-                            w_up.launch_prequant(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0)?;
+                            w_gate.launch_prequant_w4a4(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_gate.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk_aux)?;
+                            w_up.launch_prequant_w4a4(&self.kernels, sh_stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ffn_up.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk_aux)?;
                             false
                         }
                     };
@@ -1560,7 +1653,7 @@ impl FlintCuda {
                     unsafe {
                         self.kernels.launch("fl_swiglu_q8", &pdl_cfg([(lsh as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream, use_pdl), &mut ma)?;
                     }
-                    w_sh_down.launch_prequant(&self.kernels, sh_stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, 1, 0.0, 0)?;
+                    w_sh_down.launch_prequant_w4a4(&self.kernels, sh_stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, 1, 0.0, 0, use_w4a4_pf, sk_aux)?;
                     if use_aux {
                         self.ev_join.record(&self.stream_aux)?;
                     }
@@ -1675,7 +1768,7 @@ impl FlintCuda {
                     )?;
                 }
             } else {
-                self.weights.w_output.launch_prequant(
+                self.weights.w_output.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     bf_ptr,
@@ -1686,6 +1779,7 @@ impl FlintCuda {
                     1,
                     0.0,
                     0,
+                    sk,
                 )?;
                 if matches!(head, FlintHead::LastLogits | FlintHead::VerifyLogits) {
                     return Ok(());
@@ -2442,7 +2536,7 @@ impl FlintCuda {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_flint_dflash_vram_headroom, validate_flint_dflash_cfg};
+    use super::{check_flint_dflash_vram_headroom, splitk_scratch_bytes, validate_flint_dflash_cfg};
 
     #[test]
     fn flint_dflash_cfg_validation_rejects_mismatched_geometry() {
@@ -2451,6 +2545,24 @@ mod tests {
         assert!(validate_flint_dflash_cfg(2048, 49, 2048, 16, &[6, 16, 27, 37, 47]).is_err());
         assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[]).is_err());
         assert!(validate_flint_dflash_cfg(2048, 49, 2048, 8, &[6, 16, 27, 37, 49]).is_err());
+    }
+
+    #[test]
+    fn splitk_scratch_covers_every_repacked_path() {
+        // Flint-v1.1 geometry: hidden 2048, n_ff 6144, 16 q / 4 kv heads x 128.
+        let (e, chunk) = (2048usize, 4096usize);
+        // Main stream: `w_down` (`[2048, 6144]`) at `chunk` needs the MXFP8 `x`, its pre-unpacked
+        // weight copy and one plane.
+        let b = splitk_scratch_bytes(chunk, 6144, 12_288);
+        let x_need = chunk * 6144 + chunk * (6144 / 16);
+        let w_need = (2048 / 16) * (6144 / 64) * (1024 + 64);
+        assert!(b >= x_need + w_need + chunk * 2048 * 4, "{b} too small for MXFP8 prefill");
+        // Shared expert (`[2048, 2048]`): `m = 512` (64 tiles < `2 * 48` SMs) takes 2 Split-K
+        // planes, `m = chunk` (512 tiles) none, both on `x` + planes.
+        let aux = splitk_scratch_bytes(chunk, e, 2048);
+        let aux_x = |m: usize| m * e + m * (e / 16);
+        assert!(aux >= aux_x(512) + 2 * 512 * 2048 * 4, "{aux} too small for a split shared expert");
+        assert!(aux >= aux_x(chunk), "{aux} too small for a chunked shared expert");
     }
 
     #[test]

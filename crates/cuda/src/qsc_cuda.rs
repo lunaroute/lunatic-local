@@ -4607,6 +4607,7 @@ impl QscMoeExperts {
             // Enable native sm_120a m16n8k64 MoE only when compute-bound (M_e >= 64) or explicitly forced.
             let use_sm120_nvfp4 = x_bf16_ptr != 0
                 && kernels.sm.has_nvfp4_hw()
+                && meta.inter <= 2048
                 && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
                 && (total_pairs >= meta.n_experts.saturating_mul(64)
                     || crate::runner::env_flag("LUNATIC_FORCE_SM120_NVFP4_MOE"));
@@ -4659,12 +4660,63 @@ impl QscMoeExperts {
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",
             };
-            // Swapped `[n_tiles, grid_batches, 1]` for `_imma32` keeps all N-tiles of each expert co-resident in L2!
-            let g13 = if k13.ends_with("_imma32") { [n13_tiles, grid_batches, 1] } else { [grid_batches, n13_tiles, 1] };
-            let g2 = if k2.ends_with("_imma32") { [n2_tiles, grid_batches, 1] } else { [grid_batches, n2_tiles, 1] };
+            // Swapped `[n_tiles, grid_batches, 1]` for `_imma32` and `_sm120` keeps all N-tiles of each expert co-resident in L2!
+            let g13 = if k13.ends_with("_imma32") || k13.ends_with("_sm120") {
+                [n13_tiles, grid_batches, 1]
+            } else {
+                [grid_batches, n13_tiles, 1]
+            };
+            let g2 = if k2.ends_with("_imma32") || k2.ends_with("_sm120") {
+                [n2_tiles, grid_batches, 1]
+            } else {
+                [grid_batches, n2_tiles, 1]
+            };
+            let b13 = if k13.ends_with("_sm120") { 256u32 } else { 128u32 };
+            let b2 = if k2.ends_with("_sm120") { 256u32 } else { 128u32 };
+            if k13 == "qsc_moe_w13_nvfp4_sm120" {
+                let m_pad8 = (tokens + 7) & !7;
+                let fp4_bytes = (m_pad8 * (meta.hidden / 2) + 255) & !255;
+                let n_b64_q = meta.hidden / 64;
+                let q_threads = if n_b64_q <= 128 {
+                    128u32
+                } else if n_b64_q <= 256 {
+                    256u32
+                } else if n_b64_q <= 320 {
+                    320u32
+                } else {
+                    512u32
+                };
+                let mut qa = QscQuantXArgs {
+                    x_bf16: x_bf16_ptr,
+                    x_q8: partials_ptr,
+                    x_ds: partials_ptr + fp4_bytes as u64,
+                    rows: tokens as i32,
+                    cols: meta.hidden as i32,
+                };
+                unsafe {
+                    kernels.launch(
+                        "qsc_quant_x_nvfp4_sm120",
+                        &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], stream),
+                        &mut qa,
+                    )?;
+                }
+            }
             unsafe {
-                kernels.launch(k13, &LaunchConfig::new(g13, [128, 1, 1], stream), &mut ma)?;
-                kernels.launch(k2, &LaunchConfig::new(g2, [128, 1, 1], stream), &mut ma)?;
+                kernels.launch(k13, &LaunchConfig::new(g13, [b13, 1, 1], stream), &mut ma)?;
+            }
+            if k2 == "qsc_moe_w2_nvfp4_sm120" {
+                let n_sub16 = (meta.inter / 16) as u32;
+                let q_threads = n_sub16.next_multiple_of(32).clamp(32, 128);
+                unsafe {
+                    kernels.launch(
+                        "qsc_quant_mid_q8_to_nvfp4_sm120",
+                        &LaunchConfig::new([total_pairs as u32, 1, 1], [q_threads, 1, 1], stream),
+                        &mut ma,
+                    )?;
+                }
+            }
+            unsafe {
+                kernels.launch(k2, &LaunchConfig::new(g2, [b2, 1, 1], stream), &mut ma)?;
             }
         }
         Ok(())

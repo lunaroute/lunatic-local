@@ -779,6 +779,15 @@ All configurations run with lossless `FP16` SWA-2048 + Global NoPE KV (`kv=swa_f
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: RecursiveSI Flint v1.1 `NVFP4` + `DFlash-2`)
+
+Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills) on `ggml-org/Flint-v1.1-GGUF:Flint-v1.1-NVFP4.gguf` + `incoai/Flint-DFlash2-GGUF:Flint-DFlash2-Q8_0.gguf` with zero env flags. Full recipe & tuning details: [`recipes/flint-v1.1/flint-v1.1-dgx-spark.md`](../recipes/flint-v1.1/flint-v1.1-dgx-spark.md).
+
+- Pre-repacked `NVFP4` dense linears (`enable_nvfp4_rep_sm120` + dual `d_splitk` / `d_splitk_aux` scratch), `BM = 128` grouped MoE `NVFP4` prefill with one-shot `x_nvfp4` / in-place `mid_q8 -> nvfp4` pre-quantization (`486 → 305 ms` at `pp4096`), `W4A4` FFN prefill (`m >= 128`, keeping `MXFP8`/`W4A16` on attention for `16/16` prefix-cache parity), and default lossless `FP16` KV on `>= 80 GiB` GPUs up to `128K` context:
+  - **`pp512`: `2,964 tok/s`** (`172.7 ms`, `+14%`), **`pp4096`: `5,817 tok/s`** (`704.2 ms`, **`+67%`** vs `3,475 tok/s`), **`32K` prefill: `3,211–3,319 tok/s`** (`9.87–10.21 s`, **`+35%`**), **`tg128 @ 512` plain: `118.0 tok/s`**, **`tg128` DFlash-2 JSON: `177.5 tok/s`** (`128/128 × 3` exact greedy parity), **`32K` NIAH: PASS** (`3,267 tok/s` pf, `85.6 tok/s` dec, `25.9 GiB`), **`2K` `--prefix-test`: `402.2 → 44.4 ms` (`9.0×` TTFT, `16/16` parity)**.
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
