@@ -320,7 +320,10 @@ fn tree_rounds_match_plain_greedy_and_chain_when_disabled() -> Result<()> {
         }
         out
     };
+    let saved = std::env::var_os("LUNATIC_Q4_TREE");
     let run = |tree: bool| -> Result<Vec<u32>> {
+        // Driver gate is the environment switch (`LUNATIC_Q4_TREE`), not the drafter's calibration flag.
+        unsafe { std::env::set_var("LUNATIC_Q4_TREE", if tree { "1" } else { "0" }) };
         let mut e = open(&g, &sc, &shard2, 1024)?;
         e.attach_dflash_with_tree(&df_p, &g, &sc, tree)?;
         let mut out = Vec::new();
@@ -332,9 +335,6 @@ fn tree_rounds_match_plain_greedy_and_chain_when_disabled() -> Result<()> {
         Ok(out)
     };
     let on = run(true)?;
-    // Driver gate is the environment switch (`LUNATIC_Q4_TREE=0`), not the drafter's calibration flag.
-    let saved = std::env::var_os("LUNATIC_Q4_TREE");
-    unsafe { std::env::set_var("LUNATIC_Q4_TREE", "0") };
     let off = run(false);
     match saved {
         Some(v) => unsafe { std::env::set_var("LUNATIC_Q4_TREE", v) },
