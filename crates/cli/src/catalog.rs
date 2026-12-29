@@ -198,7 +198,14 @@ const fn glimmer_k_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     glimmer_profile_hw(name, weights_gib, GLIMMER_K_QUANT_HW)
 }
 const fn glimmer_int8_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
-    glimmer_profile_hw(name, weights_gib, GLIMMER_VK_INT8_HW)
+    QuantEntry {
+        name,
+        weights_gib,
+        recommended: false,
+        min_tp: 1,
+        hardware_ids: GLIMMER_VK_INT8_HW,
+        notes: "AtomicChat GGUF; Vulkan prefill via gemm_kq_wmma INT8 WMMA (RDNA3/3.5); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
+    }
 }
 
 // FP16 K + V, two 128-wide KV heads. For `slots > 1` on CUDA TP=1, `GlimmerCuda` retains the C=1
