@@ -140,7 +140,7 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
 | Checkpoint (`ctx 4096`, `temperature: 0`) | Memory | Prefill (494 tok) | Decode (greedy) | Notes |
 |---|---:|---:|---:|---|
 | `qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP) | `5.07` w / `5.73` GiB | `837 ms` = `590 tok/s` | `~47 ms/tok` = **`21.2 tok/s`** (default / `--no-draft` / `--n-draft 1` = `47.2 / 47.3 / 47.1 ms/tok`) | greedy text identical with and without MTP; llama.cpp refuses the file (no `.scale`) |
-| `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`, `--no-draft`) | `17.66` w / `18.53` GiB | `3.30 s` = `150 tok/s` (882 tok in `4.93 s` = `179 tok/s`) | `~189 ms/tok` = **`5.3 tok/s`** (`17.66 GiB/tok` ≈ `101 GB/s`, 99% of the 102 GB/s DRAM ceiling) | plain `M=1` (external `mtp-*.gguf` is not discovered on Vulkan) |
+| `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`) | `17.66` w / `18.53` GiB | `3.30 s` = `150 tok/s` (882 tok in `4.93 s` = `179 tok/s`) | `--no-draft`: `~189 ms/tok` = **`5.3 tok/s`** (`101 GB/s`, 99% of the ceiling); **with the `mtp-Qwen3.8-27B-Q8_0.gguf` donor: `113 ms/tok` = `8.8 tok/s` (colors) / `95.6 ms/tok` = `10.5 tok/s` (counting), 100% accept** | external donor `mtp-*.gguf` auto-discovered; greedy text identical with and without MTP |
 
 - **Oracle:** `build-vulkan/bin/llama-server` (llama.cpp Vulkan `b50-e339c7d`, raw `/completion`,
   `temperature: 0`). On the 27B NVFP4 the greedy text is byte-identical to ours on two prompts:
@@ -163,11 +163,21 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
 
   lunatic-local wins the 9B `Q4_K_M` (`+13%` decode, `+11%` prefill) and the 27B decode (`+7%`); llama.cpp wins the 27B prefill (`+24%`, bigger tiles). Inline MTP on the 9B NVFP4 is speed-neutral on the Arc (`--n-draft 1` `47.1` vs default `47.2 ms/tok`) — a dense model streams its weights per trunk step either way.
 - The 27B decodes at the iGPU's memory-bandwidth ceiling: a dense 27B streams its 17.66 GiB of
-  weights per token (18.97 GB ÷ 0.188 s ≈ 101 GB/s of the 102 GB/s ceiling), so `5.3 tok/s` is the
-  hardware limit here, not an engine shortfall. The 9B's inline MTP adds ~5% (`21.9` vs `20.8 tok/s`).
+  weights per token (18.97 GB ÷ 0.188 s ≈ 101 GB/s of the 102 GB/s ceiling), so `5.3 tok/s` plain
+  is the hardware limit here, not an engine shortfall. The 9B's inline MTP is speed-neutral on the
+  Arc (`--n-draft 1` `47.1` vs default `47.2 ms/tok`).
 - An 882-token prompt (7 chunks of 128) prefills coherently with no device reset; `catalog` /
   `probe` list the dense `NVFP4` rows for `intel-arc`.
-- Not wired on Vulkan: external `mtp-*.gguf` donors for dense `qwen35` (CUDA-only discovery) and
+- **External MTP donor (27B):** with `mtp-Qwen3.8-27B-Q8_0.gguf` beside the model, the engine
+  auto-discovers it (`lunatic-local: external MTP loaded (blk.64)` after a one-time `.qsc` build of
+  the donor, ~1.4 GiB of VRAM for its block tensors) and `serve` enables MTP in automatic mode;
+  `--no-draft` turns it off. Dense NVFP4 verify at `m = 2 / 4` reads the weights once
+  (`gemv_nvfp4_id` `M = 1` + `EXTRA_ROWS`, the same trick Flint's Vulkan verify uses): with it the
+  verify step is `186 ms` vs `285 ms` before, 100% draft acceptance (`LUNATIC_SPEC_PROFILE=1`), and
+  decode goes `5.3 -> 8.8-10.5 tok/s` (`1.62x` on the 3-activities prompt, `1.84x` counting).
+  A donor that fails to load (missing tensors, MoE block, allocation) logs one warning and the
+  model runs plain `M=1`.
+- Not wired on Vulkan:
   MoE `NVFP4` (`gemm_nvfp4_moe.comp` has no Intel XMX branch).
 
 ## Quick Start
