@@ -2099,6 +2099,47 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
     }
 }
 
+// Read-only tree-aware PLE conv1d (`kern = 4`, `hist = 9`) + residual injection for DFlash tree
+// verification (`m` nodes). Reads `parent[0..16]` (`int32`, root `-1`) from `a.frame[4..20]`; for a node
+// at depth `d`, tap `k` back (`k in {9, 6, 3}`) is the ancestor `k` hops up when `d >= k`, otherwise
+// history slot `9 - k + d` of `conv_state[frame[1]]`. Writes `res_hc[node] += gated[node] + silu(acc)`
+// for every node; never writes `conv_state`.
+LF_KERNEL(q4_qsc_ple_conv_add_tree, Q4QscPleArgs) {
+    int c = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    int ch = a.hc * a.n_embd;
+    if (c >= ch || a.m <= 0) return;
+
+    uint32_t src_slot = a.frame[1];
+    int64_t snap_stride = (int64_t)ch * 9;
+    int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)c * 9;
+    const float* cw = a.conv_w + (int64_t)c * 4;
+    float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
+    __shared__ int s_parent[17];
+    for (int i = threadIdx.x; i < a.m; i += blockDim.x) s_parent[i] = (int)a.frame[4 + i];
+    __syncthreads();
+
+    for (int m = 0; m < a.m; ++m) {
+        // Ancestors up to 9 hops: `anc[k]` = node k hops up (-1 past the root).
+        int anc[10];
+        int cur = m;
+        for (int k = 0; k < 10; ++k) {
+            anc[k] = cur;
+            if (cur >= 0 && cur < a.m) cur = s_parent[cur]; else cur = -1;
+        }
+        auto tap = [&](int back) -> float {
+            if (anc[back] >= 0) return a.normed[(int64_t)anc[back] * ch + c];
+            int d = 0;
+            while (d < 9 && anc[d + 1] >= 0) ++d; // hops up to the root (depth of this node)
+            int slot = 9 - back + d; // back in {9,6,3}: slot = 9 - (back - d)
+            return a.conv_state[sso + slot];
+        };
+        int64_t idx = (int64_t)m * ch + c;
+        float x = a.normed[idx];
+        float acc = tap(9) * w0 + tap(6) * w1 + tap(3) * w2 + x * w3;
+        if (a.res_hc) a.res_hc[idx] += a.gated[idx] + lf_silu(acc);
+    }
+}
+
 // ============================================================================
 // 3. Gated DeltaNet (`D = 128`, Register-Resident State Update, FP16/FP32 State)
 // ============================================================================

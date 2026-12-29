@@ -2879,3 +2879,126 @@ fn scratch_row_caps_cover_slots() {
     assert_eq!(cuda::qwen4::scratch_row_caps(4096, 64), (64, 64));
     assert_eq!(cuda::qwen4::scratch_row_caps(16, 32), (32, 32));
 }
+
+/// `q4_qsc_ple_conv_add_tree`: read-only tree-aware PLE conv1d + residual injection. For a chain
+/// tree its `res_hc` rows equal the sequential `q4_qsc_ple_conv_add`; for a branched tree every
+/// root-to-leaf path equals the sequential rows of that path, and `conv_state` is never written.
+#[test]
+fn q4_qsc_ple_conv_add_tree_matches_sequential_along_paths() -> Result<()> {
+    if !init().is_ok() || Device::count().unwrap_or(0) == 0 {
+        eprintln!("skipping q4_qsc_ple_conv_add_tree test: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let (n, hc) = (64usize, 4usize);
+    let ch = n * hc;
+    let rows = 16usize;
+    let mut rng: u64 = 0x9e3779b97f4a7c15;
+    let mut next = move || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32 / 2.0f32.powi(24)) - 2.0
+    };
+    let normed: Vec<f32> = (0..rows * ch).map(|_| next()).collect();
+    let gated: Vec<f32> = (0..rows * ch).map(|_| next()).collect();
+    let cw: Vec<f32> = (0..ch * 4).map(|_| next()).collect();
+    let cs: Vec<f32> = (0..2 * ch * 9).map(|_| next()).collect();
+    let res0: Vec<f32> = vec![0f32; rows * ch]; // zero base so rows compare across different node orders
+    let d = |v: &[f32]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&ctx, v.len() * 4)?;
+        b.write(0, bytemuck::cast_slice(v))?;
+        Ok(b)
+    };
+    let d_nm = d(&normed)?;
+    let d_gt = d(&gated)?;
+    let d_cw = d(&cw)?;
+    let d_cs = d(&cs)?;
+    let d_res_seq = d(&res0)?;
+    let d_res_tree = d(&res0)?;
+    let d_fr = DeviceBuffer::alloc(&ctx, 256)?;
+    let run = |k: &'static str, res: u64, frame: Vec<u32>, m: usize| -> Result<()> {
+        d_fr.write(0, bytemuck::cast_slice(&frame))?;
+        let mut pa = Q4QscPleArgs {
+            row_indices: 0, ple_codes: 0, ple_params: 0, out_bf16: 0, out_q8: 0, out_ds: 0, ple_key: 0, ple_val: 0,
+            res_hc: res, norms_cat: 0, conv_w: d_cw.ptr(), conv_state: d_cs.ptr(), gated: d_gt.ptr(), normed: d_nm.ptr(),
+            frame: d_fr.ptr(), m: m as i32, n_embd: n as i32, hc: hc as i32, local_heads: 0, head_dim: 0,
+            row_offset: 0, fmt_and_flags: 0, _pad: 0, scale: 1.0, eps: 1e-6,
+        };
+        unsafe {
+            kernels.launch(k, &LaunchConfig::new([(ch as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut pa)?;
+        }
+        stream.synchronize()?;
+        Ok(())
+    };
+    let read = |b: &DeviceBuffer, n: usize| -> Result<Vec<f32>> {
+        let mut v = vec![0f32; n];
+        b.read(0, bytemuck::cast_slice_mut(&mut v))?;
+        Ok(v)
+    };
+    // Chain tree of 8 nodes: parents i-1, root -1.
+    let mut fr = vec![0u32; 64];
+    fr[3] = 2; // commit bit only (sequential writes slot 1; tree kernel ignores writes)
+    fr[4] = u32::MAX;
+    for i in 1..8 {
+        fr[4 + i] = (i - 1) as u32;
+    }
+    run("q4_qsc_ple_conv_add_tree", d_res_tree.ptr(), fr.clone(), 8)?;
+    let cs_after = read(&d_cs, 2 * ch * 9)?;
+    assert_eq!(cs_after, cs, "tree kernel must never write conv_state");
+    run("q4_qsc_ple_conv_add", d_res_seq.ptr(), vec![0u32, 0, 1, 0, 0, 0, 0, 0], 8)?;
+    let seq = read(&d_res_seq, 8 * ch)?;
+    let tree = read(&d_res_tree, 8 * ch)?;
+    let first_diff = seq.iter().zip(&tree).enumerate().find(|(_, (a, b))| a != b).map(|(i, _)| i);
+    assert!(first_diff.is_none(), "chain tree rows must be bitwise equal to the sequential conv-add; first diff at {first_diff:?} of {} (row {})", seq.len(), first_diff.map(|i| i / ch).unwrap_or(0));
+    // Branched tree: node 1 -> 2 -> 3 (path A), node 1 -> 4 -> 5 (path B), node 0 -> 6 (path C).
+    let mut fr2 = vec![0u32; 64];
+    fr2[4] = u32::MAX;
+    fr2[5] = 0; // node1 <- 0
+    fr2[6] = 1; // node2 <- 1
+    fr2[7] = 2; // node3 <- 2
+    fr2[8] = 1; // node4 <- 1
+    fr2[9] = 4; // node5 <- 4
+    fr2[10] = 0; // node6 <- 0
+    let d_res_b = d(&res0)?;
+    d_cs.write(0, bytemuck::cast_slice(&cs))?; // the chain reference above advanced slot 0 in place
+    run("q4_qsc_ple_conv_add_tree", d_res_b.ptr(), fr2, 7)?;
+    // Sequential references for each path: rows (0,1,2,3), (0,1,4,5), (0,6) in path order.
+    let path_ref = |path: &[usize]| -> Result<Vec<f32>> {
+        let mut nm = Vec::new();
+        let mut gt = Vec::new();
+        for &r in path {
+            nm.extend_from_slice(&normed[r * ch..(r + 1) * ch]);
+            gt.extend_from_slice(&gated[r * ch..(r + 1) * ch]);
+        }
+        let d_nm_p = d(&nm)?;
+        let d_gt_p = d(&gt)?;
+        let d_cs_p = d(&cs)?;
+        let d_res_p = d(&res0[..path.len() * ch])?;
+        d_fr.write(0, bytemuck::cast_slice(&[0u32, 0, 1, 0, 0, 0, 0, 0]))?;
+        let mut pa = Q4QscPleArgs {
+            row_indices: 0, ple_codes: 0, ple_params: 0, out_bf16: 0, out_q8: 0, out_ds: 0, ple_key: 0, ple_val: 0,
+            res_hc: d_res_p.ptr(), norms_cat: 0, conv_w: d_cw.ptr(), conv_state: d_cs_p.ptr(), gated: d_gt_p.ptr(),
+            normed: d_nm_p.ptr(), frame: d_fr.ptr(), m: path.len() as i32, n_embd: n as i32, hc: hc as i32,
+            local_heads: 0, head_dim: 0, row_offset: 0, fmt_and_flags: 0, _pad: 0, scale: 1.0, eps: 1e-6,
+        };
+        unsafe {
+            kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(ch as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream), &mut pa)?;
+        }
+        stream.synchronize()?;
+        read(&d_res_p, path.len() * ch)
+    };
+    let branched = read(&d_res_b, 7 * ch)?;
+    for (path, nodes) in [(&[0usize, 1, 2, 3][..], &[0usize, 1, 2, 3][..]), (&[0, 1, 4, 5][..], &[0, 1, 4, 5][..]), (&[0, 6][..], &[0, 6][..])] {
+        let want = path_ref(path)?;
+        for (k, &node) in nodes.iter().enumerate() {
+            let got_row = &branched[node * ch..(node + 1) * ch];
+            if got_row != &want[k * ch..(k + 1) * ch] {
+                panic!("node {node} on path {path:?}: got {:?} want {:?}", &got_row[..4], &want[k * ch..k * ch + 4]);
+            }
+        }
+    }
+    Ok(())
+}
