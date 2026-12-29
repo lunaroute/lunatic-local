@@ -258,3 +258,16 @@ pub fn reset_slot_all(arena: &BatchArena, slot: usize, stream: &Stream) -> Resul
 fn per_slot(buf: &DeviceBuffer, slots: usize) -> usize {
     buf.len() / slots.max(1)
 }
+
+/// Per-launch batched row addressing for the GGUF decode kernels (`launch_block_timed` in batched mode).
+pub struct BatchRows<'a> {
+    /// Request slot of each row (host side, for the per-slot indexer / PLE-conv loops).
+    pub slot_ids: &'a [usize],
+    /// `i32[B]` device rows → `row_slot[m]`.
+    pub row_slot: u64,
+    /// `i32[B]` device rows → `row_pos[m]`.
+    pub row_pos: u64,
+    /// `u32[B * 8]` per-row frames `[pos, 0, 1, 0, 0, 0, 0, 0]`.
+    pub slot_frame: u64,
+    pub b: usize,
+}
