@@ -219,6 +219,15 @@ impl BatchArena {
         }
     }
 
+    /// Pointers for a single-sequence launch (prefill) that addresses `slot` directly: KV at the
+    /// slot's base (`kv_slot_stride = 0`, no `row_slot`), other state at the slot's offsets.
+    pub fn slot_ptrs_seq(&self, slot: usize, hist_len: usize) -> SlotPtrs {
+        let mut sp = self.slot_ptrs(slot, hist_len);
+        sp.kv = self.kv.ptr() + (self.kv_slot_stride.max(0) as usize * 4 * slot) as u64;
+        sp.kv_slot_stride = 0;
+        sp
+    }
+
     /// Zeroes `slot`'s device state (other slots untouched).
     pub fn reset_slot(&self, slot: usize, stream: &Stream) -> Result<()> {
         ensure!(slot < self.n_slots, "slot {slot} out of range ({})", self.n_slots);

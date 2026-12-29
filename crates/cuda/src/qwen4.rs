@@ -3281,6 +3281,8 @@ pub struct Qwen4Cuda {
     tok_hist: Vec<u32>,
     /// Batched `--slots N` decode arena; `None` on the single-slot path.
     batch: Option<crate::qwen4_slots::BatchArena>,
+    /// Request slot whose state the next single-sequence launch (prefill) addresses; `None` = the single-slot arena.
+    active_slot: Option<usize>,
     mtp_kv_len: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q4DFlashState>,
@@ -4937,6 +4939,7 @@ impl Qwen4Cuda {
             kv_snapshot: None,
             tok_hist: Vec::new(),
             batch,
+            active_slot: None,
             mrope_delta: 0,
             mtp_kv_len: 0,
             dflash: None,
@@ -5214,8 +5217,21 @@ impl Qwen4Cuda {
         self.batch.as_ref().map_or(1, |b| b.n_slots)
     }
 
-    /// Per-sequence pointers of the single-slot arena (what every non-batched launch uses).
+    /// Token history of the sequence the next launch addresses (the single slot, or `active_slot`).
+    fn hist(&self) -> &[u32] {
+        match self.active_slot {
+            Some(slot) => self.batch.as_ref().map_or(&[][..], |b| b.slots[slot].tok_hist.as_slice()),
+            None => self.tok_hist.as_slice(),
+        }
+    }
+
+    /// Per-sequence pointers for a single-sequence launch: the single-slot arena, or request slot
+    /// `active_slot` in the batched arena (`prefill_slot`).
     fn single_slot_ptrs(&self) -> crate::qwen4_slots::SlotPtrs {
+        let hist_len = self.hist().len();
+        if let (Some(slot), Some(b)) = (self.active_slot, self.batch.as_ref()) {
+            return b.slot_ptrs_seq(slot, hist_len);
+        }
         crate::qwen4_slots::SlotPtrs {
             kv: self.d_kv_cache.ptr(),
             kv_slot_stride: 0,
@@ -5225,7 +5241,7 @@ impl Qwen4Cuda {
             idx_raw: self.d_idx_raw.ptr(),
             idx_pool: self.d_idx_pool.ptr(),
             gdn_fp16: self.gdn_fp16,
-            hist_len: self.tok_hist.len(),
+            hist_len,
         }
     }
 
@@ -8152,7 +8168,7 @@ impl Qwen4Cuda {
                 self.scratch.d_res_hc.ptr(),
                 self.scratch.d_frame.ptr(),
                 &self.local_cfg,
-                self.d_kv_cache.ptr(),
+                sp.kv,
                 kv_layer,
                 false,
                 true,
@@ -9272,16 +9288,16 @@ impl Qwen4Cuda {
 
         if !skip_ple {
         if let Some(ref ple) = self.ple {
-            let base_len = pos0.min(self.tok_hist.len());
+            let base_len = pos0.min(self.hist().len());
             let prev_need = self.full_cfg.ple_ngram_size.saturating_sub(1) as usize;
             let full_heads = self.full_cfg.ple_n_heads as usize;
             self.scratch.tmp_ple_rows.resize(m * full_heads, 0);
 
+            let hist_tail_vec: Vec<u32> = self.hist()[base_len.saturating_sub(prev_need)..base_len].to_vec();
             if m == 1 {
-                let prev_sl = &self.tok_hist[base_len.saturating_sub(prev_need)..base_len];
-                self.full_cfg.ple_row_indices_into(tokens[0], prev_sl, &mut self.scratch.tmp_ple_rows[..full_heads]);
+                self.full_cfg.ple_row_indices_into(tokens[0], &hist_tail_vec, &mut self.scratch.tmp_ple_rows[..full_heads]);
             } else {
-                let hist_tail = &self.tok_hist[base_len.saturating_sub(prev_need)..base_len];
+                let hist_tail = &hist_tail_vec[..];
                 let mut ring = [0u32; 16];
                 let mut rlen = hist_tail.len().min(ring.len());
                 ring[..rlen].copy_from_slice(&hist_tail[hist_tail.len() - rlen..]);
@@ -10500,6 +10516,86 @@ impl Qwen4Cuda {
         if with_mtp && self.has_mtp {
             self.mtp_kv_len = pos;
         }
+        Ok(last_pred)
+    }
+
+    /// Context cap of every decode slot (same as the single-slot arena).
+    pub fn slot_ctx_cap(&self) -> usize {
+        self.ctx_cap
+    }
+
+    /// Position (tokens processed so far) of batched request `slot`.
+    #[doc(hidden)]
+    pub fn slot_pos(&self, slot: usize) -> usize {
+        self.batch.as_ref().map_or(0, |b| b.slots[slot].pos)
+    }
+
+    /// Clears batched request `slot` (admission / cancellation).
+    pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
+        let b = self.batch.as_mut().context("reset_seq_slot on a single-slot engine")?;
+        ensure!(slot < b.n_slots, "slot {slot} out of range ({})", b.n_slots);
+        crate::qwen4_slots::reset_slot_all(b, slot, &self.stream)?;
+        self.stream.synchronize()?;
+        b.slots[slot] = Default::default();
+        Ok(())
+    }
+
+    /// Serial prefill of `reqs` into their slots (identical prompts are prefilled once per request).
+    /// Returns each request's first (greedy) token.
+    pub fn prefill_ragged_slots(&mut self, reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)]) -> Result<Vec<u32>> {
+        ensure!(self.batch.is_some(), "prefill_ragged_slots on a single-slot engine");
+        ensure!(reqs.len() <= self.num_slots(), "{} requests exceed {} slots", reqs.len(), self.num_slots());
+        for (slot, _, sample) in reqs {
+            ensure!(*slot < self.num_slots(), "slot {slot} out of range");
+            ensure!(sample.as_ref().is_none_or(|(c, _)| c.temp <= 0.0), "sampled prefill into a batched slot is not supported yet");
+        }
+        reqs.iter().map(|&(slot, ids, _)| self.prefill_slot(slot, ids)).collect()
+    }
+
+    /// Chunked prefill of `ids` into batched request `slot` (plain path: no MTP/DFlash, no prefix
+    /// anchors). Returns the greedy next token.
+    pub fn prefill_slot(&mut self, slot: usize, ids: &[u32]) -> Result<u32> {
+        ensure!(!ids.is_empty(), "empty prompt");
+        ensure!(self.tp_ep.is_none() && self.pp.pp_stages <= 1, "prefill_slot is TP=1 / PP=1 only");
+        let hist_len = self.batch.as_ref().context("prefill_slot on a single-slot engine")?.slots[slot].pos;
+        ensure!(hist_len + ids.len() <= self.ctx_cap, "prompt len {} at pos {hist_len} exceeds ctx {}", ids.len(), self.ctx_cap);
+        self.ctx.bind()?;
+        let (saved_live, saved_banks, saved_mrope) = (self.live_slot, self.n_state_slots, self.mrope_delta);
+        self.active_slot = Some(slot);
+        // Slots have no rollback ring: frame[1]/[2] = bank 0 of 1.
+        self.live_slot = 0;
+        self.n_state_slots = 1;
+        self.mrope_delta = 0;
+        let mut pos = hist_len;
+        let mut off = 0usize;
+        let mut last_pred = 0u32;
+        let res = (|| -> Result<()> {
+            while off < ids.len() {
+                let take = next_prefill_chunk_take(pos, ids.len() - off, self.chunk, &[], 0);
+                let slice = &ids[off..off + take];
+                let is_last = off + take == ids.len();
+                self.stage_trunk_inputs_ex(slice, pos, false, false)?;
+                self.launch_trunk_body_dflash(take, usize::from(is_last), false, false, false, false, false)?;
+                pos += take;
+                off += take;
+                if is_last {
+                    self.stream.synchronize()?;
+                    self.stage_dma_pending = false;
+                    let mut id_bytes = [0u8; 4];
+                    self.scratch.d_argmax.read(0, &mut id_bytes)?;
+                    last_pred = i32::from_le_bytes(id_bytes) as u32;
+                }
+            }
+            Ok(())
+        })();
+        self.active_slot = None;
+        self.live_slot = saved_live;
+        self.n_state_slots = saved_banks;
+        self.mrope_delta = saved_mrope;
+        res?;
+        let b = self.batch.as_mut().unwrap();
+        b.slots[slot].tok_hist.extend_from_slice(ids);
+        b.slots[slot].pos = pos;
         Ok(last_pred)
     }
 
