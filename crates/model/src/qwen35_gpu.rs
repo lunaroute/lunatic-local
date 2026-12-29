@@ -1694,9 +1694,33 @@ impl Qwen35Gpu {
         };
 
         let is_moe_streaming = is_moe && !sc.bundles().is_empty();
-        let has_mtp = load_mtp
-            && cfg.has_mtp_block()
+        // MTP source: inline `blk.{n_layer}.nextn.*` in the trunk, else an external donor GGUF
+        // (`mtp-*.gguf` sibling / `MTP/`, header-only discovery — mirrors the CUDA engine).
+        let inline_mtp = cfg.has_mtp_block()
             && sc.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some();
+        let mut mtp_donor: Option<(Gguf, Sidecar, usize)> = None;
+        if load_mtp && !inline_mtp {
+            if let Some(p) = crate::qwen35::discover_qwen35_external_mtp(&g.path, cfg.n_embd) {
+                let opened = (|| -> Result<(Gguf, Sidecar, usize)> {
+                    let gm = Gguf::open(&p).with_context(|| format!("open {}", p.display()))?;
+                    let mi = crate::qwen35::find_qwen35_mtp_block(&gm, cfg.n_embd)
+                        .with_context(|| format!("no MTP block in {}", p.display()))?;
+                    anyhow::ensure!(
+                        gm.tensors.iter().any(|t| t.name == format!("blk.{mi}.ffn_gate.weight")),
+                        "external MTP donor {} has a MoE block (unsupported on Vulkan)",
+                        p.display()
+                    );
+                    let req_align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+                    let scm = crate::weight_image::open(&gm, gpu, req_align, sc.working_set())?;
+                    Ok((gm, scm, mi))
+                })();
+                match opened {
+                    Ok(v) => mtp_donor = Some(v),
+                    Err(err) => eprintln!("lunatic-local: skipping external MTP {}: {err:#}", p.display()),
+                }
+            }
+        }
+        let mut has_mtp = load_mtp && (inline_mtp || mtp_donor.is_some());
         let replay_ssm = cfg!(target_os = "macos");
         // Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan; the macOS `.metal` shaders have
         // no multislot frame): `N` user slots (capped at 8, one `M = B` pass) plus the single-sequence
@@ -1986,52 +2010,87 @@ impl Qwen35Gpu {
             .and_then(|s| s.parse().ok())
             .unwrap_or(65_536)
             .min(vocab as u32);
-        let (w_mtp_output, mtp_id_map) = if has_mtp && mtp_vocab > 0 && (e % 256 == 0) {
-            let (dw, map) = upload_mtp_lm_head_q4k(gpu, g, &mut keep, cfg.output_weight_name(), mtp_vocab)?;
-            (Some(dw), Some(map))
-        } else {
-            (None, None)
-        };
-
-        // Optional MTP (`blk.{n_layer}`) weights
-        let mtp_w: Option<Q35MtpW> = if has_mtp {
-            let pfx = |s: &str| format!("blk.{n_layer}.{s}");
-            let mut eh_norms = dequant_gguf_f32(g, &pfx("nextn.enorm.weight"))?;
-            eh_norms.extend(dequant_gguf_f32(g, &pfx("nextn.hnorm.weight"))?);
-            let i_enorm_hnorm = upload_f32(&mut keep, gpu, &eh_norms)?;
-            let w_eh_proj = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("nextn.eh_proj.weight"))?;
-            let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("attn_norm.weight"))?)?;
-            let w_q = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_q.weight"))?;
-            let w_k = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_k.weight"))?;
-            let w_v = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_v.weight"))?;
-            let mut qkn = dequant_gguf_f32(g, &pfx("attn_q_norm.weight"))?;
-            qkn.extend(dequant_gguf_f32(g, &pfx("attn_k_norm.weight"))?);
-            let i_qk_norms = upload_f32(&mut keep, gpu, &qkn)?;
-            let w_out = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_output.weight"))?;
-            let i_post_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("post_attention_norm.weight"))?)?;
-            let ffn = load_ffn(&mut keep, &pfx)?;
-            let i_shared_head_norm = if g.tensors.iter().any(|t| t.name == pfx("nextn.shared_head_norm.weight")) {
-                upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("nextn.shared_head_norm.weight"))?)?
-            } else {
-                i_output_norm
-            };
-            Some(Q35MtpW {
-                kv_layer: n_attn as u32,
-                i_enorm_hnorm,
-                w_eh_proj,
-                i_attn_norm,
-                w_q,
-                w_k,
-                w_v,
-                i_qk_norms,
-                w_out,
-                i_post_norm,
-                ffn,
-                i_shared_head_norm,
-            })
-        } else {
-            None
-        };
+        // Optional MTP weights: inline `blk.{n_layer}` from the trunk, or the donor's block.
+        // The draft LM head always comes from the trunk's output weight.
+        let mut w_mtp_output: Option<DenseW> = None;
+        let mut mtp_id_map: Option<Vec<u32>> = None;
+        let mut mtp_w: Option<Q35MtpW> = None;
+        if has_mtp {
+            let external = mtp_donor.is_some();
+            let built = (|| -> Result<(Option<(DenseW, Vec<u32>)>, Q35MtpW)> {
+                let head = if mtp_vocab > 0 && (e % 256 == 0) {
+                    Some(upload_mtp_lm_head_q4k(gpu, g, &mut keep, cfg.output_weight_name(), mtp_vocab)?)
+                } else {
+                    None
+                };
+                let (g_m, sc_m, mi): (&Gguf, &Sidecar, usize) = match &mtp_donor {
+                    Some((gm, scm, mi)) => (gm, scm, *mi),
+                    None => (g, sc, n_layer),
+                };
+                let pfx = |s: &str| format!("blk.{mi}.{s}");
+                let mut eh_norms = dequant_gguf_f32(g_m, &pfx("nextn.enorm.weight"))?;
+                eh_norms.extend(dequant_gguf_f32(g_m, &pfx("nextn.hnorm.weight"))?);
+                let i_enorm_hnorm = upload_f32(&mut keep, gpu, &eh_norms)?;
+                let w_eh_proj = DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("nextn.eh_proj.weight"))?;
+                let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g_m, &pfx("attn_norm.weight"))?)?;
+                let w_q = DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("attn_q.weight"))?;
+                let w_k = DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("attn_k.weight"))?;
+                let w_v = DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("attn_v.weight"))?;
+                let mut qkn = dequant_gguf_f32(g_m, &pfx("attn_q_norm.weight"))?;
+                qkn.extend(dequant_gguf_f32(g_m, &pfx("attn_k_norm.weight"))?);
+                let i_qk_norms = upload_f32(&mut keep, gpu, &qkn)?;
+                let w_out = DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("attn_output.weight"))?;
+                let i_post_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g_m, &pfx("post_attention_norm.weight"))?)?;
+                let ffn = if external {
+                    Q35FfnW::Dense {
+                        w_gate: DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("ffn_gate.weight"))?,
+                        w_up: DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("ffn_up.weight"))?,
+                        w_down: DenseW::upload(gpu, g_m, sc_m, &mut keep, i_dummy, &pfx("ffn_down.weight"))?,
+                    }
+                } else {
+                    load_ffn(&mut keep, &pfx)?
+                };
+                let i_shared_head_norm = if g_m.tensors.iter().any(|t| t.name == pfx("nextn.shared_head_norm.weight")) {
+                    upload_f32(&mut keep, gpu, &dequant_gguf_f32(g_m, &pfx("nextn.shared_head_norm.weight"))?)?
+                } else {
+                    i_output_norm
+                };
+                Ok((
+                    head,
+                    Q35MtpW {
+                        kv_layer: n_attn as u32,
+                        i_enorm_hnorm,
+                        w_eh_proj,
+                        i_attn_norm,
+                        w_q,
+                        w_k,
+                        w_v,
+                        i_qk_norms,
+                        w_out,
+                        i_post_norm,
+                        ffn,
+                        i_shared_head_norm,
+                    },
+                ))
+            })();
+            match built {
+                Ok((head, w)) => {
+                    if let Some((dw, map)) = head {
+                        w_mtp_output = Some(dw);
+                        mtp_id_map = Some(map);
+                    }
+                    mtp_w = Some(w);
+                    if let Some((_, _, mi)) = &mtp_donor {
+                        eprintln!("lunatic-local: external MTP loaded (blk.{mi})");
+                    }
+                }
+                Err(err) if external => {
+                    eprintln!("lunatic-local: skipping external MTP: {err:#}");
+                    has_mtp = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         // Deep dense Wave32 targets accumulate enough recurrent rounding error
         // to change greedy decisions even with F16 KV. Keep the 27B state in
