@@ -2838,3 +2838,37 @@ fn dflash_device_round_args_and_graphed_propose_match_ungraphed() -> Result<()> 
 
 
 
+
+#[test]
+fn batch_slots_policy_accepts_and_rejects() {
+    use cuda::qwen4_slots::batch_slots_policy;
+    assert_eq!(batch_slots_policy(8, 1, 1, false, false, false, 128).unwrap(), 8);
+    assert_eq!(batch_slots_policy(1, 1, 1, false, true, true, 64).unwrap(), 1, "slots=1 never needs the batched arena");
+    for (args, needle) in [
+        ((8usize, 2usize, 1usize, false, false, false, 128usize), "--tp"),
+        ((8, 1, 2, false, false, false, 128), "--pp"),
+        ((8, 1, 1, true, false, false, 128), "--moe-stream"),
+        ((8, 1, 1, false, true, false, 128), "--host-kv"),
+        ((8, 1, 1, false, false, true, 128), "--ple"),
+        ((8, 1, 1, false, false, false, 64), "d_state"),
+        ((65, 1, 1, false, false, false, 128), "--slots 65"),
+    ] {
+        let e = batch_slots_policy(args.0, args.1, args.2, args.3, args.4, args.5, args.6).unwrap_err().to_string();
+        assert!(e.contains(needle), "wanted {needle} in: {e}");
+    }
+}
+
+#[test]
+fn batched_arena_bytes_matches_kernel_strides() {
+    use cuda::qwen4_slots::batched_arena_bytes;
+    // Real-checkpoint shapes: 10 QSA layers, 2 KV heads, hd 256, 30 GDN layers, 32 v-heads,
+    // d_state 128, conv_dim 8192, hc_dim 8192, idx_hd 128, ple_hist 9.
+    let b = batched_arena_bytes(10, 2, 256, 30, 32, 128, 8192, 8192, 128, 9, 1024, 4, false, true);
+    assert_eq!(b.kv, 4 * 10 * 1024 * 2 * 2 * 128 * 4u64);
+    assert_eq!(b.gdn_state, 4 * 30 * 32 * 128 * 128 * 2u64);
+    assert_eq!(b.idx_pool, 4 * 10 * 256 * 64 * 4u64);
+    assert_eq!(b.idx_raw, (4 * 10 * cuda::qwen4_slots::IDX_RAW_RING * 64 * 4) as u64);
+    let q8 = batched_arena_bytes(10, 2, 256, 30, 32, 128, 8192, 8192, 128, 9, 1000, 1, true, false);
+    assert_eq!(q8.kv, 10 * 1024 * 2 * 2 * 68 * 4u64, "ctx rounds up to a multiple of 32; Q8_0 rows are 68 u32");
+    assert_eq!(b.total, b.kv + b.gdn_state + b.gdn_conv + b.idx_raw + b.idx_pool + b.ple_hist);
+}

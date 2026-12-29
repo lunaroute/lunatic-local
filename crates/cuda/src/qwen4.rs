@@ -389,7 +389,7 @@ impl Q4SuffixTable {
 
 pub const QWEN4_DEFAULT_CHUNK: usize = 512;
 const QSA_SPLIT_K: usize = 8;
-const IDX_RAW_RING: usize = 4096;
+use crate::qwen4_slots::IDX_RAW_RING;
 
 /// Default Qwen4 prefill chunk size by per-card VRAM and context length:
 /// - `>= 40 GiB` (A6000 / H100): `2048`
@@ -3272,6 +3272,8 @@ pub struct Qwen4Cuda {
     /// `serve --kv-snapshot <file>`: dump the live conversation at shutdown, reload it at startup.
     kv_snapshot: Option<(PathBuf, [u64; 3])>,
     tok_hist: Vec<u32>,
+    /// Batched `--slots N` decode arena; `None` on the single-slot path.
+    batch: Option<crate::qwen4_slots::BatchArena>,
     mtp_kv_len: usize,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q4DFlashState>,
@@ -4872,6 +4874,7 @@ impl Qwen4Cuda {
             last_prefix_report: prefix_cache::PrefixReport::default(),
             kv_snapshot: None,
             tok_hist: Vec::new(),
+            batch: None,
             mrope_delta: 0,
             mtp_kv_len: 0,
             dflash: None,
@@ -5142,6 +5145,26 @@ impl Qwen4Cuda {
         }
         self.prefix_index.on_live_reset();
         Ok(())
+    }
+
+    /// Decode slots served by this engine: `1` (single-slot arena) or `N` when opened with `--slots N`.
+    pub fn num_slots(&self) -> usize {
+        self.batch.as_ref().map_or(1, |b| b.n_slots)
+    }
+
+    /// Per-sequence pointers of the single-slot arena (what every non-batched launch uses).
+    fn single_slot_ptrs(&self) -> crate::qwen4_slots::SlotPtrs {
+        crate::qwen4_slots::SlotPtrs {
+            kv: self.d_kv_cache.ptr(),
+            kv_slot_stride: 0,
+            gdn_state: self.d_gdn_state.ptr(),
+            gdn_conv: self.d_gdn_conv.ptr(),
+            ple_hist: self.d_ple_conv.ptr(),
+            idx_raw: self.d_idx_raw.ptr(),
+            idx_pool: self.d_idx_pool.ptr(),
+            gdn_fp16: self.gdn_fp16,
+            hist_len: self.tok_hist.len(),
+        }
     }
 
     pub fn has_dflash(&self) -> bool {
