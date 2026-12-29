@@ -734,18 +734,38 @@ impl DenseW {
                 Ok((push_pipe(pipes, p), push, gx, 1))
             }
             Canonical::Nvfp4 => {
-                let p = pipe_nvfp4_id_m(
-                    gpu,
-                    1,
-                    &keep[self.ci],
-                    &keep[self.pi],
-                    &keep[q8],
-                    &keep[sa],
-                    &keep[aux.i_zero_ids],
-                    &keep[self.ws.unwrap_or(aux.i_ones_ws)],
-                    &keep[aux.i_ones_rw],
-                    &keep[out],
-                )?;
+                // m = 2 / 4 verification: one weight sweep across the token rows (`M = 1` path with
+                // `EXTRA_ROWS`, as Flint's Vulkan verify does) instead of `m` grid columns that each
+                // re-read the weights.
+                let extra = !cfg!(target_os = "macos") && (m == 2 || m == 4);
+                let p = if extra {
+                    kernels::inkling::pipe_nvfp4_id_dense_rows(
+                        gpu,
+                        m,
+                        self.k <= 2048,
+                        &keep[self.ci],
+                        &keep[self.pi],
+                        &keep[q8],
+                        &keep[sa],
+                        &keep[aux.i_zero_ids],
+                        &keep[self.ws.unwrap_or(aux.i_ones_ws)],
+                        &keep[aux.i_ones_rw],
+                        &keep[out],
+                    )?
+                } else {
+                    pipe_nvfp4_id_m(
+                        gpu,
+                        1,
+                        &keep[self.ci],
+                        &keep[self.pi],
+                        &keep[q8],
+                        &keep[sa],
+                        &keep[aux.i_zero_ids],
+                        &keep[self.ws.unwrap_or(aux.i_ones_ws)],
+                        &keep[aux.i_ones_rw],
+                        &keep[out],
+                    )?
+                };
                 let pc = PcNvfp4Id {
                     n_rows: self.rows,
                     n_blocks64: self.k / 64,
@@ -753,7 +773,12 @@ impl DenseW {
                     sa_stride: self.k / 32,
                     apply_rw: 1,
                 };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
+                Ok((
+                    push_pipe(pipes, p),
+                    bytemuck::bytes_of(&pc).to_vec(),
+                    self.rows.div_ceil(8),
+                    if extra { 1 } else { m },
+                ))
             }
             other if canonical_misc_fmt(other).is_some() => {
                 let fmt = canonical_misc_fmt(other).unwrap();
@@ -1707,7 +1732,7 @@ impl Qwen35Gpu {
                         .with_context(|| format!("no MTP block in {}", p.display()))?;
                     anyhow::ensure!(
                         gm.tensors.iter().any(|t| t.name == format!("blk.{mi}.ffn_gate.weight")),
-                        "external MTP donor {} has a MoE block (unsupported on Vulkan)",
+                        "external MTP donor {} is not a dense FFN block (missing blk.{mi}.ffn_gate.weight)",
                         p.display()
                     );
                     let req_align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };

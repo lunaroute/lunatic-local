@@ -497,6 +497,46 @@ pub fn pipe_nvfp4_id_m_opt(
     }
 }
 
+/// Dense NVFP4 GEMV over `m` activation rows in ONE weight sweep (`m` = 2 or 4): the `M = 1`
+/// path of `gemv_nvfp4_id.comp` with `EXTRA_ROWS = m - 1` (the same trick Flint's Vulkan verify
+/// uses, `crates/model/src/flint_gpu.rs`). `q8` / `sa` hold the `m` token rows contiguously
+/// (stride `k / 4` words / `k / 32` floats), `out` is `[m][n_rows]`; grid `(ceil(n_rows / 8), 1)`.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_nvfp4_id_dense_rows(
+    gpu: &Gpu,
+    m: u32,
+    use_swar: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids: &Buf,
+    w_scale: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    anyhow::ensure!(m == 2 || m == 4, "dense multi-row NVFP4 GEMV supports m = 2 or 4 (got {m})");
+    let spec = [(0u32, 1u32), (1, use_swar as u32), (2, 0), (3, m - 1)];
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids, w_scale, r_weight, out],
+            20,
+            256,
+            &spec,
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            GEMV_NVFP4_ID_SPV,
+            &[codes, params, q8, sa, ids, w_scale, r_weight, out],
+            20,
+            256,
+            &spec,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_nvfp4_id_m_strided(
     gpu: &Gpu,

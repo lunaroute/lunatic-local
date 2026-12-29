@@ -1563,3 +1563,75 @@ fn ink_situ_handles_large_inputs_and_expert_scales() {
         }
     }
 }
+
+/// Dense NVFP4 multi-row GEMV (`pipe_nvfp4_id_dense_rows`, `M = 1` path with `EXTRA_ROWS = m - 1`)
+/// must read the weights once and produce exactly what running M = 1 once per token produces,
+/// including a row tail (`rows = 19`) and both widths (m = 2, m = 4).
+#[test]
+fn gemv_nvfp4_id_dense_extra_rows_matches_m1() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    for k in [256usize, 1152] {
+        for rows in [16usize, 19] {
+            let nb64 = k / 64;
+            let mut raw = det_bytes(rows * nb64 * 36, 0x9E3779B9);
+            for blk in raw.chunks_exact_mut(36) {
+                blk[0] &= 0x5F;
+                blk[1] = if blk[1] & 3 == 0 { 0x00 } else { (blk[1] & 0x3F) | 0x08 };
+                blk[2] = if blk[2] & 7 == 0 { 0x7F } else { blk[2] & 0x4F };
+                blk[3] = (blk[3] & 0x3F) | 0x10;
+            }
+            let (codes, params) = split_streams(Canonical::Nvfp4, &raw);
+            let w_scale = [0.7f32];
+            let rw = [1.0f32];
+            let bc = gpu.alloc(codes.len() as u64).unwrap();
+            gpu.write_buf(&bc, &codes).unwrap();
+            let bp = gpu.alloc(params.len() as u64).unwrap();
+            gpu.write_buf(&bp, &params).unwrap();
+            let bid = buf_u32(&gpu, &[0u32]);
+            let bws = buf_f32(&gpu, &w_scale);
+            let brw = buf_f32(&gpu, &rw);
+            let pc = PcNvfp4Id {
+                n_rows: rows as u32,
+                n_blocks64: nb64 as u32,
+                act_stride_u32: (k / 4) as u32,
+                sa_stride: (k / 32) as u32,
+                apply_rw: 1,
+            };
+            let xs: Vec<Vec<f32>> = (0..4)
+                .map(|t| (0..k).map(|i| ((i as f32) * 0.07 + t as f32 * 0.5).sin()).collect())
+                .collect();
+            for m in [2usize, 4] {
+                let mut q8 = Vec::new();
+                let mut sa = Vec::new();
+                for x in &xs[..m] {
+                    let (q, s) = pack_q8(x);
+                    q8.extend_from_slice(&q);
+                    sa.extend_from_slice(&s);
+                }
+                let bq = gpu.alloc((q8.len() * 4) as u64).unwrap();
+                gpu.write_buf(&bq, bytemuck::cast_slice(&q8)).unwrap();
+                let bs = buf_f32(&gpu, &sa);
+                // Reference: one M = 1 GEMV per token.
+                let mut want = Vec::new();
+                for t in 0..m {
+                    let bqt = gpu.alloc((k / 4 * 4) as u64).unwrap();
+                    gpu.write_buf(&bqt, bytemuck::cast_slice(&q8[t * (k / 4)..(t + 1) * (k / 4)])).unwrap();
+                    let bst = buf_f32(&gpu, &sa[t * (k / 32)..(t + 1) * (k / 32)]);
+                    let bo = buf_f32(&gpu, &vec![0.0; rows]);
+                    let p1 = pipe_nvfp4_id_m(&gpu, 1, &bc, &bp, &bqt, &bst, &bid, &bws, &brw, &bo).unwrap();
+                    gpu.run(&p1, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 1).unwrap();
+                    want.extend(read_f32(&gpu, &bo, rows));
+                }
+                for swar in [false, true] {
+                    let bo = buf_f32(&gpu, &vec![0.0; m * rows]);
+                    let pm = pipe_nvfp4_id_dense_rows(&gpu, m as u32, swar, &bc, &bp, &bq, &bs, &bid, &bws, &brw, &bo).unwrap();
+                    gpu.run(&pm, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 1).unwrap();
+                    let got = read_f32(&gpu, &bo, m * rows);
+                    assert!(got.iter().all(|v| v.is_finite()), "non-finite for k={k} rows={rows} m={m} swar={swar}");
+                    let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(err <= 1e-6, "dense rows k={k} rows={rows} m={m} swar={swar}: max abs err {err:.3e}");
+                }
+            }
+        }
+    }
+}
