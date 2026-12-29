@@ -706,6 +706,11 @@ Net on `sparky2`: `pp4096` `2,960 -> 3,284`, `pp8192` `2,887 -> 3,232`, `pp16384
 
 ---
 
+
+### GGUF `--slots N` Batched Decode on GB10 (`sparky2`, `UD-IQ4_XS`, `TP = 1`)
+
+`serve <qwen4 gguf> --slots N` batches up to `N` concurrent requests in one trunk pass (per-slot KV / GDN / conv / indexer / PLE arenas through the kernels' `row_slot` per-row paths; serial per-slot prefill; lone requests keep the single-slot speculative path). Aggregate greedy throughput, 128-token requests, 3 interleaved rounds (`ctx 32768`, `--slots 16`): `C = 1` `91.1 tok/s`, `C = 2` `124.0`, `C = 4` `192.3`, `C = 8` `285.7`, `C = 16` **`344.6 tok/s`** (`Q8_0`, `ctx 8192`: `74.5 → 285.7`). `info --slots 16` 44.05 GiB vs 45.17 GiB engine VRAM; sampled rows reproducible by seed; batched rows equal lone plain decode until the first near-tie token (`M = B` reduction order), deterministic across runs. Single-slot path unchanged (`24/24` llama.cpp parity on `UD-IQ4_XS`, `12K` NIAH PASS). Details: recipe §4c.
+
 ## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Qwen 3.x Family & `NVFP4` Multi-Model Sweep)
 
 Measured on the same **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, `48 SMs`, `121.69 GiB` LPDDR5x @ `~273 GB/s` spec / `233.5 GB/s` measured 48-SM streaming read, CUDA `13.0`, `0` `ptxas` spills) with `TP = 1`, `ctx = 32,768`, `256` output tokens (`perf_qwen35 --ctx 32768 --iters 256`; plain `M=1` runs set `LUNATIC_NO_BURST=1`). `pp4096` is `--prompt-len 4096`. `MTP-2` is `--n-draft 1` (inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf`); `DFlash-2` is `--dflash` (`B = 16` for the 4B/9B/35B 6L drafters, `B = 8` for the 27B 5L `dflash-Qwen3.8-27B-*.gguf` drafter). `JSON / Code / Math` are the three `--verify-dflash-parity` / `--verify-mtp-parity` prompts at `T = 0` and `T = 0.6, top_k = 20, top_p = 0.95`. Full recipe, quick-start commands, live HTTP checks and per-step byte accounting: [`recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md`](../recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md).

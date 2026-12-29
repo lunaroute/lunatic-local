@@ -44,7 +44,9 @@ fn run_cuda(
 
     let t_load = Instant::now();
     let eff_n_draft = if dflash_path.is_some() { 0 } else { n_draft };
-    let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded(
+    // `LUNATIC_SLOTS=N` (as `serve --slots N`) allocates the GGUF batched arena so `VRAM=` reflects it.
+    let n_slots: usize = std::env::var("LUNATIC_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(
         &g,
         &sc,
         ctx,
@@ -55,6 +57,7 @@ fn run_cuda(
         pp_size,
         tp_size,
         devices_spec,
+        n_slots,
     )?;
     if let Some(dp) = dflash_path {
         eng.attach_dflash(dp, &g, &sc)?;
