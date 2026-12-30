@@ -3837,6 +3837,9 @@ impl CudaEngine {
         if let Self::FlintTp1(r) = self {
             return r.eval_logits_batch(prefix, suffixes);
         }
+        if let Self::Qwen35Tp1 { runner, .. } = self {
+            return runner.eval_logits_batch(prefix, suffixes);
+        }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;
         for suf in suffixes {

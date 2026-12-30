@@ -3004,3 +3004,347 @@ fn q4_qsc_ple_conv_add_tree_matches_sequential_along_paths() -> Result<()> {
     }
     Ok(())
 }
+
+/// Direct kernel test for segmented (`frame[3] = 16`) `q4_gdn_conv_silu_par`, `q4_gdn_chunk16_tc`,
+/// `q4_qsa_prep`, and `q4_qsa_prefill_tc`: verifies bit-exact parity vs unsegmented sequential runs,
+/// order invariance, and strict read-only preservation of `conv_state` and `gdn_state`.
+#[test]
+fn q4_segmented_gdn_and_qsa_kernel_parity() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    let suf_lens = [5usize, 19usize, 3usize, 17usize];
+    let sub_n: usize = suf_lens.iter().sum();
+
+    // --- 1. GDN segmented conv + chunk16_tc ---
+    {
+        let (nk, nv, ds) = (2usize, 4usize, 128usize);
+        let key_dim = nk * ds;
+        let val_dim = nv * ds;
+        let conv_dim = 2 * key_dim + val_dim;
+        let qkvz_dim = conv_dim + val_dim;
+
+        let conv_state0: Vec<f32> = (0..conv_dim * 3).map(|i| ((i as f32) * 0.013).sin() * 0.3).collect();
+        let conv_w: Vec<f32> = (0..conv_dim * 4).map(|i| ((i as f32) * 0.019).cos() * 0.25).collect();
+        let gdn_state0: Vec<f32> = (0..nv * ds * ds).map(|i| ((i as f32) * 0.007).sin() * 0.1).collect();
+        let qkvz_all: Vec<f32> = (0..sub_n * qkvz_dim).map(|i| ((i as f32) * 0.023 + 0.5).sin() * 0.4).collect();
+        let gb_all: Vec<f32> = (0..sub_n * 2 * nv).map(|i| {
+            let is_b = (i % (2 * nv)) >= nv;
+            if is_b { 0.1 + 0.05 * ((i as f32) * 0.11).sin().abs() } else { -0.2 - 0.1 * ((i as f32) * 0.07).cos().abs() }
+        }).collect();
+
+        let d_cw = DeviceBuffer::alloc(&ctx, conv_w.len() * 4)?;
+        d_cw.write(0, bytemuck::cast_slice(&conv_w))?;
+        let d_cs = DeviceBuffer::alloc(&ctx, conv_state0.len() * 4)?;
+        let d_gs = DeviceBuffer::alloc(&ctx, gdn_state0.len() * 4)?;
+        let d_qkvz = DeviceBuffer::alloc(&ctx, sub_n * qkvz_dim * 4)?;
+        let d_silu = DeviceBuffer::alloc(&ctx, sub_n * conv_dim * 4)?;
+        let d_gb = DeviceBuffer::alloc(&ctx, sub_n * 2 * nv * 4)?;
+        let d_out = DeviceBuffer::alloc(&ctx, sub_n * val_dim * 4)?;
+        let d_fr = DeviceBuffer::alloc(&ctx, (4 + sub_n + 2 * suf_lens.len()) * 4)?;
+
+        // Sequential reference per segment
+        let mut seq_outs: Vec<Vec<f32>> = Vec::new();
+        let mut off = 0usize;
+        for &slen in &suf_lens {
+            d_cs.write(0, bytemuck::cast_slice(&conv_state0))?;
+            d_gs.write(0, bytemuck::cast_slice(&gdn_state0))?;
+            d_qkvz.write(0, bytemuck::cast_slice(&qkvz_all[off * qkvz_dim..(off + slen) * qkvz_dim]))?;
+            d_gb.write(0, bytemuck::cast_slice(&gb_all[off * 2 * nv..(off + slen) * 2 * nv]))?;
+            d_fr.write(0, bytemuck::cast_slice(&[0u32, 0, 1, 0]))?;
+            let mut ga = Q4GdnArgs {
+                qkvz: d_qkvz.ptr(), conv_w: d_cw.ptr(), conv_state: d_cs.ptr(),
+                qkv_silu: d_silu.ptr(), gb: d_gb.ptr(), gdn_state: d_gs.ptr(),
+                delta_out: d_out.ptr(), frame: d_fr.ptr(),
+                m: slen as i32, gdn_idx: 0, n_gdn: 1,
+                n_k_heads: nk as i32, n_v_heads: nv as i32, d_state: ds as i32,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch("q4_gdn_conv_silu_par", &LaunchConfig::new([(conv_dim as u32).div_ceil(256), (slen as u32).div_ceil(16), 1], [256, 1, 1], &stream), &mut ga)?;
+                kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, 1], [128, 1, 1], &stream), &mut ga)?;
+            }
+            stream.synchronize()?;
+            let mut got = vec![0.0f32; slen * val_dim];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+            seq_outs.push(got);
+            off += slen;
+        }
+
+        // Segmented forward & reversed
+        for rev in [false, true] {
+            d_cs.write(0, bytemuck::cast_slice(&conv_state0))?;
+            d_gs.write(0, bytemuck::cast_slice(&gdn_state0))?;
+            let order: Vec<usize> = if rev { (0..suf_lens.len()).rev().collect() } else { (0..suf_lens.len()).collect() };
+            let mut qkvz_p = Vec::with_capacity(sub_n * qkvz_dim);
+            let mut gb_p = Vec::with_capacity(sub_n * 2 * nv);
+            let stab = 4 + sub_n;
+            let mut frame = vec![0u32; stab + 2 * suf_lens.len()];
+            frame[0] = 0; frame[1] = 0; frame[2] = stab as u32; frame[3] = 16;
+            let mut cur = 0usize;
+            let mut max_s = 0usize;
+            let mut starts = vec![0usize; suf_lens.len()];
+            for (s, &idx) in order.iter().enumerate() {
+                let src_off: usize = suf_lens[..idx].iter().sum();
+                let slen = suf_lens[idx];
+                qkvz_p.extend_from_slice(&qkvz_all[src_off * qkvz_dim..(src_off + slen) * qkvz_dim]);
+                gb_p.extend_from_slice(&gb_all[src_off * 2 * nv..(src_off + slen) * 2 * nv]);
+                frame[stab + 2 * s] = cur as u32;
+                frame[stab + 2 * s + 1] = slen as u32;
+                starts[idx] = cur;
+                max_s = max_s.max(slen);
+                cur += slen;
+            }
+            d_qkvz.write(0, bytemuck::cast_slice(&qkvz_p))?;
+            d_gb.write(0, bytemuck::cast_slice(&gb_p))?;
+            d_fr.write(0, bytemuck::cast_slice(&frame))?;
+            let mut ga = Q4GdnArgs {
+                qkvz: d_qkvz.ptr(), conv_w: d_cw.ptr(), conv_state: d_cs.ptr(),
+                qkv_silu: d_silu.ptr(), gb: d_gb.ptr(), gdn_state: d_gs.ptr(),
+                delta_out: d_out.ptr(), frame: d_fr.ptr(),
+                m: sub_n as i32, gdn_idx: 0, n_gdn: 1,
+                n_k_heads: nk as i32, n_v_heads: nv as i32, d_state: ds as i32,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch("q4_gdn_conv_silu_par", &LaunchConfig::new([(conv_dim as u32).div_ceil(256), (max_s as u32).div_ceil(16), suf_lens.len() as u32], [256, 1, 1], &stream), &mut ga)?;
+                kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, suf_lens.len() as u32], [128, 1, 1], &stream), &mut ga)?;
+            }
+            stream.synchronize()?;
+            let mut got_all = vec![0.0f32; sub_n * val_dim];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got_all))?;
+            for (idx, &slen) in suf_lens.iter().enumerate() {
+                assert_eq!(
+                    &got_all[starts[idx] * val_dim..(starts[idx] + slen) * val_dim],
+                    seq_outs[idx].as_slice(),
+                    "GDN segmented mismatch (rev={rev}, seg={idx})"
+                );
+            }
+            // Verify conv_state and gdn_state stayed strictly read-only!
+            let mut cs_after = vec![0.0f32; conv_state0.len()];
+            let mut gs_after = vec![0.0f32; gdn_state0.len()];
+            d_cs.read(0, bytemuck::cast_slice_mut(&mut cs_after))?;
+            d_gs.read(0, bytemuck::cast_slice_mut(&mut gs_after))?;
+            assert_eq!(cs_after, conv_state0, "conv_state mutated in segmented mode");
+            assert_eq!(gs_after, gdn_state0, "gdn_state mutated in segmented mode");
+        }
+    }
+
+    // --- 2. QSA segmented prep + prefill_tc ---
+    {
+        let (nh, nkv, hd, ctx_cap, pos0) = (4usize, 2usize, 256usize, 128usize, 24usize);
+        let qg_pre: Vec<f32> = (0..pos0 * nh * 512).map(|i| ((i as f32) * 0.017).sin() * 0.4).collect();
+        let k_pre: Vec<f32> = (0..pos0 * nkv * hd).map(|i| ((i as f32) * 0.019).cos() * 0.4).collect();
+        let v_pre: Vec<f32> = (0..pos0 * nkv * hd).map(|i| ((i as f32) * 0.023).sin() * 0.3).collect();
+        let qg_suf: Vec<f32> = (0..sub_n * nh * 512).map(|i| ((i as f32) * 0.029 + 1.0).sin() * 0.4).collect();
+        let k_suf: Vec<f32> = (0..sub_n * nkv * hd).map(|i| ((i as f32) * 0.031 + 2.0).cos() * 0.4).collect();
+        let v_suf: Vec<f32> = (0..sub_n * nkv * hd).map(|i| ((i as f32) * 0.037 + 3.0).sin() * 0.3).collect();
+        let norms: Vec<f32> = (0..2 * hd).map(|i| 0.8 + 0.001 * (i as f32)).collect();
+
+        let d_norms = DeviceBuffer::alloc(&ctx, norms.len() * 4)?;
+        d_norms.write(0, bytemuck::cast_slice(&norms))?;
+        let d_kv = DeviceBuffer::alloc(&ctx, ctx_cap * 2 * nkv * 128 * 4)?;
+        let d_qg = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * 512 * 4)?;
+        let d_k = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nkv * hd * 4)?;
+        let d_v = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nkv * hd * 4)?;
+        let d_qo = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd * 4)?;
+        let d_go = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd * 4)?;
+        let d_obf = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd * 2)?;
+        let d_oq8 = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd)?;
+        let d_ods = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * 16 * 8)?;
+        let d_fr = DeviceBuffer::alloc(&ctx, (4 + sub_n + 2 * suf_lens.len()) * 4)?;
+
+        let prime_kv = || -> Result<()> {
+            d_kv.zero()?;
+            d_qg.write(0, bytemuck::cast_slice(&qg_pre))?;
+            d_k.write(0, bytemuck::cast_slice(&k_pre))?;
+            d_v.write(0, bytemuck::cast_slice(&v_pre))?;
+            d_fr.write(0, bytemuck::cast_slice(&[0u32, 0, 1, 0]))?;
+            let mut qa = Q4QsaArgs {
+                q_gate: d_qg.ptr(), k_in: d_k.ptr(), v_in: d_v.ptr(), qk_norms: d_norms.ptr(),
+                q_out: d_qo.ptr(), gate_out: d_go.ptr(), kv_cache: d_kv.ptr(),
+                out_bf16: d_obf.ptr(), out_q8: d_oq8.ptr(), out_ds: d_ods.ptr(), frame: d_fr.ptr(),
+                m: pos0 as i32, layer: 0, ctx: ctx_cap as i32, n_head: nh as i32, n_kv: nkv as i32,
+                hd: hd as i32, n_rot: 64, top_blk: i32::MAX, split_k_and_flags: 1,
+                eps: 1e-6, rope_base: 1000000.0, kq_scale: (hd as f32).sqrt().recip(),
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, pos0 as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+            }
+            stream.synchronize()
+        };
+
+        let mut seq_outs: Vec<Vec<u16>> = Vec::new();
+        let mut off = 0usize;
+        for &slen in &suf_lens {
+            prime_kv()?;
+            d_qg.write(0, bytemuck::cast_slice(&qg_suf[off * nh * 512..(off + slen) * nh * 512]))?;
+            d_k.write(0, bytemuck::cast_slice(&k_suf[off * nkv * hd..(off + slen) * nkv * hd]))?;
+            d_v.write(0, bytemuck::cast_slice(&v_suf[off * nkv * hd..(off + slen) * nkv * hd]))?;
+            d_fr.write(0, bytemuck::cast_slice(&[pos0 as u32, 0, 1, 0]))?;
+            let mut qa = Q4QsaArgs {
+                q_gate: d_qg.ptr(), k_in: d_k.ptr(), v_in: d_v.ptr(), qk_norms: d_norms.ptr(),
+                q_out: d_qo.ptr(), gate_out: d_go.ptr(), kv_cache: d_kv.ptr(),
+                out_bf16: d_obf.ptr(), out_q8: d_oq8.ptr(), out_ds: d_ods.ptr(), frame: d_fr.ptr(),
+                m: slen as i32, layer: 0, ctx: ctx_cap as i32, n_head: nh as i32, n_kv: nkv as i32,
+                hd: hd as i32, n_rot: 64, top_blk: i32::MAX, split_k_and_flags: 1,
+                eps: 1e-6, rope_base: 1000000.0, kq_scale: (hd as f32).sqrt().recip(),
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, slen as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+                kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(slen as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &stream), &mut qa)?;
+            }
+            stream.synchronize()?;
+            let mut got = vec![0u16; slen * nh * hd];
+            d_obf.read(0, bytemuck::cast_slice_mut(&mut got))?;
+            seq_outs.push(got);
+            off += slen;
+        }
+
+        for rev in [false, true] {
+            prime_kv()?;
+            let order: Vec<usize> = if rev { (0..suf_lens.len()).rev().collect() } else { (0..suf_lens.len()).collect() };
+            let mut qg_p = Vec::with_capacity(sub_n * nh * 512);
+            let mut k_p = Vec::with_capacity(sub_n * nkv * hd);
+            let mut v_p = Vec::with_capacity(sub_n * nkv * hd);
+            let stab = 4 + sub_n;
+            let mut frame = vec![0u32; stab + 2 * suf_lens.len()];
+            frame[0] = pos0 as u32; frame[1] = 0; frame[2] = stab as u32; frame[3] = 16;
+            let mut cur = 0usize;
+            let mut max_s = 0usize;
+            let mut starts = vec![0usize; suf_lens.len()];
+            for (s, &idx) in order.iter().enumerate() {
+                let src_off: usize = suf_lens[..idx].iter().sum();
+                let slen = suf_lens[idx];
+                qg_p.extend_from_slice(&qg_suf[src_off * nh * 512..(src_off + slen) * nh * 512]);
+                k_p.extend_from_slice(&k_suf[src_off * nkv * hd..(src_off + slen) * nkv * hd]);
+                v_p.extend_from_slice(&v_suf[src_off * nkv * hd..(src_off + slen) * nkv * hd]);
+                for lt in 0..slen { frame[4 + cur + lt] = (pos0 + lt) as u32; }
+                frame[stab + 2 * s] = cur as u32;
+                frame[stab + 2 * s + 1] = slen as u32;
+                starts[idx] = cur;
+                max_s = max_s.max(slen);
+                cur += slen;
+            }
+            d_qg.write(0, bytemuck::cast_slice(&qg_p))?;
+            d_k.write(0, bytemuck::cast_slice(&k_p))?;
+            d_v.write(0, bytemuck::cast_slice(&v_p))?;
+            d_fr.write(0, bytemuck::cast_slice(&frame))?;
+            let mut qa = Q4QsaArgs {
+                q_gate: d_qg.ptr(), k_in: d_k.ptr(), v_in: d_v.ptr(), qk_norms: d_norms.ptr(),
+                q_out: d_qo.ptr(), gate_out: d_go.ptr(), kv_cache: d_kv.ptr(),
+                out_bf16: d_obf.ptr(), out_q8: d_oq8.ptr(), out_ds: d_ods.ptr(), frame: d_fr.ptr(),
+                m: sub_n as i32, layer: 0, ctx: ctx_cap as i32, n_head: nh as i32, n_kv: nkv as i32,
+                hd: hd as i32, n_rot: 64, top_blk: i32::MAX, split_k_and_flags: 1,
+                eps: 1e-6, rope_base: 1000000.0, kq_scale: (hd as f32).sqrt().recip(),
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, sub_n as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+                kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(max_s as u32).div_ceil(32), nh as u32, suf_lens.len() as u32], [128, 1, 1], &stream), &mut qa)?;
+            }
+            stream.synchronize()?;
+            let mut got_all = vec![0u16; sub_n * nh * hd];
+            d_obf.read(0, bytemuck::cast_slice_mut(&mut got_all))?;
+            for (idx, &slen) in suf_lens.iter().enumerate() {
+                assert_eq!(
+                    &got_all[starts[idx] * nh * hd..(starts[idx] + slen) * nh * hd],
+                    seq_outs[idx].as_slice(),
+                    "QSA segmented mismatch (rev={rev}, seg={idx})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Real-checkpoint 5-invariant test + Q=8 speedup benchmark for `Qwen35Cuda::eval_logits_batch`.
+/// Run with: `Q35_TEST_GGUF=~/models/qwen3x-gb10/ggml-org-Qwen3.5-4B/Qwen3.5-4B-Q8_0.gguf cargo test --release --locked --no-default-features --features cuda -p cuda --test qwen4_kernels qwen35_real_eval_logits_batch_invariants -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn qwen35_real_eval_logits_batch_invariants() -> Result<()> {
+    let path = std::env::var("Q35_TEST_GGUF").expect("set Q35_TEST_GGUF");
+    init()?;
+    let dev = Device::get(0)?;
+    let g = gguf::Gguf::open(std::path::Path::new(&path))?;
+    let sc = sidecar::Sidecar::open(&std::path::Path::new(&path).with_extension("qsc"))?;
+    let mut runner = cuda::qwen35::Qwen35Cuda::open_on_device(dev, &g, &sc, 8192, 512, false)?;
+
+    let prefix: Vec<u32> = (100u32..360u32).collect();
+    let sufs: Vec<Vec<u32>> = (0..8)
+        .map(|q| (0..18 + (q % 5) * 4).map(|i| 500 + (q as u32) * 37 + (i as u32)).collect())
+        .collect();
+    let suf_refs: Vec<&[u32]> = sufs.iter().map(|s| s.as_slice()).collect();
+
+    let _ = runner.prime_prefix(&prefix)?;
+    let t_seq = std::time::Instant::now();
+    let mut seq_logits = Vec::with_capacity(sufs.len());
+    for s in &suf_refs {
+        let mut full = prefix.clone();
+        full.extend_from_slice(s);
+        let (l, _) = runner.eval_local_logits(&full)?;
+        seq_logits.push(l);
+    }
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+    let _ = runner.prime_prefix(&prefix)?;
+    let t_bat = std::time::Instant::now();
+    let (bat_logits, cached) = runner.eval_logits_batch(&prefix, &suf_refs)?;
+    let bat_ms = t_bat.elapsed().as_secs_f64() * 1000.0;
+
+    let rev_refs: Vec<&[u32]> = suf_refs.iter().copied().rev().collect();
+    let (rev_logits, _) = runner.eval_logits_batch(&prefix, &rev_refs)?;
+
+    let mut max_seq_diff = 0.0f32;
+    let mut min_cos = 1.0f64;
+    let mut max_rev_diff = 0.0f32;
+    let mut argmax_match = 0usize;
+    for i in 0..sufs.len() {
+        let ri = sufs.len() - 1 - i;
+        let d_seq = bat_logits[i].iter().zip(&seq_logits[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in bat_logits[i].iter().zip(&seq_logits[i]) {
+            dot += a as f64 * b as f64;
+            na += a as f64 * a as f64;
+            nb += b as f64 * b as f64;
+        }
+        min_cos = min_cos.min(dot / (na.sqrt() * nb.sqrt()));
+        let d_rev = bat_logits[i].iter().zip(&rev_logits[ri]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        max_seq_diff = max_seq_diff.max(d_seq);
+        max_rev_diff = max_rev_diff.max(d_rev);
+        let am_s = seq_logits[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let am_b = bat_logits[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        if am_s == am_b {
+            argmax_match += 1;
+        }
+    }
+    eprintln!(
+        "Qwen35 Q=8 eval_logits_batch: seq={seq_ms:.1} ms | batch={bat_ms:.1} ms ({:.2}x) | cached={cached} | min_cos={min_cos:.6} | max|bat-seq|={max_seq_diff:.4} | max|bat-rev|={max_rev_diff:.6} | argmax={argmax_match}/{}",
+        seq_ms / bat_ms,
+        sufs.len()
+    );
+    assert!(max_rev_diff < 1e-4, "order invariance failed: {max_rev_diff}");
+    assert!(min_cos > 0.999, "sequential cosine parity failed: {min_cos}");
+    assert!(max_seq_diff < 0.5, "sequential max diff too large: {max_seq_diff}");
+    assert!(argmax_match >= sufs.len() - 1, "argmax mismatch: {argmax_match}/{}", sufs.len());
+
+    // Edge cases
+    assert!(runner.eval_logits_batch(&prefix, &[])?.0.is_empty());
+    assert!(runner.eval_logits_batch(&prefix, &[&[]]).is_err());
+    assert!(runner.eval_logits_batch(&prefix, &[&vec![1u32; 9000]]).is_err());
+    let (q1, _) = runner.eval_logits_batch(&prefix, &[suf_refs[0]])?;
+    let d_q1 = q1[0].iter().zip(&seq_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_q1 < 1e-4, "Q=1 mismatch: {d_q1}");
+
+    // Post-batch prefix immutability
+    let mut full0 = prefix.clone();
+    full0.extend_from_slice(suf_refs[0]);
+    let (after_logits, after_hit) = runner.eval_local_logits(&full0)?;
+    assert_eq!(after_hit, prefix.len(), "prefix should remain cached after batch");
+    let d_after = after_logits.iter().zip(&seq_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_after < 1e-4, "post-batch eval_local_logits mismatch: {d_after}");
+
+    Ok(())
+}
