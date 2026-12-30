@@ -656,3 +656,177 @@ fn real_nemotron_decision_8b_cuda_vs_cpu_and_bat_invariance() {
     }
     eprintln!("Decision-8B 2-Q batch ({} tokens) avg: {:.2} ms", ids2.len(), t0.elapsed().as_secs_f64() * 100.0);
 }
+
+#[test]
+fn nh_moe_up_relu2_nvfp4_sm120_matches_batch_reference() {
+    let Some(dev) = test_device() else { return };
+    let sm = cuda::runtime::Sm::from_cc(dev.compute_capability().unwrap());
+    if !sm.has_nvfp4_hw() {
+        return;
+    }
+    let ctx = Context::primary(&dev).unwrap();
+    let stream = Stream::new(&ctx, 0).unwrap();
+    let kernels = Kernels::load_auto(&ctx, sm).unwrap();
+
+    // Test ungated ReLU^2 `up_exps` + `qsc_moe_w2_nvfp4_sm120` across `m = 136` (>128 tile boundary).
+    let (m, n_exp, k_exp, hidden, inter) = (136usize, 4usize, 2usize, 128usize, 128usize);
+    let total_pairs = m * k_exp;
+    // Exact E2M1-representable inputs (`{0, ±1, ±2}`) make `W4A4` exact so any indexing/scale bug
+    // shows up immediately instead of being masked by 4-bit activation rounding squared by ReLU^2.
+    let vals = [0.5f32, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0];
+    let x_f32: Vec<f32> = (0..m * hidden).map(|i| vals[(i * 7 + (i >> 4)) & 7]).collect();
+    let x_bf16: Vec<u16> = x_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+    // Positive E2M1 nibbles (`1..=7`) in `w_up` so `ReLU^2` is strictly active on every row.
+    let w_up_c: Vec<u8> = (0..n_exp * inter * (hidden / 2))
+        .map(|i| ((1 + ((i * 29 + 7) % 7)) | ((1 + ((i * 17 + 3) % 7)) << 4)) as u8)
+        .collect();
+    // Use realistic scale bytes (`0x28` = 0.125) and mixed-sign `w_up` with positive bias so
+    // `ReLU^2` outputs are moderate (`~1..20`) without huge `±2e5` cancellation in `w_dn`.
+    let w_up_p: Vec<u8> = (0..n_exp * inter * (hidden / 16)).map(|i| (0x24 + (i % 5)) as u8).collect();
+    let w_dn_c: Vec<u8> = (0..n_exp * hidden * (inter / 2))
+        .map(|i| ((1 + ((i * 13 + 5) % 7)) | ((1 + ((i * 31 + 11) % 7)) << 4)) as u8)
+        .collect();
+    let w_dn_p: Vec<u8> = (0..n_exp * hidden * (inter / 16)).map(|i| (0x24 + (i % 5)) as u8).collect();
+
+    let mut counts = vec![0i32; n_exp];
+    let mut top_ids = Vec::with_capacity(total_pairs);
+    let mut top_wts = Vec::with_capacity(total_pairs);
+    for p in 0..total_pairs {
+        let eid = if p % 3 == 0 { 0 } else { p % n_exp };
+        counts[eid] += 1;
+        top_ids.push(eid as i32);
+        top_wts.push(0.5f32);
+    }
+    let mut eoff = vec![0i32; n_exp + 1];
+    for e in 0..n_exp {
+        eoff[e + 1] = eoff[e] + counts[e];
+    }
+    let mut cur = eoff[..n_exp].to_vec();
+    let mut dst2src = vec![0i32; total_pairs];
+    for (p, &eid) in top_ids.iter().enumerate() {
+        let slot = cur[eid as usize] as usize;
+        dst2src[slot] = p as i32;
+        cur[eid as usize] += 1;
+    }
+
+    let d_xbf = DeviceBuffer::alloc(&ctx, x_bf16.len() * 2).unwrap();
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf16)).unwrap();
+    let d_xq8 = DeviceBuffer::alloc(&ctx, m * hidden).unwrap();
+    let d_xds = DeviceBuffer::alloc(&ctx, m * (hidden / 16) * 8).unwrap();
+    let mut qx = cuda::params::QscQuantXArgs {
+        x_bf16: d_xbf.ptr(),
+        x_q8: d_xq8.ptr(),
+        x_ds: d_xds.ptr(),
+        rows: m as i32,
+        cols: hidden as i32,
+    };
+    unsafe {
+        kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream), &mut qx).unwrap();
+    }
+
+    let d_wuc = DeviceBuffer::alloc(&ctx, w_up_c.len()).unwrap();
+    d_wuc.write(0, &w_up_c).unwrap();
+    let d_wup = DeviceBuffer::alloc(&ctx, w_up_p.len()).unwrap();
+    d_wup.write(0, &w_up_p).unwrap();
+    let d_wdc = DeviceBuffer::alloc(&ctx, w_dn_c.len()).unwrap();
+    d_wdc.write(0, &w_dn_c).unwrap();
+    let d_wdp = DeviceBuffer::alloc(&ctx, w_dn_p.len()).unwrap();
+    d_wdp.write(0, &w_dn_p).unwrap();
+    let d_eoff = DeviceBuffer::alloc(&ctx, eoff.len() * 4).unwrap();
+    d_eoff.write(0, bytemuck::cast_slice(&eoff)).unwrap();
+    let d_dst = DeviceBuffer::alloc(&ctx, dst2src.len() * 4).unwrap();
+    d_dst.write(0, bytemuck::cast_slice(&dst2src)).unwrap();
+    let d_wts = DeviceBuffer::alloc(&ctx, top_wts.len() * 4).unwrap();
+    d_wts.write(0, bytemuck::cast_slice(&top_wts)).unwrap();
+    let d_mid_q8_ref = DeviceBuffer::alloc(&ctx, total_pairs * inter).unwrap();
+    let d_mid_ds_ref = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8).unwrap();
+    let d_mid_q8 = DeviceBuffer::alloc(&ctx, total_pairs * inter).unwrap();
+    let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8).unwrap();
+    let d_part_ref = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4).unwrap();
+    let d_part_sm = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4).unwrap();
+
+    let mut ma_ref = cuda::params::QscMoeArgs {
+        w13_codes: d_wuc.ptr(),
+        w13_params: d_wup.ptr(),
+        w2_codes: d_wdc.ptr(),
+        w2_params: d_wdp.ptr(),
+        w13_exp_scale: 0,
+        w2_exp_scale: 0,
+        x_bf16: d_xbf.ptr(),
+        x_q8: d_xq8.ptr(),
+        x_ds: d_xds.ptr(),
+        dst2src: d_dst.ptr(),
+        expert_offsets: d_eoff.ptr(),
+        weights: d_wts.ptr(),
+        mid_q8: d_mid_q8_ref.ptr(),
+        mid_ds: d_mid_ds_ref.ptr(),
+        partials: d_part_ref.ptr(),
+        tokens: m as i32,
+        top_k: k_exp as i32,
+        n_experts: n_exp as i32,
+        hidden: hidden as i32,
+        inter: inter as i32,
+        w13_fmt: 7,
+        w2_fmt: 7,
+        act_kind: 0,
+        gate_cap: 0.0,
+        up_cap: 0.0,
+        w3_codes: 0,
+        w3_params: 0,
+        w3_fmt: -1,
+        _pad_w3: 0,
+    };
+    let grid_b = (total_pairs.clamp(32, 256)) as u32;
+    unsafe {
+        kernels.launch("nt_moe_up_relu2_nvfp4_batch", &LaunchConfig::new([(inter / 32) as u32, grid_b, 1], [256, 1, 1], &stream), &mut ma_ref).unwrap();
+        kernels.launch("qsc_moe_w2_nvfp4_hmma", &LaunchConfig::new([grid_b, (hidden as u32).div_ceil(64), 1], [128, 1, 1], &stream), &mut ma_ref).unwrap();
+    }
+    let mut ma_sm = cuda::params::QscMoeArgs {
+        mid_q8: d_mid_q8.ptr(),
+        mid_ds: d_mid_ds.ptr(),
+        partials: d_part_sm.ptr(),
+        ..ma_ref
+    };
+    let m_pad8 = (m + 7) & !7;
+    let fp4_bytes = (m_pad8 * (hidden / 2) + 255) & !255;
+    let mut qa = cuda::params::QscQuantXArgs {
+        x_bf16: d_xbf.ptr(),
+        x_q8: d_part_sm.ptr(),
+        x_ds: d_part_sm.ptr() + fp4_bytes as u64,
+        rows: m as i32,
+        cols: hidden as i32,
+    };
+    unsafe {
+        kernels.launch("qsc_quant_x_nvfp4_sm120", &LaunchConfig::new([m_pad8 as u32, 1, 1], [128, 1, 1], &stream), &mut qa).unwrap();
+        kernels.launch("nh_moe_up_relu2_nvfp4_sm120", &LaunchConfig::new([(inter as u32).div_ceil(64), grid_b, 1], [256, 1, 1], &stream), &mut ma_sm).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let mut mq_ref = vec![0i8; total_pairs * inter];
+    let mut mq_sm = vec![0i8; total_pairs * inter];
+    let mut md_ref = vec![0.0f32; total_pairs * (inter / 16) * 2];
+    let mut md_sm = vec![0.0f32; total_pairs * (inter / 16) * 2];
+    d_mid_q8_ref.read(0, bytemuck::cast_slice_mut(&mut mq_ref)).unwrap();
+    d_mid_q8.read(0, bytemuck::cast_slice_mut(&mut mq_sm)).unwrap();
+    d_mid_ds_ref.read(0, bytemuck::cast_slice_mut(&mut md_ref)).unwrap();
+    d_mid_ds.read(0, bytemuck::cast_slice_mut(&mut md_sm)).unwrap();
+    let mid_ref_f: Vec<f32> = (0..total_pairs * inter).map(|i| (mq_ref[i] as f32) * md_ref[(i / 16) * 2]).collect();
+    let mid_sm_f: Vec<f32> = (0..total_pairs * inter).map(|i| (mq_sm[i] as f32) * md_sm[(i / 16) * 2]).collect();
+    let cos_up = cosine(&mid_ref_f, &mid_sm_f);
+    assert!(cos_up > 0.999, "nh_moe_up_relu2_nvfp4_sm120 vs batch cos={cos_up:.6}");
+    unsafe {
+        kernels.launch("qsc_quant_mid_q8_to_nvfp4_sm120", &LaunchConfig::new([total_pairs as u32, 1, 1], [32, 1, 1], &stream), &mut ma_sm).unwrap();
+        kernels.launch("qsc_moe_w2_nvfp4_sm120", &LaunchConfig::new([(hidden as u32).div_ceil(64), grid_b, 1], [256, 1, 1], &stream), &mut ma_sm).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let mut ref_out = vec![0.0f32; total_pairs * hidden];
+    let mut sm_out = vec![0.0f32; total_pairs * hidden];
+    d_part_ref.read(0, bytemuck::cast_slice_mut(&mut ref_out)).unwrap();
+    d_part_sm.read(0, bytemuck::cast_slice_mut(&mut sm_out)).unwrap();
+    let cos = cosine(&ref_out, &sm_out);
+    assert!(
+        cos > 0.99,
+        "nh_moe_up_relu2_nvfp4_sm120 + w2_sm120 vs batch/hmma cos={cos:.6} ref={:?} sm={:?}",
+        &ref_out[..8],
+        &sm_out[..8]
+    );
+}

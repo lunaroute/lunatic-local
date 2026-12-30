@@ -2065,6 +2065,125 @@ extern "C" __global__ __launch_bounds__(128, 4) void nh_attn_nope_decode_part_d1
     if (tid == 0u) pml[ml_idx] = make_float2(m_max, l_sum);
 }
 
+// GQA-shared vectorized Split-K NoPE decode attention (`d = 128`, `gqa = H / KV <= 16`):
+// `grid = [KV, S, M], block = [256, 1, 1]` (8 warps).
+// Loads 16 keys of K and V ONCE per KV head into 8 KiB SMEM via `uint4` (16 B/thread) with 1 barrier
+// per 16 keys, then each warp reduces its 1..2 Q heads over all 16 keys using warp shuffles (0 barriers,
+// `16x` less KV traffic and `32x` fewer barriers than `nh_attn_nope_decode_part_d128`!).
+extern "C" __global__ __launch_bounds__(256, 4) void nh_attn_nope_decode_gqa_part_d128(const __grid_constant__ AsrOpArgs a) {
+    __shared__ __align__(16) uint4 sm_k[16][16]; // [16 keys][128 half = 16 uint4] = 4 KiB
+    __shared__ __align__(16) uint4 sm_v[16][16]; // 4 KiB
+
+    uint32_t kvh = blockIdx.x, sp = blockIdx.y, mi = blockIdx.z;
+    uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    uint32_t H = a.a0 & 0xFFFFu, KV = a.a0 >> 16;
+    uint32_t gqa = H / KV;
+    uint32_t pos0 = ((const uint32_t*)a.b4)[0];
+    uint32_t kv_len = pos0 + mi + 1u;
+    uint32_t S = a.a3;
+    uint32_t per = (kv_len + S - 1u) / S;
+    uint32_t k_beg = sp * per;
+    uint32_t k_end = min(kv_len, k_beg + per);
+
+    uint32_t h_base = kvh * gqa;
+    float2* pml = (float2*)a.b3;
+    if (k_beg >= k_end) {
+        for (uint32_t gh = wid; gh < gqa; gh += 8u) {
+            uint32_t h = h_base + gh;
+            int64_t ml_idx = ((int64_t)mi * H + h) * S + sp;
+            float* po = ((float*)a.b2) + ml_idx * 128;
+            ((float4*)po)[lane] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (lane == 0u) pml[ml_idx] = make_float2(-FLT_MAX, 0.f);
+        }
+        return;
+    }
+
+    constexpr float LOG2E = 1.4426950408889634074f;
+    float q_sc = a.f0 * LOG2E;
+
+    // Each warp handles up to 2 Q heads (`gh = wid` and `wid + 8` when `gqa > 8`).
+    float4 q_reg[2];
+    float m_max[2] = { -FLT_MAX, -FLT_MAX };
+    float l_sum[2] = { 0.f, 0.f };
+    float4 o_acc[2] = { make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f) };
+    int n_qh = 0;
+    uint32_t qh_id[2] = { 0u, 0u };
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        uint32_t gh = wid + (uint32_t)j * 8u;
+        if (gh < gqa) {
+            uint32_t h = h_base + gh;
+            qh_id[n_qh] = h;
+            float4 qv = ((const float4*)(((const float*)a.b0) + ((int64_t)mi * H + h) * 128))[lane];
+            q_reg[n_qh] = make_float4(qv.x * q_sc, qv.y * q_sc, qv.z * q_sc, qv.w * q_sc);
+            n_qh++;
+        }
+    }
+
+    uint32_t ctx = a.a2;
+    int64_t slot_stride = (int64_t)2 * KV * 128;
+    const __half* kv_layer = ((const __half*)a.b1) + (int64_t)a.a1 * ctx * slot_stride;
+    int64_t k_head_off = (int64_t)kvh * 128;
+    int64_t v_head_off = (int64_t)(KV + kvh) * 128;
+    uint32_t ld_k = tid >> 4;   // 0..15 (key in tile)
+    uint32_t ld_u4 = tid & 15;  // 0..15 (8 halfs per thread = 128 halfs per key)
+    uint32_t lane_u4 = lane >> 1; // 0..15
+    uint32_t lane_hi = lane & 1;  // 0 or 1 (low or high 4 halfs of uint4)
+
+    for (uint32_t kt = k_beg; kt < k_end; kt += 16u) {
+        uint32_t cnt = min(16u, k_end - kt);
+        if (ld_k < cnt) {
+            const __half* slot = kv_layer + (int64_t)(kt + ld_k) * slot_stride;
+            sm_k[ld_k][ld_u4] = __ldg(((const uint4*)(slot + k_head_off)) + ld_u4);
+            sm_v[ld_k][ld_u4] = __ldg(((const uint4*)(slot + v_head_off)) + ld_u4);
+        }
+        __syncthreads();
+
+        if (n_qh > 0) {
+            for (uint32_t ki = 0u; ki < cnt; ++ki) {
+                uint4 ku = sm_k[ki][lane_u4];
+                uint4 vu = sm_v[ki][lane_u4];
+                uint32_t k01 = lane_hi ? ku.z : ku.x;
+                uint32_t k23 = lane_hi ? ku.w : ku.y;
+                uint32_t v01 = lane_hi ? vu.z : vu.x;
+                uint32_t v23 = lane_hi ? vu.w : vu.y;
+                float2 kf0 = __half22float2(*(const __half2*)&k01);
+                float2 kf1 = __half22float2(*(const __half2*)&k23);
+                float2 vf0 = __half22float2(*(const __half2*)&v01);
+                float2 vf1 = __half22float2(*(const __half2*)&v23);
+
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    if (j >= n_qh) break;
+                    float dot = fmaf(q_reg[j].x, kf0.x, fmaf(q_reg[j].y, kf0.y, fmaf(q_reg[j].z, kf1.x, q_reg[j].w * kf1.y)));
+                    float sc = lf_warp_sum(dot);
+                    float mn = fmaxf(m_max[j], sc);
+                    float alpha = (m_max[j] > -1e29f) ? exp2f(m_max[j] - mn) : 0.f;
+                    float w = exp2f(sc - mn);
+                    l_sum[j] = fmaf(l_sum[j], alpha, w);
+                    o_acc[j].x = fmaf(o_acc[j].x, alpha, w * vf0.x);
+                    o_acc[j].y = fmaf(o_acc[j].y, alpha, w * vf0.y);
+                    o_acc[j].z = fmaf(o_acc[j].z, alpha, w * vf1.x);
+                    o_acc[j].w = fmaf(o_acc[j].w, alpha, w * vf1.y);
+                    m_max[j] = mn;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    constexpr float LN2 = 0.6931471805599453094f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= n_qh) break;
+        uint32_t h = qh_id[j];
+        int64_t ml_idx = ((int64_t)mi * H + h) * S + sp;
+        float* po = ((float*)a.b2) + ml_idx * 128;
+        ((float4*)po)[lane] = o_acc[j];
+        if (lane == 0u) pml[ml_idx] = make_float2(m_max[j] * LN2, l_sum[j]);
+    }
+}
+
 // Stage 2: Split-K Reduce -> BF16 + 32-elem-scale Q8_1_16 (`IMMA32` + `dp4a` compatible!)
 // `grid = [H, M, 1], block = [128, 1, 1]` (4 warps -> 4 exact 32-elem blocks per head!).
 // b0=part_o [M, H, S, 128], b1=part_ml [M, H, S], b2=out_bf16 [M, H*128], b3=out_q8, b4=out_ds.

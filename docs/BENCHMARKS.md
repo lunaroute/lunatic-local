@@ -803,6 +803,15 @@ Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: NVIDIA Nemotron-3.5-Lightning-30B-A3B `NVFP4` + `MTP`)
+
+Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills) on `ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF` (`NVFP4` + `mtp-Q8_0`, `TP=1`, zero env flags). Full recipe: [`recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md`](../recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md).
+
+- `BM = 128` ungated `ReLU²` NVFP4 MoE prefill (`nh_moe_up_relu2_nvfp4_sm120` + `qsc_quant_mid_q8_to_nvfp4_sm120` extended to `inter <= 4096` + `qsc_moe_w2_nvfp4_sm120`), GQA-shared vectorized Split-K NoPE decode attention (`nh_attn_nope_decode_gqa_part_d128`, `NH_SPLIT_K = 24`), pre-repacked dense `NVFP4` linears + `d_splitk`, and `Context::memory_for_slots()` UMA accounting:
+  - **`pp512`: `2,837.1 tok/s`** (`180.5 ms`, `+46%` vs `1,948.5`), **`pp4096`: `4,738.0 tok/s`** (`864.5 ms`, **`2.40×`** vs `1,975.9`), **`pp32768`: `4,493.3 tok/s`** (`7.29 s`, `18.9 GiB` UMA), **`tg128 @ 4K`: `58.45 tok/s` plain** (`+8%`), **`tg32 @ 32K`: `51.69 tok/s` plain** (**`+58%`** vs `32.65`), **`tg128` MTP-Q8_0 + Burst: `86.7–107.6 tok/s`** (`128/128 × 3` exact greedy parity; `148.8 tok/s` echo).
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).

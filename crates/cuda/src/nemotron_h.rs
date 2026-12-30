@@ -29,7 +29,7 @@ use crate::runtime::{
 };
 
 const NH_STATE_BANKS: usize = 4;
-const NH_SPLIT_K: usize = 8;
+const NH_SPLIT_K: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
 struct NhLocal {
@@ -349,6 +349,8 @@ struct NhScratch {
     d_pvals: DeviceBuffer,
     d_pidxs: DeviceBuffer,
     d_argmax: DeviceBuffer, // [4] i32
+    /// Scratch for `sm_120a`/`sm_121a` repacked NVFP4 `x`-quant + deterministic Split-K partial planes.
+    d_splitk: DeviceBuffer,
 }
 
 impl NhScratch {
@@ -378,6 +380,10 @@ impl NhScratch {
         let ssm_p = (cfg.ssm_head_dim as usize).max(1);
         let d_eoff = a((n_exp * 2 + 64) * 4)?;
         d_eoff.zero()?;
+        let max_sk_out = d_in.max(ff_max).max(qd).max(e);
+        let splitk_bytes = max_rows.next_multiple_of(8) * max_q8_dim.max(ff_max) * 2
+            + 65_536
+            + max_rows.min(512) * max_sk_out * 4 * 4;
 
         Ok(Self {
             d_tokens: a(max_rows * 4)?,
@@ -424,6 +430,7 @@ impl NhScratch {
             d_pvals: a(4 * 256 * 4)?,
             d_pidxs: a(4 * 256 * 4)?,
             d_argmax: a(16)?,
+            d_splitk: a(splitk_bytes)?,
         })
     }
 }
@@ -636,7 +643,10 @@ impl NemotronHCuda {
         let t0 = Instant::now();
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (vram_baseline_free, _) = ctx.mem_info().unwrap_or((0, 0));
+        let vram_baseline_free = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
@@ -674,7 +684,7 @@ impl NemotronHCuda {
             "token_embd.weight"
         };
         let (vocab_off, vocab_local) = local.vocab_range(&cfg);
-        let w_output = if local.can_shard_vocab(&cfg) {
+        let mut w_output = if local.can_shard_vocab(&cfg) {
             upload_qsc_subrows(&ctx, g, sc, out_name, vocab_off, vocab_local)?
         } else {
             upload_qsc(&ctx, g, sc, out_name)?
@@ -805,7 +815,7 @@ impl NemotronHCuda {
         }
 
         // Optional inline or external MTP (`nextn`) head
-        let mtp = if load_mtp {
+        let mut mtp = if load_mtp {
             let mtp_src = if let Some((mg, msc)) = ext_mtp {
                 let il = mg
                     .tensors
@@ -892,6 +902,52 @@ impl NemotronHCuda {
         };
         let has_mtp = mtp.is_some();
 
+        // Repack every dense `NVFP4` linear into the warp-coalesced `sm_120a`/`sm_121a` MMA layout.
+        if kernels.sm.has_nvfp4_hw() {
+            let mut repack_moe = |m: &mut NhMoeWeights| -> Result<()> {
+                if let Some(w) = &mut m.w_lat_down { w.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?; }
+                if let Some(w) = &mut m.w_lat_up { w.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?; }
+                if let Some(w) = &mut m.w_sh_up { w.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?; }
+                if let Some(w) = &mut m.w_sh_dn { w.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?; }
+                Ok(())
+            };
+            for b in &mut blocks {
+                match &mut b.body {
+                    NhBlockBody::Mamba2 { w_in, w_out, .. } => {
+                        w_in.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                        w_out.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                    }
+                    NhBlockBody::Attention { w_q, w_k, w_v, w_o, .. } => {
+                        w_q.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                        w_k.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                        w_v.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                        w_o.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                    }
+                    NhBlockBody::DenseMlp { w_up, w_dn } => {
+                        w_up.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                        w_dn.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                    }
+                    NhBlockBody::Moe(m) => repack_moe(m)?,
+                }
+            }
+            w_output.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+            if let Some(m) = &mut mtp {
+                m.w_eh.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                m.w_q.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                m.w_k.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                m.w_v.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                m.w_o.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                if let Some(w) = &mut m.w_head_own { w.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?; }
+                match &mut m.ffn {
+                    NhMtpFfn::Dense { w_up, w_dn } => {
+                        w_up.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                        w_dn.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
+                    }
+                    NhMtpFfn::Moe(mm) => repack_moe(mm)?,
+                }
+            }
+        }
+
         let n_mamba = cfg.n_mamba_layers as usize;
         let d_xbc = local.d_xbc(&cfg);
         let d_inner = local.d_inner(&cfg);
@@ -913,7 +969,10 @@ impl NemotronHCuda {
         };
 
         let scratch = NhScratch::alloc(&ctx, &cfg, chunk, local)?;
-        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_now = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let n_prefix_slots = if free_now > (conv_bank_bytes + ssm_bank_bytes) * 4 + (2usize << 30) {
             2usize
         } else {
@@ -929,7 +988,10 @@ impl NemotronHCuda {
             });
         }
 
-        let (free_after, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_after = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let used_mib = vram_baseline_free.saturating_sub(free_after) as f64 / (1024.0 * 1024.0);
         eprintln!(
             "NemotronHCuda loaded ({} {}): {}L {} (E={}, mamba={}, attn={}, moe={}, mtp={}, ctx={}, chunk={}) {:.1} MiB VRAM in {:.0} ms",
@@ -1022,7 +1084,8 @@ impl NemotronHCuda {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        let (free_now, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        let free_now = self.ctx.memory_for_slots().unwrap_or(raw_free);
         if self.vram_baseline_free > free_now {
             self.vram_baseline_free - free_now
         } else {
@@ -1139,7 +1202,7 @@ impl NemotronHCuda {
         // 1. Optional shared expert on un-compressed `xn` -> d_sh_sub [m, e] F32
         let has_sh = moe.w_sh_up.is_some() && moe.w_sh_dn.is_some();
         if let (Some(wsu), Some(wsd)) = (&moe.w_sh_up, &moe.w_sh_dn) {
-            wsu.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), m, 1, 0.0, 0)?;
+            wsu.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
             let mut r2 = AsrOpArgs {
                 b0: self.scratch.d_ff_f32.ptr(),
                 b1: self.scratch.d_ff_bf16.ptr(),
@@ -1152,7 +1215,7 @@ impl NemotronHCuda {
             unsafe {
                 self.kernels.launch("nh_relu2_q8", &LaunchConfig::new([gx, m as u32, 1], [256, 1, 1], &self.stream), &mut r2)?;
             }
-            wsd.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_sh_sub.ptr(), m, 1, 0.0, 0)?;
+            wsd.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_sh_sub.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
         }
 
         // 2. Router logits (BF16 xn @ F32 w_router^T -> F32 d_router [m, n_exp]) + Top-K sigmoid+bias
@@ -1185,7 +1248,7 @@ impl NemotronHCuda {
 
         // 3. Optional LatentMoE down-projection (`xn [m, e] -> d_ff_{bf16,q8,ds} [m, moe_inp]`)
         let (mx_bf16, mx_q8, mx_ds) = if let Some(wld) = &moe.w_lat_down {
-            wld.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_moe_lat.ptr(), m, 1, 0.0, 0)?;
+            wld.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_moe_lat.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
             let mut q8 = AsrOpArgs {
                 b0: self.scratch.d_moe_lat.ptr(),
                 b1: self.scratch.d_ff_bf16.ptr(),
@@ -1305,6 +1368,12 @@ impl NemotronHCuda {
             }
             let grid_b = (total_pairs.clamp(32, 256)) as u32;
             let has_imma32 = self.kernels.sm.has_imma_s8();
+            let use_sm120_up = total_pairs > 128
+                && self.kernels.sm.has_nvfp4_hw()
+                && moe.w_up_exps.canonical == Canonical::Nvfp4
+                && (moe_inp & 63) == 0
+                && (n_ff_exp & 63) == 0
+                && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
             let imma_up = if total_pairs > 128 && has_imma32 && (moe_inp & 31) == 0 && (n_ff_exp & 31) == 0 {
                 match moe.w_up_exps.canonical {
                     Canonical::Q4_0 => Some("nh_moe_up_relu2_q4_0_imma32"),
@@ -1317,7 +1386,23 @@ impl NemotronHCuda {
             } else {
                 None
             };
-            if let Some(k_up_tc) = imma_up {
+            if use_sm120_up {
+                let m_pad8 = (m + 7) & !7;
+                let fp4_bytes = (m_pad8 * (moe_inp / 2) + 255) & !255;
+                let n_b64_q = moe_inp / 64;
+                let q_threads = if n_b64_q <= 128 { 128u32 } else if n_b64_q <= 256 { 256u32 } else { 512u32 };
+                let mut qa = crate::params::QscQuantXArgs {
+                    x_bf16: mx_bf16,
+                    x_q8: self.scratch.d_moe_part.ptr(),
+                    x_ds: self.scratch.d_moe_part.ptr() + fp4_bytes as u64,
+                    rows: m as i32,
+                    cols: moe_inp as i32,
+                };
+                unsafe {
+                    self.kernels.launch("qsc_quant_x_nvfp4_sm120", &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &self.stream), &mut qa)?;
+                    self.kernels.launch("nh_moe_up_relu2_nvfp4_sm120", &LaunchConfig::new([(n_ff_exp as u32).div_ceil(64), grid_b, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                }
+            } else if let Some(k_up_tc) = imma_up {
                 unsafe {
                     self.kernels.launch(k_up_tc, &LaunchConfig::new([(n_ff_exp as u32).div_ceil(64), grid_b, 1], [128, 1, 1], &self.stream), &mut ma)?;
                 }
@@ -1369,17 +1454,31 @@ impl NemotronHCuda {
                 }
             } else {
                 let n2_tiles = (moe_inp as u32).div_ceil(64);
-                let (k_dn, g2) = match moe.w_dn_exps.canonical {
-                    Canonical::Iq4Nl if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_iq4nl_imma32", [n2_tiles, grid_b, 1]),
-                    Canonical::Q8 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q8_imma32", [n2_tiles, grid_b, 1]),
-                    Canonical::Q4_0 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q4_0_imma32", [n2_tiles, grid_b, 1]),
-                    Canonical::Q5_0 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q5_0_imma32", [n2_tiles, grid_b, 1]),
-                    Canonical::Q5_1 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q5_1_imma32", [n2_tiles, grid_b, 1]),
-                    Canonical::Nvfp4 if (n_ff_exp & 63) == 0 => ("qsc_moe_w2_nvfp4_hmma", [grid_b, n2_tiles, 1]),
-                    _ => ("qsc_moe_w2_imma", [grid_b, n2_tiles, 1]),
-                };
-                unsafe {
-                    self.kernels.launch(k_dn, &LaunchConfig::new(g2, [128, 1, 1], &self.stream), &mut ma)?;
+                let use_sm120_dn = self.kernels.sm.has_nvfp4_hw()
+                    && moe.w_dn_exps.canonical == Canonical::Nvfp4
+                    && (n_ff_exp & 63) == 0
+                    && n_ff_exp <= 4096
+                    && !crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4");
+                if use_sm120_dn {
+                    let n_sub16 = (n_ff_exp / 16) as u32;
+                    let q_threads = n_sub16.next_multiple_of(32).clamp(32, 256);
+                    unsafe {
+                        self.kernels.launch("qsc_quant_mid_q8_to_nvfp4_sm120", &LaunchConfig::new([total_pairs as u32, 1, 1], [q_threads, 1, 1], &self.stream), &mut ma)?;
+                        self.kernels.launch("qsc_moe_w2_nvfp4_sm120", &LaunchConfig::new([n2_tiles, grid_b, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                    }
+                } else {
+                    let (k_dn, g2) = match moe.w_dn_exps.canonical {
+                        Canonical::Iq4Nl if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_iq4nl_imma32", [n2_tiles, grid_b, 1]),
+                        Canonical::Q8 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q8_imma32", [n2_tiles, grid_b, 1]),
+                        Canonical::Q4_0 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q4_0_imma32", [n2_tiles, grid_b, 1]),
+                        Canonical::Q5_0 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q5_0_imma32", [n2_tiles, grid_b, 1]),
+                        Canonical::Q5_1 if (n_ff_exp & 31) == 0 => ("qsc_moe_w2_q5_1_imma32", [n2_tiles, grid_b, 1]),
+                        Canonical::Nvfp4 if (n_ff_exp & 63) == 0 => ("qsc_moe_w2_nvfp4_hmma", [grid_b, n2_tiles, 1]),
+                        _ => ("qsc_moe_w2_imma", [grid_b, n2_tiles, 1]),
+                    };
+                    unsafe {
+                        self.kernels.launch(k_dn, &LaunchConfig::new(g2, [128, 1, 1], &self.stream), &mut ma)?;
+                    }
                 }
             }
         }
@@ -1408,7 +1507,7 @@ impl NemotronHCuda {
             unsafe {
                 self.kernels.launch("nd_f32_to_bf16_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut q8)?;
             }
-            wlu.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_sub.ptr(), m, 1, 0.0, 0)?;
+            wlu.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_sub.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
             if has_sh {
                 let mut add = AsrOpArgs {
                     b0: self.scratch.d_sub.ptr(),
@@ -1502,7 +1601,7 @@ impl NemotronHCuda {
             let mut sub_is_bf16 = want_bf16_ar;
             match &blk.body {
                 NhBlockBody::Mamba2 { m_idx, w_in, conv_w, conv_b, params_cat, ssm_norm, w_out } => {
-                    w_in.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_m_in.ptr(), m, 1, 0.0, 0)?;
+                    w_in.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_m_in.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                     let mut cv = AsrOpArgs {
                         b0: self.scratch.d_m_in.ptr(),
                         b1: conv_w.ptr(),
@@ -1606,12 +1705,12 @@ impl NemotronHCuda {
                     unsafe {
                         self.kernels.launch("nh_mamba2_gnorm_q8", &LaunchConfig::new([ssm_g as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut gn)?;
                     }
-                    w_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0)?;
+                    w_out.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                 }
                 NhBlockBody::Attention { a_idx, w_q, w_k, w_v, w_o } => {
-                    w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0)?;
-                    w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0)?;
-                    w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0)?;
+                    w_q.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
+                    w_k.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
+                    w_v.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                     let mut kvs = AsrOpArgs {
                         b0: self.scratch.d_k.ptr(),
                         b1: self.scratch.d_v.ptr(),
@@ -1650,7 +1749,11 @@ impl NemotronHCuda {
                             ..Default::default()
                         };
                         unsafe {
-                            self.kernels.launch("nh_attn_nope_decode_part_d128", &LaunchConfig::new([nh as u32, NH_SPLIT_K as u32, m as u32], [128, 1, 1], &self.stream), &mut p1)?;
+                            if nkv > 0 && nh % nkv == 0 && (nh / nkv) <= 16 {
+                                self.kernels.launch("nh_attn_nope_decode_gqa_part_d128", &LaunchConfig::new([nkv as u32, NH_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut p1)?;
+                            } else {
+                                self.kernels.launch("nh_attn_nope_decode_part_d128", &LaunchConfig::new([nh as u32, NH_SPLIT_K as u32, m as u32], [128, 1, 1], &self.stream), &mut p1)?;
+                            }
                             self.kernels.launch("nh_attn_nope_decode_reduce_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut p2)?;
                         }
                     } else {
@@ -1680,10 +1783,10 @@ impl NemotronHCuda {
                             self.kernels.launch("nd_f32_to_bf16_q8", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut q8)?;
                         }
                     }
-                    w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0)?;
+                    w_o.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                 }
                 NhBlockBody::DenseMlp { w_up, w_dn } => {
-                    w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), m, 1, 0.0, 0)?;
+                    w_up.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), m, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                     let mut r2 = AsrOpArgs {
                         b0: self.scratch.d_ff_f32.ptr(),
                         b1: self.scratch.d_ff_bf16.ptr(),
@@ -1696,7 +1799,7 @@ impl NemotronHCuda {
                     unsafe {
                         self.kernels.launch("nh_relu2_q8", &LaunchConfig::new([gx, m as u32, 1], [256, 1, 1], &self.stream), &mut r2)?;
                     }
-                    w_dn.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0)?;
+                    w_dn.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), sub_out_ptr, m, sub_out_mode, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                 }
                 NhBlockBody::Moe(moe) => {
                     sub_is_bf16 = self.launch_moe_ffn(moe, m, want_bf16_ar)?;
@@ -1856,7 +1959,7 @@ impl NemotronHCuda {
             self.kernels.launch("nh_mtp_concat_norm_f32", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut cc)?;
             self.kernels.launch("nd_f32_to_bf16_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut q8_2e)?;
         }
-        mtp.w_eh.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_mtp_h.ptr(), 1, 1, 0.0, 0)?;
+        mtp.w_eh.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), self.scratch.d_mtp_h.ptr(), 1, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
 
         // 2. MTP Attention (NoPE GQA with dedicated d_mtp_kv_cache)
         let mut anm = FlintElemArgs {
@@ -1874,9 +1977,9 @@ impl NemotronHCuda {
         unsafe {
             self.kernels.launch("fl_res_add_rmsnorm_q8", &LaunchConfig::new([1, 1, 1], [norm_tpb, 1, 1], &self.stream), &mut anm)?;
         }
-        mtp.w_q.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), 1, 1, 0.0, 0)?;
-        mtp.w_k.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), 1, 1, 0.0, 0)?;
-        mtp.w_v.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), 1, 1, 0.0, 0)?;
+        mtp.w_q.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_q.ptr(), 1, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
+        mtp.w_k.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_k.ptr(), 1, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
+        mtp.w_v.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_v.ptr(), 1, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
         let mut kvs = AsrOpArgs {
             b0: self.scratch.d_k.ptr(),
             b1: self.scratch.d_v.ptr(),
@@ -1917,13 +2020,17 @@ impl NemotronHCuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("nh_attn_nope_decode_part_d128", &LaunchConfig::new([nh as u32, NH_SPLIT_K as u32, 1], [128, 1, 1], &self.stream), &mut p1)?;
+            if nkv > 0 && nh % nkv == 0 && (nh / nkv) <= 16 {
+                self.kernels.launch("nh_attn_nope_decode_gqa_part_d128", &LaunchConfig::new([nkv as u32, NH_SPLIT_K as u32, 1], [256, 1, 1], &self.stream), &mut p1)?;
+            } else {
+                self.kernels.launch("nh_attn_nope_decode_part_d128", &LaunchConfig::new([nh as u32, NH_SPLIT_K as u32, 1], [128, 1, 1], &self.stream), &mut p1)?;
+            }
             self.kernels.launch("nh_attn_nope_decode_reduce_q8", &LaunchConfig::new([nh as u32, 1, 1], [128, 1, 1], &self.stream), &mut p2)?;
         }
         let want_bf16_ar = self.tp_use_bf16_ar();
         let sub_out_ptr = if want_bf16_ar { self.scratch.d_sub_bf16.ptr() } else { self.scratch.d_sub.ptr() };
         let sub_out_mode = if want_bf16_ar { 0 } else { 1 };
-        mtp.w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, 1, sub_out_mode, 0.0, 0)?;
+        mtp.w_o.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), sub_out_ptr, 1, sub_out_mode, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
         self.tp_allreduce_sub(0, 1, want_bf16_ar)?;
 
         // 3. Fused residual add + post_attention_norm -> MTP FFN (MoE or Dense ReLU^2)
@@ -1945,7 +2052,7 @@ impl NemotronHCuda {
         }
         match &mtp.ffn {
             NhMtpFfn::Dense { w_up, w_dn } => {
-                w_up.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), 1, 1, 0.0, 0)?;
+                w_up.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_ff_f32.ptr(), 1, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                 let mut r2 = AsrOpArgs {
                     b0: self.scratch.d_ff_f32.ptr(),
                     b1: self.scratch.d_ff_bf16.ptr(),
@@ -1958,7 +2065,7 @@ impl NemotronHCuda {
                 unsafe {
                     self.kernels.launch("nh_relu2_q8", &LaunchConfig::new([gx, 1, 1], [256, 1, 1], &self.stream), &mut r2)?;
                 }
-                w_dn.launch_prequant(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), sub_out_ptr, 1, sub_out_mode, 0.0, 0)?;
+                w_dn.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_ff_bf16.ptr(), self.scratch.d_ff_q8.ptr(), self.scratch.d_ff_ds.ptr(), sub_out_ptr, 1, sub_out_mode, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
                 self.tp_allreduce_sub(1, 1, want_bf16_ar)?;
             }
             NhMtpFfn::Moe(moe) => {
@@ -1988,7 +2095,7 @@ impl NemotronHCuda {
             self.kernels.launch("nh_layernorm_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut lnm)?;
         }
         let head_w = mtp.w_head_own.as_ref().unwrap_or(&self.w_output);
-        head_w.launch_prequant(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_mtp_logits.ptr(), 1, 1, 0.0, 0)?;
+        head_w.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_xn_bf16.ptr(), self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr(), self.scratch.d_mtp_logits.ptr(), 1, 1, 0.0, 0, Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len())))?;
         self.launch_argmax(self.scratch.d_mtp_logits.ptr(), self.scratch.d_mtp_argmax.ptr(), 1, 2)
     }
 
