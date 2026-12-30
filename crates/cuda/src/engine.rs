@@ -3890,6 +3890,9 @@ impl CudaEngine {
             return Ok((Vec::new(), 0));
         }
         anyhow::ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        if let Self::InklingTp1(r) = self {
+            return r.eval_logits_batch(prefix, suffixes);
+        }
         if let Self::FlintTp1(r) = self {
             return r.eval_logits_batch(prefix, suffixes);
         }

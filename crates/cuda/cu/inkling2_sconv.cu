@@ -139,20 +139,23 @@ LF_KERNEL(ink2_sconv_2d_fwd, Ink2Sconv2dArgs) {
     int sub_bs = a.is_boundary >> 8;
     int is_bnd = a.is_boundary & 1;
     bool is_ragged = (a.is_boundary & 4) != 0;
-    bool commit_m1 = !is_ragged && (a.tokens == 1 || sub_bs == 1) && ((a.is_boundary & 2) != 0);
-    int b_slot = (!is_ragged && sub_bs > 0) ? (t / sub_bs) : 0;
-    int local_t = is_ragged
-        ? (t - ((const int32_t*)a.cache)[t])
-        : ((sub_bs > 0) ? (t % sub_bs) : t);
+    bool seg_mode = (a.is_boundary & 8) != 0;
+    bool commit_m1 = !seg_mode && !is_ragged && (a.tokens == 1 || sub_bs == 1) && ((a.is_boundary & 2) != 0);
+    int b_slot = (!seg_mode && !is_ragged && sub_bs > 0) ? (t / sub_bs) : 0;
+    int local_t = seg_mode
+        ? ((const int32_t*)a.save_x)[4 + t]
+        : (is_ragged
+            ? (t - ((const int32_t*)a.cache)[t])
+            : ((sub_bs > 0) ? (t % sub_bs) : t));
     const bf16_t* cache_ptr = is_ragged
         ? nullptr
-        : ((sub_bs > 0) ? ((const bf16_t* const*)a.cache)[b_slot] : a.cache);
+        : ((!seg_mode && sub_bs > 0) ? ((const bf16_t* const*)a.cache)[b_slot] : a.cache);
 
     int hist = a.kernel - 1;
     float scale = rsqrtf((float)(a.kernel + 1));
     int64_t idx = (int64_t)t * a.dim + c;
     bf16_t cur_bf = a.x[idx];
-    if (a.save_x) a.save_x[idx] = cur_bf;
+    if (!seg_mode && a.save_x) a.save_x[idx] = cur_bf;
 
     float acc = 0.f;
     for (int tap = 0; tap < a.kernel; ++tap) {
@@ -204,7 +207,8 @@ LF_KERNEL(ink2_moe_combine_sconv_2d, Ink2Sconv2dArgs) {
     int is_bnd = a.is_boundary & 1;
     int sub_bs = a.is_boundary >> 8;
     bool is_ragged = (a.is_boundary & 4) != 0;
-    bool commit_m1 = !is_ragged && (a.tokens == 1 || sub_bs == 1) && ((a.is_boundary & 2) != 0);
+    bool seg_mode = (a.is_boundary & 8) != 0;
+    bool commit_m1 = !seg_mode && !is_ragged && (a.tokens == 1 || sub_bs == 1) && ((a.is_boundary & 2) != 0);
 
     if (a.tokens > 0) {
         lf_pdl_wait();
@@ -227,7 +231,7 @@ LF_KERNEL(ink2_moe_combine_sconv_2d, Ink2Sconv2dArgs) {
             }
             bf16_t cur_bf = lf_tobf(sum);
             s_x[8 + t_local][c_local] = cur_bf;
-            if (a.save_x && (is_ragged || a.tokens <= 32 || t + hist >= a.tokens)) {
+            if (!seg_mode && a.save_x && (is_ragged || a.tokens <= 32 || t + hist >= a.tokens)) {
                 a.save_x[(int64_t)t * a.dim + c] = cur_bf;
             }
         }
@@ -248,12 +252,14 @@ LF_KERNEL(ink2_moe_combine_sconv_2d, Ink2Sconv2dArgs) {
         float scale = rsqrtf((float)(ksz + 1));
         int64_t idx = (int64_t)t * a.dim + c;
         bf16_t cur_bf = s_x[8 + t_local][c_local];
-        int local_t = is_ragged
-            ? (t - ((const int32_t*)a.cache)[t])
-            : ((sub_bs > 0) ? (t % sub_bs) : t);
+        int local_t = seg_mode
+            ? ((const int32_t*)a.save_x)[4 + t]
+            : (is_ragged
+                ? (t - ((const int32_t*)a.cache)[t])
+                : ((sub_bs > 0) ? (t % sub_bs) : t));
         bf16_t* cache_ptr = is_ragged
             ? nullptr
-            : ((sub_bs > 0) ? ((bf16_t* const*)a.cache)[t / sub_bs] : (bf16_t*)a.cache);
+            : ((!seg_mode && sub_bs > 0) ? ((bf16_t* const*)a.cache)[t / sub_bs] : (bf16_t*)a.cache);
 
         float acc = 0.f;
         for (int tap = 0; tap < ksz; ++tap) {

@@ -1939,3 +1939,92 @@ fn rtxpro6000_96gib_policies() {
     assert!(cuda::qwen35::default_qwen35_kv_q8(96 * GIB, 262_144));
     assert!(cuda::qwen35::default_qwen35_kv_q8(32 * GIB, 32_768));
 }
+
+/// Real-checkpoint 5-invariant test + Q=8 speedup benchmark for `InklingCuda::eval_logits_batch`.
+/// Run with: `INK_TEST_DIR=models/Inkling-2-Mini cargo test --release --locked --no-default-features --features cuda -p cuda --test kernels_smoke inkling_real_eval_logits_batch_invariants -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn inkling_real_eval_logits_batch_invariants() -> Result<()> {
+    let dir = std::env::var("INK_TEST_DIR").expect("set INK_TEST_DIR");
+    let mut runner = cuda::runner::InklingCuda::open_with_cuda_opts(
+        std::path::Path::new(&dir),
+        8192,
+        512,
+        cuda::runner::CudaOpts::fast(false),
+    )?;
+
+    let prefix: Vec<u32> = (100u32..400u32).collect(); // 300 > sliding_window_size (256) -> exercises SWA wrap!
+    let sufs: Vec<Vec<u32>> = (0..8)
+        .map(|q| (0..18 + (q % 5) * 4).map(|i| 500 + (q as u32) * 37 + (i as u32)).collect())
+        .collect();
+    let suf_refs: Vec<&[u32]> = sufs.iter().map(|s| s.as_slice()).collect();
+
+    let _ = runner.prime_prefix_ephemeral(&prefix)?;
+    let t_seq = std::time::Instant::now();
+    let mut seq_logits = Vec::with_capacity(sufs.len());
+    for s in &suf_refs {
+        let mut full = prefix.clone();
+        full.extend_from_slice(s);
+        let (l, _) = runner.eval_logits(&full)?;
+        seq_logits.push(l);
+    }
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+    let _ = runner.prime_prefix_ephemeral(&prefix)?;
+    let t_bat = std::time::Instant::now();
+    let (bat_logits, cached) = runner.eval_logits_batch(&prefix, &suf_refs)?;
+    let bat_ms = t_bat.elapsed().as_secs_f64() * 1000.0;
+
+    let rev_refs: Vec<&[u32]> = suf_refs.iter().copied().rev().collect();
+    let (rev_logits, _) = runner.eval_logits_batch(&prefix, &rev_refs)?;
+
+    let mut max_seq_diff = 0.0f32;
+    let mut min_cos = 1.0f64;
+    let mut max_rev_diff = 0.0f32;
+    let mut argmax_match = 0usize;
+    for i in 0..sufs.len() {
+        let ri = sufs.len() - 1 - i;
+        let d_seq = bat_logits[i].iter().zip(&seq_logits[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in bat_logits[i].iter().zip(&seq_logits[i]) {
+            dot += a as f64 * b as f64;
+            na += a as f64 * a as f64;
+            nb += b as f64 * b as f64;
+        }
+        min_cos = min_cos.min(dot / (na.sqrt() * nb.sqrt()));
+        let d_rev = bat_logits[i].iter().zip(&rev_logits[ri]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        max_seq_diff = max_seq_diff.max(d_seq);
+        max_rev_diff = max_rev_diff.max(d_rev);
+        let am_s = seq_logits[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let am_b = bat_logits[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        if am_s == am_b {
+            argmax_match += 1;
+        }
+    }
+    eprintln!(
+        "Inkling Q=8 eval_logits_batch (prefix=300 > SWA 256): seq={seq_ms:.1} ms | batch={bat_ms:.1} ms ({:.2}x) | cached={cached} | min_cos={min_cos:.6} | max|bat-seq|={max_seq_diff:.4} | max|bat-rev|={max_rev_diff:.6} | argmax={argmax_match}/{}",
+        seq_ms / bat_ms,
+        sufs.len()
+    );
+    assert!(max_rev_diff < 1e-4, "order invariance failed: {max_rev_diff}");
+    assert!(min_cos > 0.99, "sequential cosine parity failed: {min_cos}");
+    assert_eq!(argmax_match, sufs.len(), "argmax mismatch: {argmax_match}/{}", sufs.len());
+
+    // Edge cases
+    assert!(runner.eval_logits_batch(&prefix, &[])?.0.is_empty());
+    assert!(runner.eval_logits_batch(&prefix, &[&[]]).is_err());
+    assert!(runner.eval_logits_batch(&prefix, &[&vec![1u32; 9000]]).is_err());
+    let (q1, _) = runner.eval_logits_batch(&prefix, &[suf_refs[0]])?;
+    let d_q1 = q1[0].iter().zip(&seq_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_q1 < 1e-3, "Q=1 mismatch: {d_q1}");
+
+    // Post-batch prefix immutability
+    let mut full0 = prefix.clone();
+    full0.extend_from_slice(suf_refs[0]);
+    let (after_logits, after_hit) = runner.eval_logits(&full0)?;
+    assert_eq!(after_hit, prefix.len(), "prefix should remain cached after batch");
+    let d_after = after_logits.iter().zip(&seq_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_after < 1e-3, "post-batch eval_logits mismatch: {d_after}");
+
+    Ok(())
+}

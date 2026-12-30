@@ -86,11 +86,12 @@ LF_KERNEL(ink2_attn_prep_fused, Ink2AttnPrepArgs) {
     int q_only = 2 * q_dim + r_dim + a.n_heads;
     int pack_cols = a.has_packed_kv ? (q_only + 2 * kv_dim) : q_only;
     bool is_ragged = ((a._pad & 0x20000) != 0);
+    bool seg_mode = ((a._pad & 0x40000) != 0);
     int sub_bs = a._pad & 0xFFFF;
-    bool commit_m1 = !is_ragged && (a.tokens == 1 || sub_bs == 1) && ((a._pad & 0x10000) != 0);
-    int b_slot = is_ragged ? a.pos_ptr[tok * 2 + 0] : ((sub_bs > 0) ? (tok / sub_bs) : 0);
-    int local_t = is_ragged ? a.pos_ptr[tok * 2 + 1] : ((sub_bs > 0) ? (tok % sub_bs) : tok);
-    int base_pos = is_ragged ? 0 : (a.pos_ptr ? a.pos_ptr[b_slot] : a.start_pos);
+    bool commit_m1 = !seg_mode && !is_ragged && (a.tokens == 1 || sub_bs == 1) && ((a._pad & 0x10000) != 0);
+    int b_slot = seg_mode ? 0 : (is_ragged ? a.pos_ptr[tok * 2 + 0] : ((sub_bs > 0) ? (tok / sub_bs) : 0));
+    int local_t = seg_mode ? a.pos_ptr[4 + tok] : (is_ragged ? a.pos_ptr[tok * 2 + 1] : ((sub_bs > 0) ? (tok % sub_bs) : tok));
+    int base_pos = seg_mode ? a.pos_ptr[0] : (is_ragged ? 0 : (a.pos_ptr ? a.pos_ptr[b_slot] : a.start_pos));
 
     if (hy < a.n_heads) {
         int qh = hy;
@@ -216,7 +217,7 @@ LF_KERNEL(ink2_attn_prep_fused, Ink2AttnPrepArgs) {
         if (d < hd) {
             float k_fac = fminf(1.f, a.qk_clip / ((k_sq > 0.f ? sqrtf(k_sq) : 0.f) + a.clip_eps));
             float v_rstd = rsqrtf(v_sq / (float)hd + a.rms_eps);
-            int q_pos = base_pos + local_t;
+            int q_pos = seg_mode ? (base_pos + tok) : (base_pos + local_t);
             int slot = ((a.cache_is_ring & 1) != 0) ? (q_pos % a.cache_cap) : q_pos;
             int64_t kv_idx = (int64_t)slot * kv_dim + kh * hd + d;
             ink2_store_kv_pair(kc_dst, vc_dst, kv_idx, kc_reg * k_fac, vc_reg * v_rstd, a.cache_is_ring);
@@ -644,7 +645,16 @@ LF_DEV uint32_t ink2_pack_e4m3x4(float v0, float v1, float v2, float v3) {
 // - `blockDim.x == 384` (`3:1` GQA shared-KV): `grid = [ceil(tokens/64), n_kv_heads, 1]`, 12 warps = 4 Q-subtiles × 3 Q-heads sharing `s_k`/`s_v`/`s_rp4`!
 // - `blockDim.x == 128` (generic GQA): `grid = [ceil(tokens/64), n_heads, 1]`, 4 warps × 16 queries of 1 Q-head.
 extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __grid_constant__ Ink2GqaArgs a) {
-    const bool fast_pf = ((a._pad & 0x40000) != 0);
+    const bool seg_mode = ((a._pad & 0x80000) != 0);
+    const bool fast_pf = !seg_mode && ((a._pad & 0x40000) != 0);
+    int seg_off = 0;
+    int seg_len = a.tokens;
+    if (seg_mode) {
+        int stab = a.pos_ptr[1];
+        int s = (int)blockIdx.z;
+        seg_off = a.pos_ptr[stab + 2 * s];
+        seg_len = a.pos_ptr[stab + 2 * s + 1];
+    }
     int bx = (int)blockIdx.x;
     int by = (int)blockIdx.y;
     if (fast_pf) {
@@ -672,7 +682,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
     int head = gqa3 ? (kh * 3 + (wid % 3)) : by;
     int q_sub = gqa3 ? (wid / 3) : wid;
     lf_pdl_wait();
-    if (q_tile0 >= a.tokens || kh >= a.n_kv_heads || head >= a.n_heads || a.head_dim != 128 || a.d_rel > 16) {
+    if (q_tile0 >= seg_len || kh >= a.n_kv_heads || head >= a.n_heads || a.head_dim != 128 || a.d_rel > 16) {
         lf_pdl_launch();
         return;
     }
@@ -698,8 +708,8 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
 
     uint32_t qf[8][4];
     auto ldq = [&](int qi, int d) -> uint32_t {
-        if (qi >= a.tokens) return 0u;
-        return *(const uint32_t*)(a.q_clipped + ((int64_t)qi * a.n_heads + head) * 128 + d);
+        if (qi >= seg_len) return 0u;
+        return *(const uint32_t*)(a.q_clipped + ((int64_t)(seg_off + qi) * a.n_heads + head) * 128 + d);
     };
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
@@ -710,8 +720,8 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
     }
 
     auto load_rq = [&](int qi, uint4 (&dst)[2]) {
-        if (qi >= a.tokens) return;
-        const bf16_t* rr = a.r_clipped + ((int64_t)qi * a.n_heads + head) * a.d_rel;
+        if (qi >= seg_len) return;
+        const bf16_t* rr = a.r_clipped + ((int64_t)(seg_off + qi) * a.n_heads + head) * a.d_rel;
         if (a.d_rel == 16) {
             dst[0] = __ldg((const uint4*)rr);
             dst[1] = __ldg((const uint4*)rr + 1);
@@ -726,7 +736,7 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
         }
     };
 
-    int q_max_tok = min(a.tokens - 1, q_tile0 + 63);
+    int q_max_tok = min(seg_len - 1, q_tile0 + 63);
     int q_pos_min = base_pos + q_tile0;
     int q_pos_max = base_pos + q_max_tok;
     int k_lo = a.is_local ? max(0, q_pos_min + 1 - a.sliding_window) : 0;
@@ -779,7 +789,8 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
             int kp = k_base + kr;
             if (kv_fp8) {
                 if (kp <= k_hi) {
-                    int slot = is_ring ? (kp % a.cache_cap) : kp;
+                    int kp_phys = (seg_mode && kp >= base_pos) ? (base_pos + seg_off + (kp - base_pos)) : kp;
+                    int slot = is_ring ? (kp_phys % a.cache_cap) : kp_phys;
                     int64_t off = (int64_t)slot * kv_dim + kh * 128 + c8;
                     *(uint4*)&s_k[st][kr][c8] = ink2_load_fp8x8_to_bf16(a.k_cache, off, INK2_KV_K_INV, s_e4m3_lut);
                     *(uint4*)&s_v[st][kr][c8] = ink2_load_fp8x8_to_bf16(a.v_cache, off, INK2_KV_V_INV, s_e4m3_lut);
@@ -792,7 +803,8 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
                 uint32_t sk_a = (uint32_t)__cvta_generic_to_shared(&s_k[st][kr][c8]);
                 uint32_t sv_a = (uint32_t)__cvta_generic_to_shared(&s_v[st][kr][c8]);
                 if (kp <= k_hi) {
-                    int slot = is_ring ? (kp % a.cache_cap) : kp;
+                    int kp_phys = (seg_mode && kp >= base_pos) ? (base_pos + seg_off + (kp - base_pos)) : kp;
+                    int slot = is_ring ? (kp_phys % a.cache_cap) : kp_phys;
                     int64_t off = (int64_t)slot * kv_dim + kh * 128 + c8;
                     const void* gk = a.k_cache + off;
                     const void* gv = a.v_cache + off;
@@ -804,7 +816,8 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
                 }
 #else
                 if (kp <= k_hi) {
-                    int slot = is_ring ? (kp % a.cache_cap) : kp;
+                    int kp_phys = (seg_mode && kp >= base_pos) ? (base_pos + seg_off + (kp - base_pos)) : kp;
+                    int slot = is_ring ? (kp_phys % a.cache_cap) : kp_phys;
                     int64_t off = (int64_t)slot * kv_dim + kh * 128 + c8;
                     *(uint4*)&s_k[st][kr][c8] = __ldg((const uint4*)(a.k_cache + off));
                     *(uint4*)&s_v[st][kr][c8] = __ldg((const uint4*)(a.v_cache + off));
@@ -1040,13 +1053,14 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_tc(const __gr
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         int qi = (r == 0) ? qa : qb;
-        if (qi < a.tokens && l[r] > 0.f) {
+        if (qi < seg_len && l[r] > 0.f) {
             float lse = M[r] + logf(l[r]);
-            float sink = lf_bf(a.sink_raw[(int64_t)qi * a.n_heads + head]);
+            int q_out_i = seg_off + qi;
+            float sink = lf_bf(a.sink_raw[(int64_t)q_out_i * a.n_heads + head]);
             float sink_sig = 1.f / (1.f + expf(-(lse - sink)));
             float inv_l = sink_sig / l[r];
-            const bf16_t* g_row = a.gate_raw + ((int64_t)qi * a.n_heads + head) * 128;
-            bf16_t* y_row = a.out + ((int64_t)qi * a.n_heads + head) * 128;
+            const bf16_t* g_row = a.gate_raw + ((int64_t)q_out_i * a.n_heads + head) * 128;
+            bf16_t* y_row = a.out + ((int64_t)q_out_i * a.n_heads + head) * 128;
 #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
                 int d = 8 * nt + 2 * t;

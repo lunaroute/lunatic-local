@@ -368,6 +368,7 @@ pub(crate) enum BatchMode {
     SingleSlot,
     MultiSlotDecode,
     RaggedPrefill { num_segs: usize },
+    SegmentedDecision { n_segs: usize, max_seg_len: usize, seg_frame_ptr: u64 },
 }
 
 pub(crate) struct MultiSlotPool {
@@ -3886,6 +3887,239 @@ impl InklingCuda {
         Ok((logits, hit))
     }
 
+    /// Segmented read-only multi-question decision batching for `/v1/decisions` and `/v1/systemone`.
+    /// Evaluates `prefix` once, then packs independent `suffixes` into shared trunk passes while
+    /// keeping `[0..prefix.len())` KV + short-conv caches strictly read-only and isolating every segment.
+    pub fn eval_logits_batch(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        let seq_fallback = |this: &mut Self| -> Result<(Vec<Vec<f32>>, usize)> {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = this.eval_logits(&full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            Ok((out, total_cached))
+        };
+        let t_cfg = self.cfg.text.clone();
+        if self.tp_ep.is_some()
+            || t_cfg.head_dim != 128
+            || t_cfg.d_rel > 16
+            || prefix.is_empty()
+            || suffixes.len() == 1
+        {
+            return seq_fallback(self);
+        }
+        let pos0 = prefix.len();
+        let vocab_cap = t_cfg.vocab_size;
+        for suf in suffixes {
+            if pos0 + suf.len() > self.slot.ctx_cap {
+                bail!("prompt len {} exceeds ctx {}", pos0 + suf.len(), self.slot.ctx_cap);
+            }
+            if let Some(&bad) = suf.iter().find(|&&t| (t as usize) >= vocab_cap) {
+                bail!("prompt token id {bad} out of range (vocab_size={vocab_cap})");
+            }
+        }
+        // SWA ring disjointness: live prefix window occupies `[pos0 - sliding_window_size .. pos0)` mod `ring_cap`.
+        let ring_cap = self
+            .slot
+            .visits
+            .iter()
+            .filter(|v| (v.cache_mode & 1) != 0)
+            .map(|v| v.cache_cap)
+            .min()
+            .unwrap_or(self.slot.ctx_cap);
+        let swa_free = ring_cap.saturating_sub(t_cfg.sliding_window_size);
+        let glob_free = self.slot.ctx_cap.saturating_sub(pos0);
+        let eff_cap = self.chunk.min(swa_free).min(glob_free);
+        if eff_cap == 0 {
+            return seq_fallback(self);
+        }
+
+        // 1. Prime `prefix` once at `[0..pos0)` (ephemerally so warm chat banks are never evicted).
+        let prefix_hit = if self.slot.pos == pos0
+            && self.prefix_cache.index.live_kv_tokens().len() >= pos0
+            && self.prefix_cache.index.live_kv_tokens()[..pos0] == *prefix
+        {
+            pos0
+        } else {
+            self.reset()?;
+            let (_, hit) = self.prefill_with_stats_ex(prefix, self.mtp.is_some(), None, false, false)?;
+            let aux_ok = self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
+            let _ = self.save_inkling_anchor_ephemeral(prefix, aux_ok);
+            hit
+        };
+        // Record that segmented suffix writes overwrite slots `[pos0..)` without touching `[0..pos0)`.
+        self.prefix_cache.index.record_live_written(pos0, &[], false);
+
+        let h = t_cfg.hidden_size;
+        let unpad = t_cfg.unpadded_vocab_size;
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut pending: Vec<usize> = (0..suffixes.len()).collect();
+        let mut total_cached = prefix_hit;
+        let mut oversized: Vec<usize> = Vec::new();
+        pending.retain(|&i| {
+            if suffixes[i].len() > eff_cap {
+                oversized.push(i);
+                false
+            } else {
+                true
+            }
+        });
+
+        self.ctx.bind()?;
+        let max_segs = 256usize;
+        let d_seg_frame = DeviceBuffer::alloc(&self.ctx, (4 + eff_cap + 2 * max_segs) * 4)?;
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let mut batch: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            while cursor < pending.len() && batch.len() < max_segs {
+                let idx = pending[cursor];
+                let slen = suffixes[idx].len();
+                if !batch.is_empty() && sub_n + slen > eff_cap {
+                    break;
+                }
+                batch.push(idx);
+                sub_n += slen;
+                cursor += 1;
+            }
+            if batch.len() == 1 {
+                oversized.push(batch[0]);
+                continue;
+            }
+
+            let n_segs = batch.len();
+            let mut toks_i32 = Vec::with_capacity(sub_n);
+            let stab = 4 + sub_n;
+            let mut frame = vec![0i32; stab + 2 * n_segs];
+            frame[0] = pos0 as i32;
+            frame[1] = stab as i32;
+            let mut seg_off = 0usize;
+            let mut max_seg_len = 0usize;
+            let mut last_rows = Vec::with_capacity(n_segs);
+            for (s, &idx) in batch.iter().enumerate() {
+                let suf = suffixes[idx];
+                for (lt, &t) in suf.iter().enumerate() {
+                    toks_i32.push(t as i32);
+                    frame[4 + seg_off + lt] = lt as i32;
+                }
+                frame[stab + 2 * s] = seg_off as i32;
+                frame[stab + 2 * s + 1] = suf.len() as i32;
+                last_rows.push(seg_off + suf.len() - 1);
+                max_seg_len = max_seg_len.max(suf.len());
+                seg_off += suf.len();
+            }
+
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&toks_i32), &self.stream)?;
+            d_seg_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+            let mut emb = Ink2EmbedArgs {
+                tokens: self.scratch.d_tokens.ptr(),
+                embed_w: self.weights.embed_w.ptr(),
+                norm_w: self.weights.embed_norm_w.ptr(),
+                out: self.scratch.d_partial.ptr(),
+                num_tokens: sub_n as i32,
+                hidden: h as i32,
+                eps: t_cfg.rms_norm_eps,
+                _pad: 0,
+            };
+            self.launch("ink2_embed_lookup", [sub_n as u32, 1, 1], [256, 1, 1], &mut emb)?;
+            self.forward_post_embed_mode(
+                sub_n,
+                pos0,
+                false,
+                false,
+                false,
+                false,
+                0,
+                None,
+                BatchMode::SegmentedDecision {
+                    n_segs,
+                    max_seg_len,
+                    seg_frame_ptr: d_seg_frame.ptr(),
+                },
+            )?;
+
+            // Project each segment's final normalized row from `d_q_src` through `unembed_w` + softcap.
+            let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+            let mut raw = vec![0u8; unpad * 4];
+            for (&idx, &row) in batch.iter().zip(&last_rows) {
+                let row_ptr = self.scratch.d_q_src.ptr() + (row * h * 2) as u64;
+                let fused_softcap = self.weights.unembed_w.as_ref().gemm_softcap_f32_ex_split(
+                    &self.kernels,
+                    &self.stream,
+                    row_ptr,
+                    self.scratch.d_logits.ptr(),
+                    1,
+                    t_cfg.vocab_size,
+                    h,
+                    t_cfg.final_logit_softcapping,
+                    unpad,
+                    mx_scr,
+                    Some((self.scratch.d_xq.ptr(), self.scratch.d_xq.len())),
+                )?;
+                if !fused_softcap {
+                    let mut sc_args = Ink2SoftcapLogitsArgs {
+                        raw_logits: self.scratch.d_logits.ptr(),
+                        out_logits: self.scratch.d_logits.ptr(),
+                        tokens: 1,
+                        vocab_size: t_cfg.vocab_size as i32,
+                        unpadded_vocab: unpad as i32,
+                        input_is_bf16: 0,
+                        softcap: t_cfg.final_logit_softcapping,
+                        _pad: 0,
+                    };
+                    self.launch(
+                        "ink2_softcap_logits",
+                        [(t_cfg.vocab_size as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        &mut sc_args,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                self.scratch.read_logits(&mut raw)?;
+                let logits: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                results[idx] = Some(logits);
+            }
+            if total_cached == prefix_hit && n_segs > 1 {
+                total_cached += (n_segs - 1) * pos0;
+            } else {
+                total_cached += n_segs * pos0;
+            }
+        }
+
+        for idx in oversized {
+            let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suffixes[idx]);
+            let (logits, hit) = self.eval_logits(&full)?;
+            total_cached += hit;
+            results[idx] = Some(logits);
+        }
+
+        let out = results
+            .into_iter()
+            .map(|r| r.expect("every suffix produced logits"))
+            .collect();
+        Ok((out, total_cached))
+    }
+
     /// Multimodal chunked prefill for Inkling-2-Mini: text tokens go through `ink2_embed_lookup`
     /// Multimodal chunked prefill for Inkling-2-Mini: text tokens go through `ink2_embed_lookup`
     /// (with `token_embd_norm`), while projected `inkling2v` image embeddings bypass `token_embd_norm`
@@ -5513,14 +5747,15 @@ impl InklingCuda {
         let num_visits = t_cfg.num_visits();
         let need_tap_final = tap_visits.get(next_tap_slot) == Some(&num_visits);
         let is_ragged_pf = matches!(batch_mode, BatchMode::RaggedPrefill { .. });
+        let is_seg_dec = matches!(batch_mode, BatchMode::SegmentedDecision { .. });
         let tail_logits = if let BatchMode::RaggedPrefill { num_segs } = batch_mode {
             if logit_tail_rows > 0 { num_segs.min(self.scratch.max_logit_rows) } else { 0 }
         } else {
             logit_tail_rows.min(n_rows).min(self.scratch.max_logit_rows)
         };
 
-        if need_tap_final || tail_logits > 0 {
-            let norm_rows = if is_ragged_pf || need_tap_final { n_rows } else { tail_logits };
+        if need_tap_final || tail_logits > 0 || is_seg_dec {
+            let norm_rows = if is_ragged_pf || is_seg_dec || need_tap_final { n_rows } else { tail_logits };
             let src_row_off = ((n_rows - norm_rows) * h * 2) as u64;
             let num_blocks = cur_blocks.len();
             let mut sources = [0u64; 10];
@@ -5528,7 +5763,7 @@ impl InklingCuda {
                 sources[bi] = bp + src_row_off;
             }
             sources[num_blocks] = cur_partial + src_row_off;
-            let final_dst = if is_ragged_pf {
+            let final_dst = if is_ragged_pf || is_seg_dec {
                 self.scratch.d_q_src.ptr()
             } else if need_tap_final {
                 self.scratch.d_captured_taps[next_tap_slot].ptr()
@@ -6177,7 +6412,13 @@ impl InklingCuda {
             (0, 0)
         };
 
-        let prep_pad = if ragged_segs.is_some() {
+        let seg_dec = match batch_mode {
+            BatchMode::SegmentedDecision { n_segs, max_seg_len, seg_frame_ptr } => Some((n_segs, max_seg_len, seg_frame_ptr)),
+            _ => None,
+        };
+        let prep_pad = if seg_dec.is_some() {
+            0x40000
+        } else if ragged_segs.is_some() {
             0x20000
         } else if is_mslot_dec {
             0x10000 | 1
@@ -6186,6 +6427,7 @@ impl InklingCuda {
         } else {
             0
         };
+        let prep_pos_ptr = seg_dec.map(|(_, _, p)| p).unwrap_or(pos_ptr);
         let mut prep = Ink2AttnPrepArgs {
             qpack: self.scratch.d_qpack_tmp.ptr(),
             k_in: if same_qkv_src { 0 } else { self.scratch.d_k_raw.ptr() },
@@ -6198,7 +6440,7 @@ impl InklingCuda {
             v_dyn_w: 0,
             k_conv_cache: k_conv_ptr,
             v_conv_cache: v_conv_ptr,
-            pos_ptr,
+            pos_ptr: prep_pos_ptr,
             q_clipped: self.scratch.d_q_clip.ptr(),
             r_clipped: self.scratch.d_r_clip.ptr(),
             gate_out: self.scratch.d_gate_raw.ptr(),
@@ -6303,7 +6545,25 @@ impl InklingCuda {
             rms_eps: t_cfg.rms_norm_eps,
             _pad: if ragged_segs.is_some() { -2 } else if is_mslot_dec { 101 } else if fast_gqa { 1 } else { 2 },
         };
-        if is_mslot_dec && fast_gqa && group == 3 && t_cfg.d_rel <= 16 {
+        if let Some((n_segs, max_seg_len, seg_frame_ptr)) = seg_dec {
+            gqa.pos_ptr = seg_frame_ptr;
+            gqa._pad = 0x80000;
+            if group == 3 {
+                self.launch(
+                    "ink2_gqa_prefill_tc",
+                    [(max_seg_len as u32).div_ceil(64), t_cfg.num_key_value_heads as u32, n_segs as u32],
+                    [384, 1, 1],
+                    &mut gqa,
+                )?;
+            } else {
+                self.launch(
+                    "ink2_gqa_prefill_tc",
+                    [(max_seg_len as u32).div_ceil(64), t_cfg.num_attention_heads as u32, n_segs as u32],
+                    [128, 1, 1],
+                    &mut gqa,
+                )?;
+            }
+        } else if is_mslot_dec && fast_gqa && group == 3 && t_cfg.d_rel <= 16 {
             let num_splits: u32 = if is_local { 4 } else { 8 };
             gqa.k_conv = self.scratch.d_attn_splitk.ptr();
             gqa.v_conv = 0;
@@ -6495,7 +6755,9 @@ impl InklingCuda {
             } else {
                 attn_conv_ptr
             };
-            let as_flags = if ragged_segs.is_some() {
+            let as_flags = if seg_dec.is_some() {
+                8
+            } else if ragged_segs.is_some() {
                 4
             } else if is_mslot_dec {
                 (1 << 8) | 2
@@ -6509,7 +6771,9 @@ impl InklingCuda {
                 weight: lw.attn_sconv_w.ptr(),
                 cache: as_cache,
                 out: self.scratch.d_attn_out.ptr(),
-                save_x: if save_verify_conv && wo_dst != self.scratch.verify_conv_ptrs[visit][2] {
+                save_x: if let Some((_, _, p)) = seg_dec {
+                    p
+                } else if save_verify_conv && wo_dst != self.scratch.verify_conv_ptrs[visit][2] {
                     self.scratch.verify_conv_ptrs[visit][2]
                 } else {
                     0
@@ -7165,7 +7429,9 @@ impl InklingCuda {
             mlp_conv_ptr
         };
         let ms_flags = i32::from(is_boundary)
-            | if ragged_segs.is_some() {
+            | if seg_dec.is_some() {
+                8
+            } else if ragged_segs.is_some() {
                 4
             } else if is_mslot_dec {
                 (1 << 8) | 2
@@ -7180,7 +7446,9 @@ impl InklingCuda {
                 weight: lw.mlp_sconv_w.ptr(),
                 cache: ms_cache,
                 out: 0,
-                save_x: if save_verify_conv {
+                save_x: if let Some((_, _, p)) = seg_dec {
+                    p
+                } else if save_verify_conv {
                     self.scratch.verify_conv_ptrs[visit][3]
                 } else if ragged_segs.is_some() || (commit_conv && !inline_m1_commit) {
                     self.scratch.d_moe_out.ptr()
@@ -7203,7 +7471,13 @@ impl InklingCuda {
                 weight: lw.mlp_sconv_w.ptr(),
                 cache: ms_cache,
                 out: 0,
-                save_x: if save_verify_conv { self.scratch.verify_conv_ptrs[visit][3] } else { 0 },
+                save_x: if let Some((_, _, p)) = seg_dec {
+                    p
+                } else if save_verify_conv {
+                    self.scratch.verify_conv_ptrs[visit][3]
+                } else {
+                    0
+                },
                 partial_prev: in_partial_ptr,
                 attn_in: self.scratch.d_attn_out.ptr(),
                 partial_out: out_partial_ptr,
