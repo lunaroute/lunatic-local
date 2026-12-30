@@ -11,6 +11,8 @@
 // Tile: 64 rows x 64 tokens, WG 128 = 8 SIMD16 subgroups (4 along rows x 2 along tokens). One XMX
 // instruction covers a full 32-block (K=32), so the block scale is folded straight into the float
 // accumulators: lane = token column, element e = weight row 0..7 of its 8-row tile.
+// Double-buffered staging: the next 32-block's global loads and shared stores overlap the current
+// block's cooperative-matrix multiply (ping-pong shared buffers, one barrier per 32-block).
 // Dispatch: (ceil(n_rows / 64), ceil(n_tok / 64), 1), local_size_x = 128, required_subgroup_size = 16.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -37,12 +39,13 @@ layout(push_constant) uniform PC {
     uint pad;
 } pc;
 
-shared uint  sh_w[64u * 8u];
-shared uint  sh_a[64u * 8u];
-shared float sh_dw[64u];
-shared float sh_dmin[64u]; // Q4_K/Q5_K additive min term (`-dmin*mn`)
-shared float sh_sa[64u];
-shared float sh_asum2[128u]; // per token (2 lanes x 16 int8) sum of the int8 activations
+// Two ping-pong buffers per stage: stratum `cb = k32 & 1`.
+shared uint  sh_w[128u * 8u];
+shared uint  sh_a[128u * 8u];
+shared float sh_dw[128u];
+shared float sh_dmin[128u]; // Q4_K/Q5_K additive min term (`-dmin*mn`)
+shared float sh_sa[128u];
+shared float sh_asum2[256u]; // per token (2 lanes x 16 int8) sum of the int8 activations
 shared int   pair_tab[256];
 
 uint p8(uint off) { return (p.params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
@@ -61,6 +64,115 @@ int iq4_pack4_nibbles(uint nibs) {
     return int(p01 | (p23 << 16u));
 }
 
+struct WLoad {
+    uvec4 wv;
+    float dw;
+    float dmin;
+};
+
+struct ALoad {
+    uvec4 av;
+    float sa;
+    float asum;
+};
+
+WLoad load_w(uint r_load, uint b, uint ib, uint lh, bool r_ok) {
+    WLoad r = WLoad(uvec4(0u), 0.0, 0.0);
+    if (!r_ok) { return r; }
+    if (FORMAT == 0u) {
+        r.wv = c4.codes4[((r_load * pc.n_blocks + b) * 8u + ib) * 2u + lh];
+        if (lh == 0u) {
+            uint idx = (r_load * pc.n_blocks + b) * 8u + ib;
+            uint raw = p.params[idx >> 1u];
+            r.dw = unpackHalf2x16(((idx & 1u) == 0u) ? (raw & 0xFFFFu) : (raw >> 16u)).x;
+        }
+    } else if (FORMAT == 8u) {
+        uvec4 v = c4.codes4[(r_load * pc.n_blocks + b) * 8u + ib];
+        uint sh = lh * 4u;
+        r.wv = uvec4(
+            uint(iq4_pack4_nibbles((v.x >> sh) & 0x0F0F0F0Fu)),
+            uint(iq4_pack4_nibbles((v.y >> sh) & 0x0F0F0F0Fu)),
+            uint(iq4_pack4_nibbles((v.z >> sh) & 0x0F0F0F0Fu)),
+            uint(iq4_pack4_nibbles((v.w >> sh) & 0x0F0F0F0Fu))
+        );
+        if (lh == 0u) {
+            uint woff = (r_load * pc.n_blocks + b) * 2u;
+            uint raw0 = p.params[woff];
+            uint raw1 = p.params[woff + 1u];
+            float d = unpackHalf2x16(raw0 & 0xFFFFu).x;
+            uint scales_h = raw0 >> 16u;
+            uint ls_low = (raw1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu;
+            uint ls = ls_low | (((scales_h >> (2u * ib)) & 3u) << 4u);
+            r.dw = d * (float(ls) - 32.0);
+        }
+    } else {
+        // FORMAT 5 = Q4_K, FORMAT 6 = Q5_K: codes 0..15 / 0..31, affine per 32-block.
+        uint cb = (r_load * pc.n_blocks + b) * CB;
+        uint qbase = cb + (FORMAT == 6u ? 32u : 0u) + (ib >> 1u) * 32u;
+        uint sh = (ib & 1u) * 4u;
+        uint a0 = (c.codes[(qbase >> 2u) + lh * 4u + 0u] >> sh) & 0x0F0F0F0Fu;
+        uint a1 = (c.codes[(qbase >> 2u) + lh * 4u + 1u] >> sh) & 0x0F0F0F0Fu;
+        uint a2 = (c.codes[(qbase >> 2u) + lh * 4u + 2u] >> sh) & 0x0F0F0F0Fu;
+        uint a3 = (c.codes[(qbase >> 2u) + lh * 4u + 3u] >> sh) & 0x0F0F0F0Fu;
+        if (FORMAT == 6u) {
+            uint b0 = ((c.codes[(cb >> 2u) + lh * 4u + 0u] >> ib) & 0x01010101u) << 4u;
+            uint b1 = ((c.codes[(cb >> 2u) + lh * 4u + 1u] >> ib) & 0x01010101u) << 4u;
+            uint b2 = ((c.codes[(cb >> 2u) + lh * 4u + 2u] >> ib) & 0x01010101u) << 4u;
+            uint b3 = ((c.codes[(cb >> 2u) + lh * 4u + 3u] >> ib) & 0x01010101u) << 4u;
+            a0 |= b0; a1 |= b1; a2 |= b2; a3 |= b3;
+        }
+        r.wv = uvec4(a0, a1, a2, a3);
+        if (lh == 0u) {
+            uint pb = (r_load * pc.n_blocks + b) * PB;
+            uint raw0 = p.params[pb >> 2u];
+            float d = unpackHalf2x16(raw0 & 0xFFFFu).x;
+            float dm = unpackHalf2x16(raw0 >> 16u).x;
+            uint s = pb + 4u;
+            uint sc, mn;
+            if (ib < 4u) {
+                sc = p8(s + ib) & 63u;
+                mn = p8(s + ib + 4u) & 63u;
+            } else {
+                sc = (p8(s + ib + 4u) & 0xFu) | ((p8(s + ib - 4u) >> 6u) << 4u);
+                mn = (p8(s + ib + 4u) >> 4u) | ((p8(s + ib) >> 6u) << 4u);
+            }
+            r.dw = d * float(sc);
+            r.dmin = -dm * float(mn);
+        }
+    }
+    return r;
+}
+
+ALoad load_a(uint m_load, uint k32, uint lh, bool m_ok, uint n_q8) {
+    ALoad r = ALoad(uvec4(0u), 0.0, 0.0);
+    r.av = m_ok ? act4.a4[m_load * (n_q8 * 2u) + k32 * 2u + lh] : uvec4(0u);
+    r.sa = (m_ok && lh == 0u) ? asc.s[m_load * n_q8 + k32] : 0.0;
+    if (FORMAT == 5u || FORMAT == 6u) {
+        r.asum = float(sum4(r.av.x) + sum4(r.av.y) + sum4(r.av.z) + sum4(r.av.w));
+    }
+    return r;
+}
+
+void stage_shared(uint cb, uint lr, uint lh, WLoad w, ALoad a) {
+    uint wo = cb * 512u + lr * 8u + lh * 4u;
+    sh_w[wo + 0u] = w.wv.x;
+    sh_w[wo + 1u] = w.wv.y;
+    sh_w[wo + 2u] = w.wv.z;
+    sh_w[wo + 3u] = w.wv.w;
+    sh_a[wo + 0u] = a.av.x;
+    sh_a[wo + 1u] = a.av.y;
+    sh_a[wo + 2u] = a.av.z;
+    sh_a[wo + 3u] = a.av.w;
+    if (lh == 0u) {
+        sh_dw[cb * 64u + lr] = w.dw;
+        sh_dmin[cb * 64u + lr] = w.dmin;
+        sh_sa[cb * 64u + lr] = a.sa;
+    }
+    if (FORMAT == 5u || FORMAT == 6u) {
+        sh_asum2[cb * 128u + lr * 2u + lh] = a.asum;
+    }
+}
+
 void main() {
     uint t = gl_LocalInvocationIndex;
     uint sg = gl_SubgroupID;             // 0..7 (SIMD16)
@@ -75,7 +187,6 @@ void main() {
     uint n_rows = pc.n_rows;
     uint n_tok = pc.n_tok;
     uint n_q8 = pc.n_blocks * 8u;
-    uint act_stride4 = n_q8 * 2u; // uvec4 per token: 2 per 32-block
 
     if (FORMAT == 8u) {
         for (uint i = t; i < 256u; i += 128u) {
@@ -93,104 +204,36 @@ void main() {
     uint w_r1 = w_r0 + 8u;
     uint a_c0 = sn * 32u;
     uint a_c1 = a_c0 + 16u;
+    bool kq = FORMAT == 5u || FORMAT == 6u;
 
     float a00[8], a01[8], a10[8], a11[8];
     for (uint e = 0u; e < 8u; ++e) { a00[e] = 0.0; a01[e] = 0.0; a10[e] = 0.0; a11[e] = 0.0; }
 
-    for (uint k32 = 0u; k32 < n_q8; ++k32) {
-        uint b = k32 >> 3u, ib = k32 & 7u;
-        // ---- stage weights ----
-        uvec4 wv = uvec4(0u);
-        float dw = 0.0;
-        float dmin = 0.0;
-        if (r_ok) {
-            if (FORMAT == 0u) {
-                wv = c4.codes4[((r_load * pc.n_blocks + b) * 8u + ib) * 2u + lh];
-                if (lh == 0u) {
-                    uint idx = (r_load * pc.n_blocks + b) * 8u + ib;
-                    uint raw = p.params[idx >> 1u];
-                    dw = unpackHalf2x16(((idx & 1u) == 0u) ? (raw & 0xFFFFu) : (raw >> 16u)).x;
-                }
-            } else if (FORMAT == 8u) {
-                uvec4 v = c4.codes4[(r_load * pc.n_blocks + b) * 8u + ib];
-                uint sh = lh * 4u;
-                wv = uvec4(
-                    uint(iq4_pack4_nibbles((v.x >> sh) & 0x0F0F0F0Fu)),
-                    uint(iq4_pack4_nibbles((v.y >> sh) & 0x0F0F0F0Fu)),
-                    uint(iq4_pack4_nibbles((v.z >> sh) & 0x0F0F0F0Fu)),
-                    uint(iq4_pack4_nibbles((v.w >> sh) & 0x0F0F0F0Fu))
-                );
-                if (lh == 0u) {
-                    uint woff = (r_load * pc.n_blocks + b) * 2u;
-                    uint raw0 = p.params[woff];
-                    uint raw1 = p.params[woff + 1u];
-                    float d = unpackHalf2x16(raw0 & 0xFFFFu).x;
-                    uint scales_h = raw0 >> 16u;
-                    uint ls_low = (raw1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu;
-                    uint ls = ls_low | (((scales_h >> (2u * ib)) & 3u) << 4u);
-                    dw = d * (float(ls) - 32.0);
-                }
-            } else {
-                // FORMAT 5 = Q4_K, FORMAT 6 = Q5_K: codes 0..15 / 0..31, affine per 32-block.
-                uint cb = (r_load * pc.n_blocks + b) * CB;
-                uint qbase = cb + (FORMAT == 6u ? 32u : 0u) + (ib >> 1u) * 32u;
-                uint sh = (ib & 1u) * 4u;
-                uint a0 = (c.codes[(qbase >> 2u) + lh * 4u + 0u] >> sh) & 0x0F0F0F0Fu;
-                uint a1 = (c.codes[(qbase >> 2u) + lh * 4u + 1u] >> sh) & 0x0F0F0F0Fu;
-                uint a2 = (c.codes[(qbase >> 2u) + lh * 4u + 2u] >> sh) & 0x0F0F0F0Fu;
-                uint a3 = (c.codes[(qbase >> 2u) + lh * 4u + 3u] >> sh) & 0x0F0F0F0Fu;
-                if (FORMAT == 6u) {
-                    uint b0 = ((c.codes[(cb >> 2u) + lh * 4u + 0u] >> ib) & 0x01010101u) << 4u;
-                    uint b1 = ((c.codes[(cb >> 2u) + lh * 4u + 1u] >> ib) & 0x01010101u) << 4u;
-                    uint b2 = ((c.codes[(cb >> 2u) + lh * 4u + 2u] >> ib) & 0x01010101u) << 4u;
-                    uint b3 = ((c.codes[(cb >> 2u) + lh * 4u + 3u] >> ib) & 0x01010101u) << 4u;
-                    a0 |= b0; a1 |= b1; a2 |= b2; a3 |= b3;
-                }
-                wv = uvec4(a0, a1, a2, a3);
-                if (lh == 0u) {
-                    uint pb = (r_load * pc.n_blocks + b) * PB;
-                    uint raw0 = p.params[pb >> 2u];
-                    float d = unpackHalf2x16(raw0 & 0xFFFFu).x;
-                    float dm = unpackHalf2x16(raw0 >> 16u).x;
-                    uint s = pb + 4u;
-                    uint sc, mn;
-                    if (ib < 4u) {
-                        sc = p8(s + ib) & 63u;
-                        mn = p8(s + ib + 4u) & 63u;
-                    } else {
-                        sc = (p8(s + ib + 4u) & 0xFu) | ((p8(s + ib - 4u) >> 6u) << 4u);
-                        mn = (p8(s + ib + 4u) >> 4u) | ((p8(s + ib) >> 6u) << 4u);
-                    }
-                    dw = d * float(sc);
-                    dmin = -dm * float(mn);
-                }
-            }
-        }
-        sh_w[lr * 8u + lh * 4u + 0u] = wv.x;
-        sh_w[lr * 8u + lh * 4u + 1u] = wv.y;
-        sh_w[lr * 8u + lh * 4u + 2u] = wv.z;
-        sh_w[lr * 8u + lh * 4u + 3u] = wv.w;
-        if (lh == 0u) { sh_dw[lr] = dw; sh_dmin[lr] = dmin; }
+    // Prologue: stage k32 = 0 into buffer 0.
+    stage_shared(0u, lr, lh, load_w(r_load, 0u, 0u, lh, r_ok), load_a(m_load, 0u, lh, m_ok, n_q8));
+    barrier();
 
-        // ---- stage activations ----
-        uvec4 av = m_ok ? act4.a4[m_load * act_stride4 + k32 * 2u + lh] : uvec4(0u);
-        sh_a[lr * 8u + lh * 4u + 0u] = av.x;
-        sh_a[lr * 8u + lh * 4u + 1u] = av.y;
-        sh_a[lr * 8u + lh * 4u + 2u] = av.z;
-        sh_a[lr * 8u + lh * 4u + 3u] = av.w;
-        if (lh == 0u) { sh_sa[lr] = m_ok ? asc.s[m_load * n_q8 + k32] : 0.0; }
-        if (FORMAT == 5u || FORMAT == 6u) {
-            sh_asum2[lr * 2u + lh] = float(sum4(av.x) + sum4(av.y) + sum4(av.z) + sum4(av.w));
+    for (uint k32 = 0u; k32 < n_q8; ++k32) {
+        uint nxt = k32 + 1u;
+        // Issue the next block's global loads before the multiply so their latency overlaps it.
+        WLoad wn = WLoad(uvec4(0u), 0.0, 0.0);
+        ALoad an = ALoad(uvec4(0u), 0.0, 0.0);
+        if (nxt < n_q8) {
+            wn = load_w(r_load, nxt >> 3u, nxt & 7u, lh, r_ok);
+            an = load_a(m_load, nxt, lh, m_ok, n_q8);
         }
-        barrier();
+
+        uint cb = k32 & 1u;
+        uint woff = cb * 512u;
+        uint soff = cb * 64u;
 
         // ---- one XMX instruction per (row tile, token tile) ----
         coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> ma0, ma1;
         coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mb0, mb1;
-        coopMatLoad(ma0, sh_w, w_r0 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(ma1, sh_w, w_r1 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(mb0, sh_a, a_c0 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(mb1, sh_a, a_c1 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(ma0, sh_w, woff + w_r0 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ma1, sh_w, woff + w_r1 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb0, sh_a, woff + a_c0 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mb1, sh_a, woff + a_c1 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
         coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s00 =
             coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0);
         coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s01 =
@@ -204,28 +247,31 @@ void main() {
         s10 = coopMatMulAdd(ma1, mb0, s10);
         s11 = coopMatMulAdd(ma1, mb1, s11);
 
-        float sa0 = sh_sa[a_c0 + lane];
-        float sa1 = sh_sa[a_c1 + lane];
-        bool kq = FORMAT == 5u || FORMAT == 6u;
-        float as0 = kq ? (sh_asum2[(a_c0 + lane) * 2u] + sh_asum2[(a_c0 + lane) * 2u + 1u]) : 0.0;
-        float as1 = kq ? (sh_asum2[(a_c1 + lane) * 2u] + sh_asum2[(a_c1 + lane) * 2u + 1u]) : 0.0;
+        float sa0 = sh_sa[soff + a_c0 + lane];
+        float sa1 = sh_sa[soff + a_c1 + lane];
+        float as0 = kq ? (sh_asum2[cb * 128u + (a_c0 + lane) * 2u] + sh_asum2[cb * 128u + (a_c0 + lane) * 2u + 1u]) : 0.0;
+        float as1 = kq ? (sh_asum2[cb * 128u + (a_c1 + lane) * 2u] + sh_asum2[cb * 128u + (a_c1 + lane) * 2u + 1u]) : 0.0;
         for (uint e = 0u; e < 8u; ++e) {
-            float sw0 = sh_dw[w_r0 + e];
-            float sw1 = sh_dw[w_r1 + e];
+            float sw0 = sh_dw[soff + w_r0 + e];
+            float sw1 = sh_dw[soff + w_r1 + e];
             a00[e] = fma(float(s00[e]), sw0 * sa0, a00[e]);
             a01[e] = fma(float(s01[e]), sw0 * sa1, a01[e]);
             a10[e] = fma(float(s10[e]), sw1 * sa0, a10[e]);
             a11[e] = fma(float(s11[e]), sw1 * sa1, a11[e]);
             if (kq) {
-                float sm0 = sh_dmin[w_r0 + e];
-                float sm1 = sh_dmin[w_r1 + e];
+                float sm0 = sh_dmin[soff + w_r0 + e];
+                float sm1 = sh_dmin[soff + w_r1 + e];
                 a00[e] = fma(sm0, sa0 * as0, a00[e]);
                 a01[e] = fma(sm0, sa1 * as1, a01[e]);
                 a10[e] = fma(sm1, sa0 * as0, a10[e]);
                 a11[e] = fma(sm1, sa1 * as1, a11[e]);
             }
         }
-        barrier();
+
+        if (nxt < n_q8) {
+            stage_shared(nxt & 1u, lr, lh, wn, an);
+            barrier();
+        }
     }
 
     // ---- epilogue: out[tok][row] ----

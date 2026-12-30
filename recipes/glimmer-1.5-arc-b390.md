@@ -181,6 +181,13 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   (median ~5.1 s ≈ **123 tok/s**) vs the dp4a dispatch (`pipe_gemm_kq` without Q4_K/Q5_K) 7588 /
   6232 ms (median 6.9 s ≈ 90 tok/s) — **~1.36×**; decode unchanged (`~6.5 tok/s`), answer identical
   ("The animal mentioned in the text is the fox.").
+  Double-buffered staging (`gemm_kq_xmx.comp` ping-pongs its shared weight/activation buffers so the
+  next 32-block's global loads overlap the cooperative-matrix multiply; one barrier per 32-block):
+  5-run medians, old → new — Q8_0 `8960×1536×512` `5.71 → 4.31 ms` (**1.32×**), `1536×6144×512`
+  `1.52 → 1.35 ms` (1.13×), `6144×1536×512` `4.06 → 3.99 ms` (1.02×), `6144×1536×2048`
+  `16.26 → 16.39 ms` (0.99×); Q4_K `1.00–1.04×` on all four shapes (its staging is
+  instruction-bound, not load-latency-bound). Parity unchanged (`inkling_ops` `gemm_kq` Q2_K..Q6_K
+  < `1e-4`, `gemm_kq_q8` 2/2).
   Verified end to end with `AtomicChat/Muse-Glimmer-1.5-30B-GGUF:Muse-Glimmer-1.5-30B-IQ4_XS.gguf`
   (`14.17 GiB` weights, `--ctx 4096`, `--no-draft`): loads and answers coherently ("the fox", "Paris
   … Rome"), 624-token prefill **`98 tok/s`** (`first_ms 6.39 s`) and `6.6 tok/s` decode. Caveats:
