@@ -128,6 +128,8 @@ The dense `NVFP4` GGUFs run on the same Vulkan engine with no kernel change: dec
 `.scale` companion as `aux_in`, and the F16 `F8_E4M3 -> Q8_0` sidecar fold.
 
 ```bash
+hf download FreedomAISVR/Qwen3.5-4B-MTP-NVFP4-GGUF qwen35-4b-mtp-nvfp4.gguf \
+  --local-dir models/qwen35-4b-nvfp4
 hf download FreedomAISVR/Qwen3.5-9B-MTP-NVFP4-GGUF qwen35-9b-mtp-nvfp4.gguf \
   --local-dir models/qwen35-9b-mtp-nvfp4
 hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_0.gguf \
@@ -139,6 +141,7 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
 
 | Checkpoint (`ctx 4096`, `temperature: 0`) | Memory | Prefill (494 tok) | Decode (greedy) | Notes |
 |---|---:|---:|---:|---|
+| `qwen35-4b-mtp-nvfp4.gguf` (`Qwen3.5-4B`, inline MTP) | `2.51` w / `3.18` GiB (`mtp` line: Q4_K draft head `0.09 GiB`) | `566 ms` = **`1,101 tok/s`** (623 tok) | default `22.8 ms/tok` = **`43.9 tok/s`**; `--no-draft` `29.3 ms/tok` = `34.1 tok/s` (inline MTP `1.29×`) | coherent ("Paris", thinking prose on the long prompt) |
 | `qwen35-9b-mtp-nvfp4.gguf` (`Qwen3.5-9B`, inline MTP) | `5.07` w / `5.73` GiB | `837 ms` = `590 tok/s` | `~47 ms/tok` = **`21.2 tok/s`** (default / `--no-draft` / `--n-draft 1` = `47.2 / 47.3 / 47.1 ms/tok`) | greedy text identical with and without MTP; llama.cpp refuses the file (no `.scale`) |
 | `Qwen3.8-27B-NVFP4.gguf` (mixed `F8_E4M3` + `NVFP4`, `.scale`) | `17.66` w / `18.53` GiB | `3.30 s` = `150 tok/s` (882 tok in `4.93 s` = `179 tok/s`) | `--no-draft`: `~189 ms/tok` = **`5.3 tok/s`** (`101 GB/s`, 99% of the ceiling); **with the `mtp-Qwen3.8-27B-Q8_0.gguf` donor: `113 ms/tok` = `8.8 tok/s` (colors) / `95.6 ms/tok` = `10.5 tok/s` (counting, 100% draft accept)** — same-session `--no-draft` `183` / `179 ms/tok` | external donor `mtp-*.gguf` auto-discovered; greedy text identical with and without MTP |
 
@@ -168,6 +171,9 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
   Arc (`--n-draft 1` `47.1` vs default `47.2 ms/tok`).
 - An 882-token prompt (7 chunks of 128) prefills coherently with no device reset; `catalog` /
   `probe` list the dense `NVFP4` rows for `intel-arc`.
+- **`/v1/systemone` on the 9B NVFP4** (`noul` + `choice` + `score` over one ticket state):
+  `0.64 s` cold, **`0.33 s`** repeat with prefix reuse, identical answers
+  (`is_duplicate 0.993579`, `owner billing 0.99861`, `urgency score 1.993087`).
 - **External MTP donor (27B):** with `mtp-Qwen3.8-27B-Q8_0.gguf` beside the model, the engine
   auto-discovers it (`lunatic-local: external MTP loaded (blk.64)` after a one-time `.qsc` build of
   the donor, `0.42 GiB` of VRAM for its 15 `blk.64.*` block tensors — the donor's `token_embd`/`output`
