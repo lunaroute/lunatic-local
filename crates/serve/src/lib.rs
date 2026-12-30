@@ -1095,7 +1095,7 @@ fn drafter_bytes_finds_what_the_engine_will_load() {
 }
 
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`, `muse-glimmer`).
-fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
+pub fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     if model.is_dir() {
         for cand in ["mmproj-F16.gguf", "mmproj-BF16.gguf", "mmproj-model-f16.gguf"] {
             let p = model.join(cand);

@@ -759,6 +759,33 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
             }
+            let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
+            if !no_mmproj {
+                let mm_path = flag_str("--mmproj")
+                    .map(PathBuf::from)
+                    .or_else(|| serve::discover_mmproj(model));
+                if let Some(mp) = mm_path {
+                    let mm_gib = std::fs::metadata(&mp).map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0)).unwrap_or(0.0);
+                    if arch == "muse-glimmer" && is_cuda {
+                        println!(
+                            "  vision  {} (lazy on Rank 0: 0 MiB idle, +1.97 GiB W8A8 default / +3.78 GiB F16 on first image)",
+                            mp.display()
+                        );
+                    } else if arch == "muse-glimmer" {
+                        println!(
+                            "  vision  {} ({:.2} GiB file; ~1.6 GiB Q8_0 ViT + scratch)",
+                            mp.display(),
+                            mm_gib
+                        );
+                    } else {
+                        println!(
+                            "  vision  {} (lazy: 0 MiB idle, +{:.2} GiB on first image)",
+                            mp.display(),
+                            mm_gib * 1.15
+                        );
+                    }
+                }
+            }
             if b.warn {
                 if let Some(sb) = lunatic_local::budget::moe_streaming_budget(&g, &b, is_cuda) {
                     if sb.fits_via_streaming {

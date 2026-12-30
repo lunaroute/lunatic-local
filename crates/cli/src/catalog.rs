@@ -499,7 +499,14 @@ impl ModelSpec {
     /// `Qwen35Cuda` and the Qwen4 GGUF CUDA engine at CUDA `TP = 1` only (`TP = 2` stays single-slot;
     /// Metal/Vulkan Qwen4 slots are gated elsewhere).
     pub fn batches_slots_on(&self, hw_id: &str, tp: u32) -> bool {
-        matches!(self.arch, "qwen35" | "qwen35moe" | "qwen4exp") && tp == 1 && CUDA_HW.contains(&hw_id)
+        if !CUDA_HW.contains(&hw_id) {
+            return false;
+        }
+        match self.arch {
+            "qwen35" | "qwen35moe" => tp == 1,
+            "qwen4exp" => matches!(tp, 1 | 2 | 4),
+            _ => false,
+        }
     }
 
     /// False for the speaker diariser and the speaker embedder, which produce no text.
@@ -1029,7 +1036,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: true,
-        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx, TP=1 1..64 slots w/ 256-tok paged Global KV & T>=0 batched DFlash-2), native CUDA TP=1 and macOS Metal multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle) plus Vulkan mmproj vision on AMD RDNA 3.5 and Intel Arc XMX (generic d_head-96 attention), Q4_K/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit",
+        features: "HF/GGUF NVFP4 (CUDA Blackwell TP=1|2 & DGX Spark GB10 up to 1M ctx, TP=1 1..64 slots w/ 256-tok paged Global KV & T>=0 batched DFlash-2), native CUDA TP=1|2|4 and macOS Metal multimodal vision (HF vision_config & GGUF mmproj, lazy 0 MiB idle, +1.97 GiB W8A8 / +3.78 GiB F16 on first image) plus Vulkan mmproj vision on AMD RDNA 3.5 and Intel Arc XMX (generic d_head-96 attention), Q4_K/Q8_0/K-quant TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, tree-verified & T>=0 on-GPU DFlash-2, BurstEdit",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
@@ -1140,8 +1147,8 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 7.8,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: BLACKWELL_HW,
-                notes: "native Blackwell FP4 + DSpark",
+                hardware_ids: CUDA_HW,
+                notes: "native Blackwell FP4 / Ampere dequant + DSpark",
             },
             QuantEntry {
                 name: "BF16 (HF)",
@@ -1980,11 +1987,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4exp_batches_slots_on_cuda_tp1_only() {
+    fn qwen4exp_batches_slots_on_cuda_tp1_tp2_tp4() {
         let m = MODELS.iter().find(|m| m.arch == "qwen4exp").unwrap();
         assert!(m.batches_slots_on("nvidia-dgx-spark", 1));
         assert!(m.batches_slots_on("nvidia-ampere", 1));
-        assert!(!m.batches_slots_on("nvidia-dgx-spark", 2), "TP=2 stays single-slot");
+        assert!(m.batches_slots_on("nvidia-ampere", 2));
+        assert!(m.batches_slots_on("nvidia-ampere", 4));
+        assert!(!m.batches_slots_on("nvidia-ampere", 3), "TP=3 is unsupported");
         assert!(!m.batches_slots_on("apple-silicon", 1), "catalog slot gating is the CUDA batched arena");
     }
 

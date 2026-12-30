@@ -282,13 +282,12 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
-                // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; every other target is single-slot.
-                // Qwen35/Qwen36 and the Qwen4 GGUF CUDA engine batch `--slots 1..64` on CUDA `TP = 1` only;
-                // Qwen4 GGUF rows on other targets (Metal M5+, Vulkan) keep their own slot accounting.
+                // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; Qwen4 GGUF batches `--slots 1..64`
+                // on CUDA `TP = 1|2|4`. Other targets keep their own slot accounting.
                 let batches_here = model.batches_slots_on(target_id, 1);
                 if opts.slots > 1
                     && (matches!(model.arch, "qwen35" | "qwen35moe") || (model.arch == "qwen4exp" && batches_here))
-                    && !(opts.slots as usize <= QWEN35_MAX_SLOTS && tp_degrees.contains(&1) && batches_here)
+                    && !(opts.slots as usize <= QWEN35_MAX_SLOTS && batches_here)
                 {
                     continue;
                 }
@@ -306,16 +305,16 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
 
                     let mut best: Option<FitEntry> = None;
                     for &tp in &tp_degrees {
-                        let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+                        let supported = if model.arch == "qwen4exp" && matches!(quant.name, "MXFP8" | "NVFP4") {
                             matches!(tp, 1 | 2) && !(opts.slots > 1 && is_cuda && tp > 1)
                         } else if model.arch == "qwen4exp" {
-                            matches!(tp, 1 | 2 | 4) && !(opts.slots > 1 && is_cuda && tp > 1)
+                            matches!(tp, 1 | 2 | 4)
                         } else if model.arch == "muse-glimmer" {
                             if opts.slots > 1 {
                                 tp == 1
                             } else {
                                 tp == 1
-                                    || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                                    || (matches!(quant.name, "Q4_K" | "Q8_0") && matches!(tp, 2 | 4))
                                     || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
                                     || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
                             }
@@ -506,7 +505,9 @@ fn build_hint(
         } else if target_id == "intel-arc" && model.supports_vision_on(target_id) {
             parts.push("single slot; Vulkan mmproj vision on Intel Arc XMX (50L ViT, ~1.6 GiB Q8_0 resident from startup, XMX coopmat windowed attention, ~1.3 s ViT encode per 640x488 image; trunk stays K-quant/Q8_0/IQ4_XS GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
-            parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+            parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +1.97 GiB W8A8 default / +3.78 GiB F16 on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+        } else if model.supports_vision_on(target_id) && tp > 1 && !target_id.starts_with("amd-rdna") {
+            parts.push("single slot; lazy CUDA vision on Rank 0 (mmproj, 0 MiB idle, +1.97 GiB W8A8 default / +3.78 GiB F16 on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if target_id.starts_with("amd-rdna") && model.supports_vision_on(target_id) {
             parts.push("single slot; Vulkan mmproj vision on AMD RDNA Wave32 (50L ViT, ~1.6 GiB Q8_0 resident from startup; trunk stays K-quant/Q8_0/IQ4_XS GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else {
@@ -522,7 +523,7 @@ fn build_hint(
     if matches!(model.arch, "qwen35" | "qwen35moe" | "qwen4exp") && (model.arch != "qwen4exp" || model.batches_slots_on(target_id, tp)) {
         if model.batches_slots_on(target_id, tp) {
             parts.push(format!(
-                "CUDA TP=1 --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
+                "CUDA TP={tp} --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
             ));
         } else {
             parts.push("single slot only".into());
@@ -1589,11 +1590,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4exp_cuda_rows_with_slots_are_tp1_only_and_never_streaming() {
+    fn qwen4exp_cuda_rows_with_slots_allow_tp2_gguf_and_never_streaming() {
         let pair = mock_cuda_pair("NVIDIA GeForce RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
         let opts = ProbeOptions { ctx: 4096, slots: 8, show_all: true, ..Default::default() };
         let rows: Vec<_> = evaluate_fit(&pair, &opts).into_iter().filter(|e| e.model.arch == "qwen4exp").collect();
-        assert!(rows.iter().all(|e| e.tp == 1), "TP>1 rows must be dropped for --slots > 1: {:?}", rows.iter().map(|e| e.tp).collect::<Vec<_>>());
+        assert!(rows.iter().any(|e| e.tp == 2), "GGUF Qwen4 rows should support TP=2 with --slots 8");
+        assert!(
+            rows.iter().all(|e| !matches!(e.quant.name, "MXFP8" | "NVFP4") || e.tp == 1),
+            "HF MXFP8/NVFP4 rows stay TP=1 for --slots > 1"
+        );
         // An oversized Q8_0 on a 16 GB card would stream at slots=1; with slots>1 it is a load error instead.
         let small = mock_cuda_pair("NVIDIA GeForce RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 1);
         let one = ProbeOptions { ctx: 4096, slots: 1, show_all: true, ..Default::default() };
@@ -2047,12 +2052,21 @@ mod tests {
                 .iter()
                 .all(|e| e.tp != 4 || matches!(e.model.arch, "muse-glimmer" | "qwen4exp" | "inkling2_loop" | "nemochonk")));
             let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
-            assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
+            assert!(glimmer.clone().all(|e| e.tp == 1 || matches!(e.quant.name, "Q4_K" | "Q8_0")));
             let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
             assert_eq!(rows.len(), 1);
             assert_eq!((rows[0].quant.name, rows[0].tp, rows[0].status.runnable()), ("Q4_K", tp, runnable));
             assert!(rows[0].hint.contains("greedy-only"));
         }
+        // Glimmer Q8_0 fits 2x/4x 24 GiB RTX 3090 via TP=2/4.
+        let host_2x3090 = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        let e2 = evaluate_fit(&host_2x3090, &opts);
+        let q8 = e2.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q8_0").unwrap();
+        assert_eq!(q8.tp, 2);
+        assert!(q8.status.runnable());
+        // Inkling-2-Mini NVFP4 is listed on Ampere too.
+        let ink_nv = e2.iter().find(|e| e.model.arch == "inkling2_loop" && e.quant.name == "NVFP4").unwrap();
+        assert!(ink_nv.status.runnable());
         let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
         let entries = evaluate_fit(&host, &opts);
         let nv = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4").unwrap();
@@ -2061,9 +2075,9 @@ mod tests {
         let q4k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K").unwrap();
         assert_eq!(q4k.tp, 2);
         assert!(q4k.status.runnable());
-        // CUDA TP>1 is text-only; it must not borrow the AMD RDNA Vulkan-vision hint.
+        // CUDA TP>1 supports lazy Rank-0 CUDA vision; it must not borrow the AMD RDNA Vulkan-vision hint.
         assert!(!q4k.hint.contains("Vulkan mmproj vision"), "CUDA TP=2 hint: {}", q4k.hint);
-        assert!(q4k.hint.contains("text only"), "CUDA TP=2 hint: {}", q4k.hint);
+        assert!(q4k.hint.contains("lazy CUDA vision on Rank 0"), "CUDA TP=2 hint: {}", q4k.hint);
         let q5k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q5_K_M").unwrap();
         assert_eq!(q5k.tp, 2);
         assert!(q5k.status.runnable());

@@ -157,6 +157,21 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
     println!(
         "Muse Glimmer · native {label} · TP={tp}{slots_note} · {ctx} tokens\nweights {weights:.2} GiB/GPU, {kv_kind} KV (39 SWA + 13 global) {kv:.2} GiB/GPU, scratch ~{GLIMMER_SCRATCH_GIB} GiB\nestimated total {total:.2} GiB/GPU / {label} budget {budget:.2} GiB/GPU"
     );
+    if let Some(mp) = serve::discover_mmproj(&g.path) {
+        if cuda {
+            println!(
+                "vision  {} (lazy on Rank 0: 0 MiB idle, +1.97 GiB W8A8 default / +3.78 GiB F16 on first image)",
+                mp.display()
+            );
+        } else if metal {
+            println!(
+                "vision  {} (lazy: 0 MiB idle, +~1.6 GiB Q8_0 ViT + ~1.45 GiB scratch on first image)",
+                mp.display()
+            );
+        } else {
+            println!("vision  {} (~1.6 GiB Q8_0 ViT resident from startup)", mp.display());
+        }
+    }
     if total > budget {
         eprintln!("warning: exceeds working set; expect paging or allocation failure");
     }
