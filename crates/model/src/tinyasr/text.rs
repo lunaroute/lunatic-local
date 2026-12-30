@@ -153,14 +153,42 @@ pub fn assemble_text(words: &[Word]) -> String {
     out
 }
 
+/// Compute per-512-sample Silero VAD probabilities once for an audio clip.
+pub fn compute_vad_probs(vad: &Vad, audio: &[f32]) -> Vec<f32> {
+    let total_frames = audio.len().div_ceil(FR);
+    let padded_len = total_frames * FR;
+    let n_chunks = padded_len / VAD_CHUNK;
+    let mut probs = Vec::with_capacity(n_chunks);
+    let mut vst = VadState::new();
+    let mut tmp = [0.0f32; VAD_CHUNK];
+    for idx in 0..n_chunks {
+        let at = idx * VAD_CHUNK;
+        let p = if at + VAD_CHUNK <= audio.len() {
+            vad.chunk(&mut vst, &audio[at..at + VAD_CHUNK])
+        } else {
+            tmp.fill(0.0);
+            if at < audio.len() {
+                let take = audio.len() - at;
+                tmp[..take].copy_from_slice(&audio[at..]);
+            }
+            vad.chunk(&mut vst, &tmp)
+        };
+        probs.push(p);
+    }
+    probs
+}
+
 /// Transcribe a full 16 kHz mono recording into exact-timestamped words using Silero VAD
 /// pause cutting, EOU head (when present), 20 s piece cap, and full-context beam search.
+/// If `precomputed_vad` is supplied, reuses those per-512-sample probabilities instead of
+/// running Silero VAD again.
 pub fn transcribe_recording(
     model: &PackModel,
     vad: &Vad,
     audio: &[f32],
     lang: usize,
     beam: usize,
+    precomputed_vad: Option<&[f32]>,
 ) -> Vec<Word> {
     if audio.is_empty() {
         return Vec::new();
@@ -169,18 +197,26 @@ pub fn transcribe_recording(
     let mut padded = vec![0.0f32; total_frames * FR];
     padded[..audio.len()].copy_from_slice(audio);
 
-    // Run Silero VAD once to obtain per-40ms-frame speech flags.
+    let owned_probs;
+    let vad_probs = match precomputed_vad {
+        Some(p) => p,
+        None => {
+            owned_probs = compute_vad_probs(vad, audio);
+            &owned_probs
+        }
+    };
+
+    // Map per-512-sample probabilities to per-40ms-frame hysteresis speech flags.
     let mut vf = vec![false; total_frames];
-    let mut vst = VadState::new();
     let mut vad_in = false;
-    let mut vad_done = 0usize;
+    let mut vad_idx = 0usize;
     let (vad_on, vad_off) = (model.vad_on, model.vad_off);
     for (f, slot) in vf.iter_mut().enumerate() {
         let end = (f + 1) * FR;
-        while vad_done + VAD_CHUNK <= end && vad_done + VAD_CHUNK <= padded.len() {
-            let p = vad.chunk(&mut vst, &padded[vad_done..vad_done + VAD_CHUNK]);
+        while (vad_idx + 1) * VAD_CHUNK <= end && vad_idx < vad_probs.len() {
+            let p = vad_probs[vad_idx];
             vad_in = p > vad_on || (vad_in && p > vad_off);
-            vad_done += VAD_CHUNK;
+            vad_idx += 1;
         }
         *slot = vad_in;
     }

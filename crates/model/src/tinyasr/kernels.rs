@@ -367,38 +367,36 @@ fn gemm_quant_into(a: &[f32], m: usize, b: &Quant, bias: Option<&[f32]>, out: &m
     let k_pad = ng * g_pad;
     let work = m * n * k;
 
-    // For small M (e.g. M = 1..4 in beam search joiner/decoder), parallelize over output columns
-    // instead of rows so all cores stay busy!
+    // For small M (e.g. M = 1..4 in beam search joiner/decoder), parallelize over disjoint
+    // output-column blocks directly into row-major `out` (zero temporary transpose buffer).
     if m <= 4 && nb4 >= 32 {
         let mut aq = Vec::new();
         let mut asc = Vec::new();
         quantize_acts(&a[..m * k], m, k, b.group, ng, g_pad, &mut aq, &mut asc);
-        let blk_cols = 64usize; // 16 x 4-col tiles per task
-        let mut col_out = vec![0.0f32; n * m];
-        par::par_chunks_mut(&mut col_out, blk_cols * m, work, |ci, co| {
-            let j0 = ci * blk_cols;
-            let cols_here = co.len() / m;
-            let jb0 = j0 / 4;
-            let jb1 = (j0 + cols_here).div_ceil(4).min(nb4);
-            let mut tmp = vec![0.0f32; m * 4];
+        let blk_jb = 16usize; // 64 output columns per task
+        let n_tasks = nb4.div_ceil(blk_jb);
+        let out_ptr = out.as_mut_ptr() as usize;
+        par::par_for(n_tasks, work, |ci| {
+            let jb0 = ci * blk_jb;
+            let jb1 = (jb0 + blk_jb).min(nb4);
+            let mut tmp = [0.0f32; 16]; // max 4 rows x 4 cols
             for jb in jb0..jb1 {
                 let col_start = jb * 4;
                 let cols = (n - col_start).min(4);
                 let b_slice = bias.map(|bs| &bs[col_start..col_start + cols]);
-                quant_block_4cols(b, jb, &aq, &asc, m, k_pad, b_slice, &mut tmp, 4, 0, cols);
-                for l in 0..cols {
-                    let local_c = col_start + l - j0;
+                quant_block_4cols(b, jb, &aq, &asc, m, k_pad, b_slice, &mut tmp[..m * 4], 4, 0, cols);
+                unsafe {
+                    let base = out_ptr as *mut f32;
                     for r in 0..m {
-                        co[local_c * m + r] = tmp[r * 4 + l];
+                        std::ptr::copy_nonoverlapping(
+                            tmp.as_ptr().add(r * 4),
+                            base.add(r * n + col_start),
+                            cols,
+                        );
                     }
                 }
             }
         });
-        for r in 0..m {
-            for j in 0..n {
-                out[r * n + j] = col_out[j * m + r];
-            }
-        }
         return;
     }
 

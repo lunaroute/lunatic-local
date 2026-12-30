@@ -273,14 +273,12 @@ impl LidModel {
         Ok(())
     }
 
-    pub fn speech(&self, audio: &[f32]) -> Option<Vec<f32>> {
-        let vad = self.vad.as_ref()?;
-        let mut st = VadState::new();
+    pub fn speech_from_probs(&self, audio: &[f32], probs: &[f32]) -> Vec<f32> {
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let (mut start, mut quiet) = (None::<usize>, None::<usize>);
         let mut end = 0;
-        for at in (0..audio.len() / VAD_CHUNK).map(|i| i * VAD_CHUNK) {
-            let p = vad.chunk(&mut st, &audio[at..at + VAD_CHUNK]);
+        for (idx, &p) in probs.iter().enumerate() {
+            let at = idx * VAD_CHUNK;
             end = at + VAD_CHUNK;
             match start {
                 None if p > VAD_ON => {
@@ -319,7 +317,34 @@ impl LidModel {
         for (s, e) in merged {
             out.extend_from_slice(&audio[s..e]);
         }
-        Some(out)
+        out
+    }
+
+    pub fn speech(&self, audio: &[f32]) -> Option<Vec<f32>> {
+        let vad = self.vad.as_ref()?;
+        let mut st = VadState::new();
+        let n_chunks = audio.len() / VAD_CHUNK;
+        let mut probs = Vec::with_capacity(n_chunks);
+        for idx in 0..n_chunks {
+            let at = idx * VAD_CHUNK;
+            probs.push(vad.chunk(&mut st, &audio[at..at + VAD_CHUNK]));
+        }
+        Some(self.speech_from_probs(audio, &probs))
+    }
+
+    /// Detect using precomputed per-512-sample Silero VAD probabilities (avoids running VAD twice).
+    pub fn detect_with_vad_probs(
+        &self,
+        audio: &[f32],
+        vad_probs: &[f32],
+        candidates: &[&str],
+    ) -> Option<(String, f32)> {
+        let speech = self.speech_from_probs(audio, vad_probs);
+        if speech.is_empty() {
+            return None;
+        }
+        let probs = self.predict_fast(&speech);
+        pick(&self.langs, &self.sisters, &probs, candidates)
     }
 
     /// Detect the spoken language among `candidates` (returns `None` on silence or if no candidate is known).
@@ -427,15 +452,24 @@ impl LidModel {
         let mut h = x.to_vec();
         layer_norm_inplace(&mut h, &l.ln1.0, &l.ln1.1, 1e-5);
         let qkv = l.qkv.run(&h, t);
-        let mut ctx = vec![0.0f32; rows * d];
-        let mut att = vec![0.0f32; rows * t];
-        for hd in 0..heads {
+        let mut head_outs = vec![0.0f32; heads * rows * dh];
+        par::par_chunks_mut(&mut head_outs, rows * dh, 2 * rows * t * dh * heads, |hd, out_h| {
             let col0 = hd * dh;
+            let mut att = vec![0.0f32; rows * t];
             gemm_attn_qk(&qkv, 3 * d, col0, &qkv, 3 * d, d + col0, rows, t, dh, &mut att);
             for row in att.chunks_exact_mut(t) {
                 softmax_inplace(row);
             }
-            gemm_attn_wv(&att, &qkv, 3 * d, 2 * d + col0, rows, t, dh, &mut ctx, d, col0);
+            gemm_attn_wv(&att, &qkv, 3 * d, 2 * d + col0, rows, t, dh, out_h, dh, 0);
+        });
+        let mut ctx = vec![0.0f32; rows * d];
+        for hd in 0..heads {
+            let col0 = hd * dh;
+            let out_h = &head_outs[hd * rows * dh..(hd + 1) * rows * dh];
+            for i in 0..rows {
+                ctx[i * d + col0..i * d + col0 + dh]
+                    .copy_from_slice(&out_h[i * dh..(i + 1) * dh]);
+            }
         }
         let mut out_x = x[..rows * d].to_vec();
         let o = l.o.run(&ctx, rows);

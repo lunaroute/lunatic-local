@@ -170,6 +170,19 @@ fn global_pool() -> &'static Arc<Pool> {
     })
 }
 
+/// Run `f(task_idx)` for `0..n_tasks` in parallel when `work_ops >= 100_000` and `threads > 1`.
+pub fn par_for(n_tasks: usize, work_ops: usize, f: impl Fn(usize) + Sync) {
+    let threads = current_threads();
+    if threads <= 1 || n_tasks <= 1 || work_ops < 100_000 || IN_WORKER.with(Cell::get) {
+        for i in 0..n_tasks {
+            f(i);
+        }
+        return;
+    }
+    let workers = threads.min(n_tasks);
+    global_pool().run(n_tasks, workers, &f);
+}
+
 /// Split `slice` into chunks of `chunk_len` and run `f(chunk_idx, chunk)` in parallel when
 /// `work_ops >= 100_000` and `threads > 1`.
 pub fn par_chunks_mut<T: Send>(

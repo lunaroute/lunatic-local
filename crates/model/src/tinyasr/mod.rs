@@ -397,6 +397,7 @@ impl TinyAsrEngine {
         let t0 = Instant::now();
         let audio_s = pcm_16k_mono.len() as f64 / 16_000.0;
         let candidates = parse_lang_candidates(lang, &self.available_langs)?;
+        let mut shared_vad_probs: Option<Vec<f32>> = None;
         let resolved_lang = if candidates.len() == 1 {
             candidates[0].clone()
         } else {
@@ -408,8 +409,13 @@ impl TinyAsrEngine {
                     self.layout.root.display()
                 );
             };
+            let vad_probs = text::compute_vad_probs(&self.vad, pcm_16k_mono);
+            let lid_chunks = pcm_16k_mono.len() / vad::CHUNK;
             let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-            let detected = par::with_threads(self.threads, || lid.detect(pcm_16k_mono, &cand_refs));
+            let detected = par::with_threads(self.threads, || {
+                lid.detect_with_vad_probs(pcm_16k_mono, &vad_probs[..lid_chunks.min(vad_probs.len())], &cand_refs)
+            });
+            shared_vad_probs = Some(vad_probs);
             match detected {
                 Some((code, _prob)) => code,
                 None => {
@@ -452,7 +458,14 @@ impl TinyAsrEngine {
             .ok_or_else(|| anyhow::anyhow!("pack does not contain language '{resolved_lang}'"))?;
 
         let words = par::with_threads(threads, || {
-            text::transcribe_recording(model, &self.vad, pcm_16k_mono, lang_idx, beam)
+            text::transcribe_recording(
+                model,
+                &self.vad,
+                pcm_16k_mono,
+                lang_idx,
+                beam,
+                shared_vad_probs.as_deref(),
+            )
         });
         let full_text = text::assemble_text(&words);
         let word_ts: Vec<WordTimestamp> = words
