@@ -3840,6 +3840,9 @@ impl CudaEngine {
         if let Self::Qwen35Tp1 { runner, .. } = self {
             return runner.eval_logits_batch(prefix, suffixes);
         }
+        if let Self::Qwen4Tp1 { runner, .. } = self {
+            return runner.eval_logits_batch(prefix, suffixes);
+        }
         if let Self::Glimmer(r) = self {
             return r.eval_logits_batch_with_cached(prefix, suffixes);
         }

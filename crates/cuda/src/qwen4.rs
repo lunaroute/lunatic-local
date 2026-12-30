@@ -6258,7 +6258,11 @@ impl Qwen4Cuda {
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32], need_mtp: bool) -> Result<usize> {
-        let (plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, false);
+        self.restore_prefix_or_reset_ex(prompt, need_mtp, false)
+    }
+
+    pub fn restore_prefix_or_reset_ex(&mut self, prompt: &[u32], need_mtp: bool, allow_exact: bool) -> Result<usize> {
+        let (plan_opt, report) = self.prefix_index.plan_restore(prompt, need_mtp, true, allow_exact);
         self.last_prefix_report = report;
 
         let Some(plan) = plan_opt else {
@@ -6846,7 +6850,7 @@ impl Qwen4Cuda {
         use_tp: bool,
     ) -> Result<()> {
         let sp = self.single_slot_ptrs();
-        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false, &sp, None, None)
+        self.launch_block_timed(il, blk, m, res_ptr, frame_ptr, b_cfg, kv_cache_ptr, kv_layer_idx, kv_only, use_tp, false, 0, None, false, false, &sp, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6854,6 +6858,7 @@ impl Qwen4Cuda {
         self.weights.blocks[..il].iter().filter(|b| matches!(b.mixer, DevMixer::Qsa { .. })).count() as i32
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_block_timed(
         &self,
         il: usize,
@@ -6874,6 +6879,7 @@ impl Qwen4Cuda {
         sp: &crate::qwen4_slots::SlotPtrs,
         batch: Option<&crate::qwen4_slots::BatchRows>,
         tree: Option<&TreeFrame>,
+        seg_info: Option<(usize, usize)>,
     ) -> Result<()> {
         let e = self.full_cfg.n_embd as usize;
         let hc = self.full_cfg.hc_mult as usize;
@@ -7057,7 +7063,9 @@ impl Qwen4Cuda {
                 }
             }
             unsafe {
-                if let Some(_) = tree {
+                if let Some((n_segs, _)) = seg_info {
+                    self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, n_segs as u32], [256, 1, 1], &self.stream), &mut pa)?;
+                } else if let Some(_) = tree {
                     self.kernels.launch("q4_qsc_ple_conv_add_tree", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
                 } else if let Some(b) = batch {
                     // Single `grid.y = B` launch: each row reads its own slot from `b.row_slot` (CUDA-Graph safe).
@@ -7220,7 +7228,17 @@ impl Qwen4Cuda {
                     ga.row_slot = b.row_slot;
                     ga.row_pos = b.row_pos;
                 }
-                if let Some(t) = tree {
+                if let Some((n_segs, max_seg_len)) = seg_info {
+                    // Read-only segmented GDN: each segment starts from the prefix's conv + GDN state
+                    // and never writes state back to HBM.
+                    ensure!(ds == 128 && self.sm.has_imma_s8(), "segmented GDN requires d_state=128 and IMMA");
+                    unsafe {
+                        self.kernels.launch("q4_gdn_conv_silu_par", &LaunchConfig::new([conv_dim.div_ceil(256), (max_seg_len as u32).div_ceil(16), n_segs as u32], [256, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_qk_norm_gb", &LaunchConfig::new([(2 * nk + 1) as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_chunk16_tc", &LaunchConfig::new([nv as u32, 4, n_segs as u32], [128, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
+                    }
+                } else if let Some(t) = tree {
                     // Read-only tree-aware GDN: conv1d along each node's parent chain, per-node state in the
                     // tree scratch (branch points saved for replay), Qwen4's sigmoid gate (positive `eps`).
                     ensure!(ds == 128 && m == t.len() && m <= 16, "tree verify needs d_state 128 and 2..=16 rows");
@@ -7530,6 +7548,31 @@ impl Qwen4Cuda {
                     self.kernels.launch("q4_qsa_prep", &self.lcfg([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
                 }
                 end_mark(&mut prof, "qsa_proj", t_qproj)?;
+                if let Some((n_segs, max_seg_len)) = seg_info {
+                    if !kv_only {
+                        let mut qa_attn = qa_prep;
+                        unsafe {
+                            self.kernels.launch(
+                                "q4_qsa_prefill_tc",
+                                &LaunchConfig::new([(max_seg_len as u32).div_ceil(32), nh as u32, n_segs as u32], [128, 1, 1], &self.stream),
+                                &mut qa_attn,
+                            )?;
+                        }
+                        w_out.launch_prequant_ex(
+                            &self.kernels,
+                            &self.stream,
+                            self.scratch.d_attn_bf16.ptr(),
+                            self.scratch.d_attn_q8.ptr(),
+                            self.scratch.d_attn_ds.ptr(),
+                            self.scratch.d_attn_out.ptr(),
+                            m,
+                            mixer_out_mode,
+                            0.0,
+                            0,
+                            self.splitk_scratch(),
+                        )?;
+                    }
+                } else {
                 // `q4_qsa_idx_prep_par` only writes the trailing 4 `idx_raw` slots (`m >= a.m - 4`),
                 // so speculative verifies (`save_replay` or `m <= 16` MTP/BurstEdit) and batched decode
                 // use `q4_qsa_idx_prep` (single `grid.y = B` launch when `batch.is_some()`).
@@ -7699,6 +7742,7 @@ impl Qwen4Cuda {
                     0,
                     self.splitk_scratch(),
                 )?;
+                }
             }
         }
         end_mark(&mut prof, mixer_lbl, t_mix)?;
@@ -8337,6 +8381,7 @@ impl Qwen4Cuda {
                 &sp,
                 None,
                 None,
+                None,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8433,6 +8478,7 @@ impl Qwen4Cuda {
                 &sp,
                 None,
                 tree,
+                None,
             )?;
         }
 
@@ -8489,6 +8535,7 @@ impl Qwen4Cuda {
                 &sp,
                 None,
                 None,
+                None,
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
@@ -8537,6 +8584,7 @@ impl Qwen4Cuda {
                 false,
                 false,
                 &sp,
+                None,
                 None,
                 None,
             )?;
@@ -8971,6 +9019,7 @@ impl Qwen4Cuda {
             false,
             false,
                 &sp,
+                None,
                 None,
                 None,
         )?;
@@ -10901,6 +10950,7 @@ impl Qwen4Cuda {
                 &sp,
                 Some(&rows),
                 None,
+                None,
             )?;
         }
         if with_greedy_head {
@@ -11550,6 +11600,279 @@ impl Qwen4Cuda {
         }
         let logits = self.read_local_logits()?;
         Ok((logits, hit))
+    }
+
+    /// Evaluates `prefix` once, then packs independent `suffixes` into shared trunk passes while
+    /// keeping `[0..prefix.len())` KV + GDN + conv + PLE-conv + QSA-indexer state strictly read-only.
+    pub fn eval_logits_batch(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        let seq_fallback = |this: &mut Self| -> Result<(Vec<Vec<f32>>, usize)> {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = this.eval_local_logits(&full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            Ok((out, total_cached))
+        };
+        if self.tp_ep.is_some()
+            || self.pp.pp_stages > 1
+            || self.full_cfg.head_dim != 256
+            || self.full_cfg.d_state != 128
+            || !self.sm.has_imma_s8()
+            || self.mrope_delta != 0
+            || prefix.is_empty()
+            || suffixes.len() == 1
+        {
+            return seq_fallback(self);
+        }
+        let pos0 = prefix.len();
+        for suf in suffixes {
+            ensure!(
+                pos0 + suf.len() <= self.ctx_cap,
+                "prompt len {} exceeds ctx {}",
+                pos0 + suf.len(),
+                self.ctx_cap
+            );
+        }
+        let dense_qsa_lim = ((self.full_cfg.idx_top_k / self.full_cfg.idx_kpool.max(1)) as usize).saturating_mul(4);
+        let max_frame_u32 = self.scratch.d_frame.len() / 4;
+        let max_segs = 128usize.min(max_frame_u32.saturating_sub(4) / 3).max(1);
+        let frame_tok_cap = max_frame_u32.saturating_sub(4 + 2 * max_segs);
+        let eff_cap = self.chunk.min(self.ctx_cap.saturating_sub(pos0)).min(frame_tok_cap);
+        if eff_cap < 2 || pos0 >= dense_qsa_lim {
+            return seq_fallback(self);
+        }
+
+        // 1. Prime `prefix` once into `[0..pos0)` (reusing exact live/cached prefix when available).
+        let exact_live = self.tok_hist.len() == pos0 && self.tok_hist.as_slice() == prefix;
+        let prefix_hit = if exact_live {
+            pos0
+        } else {
+            let hit = self.restore_prefix_or_reset_ex(prefix, false, true)?;
+            if hit < pos0 {
+                let saved_hints = std::mem::take(&mut self.prompt_hints);
+                let prev = self.suppress_interior_anchors.swap(true, Ordering::Relaxed);
+                let res = self.prefill(&prefix[hit..], false);
+                self.suppress_interior_anchors.store(prev, Ordering::Relaxed);
+                self.prompt_hints = saved_hints;
+                let _ = res?;
+                let _ = self.save_prefix_ckpt_ephemeral(false);
+            }
+            hit
+        };
+        self.tok_hist.truncate(pos0);
+        self.prefix_index.record_live_written(0, &self.tok_hist, self.mtp_is_synced());
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut pending: Vec<usize> = Vec::with_capacity(suffixes.len());
+        let mut oversized: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if suf.len() > eff_cap || pos0 + suf.len() > dense_qsa_lim {
+                oversized.push(i);
+            } else {
+                pending.push(i);
+            }
+        }
+        let mut total_cached = prefix_hit + pending.len().saturating_sub(1) * pos0;
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let prev_need = self.full_cfg.ple_ngram_size.saturating_sub(1) as usize;
+        let full_heads = self.full_cfg.ple_n_heads as usize;
+        let prefix_tail: Vec<u32> = prefix[pos0.saturating_sub(prev_need)..pos0].to_vec();
+
+        self.ctx.bind()?;
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let mut batch: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            while cursor < pending.len() && batch.len() < max_segs {
+                let idx = pending[cursor];
+                let len = suffixes[idx].len();
+                if sub_n + len > eff_cap {
+                    break;
+                }
+                batch.push(idx);
+                sub_n += len;
+                cursor += 1;
+            }
+            if batch.len() == 1 {
+                let idx = batch[0];
+                let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suffixes[idx]);
+                let (logits, _) = self.eval_local_logits(&full)?;
+                results[idx] = Some(logits);
+                continue;
+            }
+            let mut packed_toks = Vec::with_capacity(sub_n);
+            let mut segs: Vec<(usize, usize)> = Vec::with_capacity(batch.len());
+            let mut max_seg_len = 0usize;
+            for &idx in &batch {
+                let off = packed_toks.len();
+                let suf = suffixes[idx];
+                packed_toks.extend_from_slice(suf);
+                segs.push((off, suf.len()));
+                max_seg_len = max_seg_len.max(suf.len());
+            }
+
+            // Stage token IDs + segmented frame `[pos0, live_slot, stab, 16, rope_pos..., (off, len)...]`
+            if self.stage_dma_pending {
+                self.ev_stage_dma.synchronize()?;
+                self.stage_dma_pending = false;
+            }
+            {
+                let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_tokens.as_mut_slice()[..sub_n * 4]);
+                for (i, &t) in packed_toks.iter().enumerate() {
+                    dst[i] = t as i32;
+                }
+                unsafe {
+                    self.scratch.d_tokens.write_from_ptr_async(0, self.scratch.h_tokens.as_ptr(), sub_n * 4, &self.stream)?;
+                }
+            }
+            {
+                let stab = 4 + sub_n;
+                let mut fr = Vec::with_capacity(stab + 2 * segs.len());
+                fr.push(pos0 as u32);
+                fr.push(self.live_slot as u32);
+                fr.push(stab as u32);
+                fr.push(16u32); // seg_mode bit 4
+                for &(_off, len) in &segs {
+                    for lt in 0..len {
+                        fr.push((pos0 + lt) as u32);
+                    }
+                }
+                for &(off, len) in &segs {
+                    fr.push(off as u32);
+                    fr.push(len as u32);
+                }
+                self.scratch.d_frame.write(0, bytemuck::cast_slice(&fr))?;
+            }
+
+            // Stage per-segment PLE n-gram rows (each segment restarts from `prefix_tail`!)
+            if let Some(ref ple) = self.ple {
+                self.scratch.tmp_ple_rows.resize(sub_n * full_heads, 0);
+                for &(off, len) in &segs {
+                    let mut ring = [0u32; 16];
+                    let mut rlen = prefix_tail.len().min(ring.len());
+                    ring[..rlen].copy_from_slice(&prefix_tail[prefix_tail.len() - rlen..]);
+                    for lt in 0..len {
+                        let mi = off + lt;
+                        let tok = packed_toks[mi];
+                        self.full_cfg.ple_row_indices_into(
+                            tok,
+                            &ring[..rlen],
+                            &mut self.scratch.tmp_ple_rows[mi * full_heads..(mi + 1) * full_heads],
+                        );
+                        if prev_need > 0 {
+                            if rlen < prev_need.min(ring.len()) {
+                                ring[rlen] = tok;
+                                rlen += 1;
+                            } else if rlen > 0 {
+                                ring.copy_within(1..rlen, 0);
+                                ring[rlen - 1] = tok;
+                            }
+                        }
+                    }
+                }
+                let all_rows = &self.scratch.tmp_ple_rows[..sub_n * full_heads];
+                match ple {
+                    CudaPleStore::VramSharded { head_start, local_heads, .. } => {
+                        let n_loc = sub_n * *local_heads;
+                        let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_ple_rows.as_mut_slice()[..n_loc * 4]);
+                        for mi in 0..sub_n {
+                            let base = mi * full_heads + *head_start;
+                            for h_i in 0..*local_heads {
+                                dst[mi * *local_heads + h_i] = all_rows[base + h_i] as i32;
+                            }
+                        }
+                        unsafe {
+                            self.scratch.d_ple_rows.write_from_ptr_async(0, self.scratch.h_ple_rows.as_ptr(), n_loc * 4, &self.stream)?;
+                        }
+                    }
+                    CudaPleStore::HostMmap { table } => {
+                        let pe_dim = self.full_cfg.ple_emb_dim() as usize;
+                        let n_bytes = sub_n * pe_dim * 2;
+                        let dst = bytemuck::cast_slice_mut::<u8, u16>(&mut self.scratch.h_ple_bf16.as_mut_slice()[..n_bytes]);
+                        table.gather_into_bf16(all_rows, dst)?;
+                        unsafe {
+                            self.scratch.d_ple_emb_bf16.write_from_ptr_async(0, self.scratch.h_ple_bf16.as_ptr(), n_bytes, &self.stream)?;
+                        }
+                    }
+                    CudaPleStore::HostPread { table } => {
+                        let pe_dim = self.full_cfg.ple_emb_dim() as usize;
+                        let n_bytes = sub_n * pe_dim * 2;
+                        let dst = bytemuck::cast_slice_mut::<u8, u16>(&mut self.scratch.h_ple_bf16.as_mut_slice()[..n_bytes]);
+                        table.lock().unwrap().gather_into_bf16(all_rows, dst)?;
+                        unsafe {
+                            self.scratch.d_ple_emb_bf16.write_from_ptr_async(0, self.scratch.h_ple_bf16.as_ptr(), n_bytes, &self.stream)?;
+                        }
+                    }
+                }
+            }
+            self.ev_stage_dma.record(&self.stream)?;
+            self.stage_dma_pending = true;
+
+            // Run trunk in read-only segmented mode
+            let sp = self.single_slot_ptrs();
+            self.launch_stage_entry(sub_n, false, false)?;
+            for (il, blk) in self.weights.blocks.iter().enumerate() {
+                let kv_layer = match &blk.mixer {
+                    DevMixer::Qsa { qsa_idx, .. } => *qsa_idx as usize,
+                    _ => 0,
+                };
+                self.launch_block_timed(
+                    il,
+                    blk,
+                    sub_n,
+                    self.scratch.d_res_hc.ptr(),
+                    self.scratch.d_frame.ptr(),
+                    &self.local_cfg,
+                    sp.kv,
+                    kv_layer,
+                    false,
+                    false,
+                    false,
+                    0,
+                    None,
+                    false,
+                    false,
+                    &sp,
+                    None,
+                    None,
+                    Some((segs.len(), max_seg_len)),
+                )?;
+            }
+
+            // Compute logits for each segment's final token row
+            for (s, &idx) in batch.iter().enumerate() {
+                let (off, len) = segs[s];
+                let tail_row = off + len - 1;
+                let res_tail_ptr = self.scratch.d_res_hc.ptr() + (tail_row * hc_dim * 4) as u64;
+                self.launch_output_logits(res_tail_ptr)?;
+                self.stream.synchronize()?;
+                results[idx] = Some(self.read_local_logits()?);
+            }
+        }
+        for idx in oversized {
+            let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suffixes[idx]);
+            let (logits, hit) = self.eval_local_logits(&full)?;
+            total_cached += hit;
+            results[idx] = Some(logits);
+        }
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
     /// Multimodal chunked prefill for Qwen4-35B-A3B / Qwen3.8-Flash-Next with spliced HC embeddings,

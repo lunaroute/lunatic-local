@@ -2089,16 +2089,25 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
     }
 
     uint32_t src_slot = a.frame[1];
-    uint32_t n_slots = max(a.frame[2], 1u);
-    bool ring = ((a.frame[3] & 1u) != 0u) && (a.m > 1);
+    bool seg_mode = (a.frame[3] & 16u) != 0u;
+    uint32_t n_slots = seg_mode ? 1u : max(a.frame[2], 1u);
+    bool ring = !seg_mode && ((a.frame[3] & 1u) != 0u) && (a.m > 1);
+    int seg_off = 0;
+    int seg_len = a.m;
+    if (seg_mode) {
+        int stab = (int)a.frame[2];
+        int s = (int)blockIdx.z;
+        seg_off = (int)a.frame[stab + 2 * s];
+        seg_len = (int)a.frame[stab + 2 * s + 1];
+    }
     int64_t sso = (int64_t)src_slot * snap_stride + so;
 
     float h0 = a.conv_state[sso + 0], h1 = a.conv_state[sso + 1], h2 = a.conv_state[sso + 2];
     float h3 = a.conv_state[sso + 3], h4 = a.conv_state[sso + 4], h5 = a.conv_state[sso + 5];
     float h6 = a.conv_state[sso + 6], h7 = a.conv_state[sso + 7], h8 = a.conv_state[sso + 8];
 
-    for (int m = 0; m < a.m; ++m) {
-        int64_t idx = (int64_t)m * ch + c;
+    for (int m = 0; m < seg_len; ++m) {
+        int64_t idx = (int64_t)(seg_off + m) * ch + c;
         float x = a.normed[idx];
         float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
         if (a.res_hc) a.res_hc[idx] += a.gated[idx] + lf_silu(acc);
@@ -2111,7 +2120,7 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
             a.conv_state[dso + 6] = h6; a.conv_state[dso + 7] = h7; a.conv_state[dso + 8] = h8;
         }
     }
-    if (!ring) {
+    if (!ring && !seg_mode) {
         uint32_t dst_slot = ((a.frame[3] & 2u) != 0u) ? ((src_slot + 1u) % n_slots) : src_slot;
         int64_t dso = (int64_t)dst_slot * snap_stride + so;
         a.conv_state[dso + 0] = h0; a.conv_state[dso + 1] = h1; a.conv_state[dso + 2] = h2;

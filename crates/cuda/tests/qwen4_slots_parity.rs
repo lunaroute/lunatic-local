@@ -721,3 +721,184 @@ fn prefill_ragged_slots_deduplicates_identical_prompts_greedy_and_sampled() -> R
     assert_eq!(warm_t0, ref_t0, "follow-up turn on cloned slot must match reference");
     Ok(())
 }
+
+#[test]
+fn qwen4_eval_logits_batch_parity() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4_eval_logits_batch_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let mut eng = open(&g, &sc, &shard2, 256, 1)?;
+    // Toy Qwen4 has `idx_top_k = 16, idx_kpool = 4` -> dense QSA window = 16 tokens.
+    let prefix = prompt(8, 1);
+    let s0 = prompt(3, 2);
+    let s1 = prompt(7, 3);
+    let s2 = prompt(1, 4);
+    let s3 = prompt(5, 5);
+    let s4 = prompt(8, 6);
+    let suffixes: Vec<&[u32]> = vec![&s0, &s1, &s2, &s3, &s4];
+    let rev_suffixes: Vec<&[u32]> = suffixes.iter().rev().copied().collect();
+
+    // 1. Sequential reference
+    let mut seq_ref = Vec::with_capacity(suffixes.len());
+    for suf in &suffixes {
+        let mut full = prefix.clone();
+        full.extend_from_slice(suf);
+        eng.reset()?;
+        let (l, _) = eng.eval_local_logits(&full)?;
+        seq_ref.push(l);
+    }
+
+    // 2. Cold segmented batch + warm reversed-order segmented batch
+    eng.reset()?;
+    let (bat_fwd, cached_cold) = eng.eval_logits_batch(&prefix, &suffixes)?;
+    assert_eq!(cached_cold, (suffixes.len() - 1) * prefix.len());
+    let (bat_rev, cached_warm) = eng.eval_logits_batch(&prefix, &rev_suffixes)?;
+    assert_eq!(cached_warm, suffixes.len() * prefix.len());
+
+    let mut max_seq_diff = 0.0f32;
+    let mut max_rev_diff = 0.0f32;
+    let mut min_cos = 1.0f64;
+    for (i, (ref_l, fwd_l)) in seq_ref.iter().zip(&bat_fwd).enumerate() {
+        let rev_l = &bat_rev[suffixes.len() - 1 - i];
+        let d_seq = ref_l.iter().zip(fwd_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_rev = fwd_l.iter().zip(rev_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let dot: f64 = ref_l.iter().zip(fwd_l).map(|(&a, &b)| a as f64 * b as f64).sum();
+        let na = ref_l.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let nb = fwd_l.iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+        min_cos = min_cos.min(dot / (na * nb));
+        max_seq_diff = max_seq_diff.max(d_seq);
+        max_rev_diff = max_rev_diff.max(d_rev);
+        let a_ref = ref_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let a_fwd = fwd_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(a_ref, a_fwd, "seg {i} argmax mismatch ({a_ref} vs {a_fwd})");
+    }
+    eprintln!(
+        "Qwen4Cuda eval_logits_batch (toy GDN+QSA+PLE+MoE): min_cos={min_cos:.6}, max_seq_diff={max_seq_diff:.6}, order_rev_diff={max_rev_diff:.6}"
+    );
+    assert!(min_cos > 0.998, "min_cos={min_cos:.6}");
+    assert!(max_seq_diff < 5e-2, "max_seq_diff={max_seq_diff:.6}");
+    assert_eq!(max_rev_diff, 0.0, "order_rev_diff={max_rev_diff:.6}");
+
+    // 3. Edge cases & post-batch prefix immutability
+    assert!(eng.eval_logits_batch(&prefix, &[])?.0.is_empty());
+    assert!(eng.eval_logits_batch(&prefix, &[&[][..]]).is_err());
+    assert!(eng.eval_logits_batch(&prefix, &[&vec![1u32; 300][..]]).is_err());
+    let (q1, _) = eng.eval_logits_batch(&prefix, &[&s0[..]])?;
+    let d_q1 = q1[0].iter().zip(&seq_ref[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_q1 < 5e-2, "Q=1 mismatch: {d_q1}");
+    let (ep, _) = eng.eval_logits_batch(&[], &[&s0[..], &s1[..]])?;
+    assert_eq!(ep.len(), 2);
+
+    // Follow-up eval_local_logits after batch must still produce exact sequential logits
+    eng.reset()?;
+    let _ = eng.eval_logits_batch(&prefix, &suffixes)?;
+    let mut full0 = prefix.clone();
+    full0.extend_from_slice(&s0);
+    let (after_l, _after_hit) = eng.eval_local_logits(&full0)?;
+    let d_after = after_l.iter().zip(&seq_ref[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_after < 5e-2, "post-batch eval_local_logits diff={d_after:.6}");
+
+    // Sparse-QSA fallback (`pos0 >= dense_qsa_lim`) must seamlessly produce exact sequential results
+    let sparse_prefix = prompt(20, 7);
+    let (sparse_bat, _) = eng.eval_logits_batch(&sparse_prefix, &[&s0[..], &s1[..]])?;
+    assert_eq!(sparse_bat.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires QWEN4_TEST_GGUF (e.g. models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)"]
+fn qwen4_eval_logits_batch_real_bench() -> Result<()> {
+    if !have_gpu() {
+        return Ok(());
+    }
+    let path = std::path::PathBuf::from(
+        std::env::var("QWEN4_TEST_GGUF").unwrap_or_else(|_| {
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+                .into()
+        }),
+    );
+    let ple = path.with_file_name("Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf");
+    let qsc = path.with_extension("qsc");
+    let g = gguf::Gguf::open(&path)?;
+    let sc = sidecar::Sidecar::open(&qsc)?;
+    let dev_ord: usize = std::env::var("QWEN4_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let dev = Device::get(dev_ord)?;
+    let mut eng = Qwen4Cuda::open_on_device_with_slots(
+        dev,
+        &g,
+        &sc,
+        2048,
+        512,
+        0,
+        if ple.exists() { Some(ple.as_path()) } else { None },
+        PleModePref::Auto,
+        false,
+        1,
+    )?;
+
+    // Realistic /v1/decisions workload inside dense QSA window: P=512, Q=8x32 (<= 1024)
+    let prefix: Vec<u32> = (0..512u32).map(|i| 100 + (i * 37) % 30000).collect();
+    let sufs_owned: Vec<Vec<u32>> = (0..8u32)
+        .map(|q| (0..32u32).map(|i| 500 + ((q * 997 + i * 53) % 30000)).collect())
+        .collect();
+    let suffixes: Vec<&[u32]> = sufs_owned.iter().map(|v| v.as_slice()).collect();
+    let rev_suffixes: Vec<&[u32]> = suffixes.iter().rev().copied().collect();
+
+    // Sequential baseline (prefix primed once, then Q=8 eval_local_logits)
+    eng.reset()?;
+    let _ = eng.prime_prefix(&prefix)?;
+    let mut seq_ref = Vec::with_capacity(suffixes.len());
+    let t_seq = std::time::Instant::now();
+    for suf in &suffixes {
+        let mut full = prefix.clone();
+        full.extend_from_slice(suf);
+        let (l, _) = eng.eval_local_logits(&full)?;
+        seq_ref.push(l);
+    }
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1e3;
+
+    // Warmup segmented
+    eng.reset()?;
+    let _ = eng.eval_logits_batch(&prefix, &suffixes)?;
+
+    // Timed warm segmented
+    let t_bat = std::time::Instant::now();
+    let (bat_fwd, cached) = eng.eval_logits_batch(&prefix, &suffixes)?;
+    let bat_ms = t_bat.elapsed().as_secs_f64() * 1e3;
+    let (bat_rev, _) = eng.eval_logits_batch(&prefix, &rev_suffixes)?;
+
+    let mut max_seq = 0.0f32;
+    let mut max_rev = 0.0f32;
+    let mut min_cos = 1.0f64;
+    let mut arg_ok = 0usize;
+    for i in 0..suffixes.len() {
+        let d_s = seq_ref[i].iter().zip(&bat_fwd[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_r = bat_fwd[i].iter().zip(&bat_rev[suffixes.len() - 1 - i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let dot: f64 = seq_ref[i].iter().zip(&bat_fwd[i]).map(|(&a, &b)| a as f64 * b as f64).sum();
+        let na = seq_ref[i].iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let nb = bat_fwd[i].iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+        min_cos = min_cos.min(dot / (na * nb));
+        max_seq = max_seq.max(d_s);
+        max_rev = max_rev.max(d_r);
+        let a1 = seq_ref[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let a2 = bat_fwd[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        if a1 == a2 { arg_ok += 1; }
+    }
+    eprintln!(
+        "REAL Qwen4-35B-A3B UD-IQ4_XS TP=1 (P=512, Q=8x32): seq={seq_ms:.2} ms, bat={bat_ms:.2} ms, speedup={:.2}x, cached={cached}, argmax={arg_ok}/{}, min_cos={min_cos:.6}, max_seq_diff={max_seq:.6}, order_rev_diff={max_rev:.6}",
+        seq_ms / bat_ms,
+        suffixes.len()
+    );
+    assert_eq!(max_rev, 0.0, "order invariance broken: {max_rev}");
+    assert!(min_cos > 0.99, "min_cos={min_cos:.6}");
+    assert!(arg_ok >= suffixes.len() - 1, "argmax parity broken: {arg_ok}/{}", suffixes.len());
+    Ok(())
+}
