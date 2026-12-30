@@ -1,8 +1,8 @@
 //! Native Zapformer (`arch = 1`) full-context encoder for TinyASR.
 
 use super::kernels::{
-    exp, gemm, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, softmax_inplace, Linear, Packed, Quant,
-    Weight,
+    gemm, gemm_attn_qk, gemm_attn_wv, sigmoid, silu_inplace, softmax_inplace, swash_inplace,
+    vec_add_inplace, vec_fmadd_slice_inplace, Linear, Packed, Quant, Weight,
 };
 use super::par;
 use super::tzf::{Data, Tensors};
@@ -12,29 +12,17 @@ const FW: usize = 19;
 const C3: usize = 128;
 const NUM_FREQS: usize = 64;
 
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + ln(1.0 + exp(-x.abs()))
-}
-
 fn swash(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        let t = *v;
-        *v = 0.25 * softplus(4.0 * t - 1.0) - 0.08 * t - 0.078_315_42;
-    }
+    swash_inplace(x);
 }
 
 fn silu(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = *v * sigmoid(*v);
-    }
+    silu_inplace(x);
 }
 
 #[inline(always)]
 fn add(a: &mut [f32], b: &[f32]) {
-    for (x, &y) in a.iter_mut().zip(b) {
-        *x += y;
-    }
+    vec_add_inplace(a, b);
 }
 
 fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -235,9 +223,7 @@ impl ZapEmbed {
                             let ff = f + df - 3;
                             let dw = &self.dw_w[(dt * 7 + df) * C3..(dt * 7 + df + 1) * C3];
                             let src = &rows[(i + dt) * row + ff * C3..(i + dt) * row + (ff + 1) * C3];
-                            for c in 0..C3 {
-                                a[c] += dw[c] * src[c];
-                            }
+                            vec_fmadd_slice_inplace(a, dw, src);
                         }
                     }
                 }
@@ -378,9 +364,7 @@ impl ZapConv {
                 let ti = i + j - left_pad;
                 let w = &self.dw_w[j * d..(j + 1) * d];
                 let src = &x_part[ti * d..(ti + 1) * d];
-                for c in 0..d {
-                    dst[c] += w[c] * src[c];
-                }
+                vec_fmadd_slice_inplace(dst, w, src);
             }
             let yg = &y_gate[i * d..(i + 1) * d];
             for c in 0..d {

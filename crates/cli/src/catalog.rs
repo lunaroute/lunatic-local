@@ -1664,7 +1664,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW_PLUS_CPU,
-            notes: "native CPU engine (Apple Silicon NEON + portable); pass a .tzf/.tzf.gz file or pack directory with silero_vad.onnx[.gz] and optional tinylid.bin[.gz]",
+            notes: "native CPU engine (Apple Silicon NEON/i8mm, x86 AVX-512/AVX2 + scalar fallback); pass a .tzf/.tzf.gz file or pack directory with silero_vad.onnx[.gz] and optional tinylid.bin[.gz]",
         }],
     },
     ModelSpec {

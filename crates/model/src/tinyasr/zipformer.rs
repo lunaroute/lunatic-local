@@ -3,8 +3,9 @@
 
 use super::fbank::Fbank;
 use super::kernels::{
-    exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, softmax_inplace, tanh, Linear, Packed, Quant,
-    Weight,
+    exp, gemm_attn_qk, gemm_attn_wv, log_sum_exp, sigmoid, sigmoid_gate_mul_inplace,
+    softmax_inplace, swoosh_l_inplace, swoosh_r_inplace, tanh, tanh_mul_inplace, vec_add_inplace,
+    vec_axpy_inplace, vec_fmadd_slice_inplace, Linear, Packed, Quant, Weight,
 };
 use super::par;
 use super::tzf::{Data, Tensors};
@@ -21,21 +22,22 @@ const HEAD_K: usize = 50;
 const TDT_MAX_SYM: usize = 5;
 const MAX_SYMBOLS: usize = 3;
 
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + ln(1.0 + exp(-x.abs()))
+#[inline]
+fn row_block(t: usize) -> usize {
+    if t <= RB {
+        RB
+    } else {
+        let th = par::current_threads().max(1);
+        t.div_ceil(th).clamp(16, RB)
+    }
 }
 
 fn swoosh_l(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = softplus(*v - 4.0) - 0.08 * *v - 0.035;
-    }
+    swoosh_l_inplace(x);
 }
 
 fn swoosh_r(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = softplus(*v - 1.0) - 0.08 * *v - 0.313_261_7;
-    }
+    swoosh_r_inplace(x);
 }
 
 fn erf_approx(x: f32) -> f32 {
@@ -54,16 +56,9 @@ fn gelu_exact(x: &mut [f32]) {
     }
 }
 
-fn log_sum_exp(v: &[f32], max: f32) -> f32 {
-    let s: f32 = v.iter().map(|&x| exp(x - max)).sum();
-    max + ln(s)
-}
-
 #[inline(always)]
 fn add(x: &mut [f32], y: &[f32]) {
-    for (a, &b) in x.iter_mut().zip(y) {
-        *a += b;
-    }
+    vec_add_inplace(x, y);
 }
 
 fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -147,7 +142,8 @@ struct FeedForward {
 impl FeedForward {
     fn add_to(&self, x: &mut [f32], t: usize) {
         let d = x.len() / t;
-        par::par_chunks_mut(x, RB * d, 2 * t * d * self.inp.n(), |_, xo| {
+        let rb = row_block(t);
+        par::par_chunks_mut(x, rb * d, 2 * t * d * self.inp.n(), |_, xo| {
             let r = xo.len() / d;
             let mut h = self.inp.run(xo, r);
             swoosh_l(&mut h);
@@ -187,9 +183,7 @@ impl AttnWeights {
                 let n0 = t - 1 - i;
                 for c in 0..pd {
                     let pq = y[i * w + 2 * qdim + hh * pd + c];
-                    for (r, &v) in row.iter_mut().zip(&pt[c * np + n0..c * np + n0 + t]) {
-                        *r += pq * v;
-                    }
+                    vec_axpy_inplace(row, pq, &pt[c * np + n0..c * np + n0 + t]);
                 }
                 softmax_inplace(row);
             }
@@ -228,8 +222,9 @@ impl SelfAttn {
         let o = weighted(wts, self.heads, t, &v, d);
         let k = o.len() / t;
         let xd = x.len() / t;
-        par::par_chunks_mut(x, RB * xd, t * k * self.out.n(), |b, xo| {
-            let r0 = b * RB;
+        let rb = row_block(t);
+        par::par_chunks_mut(x, rb * xd, t * k * self.out.n(), |b, xo| {
+            let r0 = b * rb;
             let r = xo.len() / xd;
             let y = self.out.run(&o[r0 * k..(r0 + r) * k], r);
             add(xo, &y);
@@ -250,14 +245,13 @@ impl NonlinAttn {
         let mut xs = vec![0.0f32; t * hid];
         for i in 0..t {
             let r = &z[i * 3 * hid..(i + 1) * 3 * hid];
-            for c in 0..hid {
-                xs[i * hid + c] = r[hid + c] * tanh(r[c]);
-            }
+            tanh_mul_inplace(&mut xs[i * hid..(i + 1) * hid], &r[..hid], &r[hid..2 * hid]);
         }
         let o = weighted(&wts[..t * t], 1, t, &xs, hid);
         let xd = x.len() / t;
-        par::par_chunks_mut(x, RB * xd, t * hid * self.out.n(), |b, xo| {
-            let r0 = b * RB;
+        let rb = row_block(t);
+        par::par_chunks_mut(x, rb * xd, t * hid * self.out.n(), |b, xo| {
+            let r0 = b * rb;
             let r = xo.len() / xd;
             let mut ob = o[r0 * hid..(r0 + r) * hid].to_vec();
             for (i, row) in ob.chunks_exact_mut(hid).enumerate() {
@@ -288,21 +282,20 @@ impl Conv {
     fn add_to(&self, x: &mut [f32], t: usize) {
         let (d, k) = (self.dim, self.kernel);
         let lp = k / 2;
+        let rb = row_block(t);
         let mut g = vec![0.0f32; t * d];
-        par::par_chunks_mut(&mut g, RB * d, 2 * t * d * d, |b, o| {
+        par::par_chunks_mut(&mut g, rb * d, 2 * t * d * d, |b, o| {
             let r = o.len() / d;
-            let z = self.inp.run(&x[b * RB * d..(b * RB + r) * d], r);
+            let z = self.inp.run(&x[b * rb * d..(b * rb + r) * d], r);
             for (row, zr) in o.chunks_exact_mut(d).zip(z.chunks_exact(2 * d)) {
-                for c in 0..d {
-                    row[c] = zr[c] * sigmoid(zr[d + c]);
-                }
+                sigmoid_gate_mul_inplace(row, &zr[..d], &zr[d..2 * d]);
             }
         });
         let mut pad = vec![0.0f32; (lp + t) * d];
         pad[lp * d..].copy_from_slice(&g);
         let half = lp + 1;
-        par::par_chunks_mut(x, RB * d, t * d * (half + k + d), |blk, xo| {
-            let r0 = blk * RB;
+        par::par_chunks_mut(x, rb * d, t * d * (half + k + d), |blk, xo| {
+            let r0 = blk * rb;
             let rows = xo.len() / d;
             let mut yo = vec![0.0f32; rows * d];
             let mut b = vec![0.0f32; d];
@@ -312,18 +305,14 @@ impl Conv {
                 for u in 0..half {
                     let cw = &self.causal_w[u * d..(u + 1) * d];
                     let ps = &pad[(i + u) * d..(i + u + 1) * d];
-                    for c in 0..d {
-                        a[c] += cw[c] * ps[c];
-                    }
+                    vec_fmadd_slice_inplace(a, cw, ps);
                 }
                 b.copy_from_slice(&self.chunk_b);
                 let (u0, u1) = (lp.saturating_sub(i), k.min(t + lp - i));
                 for u in u0..u1 {
                     let cw = &self.chunk_w[u * d..(u + 1) * d];
                     let gs = &g[(i + u - lp) * d..(i + u - lp + 1) * d];
-                    for c in 0..d {
-                        b[c] += cw[c] * gs[c];
-                    }
+                    vec_fmadd_slice_inplace(&mut b, cw, gs);
                 }
                 let (l, r) = if t < k {
                     (Some(i), Some(k - t + i))
@@ -532,9 +521,7 @@ impl Embed {
                             let ff = f + df - 3;
                             let dw = &self.dw_w[(dt * 7 + df) * C3..(dt * 7 + df + 1) * C3];
                             let src = &rows[(i + dt) * row + ff * C3..(i + dt) * row + (ff + 1) * C3];
-                            for c in 0..C3 {
-                                a[c] += dw[c] * src[c];
-                            }
+                            vec_fmadd_slice_inplace(a, dw, src);
                         }
                     }
                 }
@@ -1200,22 +1187,35 @@ impl PackModel {
     }
 
     pub fn encode_audio(&self, audio: &[f32], lang: usize) -> Option<(Vec<f32>, usize)> {
+        self.encode_audio_timed(audio, lang).map(|(enc, te, _)| (enc, te))
+    }
+
+    pub fn encode_audio_timed(&self, audio: &[f32], lang: usize) -> Option<(Vec<f32>, usize, (f64, f64, f64))> {
         let t = Fbank::num_frames(audio.len());
         if t < 16 {
             return None;
         }
+        let t0 = std::time::Instant::now();
         let feats = self.fbank.frames(audio, 0, t);
-        Some(self.encode_full(&feats, t, lang))
+        let mel_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (enc, te, embed_ms, stacks_ms) = self.encode_full(&feats, t, lang);
+        Some((enc, te, (mel_ms, embed_ms, stacks_ms)))
     }
 
-    fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
+    fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize, f64, f64) {
         if let Some(z) = &self.zap {
-            return z.encode(feats, t, &self.lang_vec[lang]);
+            let t0 = std::time::Instant::now();
+            let (enc, te) = z.encode(feats, t, &self.lang_vec[lang]);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return (enc, te, 0.0, ms);
         }
         let Some(emb) = &self.embed else {
-            return (Vec::new(), 0);
+            return (Vec::new(), 0, 0.0, 0.0);
         };
+        let t_emb = std::time::Instant::now();
         let (mut cur, tc) = emb.forward(feats, t);
+        let embed_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+        let t_st = std::time::Instant::now();
         let lv = &self.lang_vec[lang];
         for r in cur.chunks_exact_mut(lv.len()) {
             add(r, lv);
@@ -1255,7 +1255,9 @@ impl PackModel {
                 o += b - a;
             }
         }
-        downsample(&full, tc, od, &self.out_down)
+        let (enc, te) = downsample(&full, tc, od, &self.out_down);
+        let stacks_ms = t_st.elapsed().as_secs_f64() * 1000.0;
+        (enc, te, embed_ms, stacks_ms)
     }
 
     fn decoder_y(&self, ctx: &[u32]) -> Vec<f32> {

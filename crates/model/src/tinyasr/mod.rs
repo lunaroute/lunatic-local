@@ -10,6 +10,8 @@ pub mod par;
 pub mod text;
 pub mod tzf;
 pub mod vad;
+#[cfg(target_arch = "x86_64")]
+pub mod x86;
 pub mod zapformer;
 pub mod zipformer;
 
@@ -284,6 +286,8 @@ pub struct TinyAsrEngine {
 
 impl TinyAsrEngine {
     pub fn load(path: &Path) -> Result<Self> {
+        #[cfg(target_arch = "x86_64")]
+        let _ = x86::validate_env()?;
         let layout = discover_tinyasr(path)?
             .with_context(|| format!("no TinyASR .tzf/.tzf.gz pack found at {}", path.display()))?;
         let vad_path = layout
@@ -398,6 +402,8 @@ impl TinyAsrEngine {
         let audio_s = pcm_16k_mono.len() as f64 / 16_000.0;
         let candidates = parse_lang_candidates(lang, &self.available_langs)?;
         let mut shared_vad_probs: Option<Vec<f32>> = None;
+        let mut vad_ms = 0.0f64;
+        let mut lid_ms = 0.0f64;
         let resolved_lang = if candidates.len() == 1 {
             candidates[0].clone()
         } else {
@@ -409,12 +415,16 @@ impl TinyAsrEngine {
                     self.layout.root.display()
                 );
             };
+            let t_vad = Instant::now();
             let vad_probs = text::compute_vad_probs(&self.vad, pcm_16k_mono);
+            vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
             let lid_chunks = pcm_16k_mono.len() / vad::CHUNK;
             let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let t_lid = Instant::now();
             let detected = par::with_threads(self.threads, || {
                 lid.detect_with_vad_probs(pcm_16k_mono, &vad_probs[..lid_chunks.min(vad_probs.len())], &cand_refs)
             });
+            lid_ms = t_lid.elapsed().as_secs_f64() * 1000.0;
             shared_vad_probs = Some(vad_probs);
             match detected {
                 Some((code, _prob)) => code,
@@ -443,7 +453,9 @@ impl TinyAsrEngine {
             })?;
         let threads = self.threads;
         let beam = self.beam;
+        let t_load = Instant::now();
         self.ensure_pack_loaded(pack_idx)?;
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         let model = self.lru.get_mru().expect("pack loaded");
         let lang_idx = model
             .langs
@@ -457,7 +469,7 @@ impl TinyAsrEngine {
             })
             .ok_or_else(|| anyhow::anyhow!("pack does not contain language '{resolved_lang}'"))?;
 
-        let words = par::with_threads(threads, || {
+        let (words, st) = par::with_threads(threads, || {
             text::transcribe_recording(
                 model,
                 &self.vad,
@@ -477,10 +489,26 @@ impl TinyAsrEngine {
             })
             .collect();
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_vad_ms = vad_ms + st.vad_ms;
+        if std::env::var("LUNATIC_TINYASR_TIMING").is_ok_and(|v| v == "1") {
+            #[cfg(target_arch = "x86_64")]
+            let simd_tag = x86::X86Simd::active().as_str();
+            #[cfg(not(target_arch = "x86_64"))]
+            let simd_tag = std::env::consts::ARCH;
+            eprintln!(
+                "[tinyasr] simd={simd_tag} threads={threads} audio={audio_s:.2}s total={total_ms:.1}ms \
+                 vad={total_vad_ms:.1}ms lid={lid_ms:.1}ms load={load_ms:.1}ms mel={:.1}ms \
+                 embed={:.1}ms stacks={:.1}ms dec={:.1}ms pieces={} eou={}",
+                st.mel_ms, st.embed_ms, st.stacks_ms, st.dec_ms, st.pieces, st.eou_checks
+            );
+        }
         Ok((
             full_text,
             CohereTiming {
                 audio_s,
+                mel_ms: st.mel_ms,
+                enc_ms: st.embed_ms + st.stacks_ms,
+                dec_ms: st.dec_ms,
                 total_ms,
                 n_tokens: word_ts.len(),
                 words: word_ts,

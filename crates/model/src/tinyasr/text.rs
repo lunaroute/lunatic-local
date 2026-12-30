@@ -178,6 +178,17 @@ pub fn compute_vad_probs(vad: &Vad, audio: &[f32]) -> Vec<f32> {
     probs
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageTiming {
+    pub vad_ms: f64,
+    pub mel_ms: f64,
+    pub embed_ms: f64,
+    pub stacks_ms: f64,
+    pub dec_ms: f64,
+    pub eou_checks: usize,
+    pub pieces: usize,
+}
+
 /// Transcribe a full 16 kHz mono recording into exact-timestamped words using Silero VAD
 /// pause cutting, EOU head (when present), 20 s piece cap, and full-context beam search.
 /// If `precomputed_vad` is supplied, reuses those per-512-sample probabilities instead of
@@ -189,9 +200,10 @@ pub fn transcribe_recording(
     lang: usize,
     beam: usize,
     precomputed_vad: Option<&[f32]>,
-) -> Vec<Word> {
+) -> (Vec<Word>, StageTiming) {
+    let mut timing = StageTiming::default();
     if audio.is_empty() {
-        return Vec::new();
+        return (Vec::new(), timing);
     }
     let total_frames = audio.len().div_ceil(FR);
     let mut padded = vec![0.0f32; total_frames * FR];
@@ -201,7 +213,9 @@ pub fn transcribe_recording(
     let vad_probs = match precomputed_vad {
         Some(p) => p,
         None => {
+            let t_vad = std::time::Instant::now();
             owned_probs = compute_vad_probs(vad, audio);
+            timing.vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
             &owned_probs
         }
     };
@@ -259,10 +273,17 @@ pub fn transcribe_recording(
                     break;
                 }
                 if model.has_head() && pause_run == EOU_PAUSE && f + 1 < limit {
+                    timing.eou_checks += 1;
                     let s0 = open0.saturating_sub(ctx_frames);
                     let slice = &padded[s0 * FR..(f + 1) * FR];
-                    if let Some((enc, te)) = model.encode_audio(slice, lang) {
-                        if let (_, Some(p)) = model.head_on(&enc, te, lang) {
+                    if let Some((enc, te, (m_ms, e_ms, s_ms))) = model.encode_audio_timed(slice, lang) {
+                        timing.mel_ms += m_ms;
+                        timing.embed_ms += e_ms;
+                        timing.stacks_ms += s_ms;
+                        let t_h = std::time::Instant::now();
+                        let (_, prob) = model.head_on(&enc, te, lang);
+                        timing.dec_ms += t_h.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(p) = prob {
                             if p >= 0.5 {
                                 cut = f + 1;
                                 cut_at_eou = true;
@@ -278,10 +299,22 @@ pub fn transcribe_recording(
             break;
         }
 
+        timing.pieces += 1;
         let s0 = open0.saturating_sub(ctx_frames);
         let seg_audio = &padded[s0 * FR..cut * FR];
-        let mut ws = if let Some((enc, te)) = cached_enc.or_else(|| model.encode_audio(seg_audio, lang)) {
+        let enc_opt = match cached_enc {
+            Some(v) => Some(v),
+            None => model.encode_audio_timed(seg_audio, lang).map(|(enc, te, (m_ms, e_ms, s_ms))| {
+                timing.mel_ms += m_ms;
+                timing.embed_ms += e_ms;
+                timing.stacks_ms += s_ms;
+                (enc, te)
+            }),
+        };
+        let mut ws = if let Some((enc, te)) = enc_opt {
+            let t_d = std::time::Instant::now();
             let toks = model.search(&enc, te, lang, beam);
+            timing.dec_ms += t_d.elapsed().as_secs_f64() * 1000.0;
             let t0 = (s0 * FR) as f64 / SR as f64;
             let open_t = (open0 * FR) as f64 / SR as f64;
             let mut ws = words_from_tokens(&model.pieces, &toks, t0);
@@ -347,5 +380,5 @@ pub fn transcribe_recording(
         ctx_frames = next_ctx;
     }
 
-    all_words
+    (all_words, timing)
 }

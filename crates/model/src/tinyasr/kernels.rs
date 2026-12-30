@@ -1,13 +1,14 @@
 //! Native CPU matrix & elementwise kernels for TinyASR (f32, int8, int4 group-quantized).
-//! On Apple Silicon (AArch64):
-//! - INT4/INT8 quantized GEMMs use hardware `i8mm` (`vmmlaq_s32`, M2–M5) for `m >= 2` and
-//!   `dotprod` (`vdotq_s32`, M1–M5) for `m == 1` / M1 fallback, with per-group `i8` activation
-//!   quantization and NEON nibble unpacking.
-//! - F32 GEMMs use 4x16 NEON `vfmaq_f32` micro-kernels.
+//! - On Apple Silicon (AArch64): INT4/INT8 quantized GEMMs use hardware `i8mm` (`vmmlaq_s32`, M2–M5)
+//!   and `dotprod` (`vdotq_s32`, M1–M5); F32 GEMMs use 4x16 NEON `vfmaq_f32` micro-kernels.
+//! - On x86_64: runtime-dispatched AVX-512 VNNI -> AVX-512 -> AVX2+AVX-VNNI -> AVX2+FMA -> scalar
+//!   fallback (`x86.rs`) over 16-column × 8-K panels, honoring `LUNATIC_ASR_SIMD` / `LUNATIC_ASR_VNNI`.
 
 use super::par;
+#[cfg(target_arch = "x86_64")]
+use super::x86::{self, X86Simd, NR_Q};
 
-const NR: usize = 16;
+pub(crate) const NR: usize = 16;
 const MB: usize = 64;
 
 /// Row-major `n x k` weights packed into panels of `NR = 16` output columns, k-major inside each panel.
@@ -90,6 +91,102 @@ pub struct Quant {
 }
 
 impl Quant {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn ng(&self) -> usize { self.ng }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn g_pad(&self) -> usize { self.g_pad }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn codes(&self) -> &[u8] { &self.codes }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn scales(&self) -> &[f32] { &self.scales }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn from_fn(
+        n: usize,
+        k: usize,
+        bits: u8,
+        group: usize,
+        code_at: impl Fn(usize, usize) -> i8,
+        scale_at: impl Fn(usize, usize) -> f32,
+    ) -> Self {
+        let nb16 = n.div_ceil(NR_Q);
+        let ng = k.div_ceil(group);
+        let g_pad = group.div_ceil(8) * 8;
+        let g_k8 = g_pad / 8;
+
+        let mut scales = vec![0.0f32; nb16 * ng * NR_Q];
+        for j in 0..n {
+            let (jb, l) = (j / NR_Q, j % NR_Q);
+            for g in 0..ng {
+                scales[(jb * ng + g) * NR_Q + l] = scale_at(j, g);
+            }
+        }
+
+        let tile_bytes = if bits == 8 { 128 } else { 64 };
+        let fill_byte = if bits == 8 { 0u8 } else { 0x88u8 };
+        let mut codes = vec![fill_byte; nb16 * ng * g_k8 * tile_bytes];
+        for jb in 0..nb16 {
+            let j0 = jb * NR_Q;
+            let cols = (n - j0).min(NR_Q);
+            for g in 0..ng {
+                let k_base = g * group;
+                let k_end = (k_base + group).min(k);
+                for kb in 0..g_k8 {
+                    let off = ((jb * ng + g) * g_k8 + kb) * tile_bytes;
+                    let c_start = k_base + kb * 8;
+                    for l in 0..cols {
+                        let j = j0 + l;
+                        let dst_l = off + l * 4;
+                        if bits == 8 {
+                            for p in 0..4 {
+                                let c0 = c_start + p;
+                                if c0 < k_end {
+                                    codes[dst_l + p] = code_at(j, c0) as u8;
+                                }
+                                let c1 = c_start + 4 + p;
+                                if c1 < k_end {
+                                    codes[dst_l + 64 + p] = code_at(j, c1) as u8;
+                                }
+                            }
+                        } else {
+                            for p in 0..4 {
+                                let c0 = c_start + p;
+                                let lo = if c0 < k_end {
+                                    ((code_at(j, c0) as i32 + 8) as u8) & 0x0f
+                                } else {
+                                    8
+                                };
+                                let c1 = c_start + 4 + p;
+                                let hi = if c1 < k_end {
+                                    ((code_at(j, c1) as i32 + 8) as u8) & 0x0f
+                                } else {
+                                    8
+                                };
+                                codes[dst_l + p] = lo | (hi << 4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            n,
+            k,
+            bits,
+            group,
+            g_pad,
+            ng,
+            codes,
+            scales,
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
     pub fn from_fn(
         n: usize,
         k: usize,
@@ -169,6 +266,109 @@ impl Quant {
         scales_in: &[f32],
     ) -> Self {
         let ng_in = row_stride / group;
+        #[cfg(target_arch = "x86_64")]
+        if row_stride % 2 == 0 {
+            let nb16 = n.div_ceil(NR_Q);
+            let ng = k.div_ceil(group);
+            let g_pad = group.div_ceil(8) * 8;
+            let g_k8 = g_pad / 8;
+            let mut scales = vec![0.0f32; nb16 * ng * NR_Q];
+            for j in 0..n {
+                let (jb, l) = (j / NR_Q, j % NR_Q);
+                let srow = &scales_in[j * ng_in..j * ng_in + ng];
+                for (g, &sv) in srow.iter().enumerate() {
+                    scales[(jb * ng + g) * NR_Q + l] = sv;
+                }
+            }
+            let tile_bytes = if bits == 8 { 128 } else { 64 };
+            let fill_byte = if bits == 8 { 0u8 } else { 0x88u8 };
+            let mut codes = vec![fill_byte; nb16 * ng * g_k8 * tile_bytes];
+            for jb in 0..nb16 {
+                let j0 = jb * NR_Q;
+                let cols = (n - j0).min(NR_Q);
+                for g in 0..ng {
+                    let k_base = g * group;
+                    let k_end = (k_base + group).min(k);
+                    for kb in 0..g_k8 {
+                        let off = ((jb * ng + g) * g_k8 + kb) * tile_bytes;
+                        let c_start = k_base + kb * 8;
+                        let full8 = c_start + 8 <= k_end;
+                        if bits == 4 {
+                            if full8 && c_start % 2 == 0 {
+                                for l in 0..cols {
+                                    let rbase = ((j0 + l) * row_stride + c_start) >> 1;
+                                    let b0 = raw[rbase];
+                                    let b1 = raw[rbase + 1];
+                                    let b2 = raw[rbase + 2];
+                                    let b3 = raw[rbase + 3];
+                                    let dst = off + l * 4;
+                                    codes[dst] = (b0 & 0x0f) | ((b2 & 0x0f) << 4);
+                                    codes[dst + 1] = (b0 >> 4) | (b2 & 0xf0);
+                                    codes[dst + 2] = (b1 & 0x0f) | ((b3 & 0x0f) << 4);
+                                    codes[dst + 3] = (b1 >> 4) | (b3 & 0xf0);
+                                }
+                            } else {
+                                for l in 0..cols {
+                                    let row_off = (j0 + l) * row_stride;
+                                    let dst = off + l * 4;
+                                    for p in 0..4 {
+                                        let c0 = c_start + p;
+                                        let lo = if c0 < k_end {
+                                            let i = row_off + c0;
+                                            let b = raw[i >> 1];
+                                            if i & 1 == 0 { b & 0x0f } else { b >> 4 }
+                                        } else {
+                                            8
+                                        };
+                                        let c1 = c_start + 4 + p;
+                                        let hi = if c1 < k_end {
+                                            let i = row_off + c1;
+                                            let b = raw[i >> 1];
+                                            if i & 1 == 0 { b & 0x0f } else { b >> 4 }
+                                        } else {
+                                            8
+                                        };
+                                        codes[dst + p] = lo | (hi << 4);
+                                    }
+                                }
+                            }
+                        } else if full8 {
+                            for l in 0..cols {
+                                let rbase = (j0 + l) * row_stride + c_start;
+                                let dst = off + l * 4;
+                                codes[dst..dst + 4].copy_from_slice(&raw[rbase..rbase + 4]);
+                                codes[dst + 64..dst + 68].copy_from_slice(&raw[rbase + 4..rbase + 8]);
+                            }
+                        } else {
+                            for l in 0..cols {
+                                let row_off = (j0 + l) * row_stride;
+                                let dst = off + l * 4;
+                                for p in 0..4 {
+                                    let c0 = c_start + p;
+                                    if c0 < k_end {
+                                        codes[dst + p] = raw[row_off + c0];
+                                    }
+                                    let c1 = c_start + 4 + p;
+                                    if c1 < k_end {
+                                        codes[dst + 64 + p] = raw[row_off + c1];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Self {
+                n,
+                k,
+                bits,
+                group,
+                g_pad,
+                ng,
+                codes,
+                scales,
+            };
+        }
         Self::from_fn(
             n,
             k,
@@ -235,28 +435,241 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
 }
 
 pub fn gemm_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        gemm_into_x86(x86::X86Simd::active(), a, m, b, bias, out);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let (n, k) = (b.n, b.k);
+        debug_assert!(a.len() >= m * k && out.len() == m * n);
+        if m == 0 || n == 0 {
+            return;
+        }
+        let work = m * n * k;
+        par::par_chunks_mut(out, MB * n, work, |bi, ob| {
+            let r0 = bi * MB;
+            let rm = ob.len() / n;
+            let ab = &a[r0 * k..(r0 + rm) * k];
+            let np = n.div_ceil(NR);
+            for jp in 0..np {
+                let panel = b.panel(jp);
+                let j0 = jp * NR;
+                let cols = (n - j0).min(NR);
+                let b_slice = bias.map(|bs| &bs[j0..j0 + cols]);
+                gemm_block(ab, rm, k, panel, ob, n, j0, cols, b_slice);
+            }
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn gemm_into_x86(
+    simd: X86Simd,
+    a: &[f32],
+    m: usize,
+    b: &Packed,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
     let (n, k) = (b.n, b.k);
     debug_assert!(a.len() >= m * k && out.len() == m * n);
     if m == 0 || n == 0 {
         return;
     }
     let work = m * n * k;
-    par::par_chunks_mut(out, MB * n, work, |bi, ob| {
-        let r0 = bi * MB;
+    let use_32 = matches!(simd, X86Simd::Avx512 | X86Simd::Avx512Vnni);
+    let threads = par::current_threads().max(1);
+    let mb = if m > 12 {
+        (m.div_ceil(threads).div_ceil(6) * 6).clamp(12, MB)
+    } else {
+        MB
+    };
+    par::par_chunks_mut(out, mb * n, work, |bi, ob| {
+        let r0 = bi * mb;
         let rm = ob.len() / n;
         let ab = &a[r0 * k..(r0 + rm) * k];
         let np = n.div_ceil(NR);
-        for jp in 0..np {
+        let mut jp = 0usize;
+        if use_32 && rm >= 6 {
+            while jp + 1 < np {
+                let j0 = jp * NR;
+                let cols = (n - j0).min(2 * NR);
+                let b_slice = bias.map(|bs| &bs[j0..j0 + cols]);
+                x86::f32_gemm_block_32(
+                    simd,
+                    ab,
+                    rm,
+                    k,
+                    b.panel(jp),
+                    b.panel(jp + 1),
+                    ob,
+                    n,
+                    j0,
+                    cols,
+                    b_slice,
+                );
+                jp += 2;
+            }
+        }
+        while jp < np {
             let panel = b.panel(jp);
             let j0 = jp * NR;
             let cols = (n - j0).min(NR);
             let b_slice = bias.map(|bs| &bs[j0..j0 + cols]);
-            gemm_block(ab, rm, k, panel, ob, n, j0, cols, b_slice);
+            x86::f32_gemm_block(simd, ab, rm, k, panel, ob, n, j0, cols, b_slice);
+            jp += 1;
         }
     });
 }
 
+#[cfg(target_arch = "x86_64")]
+fn quantize_acts_x86(
+    simd: X86Simd,
+    ab: &[f32],
+    rm: usize,
+    k: usize,
+    group: usize,
+    ng: usize,
+    g_pad: usize,
+    aq: &mut Vec<i8>,
+    asc: &mut Vec<f32>,
+    asum: &mut Vec<i32>,
+) {
+    let k_pad = ng * g_pad;
+    aq.resize(rm * k_pad, 0);
+    asc.resize(rm * ng, 0.0);
+    asum.resize(rm * ng, 0);
+    for r in 0..rm {
+        let arow = &ab[r * k..(r + 1) * k];
+        for g in 0..ng {
+            let k0 = g * group;
+            let k1 = (k0 + group).min(k);
+            let slice = &arow[k0..k1];
+            let dst = &mut aq[r * k_pad + g * g_pad..r * k_pad + (g + 1) * g_pad];
+            let (sc, sum) = x86::quantize_group(simd, slice, dst);
+            asc[r * ng + g] = sc;
+            asum[r * ng + g] = sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static ACT_SCRATCH: std::cell::RefCell<(Vec<i8>, Vec<f32>, Vec<i32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn gemm_quant_into_x86(
+    simd: X86Simd,
+    a: &[f32],
+    m: usize,
+    b: &Quant,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let (n, k) = (b.n, b.k);
+    debug_assert!(a.len() >= m * k && out.len() == m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    let nb16 = n.div_ceil(NR_Q);
+    let ng = b.ng;
+    let g_pad = b.g_pad;
+    let k_pad = ng * g_pad;
+    let work = m * n * k;
+    let use_32 = matches!(simd, X86Simd::Avx512 | X86Simd::Avx512Vnni);
+    let threads = par::current_threads().max(1);
+
+    // When `m` is too small to split across rows cleanly (e.g. beam decode `m = 1..4` and
+    // downsampled Zipformer stacks `t = 16..64`), quantize activations once and parallelize across
+    // disjoint 64-column-aligned output panels directly into row-major `out`.
+    if m <= MB && nb16 >= 8 && threads > 1 {
+        ACT_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (aq, asc, asum) = &mut *guard;
+            quantize_acts_x86(simd, &a[..m * k], m, k, b.group, ng, g_pad, aq, asc, asum);
+            let blk_jb = (nb16.div_ceil(threads).div_ceil(2) * 2).clamp(4, 16); // multiple of 32..256 cols
+            let n_tasks = nb16.div_ceil(blk_jb);
+            let out_ptr = out.as_mut_ptr() as usize;
+            let (aq_s, asc_s, asum_s): (&[i8], &[f32], &[i32]) = (aq, asc, asum);
+            par::par_for(n_tasks, work, |ci| {
+                let jb0 = ci * blk_jb;
+                let jb1 = (jb0 + blk_jb).min(nb16);
+                let mut jb = jb0;
+                while jb < jb1 {
+                    let n_pan = if use_32 && jb + 1 < jb1 { 2 } else { 1 };
+                    let col_start = jb * NR_Q;
+                    let cols = (n - col_start).min(n_pan * NR_Q);
+                    let b_slice = bias.map(|bs| &bs[col_start..col_start + cols]);
+                    unsafe {
+                        x86::quant_panel_block(
+                            simd,
+                            b,
+                            jb,
+                            n_pan,
+                            aq_s,
+                            asc_s,
+                            asum_s,
+                            m,
+                            k_pad,
+                            b_slice,
+                            out_ptr as *mut f32,
+                            n,
+                            col_start,
+                            cols,
+                        );
+                    }
+                    jb += n_pan;
+                }
+            });
+        });
+        return;
+    }
+
+    let mb = if m > 12 {
+        (m.div_ceil(threads).div_ceil(6) * 6).clamp(12, MB)
+    } else {
+        MB
+    };
+    par::par_chunks_mut(out, mb * n, work, |bi, ob| {
+        let r0 = bi * mb;
+        let rm = ob.len() / n;
+        let ab = &a[r0 * k..(r0 + rm) * k];
+        ACT_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (aq, asc, asum) = &mut *guard;
+            quantize_acts_x86(simd, ab, rm, k, b.group, ng, g_pad, aq, asc, asum);
+            let ob_ptr = ob.as_mut_ptr();
+            let mut jb = 0;
+            if use_32 {
+                while jb + 1 < nb16 {
+                    let j0 = jb * NR_Q;
+                    let cols = (n - j0).min(2 * NR_Q);
+                    let b_slice = bias.map(|bs| &bs[j0..j0 + cols]);
+                    unsafe {
+                        x86::quant_panel_block(simd, b, jb, 2, aq, asc, asum, rm, k_pad, b_slice, ob_ptr, n, j0, cols);
+                    }
+                    jb += 2;
+                }
+            }
+            while jb < nb16 {
+                let j0 = jb * NR_Q;
+                let cols = (n - j0).min(NR_Q);
+                let b_slice = bias.map(|bs| &bs[j0..j0 + cols]);
+                unsafe {
+                    x86::quant_panel_block(simd, b, jb, 1, aq, asc, asum, rm, k_pad, b_slice, ob_ptr, n, j0, cols);
+                }
+                jb += 1;
+            }
+        });
+    });
+}
+
 /// Quantize `rm` activation rows (`rm x k`) into per-group `i8` (`[rm][ng][g_pad]`) + `f32` scales (`[rm][ng]`).
+#[cfg(not(target_arch = "x86_64"))]
 fn quantize_acts(
     ab: &[f32],
     rm: usize,
@@ -356,6 +769,13 @@ unsafe fn neon_quantize_group(slice: &[f32], dst: &mut [i8]) -> f32 {
 }
 
 fn gemm_quant_into(a: &[f32], m: usize, b: &Quant, bias: Option<&[f32]>, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        gemm_quant_into_x86(x86::X86Simd::active(), a, m, b, bias, out);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
     let (n, k) = (b.n, b.k);
     debug_assert!(a.len() >= m * k && out.len() == m * n);
     if m == 0 || n == 0 {
@@ -426,6 +846,7 @@ fn gemm_quant_into(a: &[f32], m: usize, b: &Quant, bias: Option<&[f32]>, out: &m
             jb += 1;
         }
     });
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -677,6 +1098,7 @@ unsafe fn neon_i8mm_4x8_i8(
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn quant_block_4cols(
     b: &Quant,
@@ -781,6 +1203,7 @@ fn quant_block_4cols(
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 fn scalar_1x4(b: &Quant, jb: usize, aq_row: &[i8], asc_row: &[f32], acc: &mut [f32; 4]) {
     let ng = b.ng;
     let g_pad = b.g_pad;
@@ -1174,6 +1597,7 @@ unsafe fn neon_dotprod_1x4_i8(
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn gemm_block(
     a: &[f32],
@@ -1409,37 +1833,191 @@ pub fn ln(x: f32) -> f32 {
 }
 
 pub fn softmax_inplace(x: &mut [f32]) {
-    if x.is_empty() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::softmax_inplace(x86::X86Simd::active(), x);
         return;
     }
-    let mx = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for v in x.iter_mut() {
-        *v = (*v - mx).exp();
-        sum += *v;
-    }
-    let inv = 1.0 / sum;
-    for v in x.iter_mut() {
-        *v *= inv;
-    }
-}
-
-pub fn layer_norm_inplace(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
-    let d = w.len();
-    for row in x.chunks_exact_mut(d) {
-        let mean = row.iter().sum::<f32>() / d as f32;
-        let var = row.iter().map(|&v| { let t = v - mean; t * t }).sum::<f32>() / d as f32;
-        let inv = 1.0 / (var + eps).sqrt();
-        for i in 0..d {
-            row[i] = (row[i] - mean) * inv * w[i] + b[i];
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if x.is_empty() {
+            return;
+        }
+        let mx = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for v in x.iter_mut() {
+            *v = (*v - mx).exp();
+            sum += *v;
+        }
+        let inv = 1.0 / sum;
+        for v in x.iter_mut() {
+            *v *= inv;
         }
     }
 }
 
+pub fn layer_norm_inplace(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::layer_norm_inplace(x86::X86Simd::active(), x, w, b, eps);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let d = w.len();
+        for row in x.chunks_exact_mut(d) {
+            let mean = row.iter().sum::<f32>() / d as f32;
+            let var = row.iter().map(|&v| { let t = v - mean; t * t }).sum::<f32>() / d as f32;
+            let inv = 1.0 / (var + eps).sqrt();
+            for i in 0..d {
+                row[i] = (row[i] - mean) * inv * w[i] + b[i];
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn vec_add_inplace(dst: &mut [f32], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::vec_add(x86::X86Simd::active(), dst, src);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += s;
+    }
+}
+
+#[inline]
+pub fn vec_fmadd_slice_inplace(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::vec_fmadd_slice(x86::X86Simd::active(), dst, a, b);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+        *d += x * y;
+    }
+}
+
+#[inline]
+pub fn vec_axpy_inplace(dst: &mut [f32], s: f32, src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::vec_axpy(x86::X86Simd::active(), dst, s, src);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d += s * x;
+    }
+}
+
 pub fn gelu_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::gelu_inplace(x86::X86Simd::active(), x);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     for v in x.iter_mut() {
         let t = *v;
         *v = 0.5 * t * (1.0 + (0.7978845608 * (t + 0.044715 * t * t * t)).tanh());
+    }
+}
+
+pub fn swoosh_l_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::swoosh_affine_inplace(x86::X86Simd::active(), x, 1.0, -4.0, 1.0, -0.08, -0.035);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for v in x.iter_mut() {
+        let t = *v;
+        let z = t - 4.0;
+        *v = z.max(0.0) + (1.0 + (-z.abs()).exp()).ln() - 0.08 * t - 0.035;
+    }
+}
+
+pub fn swoosh_r_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::swoosh_affine_inplace(x86::X86Simd::active(), x, 1.0, -1.0, 1.0, -0.08, -0.313261687);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for v in x.iter_mut() {
+        let t = *v;
+        let z = t - 1.0;
+        *v = z.max(0.0) + (1.0 + (-z.abs()).exp()).ln() - 0.08 * t - 0.313261687;
+    }
+}
+
+pub fn swash_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::swoosh_affine_inplace(x86::X86Simd::active(), x, 4.0, -1.0, 0.25, -0.08, -0.078_315_42);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for v in x.iter_mut() {
+        let t = *v;
+        let z = 4.0 * t - 1.0;
+        *v = 0.25 * (z.max(0.0) + (1.0 + (-z.abs()).exp()).ln()) - 0.08 * t - 0.078_315_42;
+    }
+}
+
+pub fn silu_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::silu_inplace(x86::X86Simd::active(), x);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for v in x.iter_mut() {
+        *v = *v * sigmoid(*v);
+    }
+}
+
+#[inline]
+pub fn sigmoid_gate_mul_inplace(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::sigmoid_gate_mul(x86::X86Simd::active(), dst, a, b);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+        *d = av * sigmoid(bv);
+    }
+}
+
+#[inline]
+pub fn tanh_mul_inplace(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::tanh_mul(x86::X86Simd::active(), dst, a, b);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+        *d = bv * tanh(av);
+    }
+}
+
+#[inline]
+pub fn log_sum_exp(v: &[f32], max: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return x86::log_sum_exp(x86::X86Simd::active(), v, max);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let s: f32 = v.iter().map(|&x| exp(x - max)).sum();
+        max + ln(s)
     }
 }
 
