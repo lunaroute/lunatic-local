@@ -830,6 +830,22 @@ Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Audio, TTS, Translation & Neutrino-2)
+
+Measured solo on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x, `233.5 GB/s` read roof, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills across `tts_ops.cu`, `caramel_ops.cu`, `asr_ops.cu`, and `neutrino_ops.cu`, warm caches):
+
+| Model / Task (`GB10`, `sm_121a`) | Mode / Quant | Measured Performance | Parity / Notes |
+|---|---|---|---|
+| **Qwen3-TTS-12Hz-0.6B-CustomVoice** (`perf_tts`, `8.72 s` clip, 3-run median) | `q8_0` / `f16` | **TTFA `54.0 ms` / RTF `0.138` (`7.23×` RT, `90.4 fps`)** · `f16`: `73.6 ms` / `0.213` (`4.69×` RT) | Exact Cohere Nano ASR round-trip; CUDA Graphs (`75%` `q8_0` GEMV) |
+| **Caramel-2 1.1B** (48 kHz flow-matching TTS, `7.20 s` clip, `LUNATIC_CARAMEL_NO_FFMPEG=1`) | `BF16` (`steps=7 / 16`, `best_of=1`; `steps=16, best_of=4`) | **`1,279.5 ms` (`5.63×` RT)** / **`2,468.9 ms` (`2.92×` RT)** · `best_of=4`: **`3,798.7 ms` (`1.90×` RT)** | Exact Cohere Nano ASR round-trip; vocoder `24.5 ms` (`294×` RT) |
+| **Nemotron 3.5 ASR Streaming 0.6B** (`8.72 s` 16 kHz clip) | `q4_1` / `q8_0` | **`19.54 ms` (`446.2×` RT)** / **`19.94 ms` (`437.4×` RT)** | Word-for-word match (`mel 0.8 ms`, `enc 11.2 ms`, `dec 7.6 ms`) |
+| **Cohere Transcribe 2.0 Nano** (`perf_cohere_asr`, `8.72 s` clip, 3-run median) | `q4_1` / `q8_0` | **`21.66 ms` (`402.6×` RT, `2,647 tok/s` dec)** / **`28.48 ms` (`306.2×` RT)** | Word-for-word match (`mel 1.3 ms`, `enc 7.8 ms`, `dec 12.5 ms`) |
+| **Whisper Large v3 Turbo** (`8.72 s` clip, 30 s window) | `q4_1` / `q8_0` | **`83.20 ms` (`104.8×` RT)** / **`95.03 ms` (`91.8×` RT)** | Word-for-word match (`enc 57.8 ms`, `dec 21.7 ms`) |
+| **Hy-MT3-1.8B** (`perf_hy`, `--ctx 8192`, `FP16` KV) | `Q4_K_M` / `Q8_0` | **`pp512`: `10,075` / `12,771 tok/s`** · **`tg128`: `155.3` (`209 GB/s`) / `121.9 tok/s` (`232 GB/s`)** · `BurstEdit`: **`351.1 tok/s`** | `cos = 0.99974` / `0.99972`, `1K` prefix-cache `9.1×` / `6.3×` TTFT (`2.7` / `3.3 GiB`) |
+| **Fermion Neutrino-2** (`perf_neutrino`, `--ctx 4096 --tp 1`, 96-step warm) | `FV51` (`4.6 GiB`, plain) | **`84.5 tok/s` (`11.8 ms/tok`)**, load `1.74 s`, `5.23 GiB` UMA | Fused cyclic 4–8 bit expert decode inside CUDA Graph |
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
