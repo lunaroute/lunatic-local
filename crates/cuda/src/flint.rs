@@ -688,7 +688,7 @@ impl FlintScratch {
 
         Ok(Self {
             d_tokens: alloc(max_rows * 4)?,
-            d_frame: alloc(16)?,
+            d_frame: alloc((4 + max_rows + 2 * 256) * 4)?,
             d_h: alloc(max_rows * e * 4)?,
             d_xn_bf16: alloc(max_rows * e * 2)?,
             d_xn_q8: alloc(max_rows * e)?,
@@ -1270,13 +1270,17 @@ impl FlintCuda {
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32]) -> Result<usize> {
+        self.restore_prefix_or_reset_ex(prompt, false)
+    }
+
+    fn restore_prefix_or_reset_ex(&mut self, prompt: &[u32], allow_exact: bool) -> Result<usize> {
         let need_df = self.dflash.is_some();
         let mut best: Option<(usize, usize)> = None;
         let mut had_mode_mismatch = false;
         let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
-            if l == 0 || l >= prompt.len() {
+            if l == 0 || (allow_exact && l > prompt.len()) || (!allow_exact && l >= prompt.len()) {
                 continue;
             }
             if prompt[..l] != ps.tokens[..l] {
@@ -1330,6 +1334,16 @@ impl FlintCuda {
     }
 
     fn launch_trunk_body_ex(&self, m: usize, head: FlintHead, capture_taps: bool) -> Result<()> {
+        self.launch_trunk_body_seg(m, head, capture_taps, None)
+    }
+
+    fn launch_trunk_body_seg(
+        &self,
+        m: usize,
+        head: FlintHead,
+        capture_taps: bool,
+        seg: Option<(usize, usize)>,
+    ) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
@@ -1348,7 +1362,7 @@ impl FlintCuda {
         let sk_aux = Some((self.scratch.d_splitk_aux.ptr(), self.scratch.d_splitk_aux.len()));
         // On Blackwell (`sm_120a` / `sm_121a`) `m >= 128` prefill, use `OMMA.SF.16864` `W4A4` on the repacked dense
         // projections (2x tensor-core throughput and 0.5x activation traffic vs `MXFP8`).
-        let use_w4a4_pf = self.sm.has_nvfp4_hw() && m >= 128 && !env_flag("LUNATIC_NO_FLINT_W4A4_PF");
+        let use_w4a4_pf = seg.is_none() && self.sm.has_nvfp4_hw() && m >= 128 && !env_flag("LUNATIC_NO_FLINT_W4A4_PF");
 
         // 1. Token embedding lookup -> d_h [M, e] + Layer 0 attn_norm -> d_xn_{bf16,q8,ds}
         let mut emb = FlintElemArgs {
@@ -1413,7 +1427,8 @@ impl FlintCuda {
             let sk_flags = (split_k as i32)
                 | if self.kv_q8 { 0x10000 } else { 0 }
                 | if lw.use_rope { 0x20000 } else { 0 }
-                | if fused_qkv { 0x40000 } else { 0 };
+                | if fused_qkv { 0x40000 } else { 0 }
+                | if seg.is_some() { 0x80000 } else { 0 };
             let mut aa = FlintAttnArgs {
                 q: self.scratch.d_q.ptr(),
                 k_in: self.scratch.d_k.ptr(),
@@ -1441,7 +1456,18 @@ impl FlintCuda {
             let gqa_rep = nh / nkv;
             unsafe {
                 self.kernels.launch("fl_qk_norm_rope_kv", &pdl_cfg([(nh + nkv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut aa)?;
-                if m <= 8 && gqa_rep <= 8 {
+                if let Some((n_segs, max_seg_len)) = seg {
+                    let toks_per_cta = (128 / gqa_rep).max(1);
+                    self.kernels.launch(
+                        "fl_attn_prefill_tc",
+                        &LaunchConfig::new(
+                            [(max_seg_len as u32).div_ceil(toks_per_cta as u32), nkv as u32, n_segs as u32],
+                            [256, 1, 1],
+                            &self.stream,
+                        ),
+                        &mut aa,
+                    )?;
+                } else if m <= 8 && gqa_rep <= 8 {
                     self.kernels.launch("fl_attn_decode_gqa8_part", &pdl_cfg([nkv as u32, split_k as u32, m as u32], [256, 1, 1], &self.stream, use_pdl), &mut aa)?;
                     self.kernels.launch("fl_attn_reduce_sink_q8", &pdl_cfg([nh as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl), &mut aa)?;
                 } else if m > 8 && gqa_rep <= 128 && (128 % gqa_rep) == 0 {
@@ -1513,7 +1539,7 @@ impl FlintCuda {
             // FFN (Dense lead or MoE + Shared Expert) + next norm
             let next_norm_ptr = if il + 1 < n_layer {
                 self.weights.layers[il + 1].attn_norm.ptr()
-            } else if head != FlintHead::Skip {
+            } else if head != FlintHead::Skip || seg.is_some() {
                 self.weights.out_norm.ptr()
             } else {
                 0
@@ -2066,7 +2092,7 @@ impl FlintCuda {
         if prefix.len() < 16 {
             return Ok(0);
         }
-        let hit = self.restore_prefix_or_reset(prefix)?;
+        let hit = self.restore_prefix_or_reset_ex(prefix, true)?;
         let suffix = &prefix[hit..];
         if !suffix.is_empty() {
             let _ = self.prefill(suffix)?;
@@ -2084,6 +2110,178 @@ impl FlintCuda {
         }
         let logits = self.read_local_logits()?;
         Ok((logits, hit))
+    }
+
+    /// Segmented read-only multi-question decision batching for `/v1/decisions` and `/v1/systemone`.
+    /// Evaluates `prefix` once, then packs independent `suffixes` into shared trunk passes while
+    /// keeping `[0..prefix.len())` KV read-only and isolating every segment's RoPE & attention.
+    pub fn eval_logits_batch(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(
+            !suffixes.iter().any(|s| s.is_empty()),
+            "empty suffix in eval_logits_batch"
+        );
+        let gqa_rep = self.local_cfg.n_head as usize / self.local_cfg.n_kv as usize;
+        let can_tc = gqa_rep <= 128 && (128 % gqa_rep) == 0;
+        let seq_fallback = |this: &mut Self| -> Result<(Vec<Vec<f32>>, usize)> {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = this.eval_local_logits(&full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            Ok((out, total_cached))
+        };
+        if self.tp_ep.is_some() || !can_tc || prefix.is_empty() || suffixes.len() == 1 {
+            return seq_fallback(self);
+        }
+        let pos0 = prefix.len();
+        for suf in suffixes {
+            ensure!(
+                pos0 + suf.len() <= self.ctx_cap,
+                "prompt len {} exceeds ctx {}",
+                pos0 + suf.len(),
+                self.ctx_cap
+            );
+        }
+        let swa_free = self.swa_ring_len.saturating_sub(self.full_cfg.n_swa as usize);
+        let glob_free = self.ctx_cap.saturating_sub(pos0);
+        let eff_cap = self.chunk.min(swa_free).min(glob_free);
+        if eff_cap == 0 {
+            return seq_fallback(self);
+        }
+
+        // 1. Ensure `prefix` sits live at `[0..pos0)` (reusing exact or partial prefix cache).
+        let exact_live = self.tok_hist.len() == pos0
+            && self.tok_hist.as_slice() == prefix
+            && self.gpu_kv_tokens.len() >= pos0
+            && self.gpu_kv_tokens[..pos0] == *prefix;
+        let prefix_hit = if exact_live {
+            pos0
+        } else {
+            let hit = self.restore_prefix_or_reset_ex(prefix, true)?;
+            if hit < pos0 {
+                let _ = self.prefill(&prefix[hit..])?;
+                let _ = self.save_prefix_ckpt();
+            }
+            hit
+        };
+        // Truncate `gpu_kv_tokens` to `pos0`: segmented suffix writes overwrite slots `[pos0..)`
+        // without corrupting `[0..pos0)`.
+        self.gpu_kv_tokens.truncate(pos0);
+
+        let e = self.full_cfg.n_embd as usize;
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut pending: Vec<usize> = (0..suffixes.len()).collect();
+        let mut total_cached = prefix_hit;
+        let mut oversized: Vec<usize> = Vec::new();
+        pending.retain(|&i| {
+            if suffixes[i].len() > eff_cap {
+                oversized.push(i);
+                false
+            } else {
+                true
+            }
+        });
+
+        self.ctx.bind()?;
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let mut batch: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            while cursor < pending.len() && batch.len() < 256 {
+                let idx = pending[cursor];
+                let slen = suffixes[idx].len();
+                if !batch.is_empty() && sub_n + slen > eff_cap {
+                    break;
+                }
+                batch.push(idx);
+                sub_n += slen;
+                cursor += 1;
+            }
+            if batch.len() == 1 {
+                oversized.push(batch[0]);
+                continue;
+            }
+
+            let n_segs = batch.len();
+            let mut toks_i32 = Vec::with_capacity(sub_n);
+            let mut frame = vec![0u32; 4 + sub_n + 2 * n_segs];
+            let stab = 4 + sub_n;
+            frame[0] = pos0 as u32;
+            frame[1] = 0;
+            frame[2] = stab as u32;
+            frame[3] = sub_n as u32;
+            let mut seg_off = 0usize;
+            let mut max_seg_len = 0usize;
+            let mut last_rows = Vec::with_capacity(n_segs);
+            for (s, &idx) in batch.iter().enumerate() {
+                let suf = suffixes[idx];
+                for (lt, &t) in suf.iter().enumerate() {
+                    toks_i32.push(t as i32);
+                    frame[4 + seg_off + lt] = (pos0 + lt) as u32;
+                }
+                frame[stab + 2 * s] = seg_off as u32;
+                frame[stab + 2 * s + 1] = suf.len() as u32;
+                last_rows.push(seg_off + suf.len() - 1);
+                max_seg_len = max_seg_len.max(suf.len());
+                seg_off += suf.len();
+            }
+
+            self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&toks_i32), &self.stream)?;
+            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+            self.launch_trunk_body_seg(sub_n, FlintHead::Skip, false, Some((n_segs, max_seg_len)))?;
+
+            for (&idx, &row) in batch.iter().zip(&last_rows) {
+                self.weights.w_output.launch_prequant(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.d_xn_bf16.ptr() + (row * e * 2) as u64,
+                    self.scratch.d_xn_q8.ptr() + (row * e) as u64,
+                    self.scratch.d_xn_ds.ptr() + (row * (e / 16) * 8) as u64,
+                    self.scratch.d_logits.ptr(),
+                    1,
+                    1,
+                    0.0,
+                    0,
+                )?;
+                self.stream.synchronize()?;
+                let mut logits = vec![0.0f32; self.weights.local_vocab];
+                self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                results[idx] = Some(logits);
+            }
+            if total_cached == prefix_hit && n_segs > 1 {
+                total_cached += (n_segs - 1) * pos0;
+            } else {
+                total_cached += n_segs * pos0;
+            }
+        }
+
+        // Prefix `[0..pos0)` remains live and valid; handle any oversized/singleton suffixes sequentially.
+        for idx in oversized {
+            let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suffixes[idx]);
+            let (logits, hit) = self.eval_local_logits(&full)?;
+            total_cached += hit;
+            results[idx] = Some(logits);
+        }
+
+        let out = results
+            .into_iter()
+            .map(|r| r.expect("every suffix produced logits"))
+            .collect();
+        Ok((out, total_cached))
     }
 
     pub fn generate_stream(

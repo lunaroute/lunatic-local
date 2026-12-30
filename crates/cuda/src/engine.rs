@@ -3821,6 +3821,27 @@ impl CudaEngine {
         }
     }
 
+    pub fn eval_logits_batch(&mut self, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        anyhow::ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        if let Self::FlintTp1(r) = self {
+            return r.eval_logits_batch(prefix, suffixes);
+        }
+        let mut out = Vec::with_capacity(suffixes.len());
+        let mut total_cached = 0usize;
+        for suf in suffixes {
+            let mut full = Vec::with_capacity(prefix.len() + suf.len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suf);
+            let (logits, hit) = self.eval_logits(&full)?;
+            total_cached += hit;
+            out.push(logits);
+        }
+        Ok((out, total_cached))
+    }
+
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::InklingTp1(r) => r.eval_logits_mm(segs),

@@ -279,3 +279,256 @@ fn flint_attn_sink_rope_swa_and_sigmoid_router_match_cpu_reference() -> Result<(
 
     Ok(())
 }
+
+/// Direct kernel test for segmented `fl_qk_norm_rope_kv` + `fl_attn_prefill_tc` (`0x80000`)
+/// covering both SWA (wrapping past `n_swa`) and Global NoPE: verifies exact parity vs
+/// unsegmented sequential attention and zero cross-segment leakage (order invariance).
+#[test]
+fn flint_segmented_attn_kernel_parity() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+
+    let (nh, nkv, hd) = (8usize, 2usize, 128usize);
+    let pos0 = 40usize;
+    let suf_lens = [5usize, 11usize, 3usize, 9usize];
+    let sub_n: usize = suf_lens.iter().sum();
+
+    for &(n_swa, use_rope) in &[(32usize, true), (0usize, false)] {
+        let kv_len = if n_swa > 0 { n_swa + 64 } else { pos0 + sub_n + 16 };
+        let q_pre: Vec<f32> = (0..pos0 * nh * hd).map(|i| ((i as f32) * 0.031).sin() * 0.5).collect();
+        let k_pre: Vec<f32> = (0..pos0 * nkv * hd).map(|i| ((i as f32) * 0.023).cos() * 0.5).collect();
+        let v_pre: Vec<f32> = (0..pos0 * nkv * hd).map(|i| ((i as f32) * 0.017).sin() * 0.4).collect();
+        let q_suf: Vec<f32> = (0..sub_n * nh * hd).map(|i| ((i as f32) * 0.041 + 1.0).sin() * 0.5).collect();
+        let k_suf: Vec<f32> = (0..sub_n * nkv * hd).map(|i| ((i as f32) * 0.029 + 2.0).cos() * 0.5).collect();
+        let v_suf: Vec<f32> = (0..sub_n * nkv * hd).map(|i| ((i as f32) * 0.019 + 3.0).sin() * 0.4).collect();
+        let qk_norms: Vec<f32> = (0..2 * hd).map(|i| 0.8 + 0.003 * (i as f32)).collect();
+        let sinks: Vec<f32> = (0..nh).map(|h| -1.5 + 0.2 * (h as f32)).collect();
+
+        let d_norms = DeviceBuffer::alloc(&ctx, qk_norms.len() * 4)?;
+        d_norms.write(0, bytemuck::cast_slice(&qk_norms))?;
+        let d_sinks = DeviceBuffer::alloc(&ctx, sinks.len() * 4)?;
+        d_sinks.write(0, bytemuck::cast_slice(&sinks))?;
+        let kv_bytes = kv_len * 2 * nkv * 64 * 4;
+        let d_kv = DeviceBuffer::alloc(&ctx, kv_bytes)?;
+        let d_q = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd * 4)?;
+        let d_k = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nkv * hd * 4)?;
+        let d_v = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nkv * hd * 4)?;
+        let d_obf = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd * 2)?;
+        let d_oq8 = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * hd)?;
+        let d_ods = DeviceBuffer::alloc(&ctx, pos0.max(sub_n) * nh * 8 * 8)?;
+        let d_frame = DeviceBuffer::alloc(&ctx, (4 + sub_n + 2 * suf_lens.len()) * 4)?;
+
+        let run_unseg_prefix = |d_kv: &DeviceBuffer| -> Result<()> {
+            d_kv.zero()?;
+            d_q.write(0, bytemuck::cast_slice(&q_pre))?;
+            d_k.write(0, bytemuck::cast_slice(&k_pre))?;
+            d_v.write(0, bytemuck::cast_slice(&v_pre))?;
+            let frame = [0u32, 0, 0, pos0 as u32];
+            d_frame.write(0, bytemuck::cast_slice(&frame))?;
+            let mut aa = FlintAttnArgs {
+                q: d_q.ptr(), k_in: d_k.ptr(), v_in: d_v.ptr(),
+                qk_norms: d_norms.ptr(), sinks: d_sinks.ptr(), kv_cache: d_kv.ptr(),
+                part_o: 0, part_ml: 0,
+                out_bf16: d_obf.ptr(), out_q8: d_oq8.ptr(), out_ds: d_ods.ptr(),
+                frame: d_frame.ptr(),
+                m: pos0 as i32, layer_slot: 0, kv_len: kv_len as i32,
+                n_head: nh as i32, n_kv: nkv as i32, n_swa: n_swa as i32,
+                split_k_and_flags: 1 | if use_rope { 0x20000 } else { 0 },
+                eps: 1e-6, rope_base: 10000.0, kq_scale: (hd as f32).sqrt().recip(),
+            };
+            unsafe {
+                kernels.launch("fl_qk_norm_rope_kv", &LaunchConfig::new([(nh + nkv) as u32, pos0 as u32, 1], [128, 1, 1], &stream), &mut aa)?;
+            }
+            stream.synchronize()
+        };
+
+        // 1. Sequential reference: each segment runs alone after prefix.
+        let mut seq_outs: Vec<Vec<u16>> = Vec::new();
+        let mut off = 0usize;
+        for &slen in &suf_lens {
+            run_unseg_prefix(&d_kv)?;
+            d_q.write(0, bytemuck::cast_slice(&q_suf[off * nh * hd..(off + slen) * nh * hd]))?;
+            d_k.write(0, bytemuck::cast_slice(&k_suf[off * nkv * hd..(off + slen) * nkv * hd]))?;
+            d_v.write(0, bytemuck::cast_slice(&v_suf[off * nkv * hd..(off + slen) * nkv * hd]))?;
+            let frame = [pos0 as u32, 0, 0, slen as u32];
+            d_frame.write(0, bytemuck::cast_slice(&frame))?;
+            let mut aa = FlintAttnArgs {
+                q: d_q.ptr(), k_in: d_k.ptr(), v_in: d_v.ptr(),
+                qk_norms: d_norms.ptr(), sinks: d_sinks.ptr(), kv_cache: d_kv.ptr(),
+                part_o: 0, part_ml: 0,
+                out_bf16: d_obf.ptr(), out_q8: d_oq8.ptr(), out_ds: d_ods.ptr(),
+                frame: d_frame.ptr(),
+                m: slen as i32, layer_slot: 0, kv_len: kv_len as i32,
+                n_head: nh as i32, n_kv: nkv as i32, n_swa: n_swa as i32,
+                split_k_and_flags: 1 | if use_rope { 0x20000 } else { 0 },
+                eps: 1e-6, rope_base: 10000.0, kq_scale: (hd as f32).sqrt().recip(),
+            };
+            let toks_per_cta = (128 / (nh / nkv)).max(1);
+            unsafe {
+                kernels.launch("fl_qk_norm_rope_kv", &LaunchConfig::new([(nh + nkv) as u32, slen as u32, 1], [128, 1, 1], &stream), &mut aa)?;
+                kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(slen as u32).div_ceil(toks_per_cta as u32), nkv as u32, 1], [256, 1, 1], &stream), &mut aa)?;
+            }
+            stream.synchronize()?;
+            let mut got = vec![0u16; slen * nh * hd];
+            d_obf.read(0, bytemuck::cast_slice_mut(&mut got))?;
+            seq_outs.push(got);
+            off += slen;
+        }
+
+        // 2. Segmented batch (forward order AND reversed order).
+        for rev in [false, true] {
+            run_unseg_prefix(&d_kv)?;
+            let order: Vec<usize> = if rev { (0..suf_lens.len()).rev().collect() } else { (0..suf_lens.len()).collect() };
+            let mut q_pack = Vec::with_capacity(sub_n * nh * hd);
+            let mut k_pack = Vec::with_capacity(sub_n * nkv * hd);
+            let mut v_pack = Vec::with_capacity(sub_n * nkv * hd);
+            let mut frame = vec![0u32; 4 + sub_n + 2 * suf_lens.len()];
+            let stab = 4 + sub_n;
+            frame[0] = pos0 as u32;
+            frame[2] = stab as u32;
+            frame[3] = sub_n as u32;
+            let mut cur_off = 0usize;
+            let mut max_slen = 0usize;
+            let mut seg_starts = vec![0usize; suf_lens.len()];
+            for (s, &idx) in order.iter().enumerate() {
+                let src_off: usize = suf_lens[..idx].iter().sum();
+                let slen = suf_lens[idx];
+                q_pack.extend_from_slice(&q_suf[src_off * nh * hd..(src_off + slen) * nh * hd]);
+                k_pack.extend_from_slice(&k_suf[src_off * nkv * hd..(src_off + slen) * nkv * hd]);
+                v_pack.extend_from_slice(&v_suf[src_off * nkv * hd..(src_off + slen) * nkv * hd]);
+                for lt in 0..slen {
+                    frame[4 + cur_off + lt] = (pos0 + lt) as u32;
+                }
+                frame[stab + 2 * s] = cur_off as u32;
+                frame[stab + 2 * s + 1] = slen as u32;
+                seg_starts[idx] = cur_off;
+                max_slen = max_slen.max(slen);
+                cur_off += slen;
+            }
+            d_q.write(0, bytemuck::cast_slice(&q_pack))?;
+            d_k.write(0, bytemuck::cast_slice(&k_pack))?;
+            d_v.write(0, bytemuck::cast_slice(&v_pack))?;
+            d_frame.write(0, bytemuck::cast_slice(&frame))?;
+            let mut aa = FlintAttnArgs {
+                q: d_q.ptr(), k_in: d_k.ptr(), v_in: d_v.ptr(),
+                qk_norms: d_norms.ptr(), sinks: d_sinks.ptr(), kv_cache: d_kv.ptr(),
+                part_o: 0, part_ml: 0,
+                out_bf16: d_obf.ptr(), out_q8: d_oq8.ptr(), out_ds: d_ods.ptr(),
+                frame: d_frame.ptr(),
+                m: sub_n as i32, layer_slot: 0, kv_len: kv_len as i32,
+                n_head: nh as i32, n_kv: nkv as i32, n_swa: n_swa as i32,
+                split_k_and_flags: 1 | if use_rope { 0x20000 } else { 0 } | 0x80000,
+                eps: 1e-6, rope_base: 10000.0, kq_scale: (hd as f32).sqrt().recip(),
+            };
+            let toks_per_cta = (128 / (nh / nkv)).max(1);
+            unsafe {
+                kernels.launch("fl_qk_norm_rope_kv", &LaunchConfig::new([(nh + nkv) as u32, sub_n as u32, 1], [128, 1, 1], &stream), &mut aa)?;
+                kernels.launch("fl_attn_prefill_tc", &LaunchConfig::new([(max_slen as u32).div_ceil(toks_per_cta as u32), nkv as u32, suf_lens.len() as u32], [256, 1, 1], &stream), &mut aa)?;
+            }
+            stream.synchronize()?;
+            let mut got_all = vec![0u16; sub_n * nh * hd];
+            d_obf.read(0, bytemuck::cast_slice_mut(&mut got_all))?;
+            for (idx, &slen) in suf_lens.iter().enumerate() {
+                let s0 = seg_starts[idx] * nh * hd;
+                let s1 = s0 + slen * nh * hd;
+                assert_eq!(
+                    &got_all[s0..s1],
+                    seq_outs[idx].as_slice(),
+                    "segmented attn mismatch (n_swa={n_swa}, rev={rev}, seg={idx})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Real-checkpoint 5-invariant test + Q=8 speedup benchmark for `FlintCuda::eval_logits_batch`.
+/// Run with: `FLINT_TEST_GGUF=~/models/flint-gb10/Flint-v1.1-NVFP4.gguf cargo test --release --locked --no-default-features --features cuda -p cuda --test flint_kernels flint_real_eval_logits_batch_invariants -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn flint_real_eval_logits_batch_invariants() -> Result<()> {
+    let path = std::env::var("FLINT_TEST_GGUF").expect("set FLINT_TEST_GGUF");
+    init()?;
+    let dev = Device::get(0)?;
+    let g = gguf::Gguf::open(std::path::Path::new(&path))?;
+    let sc = sidecar::Sidecar::open(&std::path::Path::new(&path).with_extension("qsc"))?;
+    let mut runner = cuda::flint::FlintCuda::open_on_device(dev, &g, &sc, 8192, 512)?;
+
+    let prefix: Vec<u32> = (100u32..700u32).collect(); // 600 > n_swa (512) -> exercises SWA ring wrap!
+    let sufs: Vec<Vec<u32>> = (0..8)
+        .map(|q| (0..18 + (q % 5) * 4).map(|i| 500 + (q as u32) * 37 + (i as u32)).collect())
+        .collect();
+    let suf_refs: Vec<&[u32]> = sufs.iter().map(|s| s.as_slice()).collect();
+
+    // 1. Sequential reference (primed prefix + 8 sequential eval_local_logits)
+    let _ = runner.prime_prefix(&prefix)?;
+    let t_seq = std::time::Instant::now();
+    let mut seq_logits = Vec::with_capacity(sufs.len());
+    for s in &suf_refs {
+        let mut full = prefix.clone();
+        full.extend_from_slice(s);
+        let (l, _) = runner.eval_local_logits(&full)?;
+        seq_logits.push(l);
+    }
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Batched forward & reversed (warm prefix)
+    let _ = runner.prime_prefix(&prefix)?;
+    let t_bat = std::time::Instant::now();
+    let (bat_logits, cached) = runner.eval_logits_batch(&prefix, &suf_refs)?;
+    let bat_ms = t_bat.elapsed().as_secs_f64() * 1000.0;
+
+    let rev_refs: Vec<&[u32]> = suf_refs.iter().copied().rev().collect();
+    let (rev_logits, _) = runner.eval_logits_batch(&prefix, &rev_refs)?;
+
+    let mut max_seq_diff = 0.0f32;
+    let mut min_cos = 1.0f64;
+    let mut max_rev_diff = 0.0f32;
+    let mut argmax_match = 0usize;
+    for i in 0..sufs.len() {
+        let ri = sufs.len() - 1 - i;
+        let d_seq = bat_logits[i].iter().zip(&seq_logits[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in bat_logits[i].iter().zip(&seq_logits[i]) {
+            dot += a as f64 * b as f64;
+            na += a as f64 * a as f64;
+            nb += b as f64 * b as f64;
+        }
+        min_cos = min_cos.min(dot / (na.sqrt() * nb.sqrt()));
+        let d_rev = bat_logits[i].iter().zip(&rev_logits[ri]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        max_seq_diff = max_seq_diff.max(d_seq);
+        max_rev_diff = max_rev_diff.max(d_rev);
+        let am_s = seq_logits[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let am_b = bat_logits[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        if am_s == am_b {
+            argmax_match += 1;
+        }
+    }
+    eprintln!(
+        "Flint Q=8 eval_logits_batch (prefix=600 > SWA 512): seq={seq_ms:.1} ms | batch={bat_ms:.1} ms ({:.2}x) | cached={cached} | min_cos={min_cos:.6} | max|bat-seq|={max_seq_diff:.4} | max|bat-rev|={max_rev_diff:.6} | argmax={argmax_match}/{}",
+        seq_ms / bat_ms,
+        sufs.len()
+    );
+    assert!(max_rev_diff < 1e-4, "order invariance failed: {max_rev_diff}");
+    assert!(min_cos > 0.998, "sequential cosine parity failed: {min_cos}");
+    assert!(argmax_match >= sufs.len() - 2, "argmax mismatch: {argmax_match}/{}", sufs.len());
+
+    // 3. Edge cases: empty suffixes, empty suffix error, Q=1, ctx overflow
+    assert!(runner.eval_logits_batch(&prefix, &[])?.0.is_empty());
+    assert!(runner.eval_logits_batch(&prefix, &[&[]]).is_err());
+    assert!(runner.eval_logits_batch(&prefix, &[&vec![1u32; 9000]]).is_err());
+    let (q1, _) = runner.eval_logits_batch(&prefix, &[suf_refs[0]])?;
+    let d_q1 = q1[0].iter().zip(&seq_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_q1 < 1e-4, "Q=1 mismatch: {d_q1}");
+
+    // 4. Prefix immutability + follow-up sequential eval_local_logits
+    let mut full0 = prefix.clone();
+    full0.extend_from_slice(suf_refs[0]);
+    let (after_logits, after_hit) = runner.eval_local_logits(&full0)?;
+    assert_eq!(after_hit, prefix.len(), "prefix should remain cached after batch");
+    let d_after = after_logits.iter().zip(&seq_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_after < 1e-4, "post-batch eval_local_logits mismatch: {d_after}");
+
+    Ok(())
+}

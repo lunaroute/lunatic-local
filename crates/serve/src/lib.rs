@@ -4092,6 +4092,10 @@ impl Engine {
         if let Backend::Cuda { graph: CudaGraph::Glimmer(r), .. } = &mut self.backend {
             return r.eval_logits_batch_with_cached(prefix, suffixes);
         }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::Engine(r), .. } = &mut self.backend {
+            return r.eval_logits_batch(prefix, suffixes);
+        }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;
         for suf in suffixes {

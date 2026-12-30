@@ -312,10 +312,12 @@ LF_KERNEL(fl_qk_norm_rope_kv, FlintAttnArgs) {
     int tid = (int)threadIdx.x; // 0..127
     int wid = tid >> 5;         // 0..3
     int lane = tid & 31;
-    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t pos_phys = a.frame[0] + (uint32_t)m;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     bool use_rope = (a.split_k_and_flags & 0x20000) != 0;
     bool fused_qkv = (a.split_k_and_flags & 0x40000) != 0;
+    bool seg_mode = (a.split_k_and_flags & 0x80000) != 0;
+    uint32_t pos_rope = seg_mode ? a.frame[4 + m] : pos_phys;
     bool is_q = (wg < a.n_head);
 
     float val = 0.f;
@@ -350,7 +352,7 @@ LF_KERNEL(fl_qk_norm_rope_kv, FlintAttnArgs) {
         __syncthreads();
         int pair = (tid < 64) ? tid : (tid - 64);
         float freq = powf(a.rope_base, -2.f * (float)pair * (1.f / 128.f));
-        float ang = (float)pos * freq;
+        float ang = (float)pos_rope * freq;
         float s, c;
         __sincosf(ang, &s, &c);
         float x0 = sm_rope[pair];
@@ -366,7 +368,7 @@ LF_KERNEL(fl_qk_norm_rope_kv, FlintAttnArgs) {
     }
 
     int kh = wg - a.n_head;
-    uint32_t kv_slot = (a.n_swa > 0) ? (pos % (uint32_t)a.kv_len) : pos;
+    uint32_t kv_slot = (a.n_swa > 0) ? (pos_phys % (uint32_t)a.kv_len) : pos_phys;
     if (!kv_q8) {
         float kv1 = __shfl_xor_sync(0xffffffffu, val, 1);
         float vv1 = __shfl_xor_sync(0xffffffffu, vv, 1);
@@ -594,11 +596,21 @@ extern "C" __global__ LF_LB_SM121(256, 2, 1) void fl_attn_prefill_tc(const __gri
     int kh = (int)blockIdx.y;
     if (kh >= a.n_kv || a.m <= 0) return;
 
+    bool seg_mode = (a.split_k_and_flags & 0x80000) != 0;
+    int seg_off = 0;
+    int seg_len = a.m;
+    if (seg_mode) {
+        int stab = (int)a.frame[2];
+        int s = (int)blockIdx.z;
+        seg_off = (int)a.frame[stab + 2 * s];
+        seg_len = (int)a.frame[stab + 2 * s + 1];
+    }
+
     int group = a.n_head / a.n_kv;
     int toks_per_cta = max(1, 128 / group);
     int tok_base = (int)blockIdx.x * toks_per_cta;
-    if (tok_base >= a.m) return;
-    int n_toks = min(toks_per_cta, a.m - tok_base);
+    if (tok_base >= seg_len) return;
+    int n_toks = min(toks_per_cta, seg_len - tok_base);
     int total_q = n_toks * group;
 
     int tid = (int)threadIdx.x;
@@ -607,7 +619,8 @@ extern "C" __global__ LF_LB_SM121(256, 2, 1) void fl_attn_prefill_tc(const __gri
     int g = lane >> 2;
     int t = lane & 3;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
-    int base_pos = (int)a.frame[0] + tok_base;
+    int pos0 = (int)a.frame[0];
+    int base_pos = pos0 + tok_base;
 
     int q_idx_a = wid * 16 + g;
     int q_idx_b = q_idx_a + 8;
@@ -623,8 +636,8 @@ extern "C" __global__ LF_LB_SM121(256, 2, 1) void fl_attn_prefill_tc(const __gri
         int q_hd_a  = kh * group + (q_idx_a - q_tok_a * group);
         int q_tok_b = q_pos_b - base_pos;
         int q_hd_b  = kh * group + (q_idx_b - q_tok_b * group);
-        const float* qr_a = (q_idx_a < total_q) ? (a.q + ((int64_t)(tok_base + q_tok_a) * a.n_head + q_hd_a) * 128) : nullptr;
-        const float* qr_b = (q_idx_b < total_q) ? (a.q + ((int64_t)(tok_base + q_tok_b) * a.n_head + q_hd_b) * 128) : nullptr;
+        const float* qr_a = (q_idx_a < total_q) ? (a.q + ((int64_t)(seg_off + tok_base + q_tok_a) * a.n_head + q_hd_a) * 128) : nullptr;
+        const float* qr_b = (q_idx_b < total_q) ? (a.q + ((int64_t)(seg_off + tok_base + q_tok_b) * a.n_head + q_hd_b) * 128) : nullptr;
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             int d0 = 16 * ks + 2 * t;
@@ -663,7 +676,10 @@ extern "C" __global__ LF_LB_SM121(256, 2, 1) void fl_attn_prefill_tc(const __gri
             int kp = k0 + kr;
             if (kp <= k_hi) {
                 int slot;
-                if (a.n_swa <= 0) {
+                if (seg_mode) {
+                    int kp_phys = (kp >= pos0) ? (pos0 + seg_off + (kp - pos0)) : kp;
+                    slot = (a.n_swa > 0) ? (kp_phys % a.kv_len) : kp_phys;
+                } else if (a.n_swa <= 0) {
                     slot = kp;
                 } else if (a.kv_len >= 64) {
                     slot = k_slot + kr;
@@ -832,7 +848,7 @@ extern "C" __global__ LF_LB_SM121(256, 2, 1) void fl_attn_prefill_tc(const __gri
 
     // Warp-coalesced store `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`) across 8 warps
     for (int qi = wid; qi < total_q; qi += 8) {
-        int tok_i = tok_base + (qi / group);
+        int tok_i = seg_off + tok_base + (qi / group);
         int head_i = kh * group + (qi % group);
         int64_t h_off = ((int64_t)tok_i * a.n_head + head_i) * 128;
         int64_t ds_off = ((int64_t)tok_i * a.n_head + head_i) * 8;
