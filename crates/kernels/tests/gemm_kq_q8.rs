@@ -3,7 +3,7 @@
 //! from the GPU's own quantized activations.
 
 use kernels::inkling::{pipe_gemm_kq, PcGemm};
-use kernels::qwen4::{pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm, Q4_MM_Q8};
+use kernels::qwen4::{pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm, Q4_MM_F16, Q4_MM_Q8};
 use kernels::vision::{pipe_vit_op, VIT_OP_QUANT_Q8};
 use vk::{Gpu, Item};
 
@@ -152,5 +152,66 @@ fn gemm_kq_iq4xs_w8a8_matches_quantized_reference() {
         }}
         eprintln!("IQ4_XS W8A8 {m}x{k}x{n}: max_abs {max_abs:.5} max_rel {max_rel:.6}");
         assert!(max_rel < 2e-2, "{m}x{k}x{n}: max_rel {max_rel}");
+    }
+}
+
+/// XMX int8 Q8_0 GEMM (`gemm_kq_xmx.comp`) vs the F16 XMX GEMM (`qwen4_mm`) at Glimmer / ViT shapes,
+/// same weights (Q8_0 codes vs their F16 source), same activations (`VIT_OP_QUANT_Q8` int8 vs F16).
+/// Ignored: allocates up to ~90 MB per shape and runs 20 iterations each.
+#[test]
+#[ignore]
+fn gemm_kq_xmx_q8_vs_f16_bench() {
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coop_mat_i8_xmx {
+        eprintln!("skipping: no Intel XMX int8 cooperative matrix (8x16x32 S8->S32)");
+        return;
+    }
+    let dummy = gpu.alloc(16).unwrap();
+    let iters = 20u32;
+    for &(m, k, n) in &[(6144usize, 1536usize, 512usize), (6144, 1536, 2048), (1536, 6144, 512), (8960, 1536, 512)] {
+        let wf: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 3) % 251) as f32 - 125.0) * 0.02).collect();
+        let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+        let (codes, params) = q8_0_rows(&wf, m, k);
+        let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bc, &codes).unwrap();
+        let bp = gpu.alloc((params.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bp, bytemuck::cast_slice(&params)).unwrap();
+        let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let ba = gpu.alloc((n * k) as u64).unwrap();
+        let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+        let by = gpu.alloc((n * m * 4) as u64).unwrap();
+        let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+        let pg = pipe_gemm_kq(&gpu, quant::Canonical::Q8, &bc, &bp, &ba, &bs, &by).unwrap();
+        let pc = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 0 };
+        let cmd = gpu.record_items(&[Item::Dispatch3(&pg, bytemuck::bytes_of(&pc), (m as u32).div_ceil(64), (n as u32).div_ceil(64), 1, true)]).unwrap();
+        for _ in 0..3 { gpu.submit_recorded(&cmd).unwrap(); }
+        let mut tmp = vec![0f32; n * m];
+        let t = Instant::now();
+        for _ in 0..iters { gpu.submit_recorded(&cmd).unwrap(); }
+        gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut tmp)).unwrap();
+        let secs = t.elapsed().as_secs_f64() / iters as f64;
+        // F16 comparison at the same shape.
+        let w16: Vec<u16> = wf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bw16 = gpu.alloc((w16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bw16, bytemuck::cast_slice(&w16)).unwrap();
+        let bf16 = gpu.alloc((n * m * 4) as u64).unwrap();
+        let pf = pipe_q4_mm_acc_grid(&gpu, Q4_MM_F16, true, 0, 128, 128, false, false, &bw16, &dummy, &bx16, &bf16, &dummy, &dummy).unwrap();
+        let pcf = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+        let cmdf = gpu.record_items(&[Item::Dispatch3(&pf, bytemuck::bytes_of(&pcf), (m as u32).div_ceil(128), (n as u32).div_ceil(128), 1, true)]).unwrap();
+        for _ in 0..3 { gpu.submit_recorded(&cmdf).unwrap(); }
+        let mut tmpf = vec![0f32; n * m];
+        let t = Instant::now();
+        for _ in 0..iters { gpu.submit_recorded(&cmdf).unwrap(); }
+        gpu.read_buf(&bf16, bytemuck::cast_slice_mut(&mut tmpf)).unwrap();
+        let secs_f16 = t.elapsed().as_secs_f64() / iters as f64;
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        eprintln!(
+            "XMX int8 Q8_0 {m:5}x{k:5}x{n:5}: {:.2} ms ({:.2} TFLOP/s) | F16 {:.2} ms ({:.2} TFLOP/s) | ratio {:.2}x",
+            secs * 1e3, flops / secs / 1e12, secs_f16 * 1e3, flops / secs_f16 / 1e12, secs_f16 / secs
+        );
     }
 }

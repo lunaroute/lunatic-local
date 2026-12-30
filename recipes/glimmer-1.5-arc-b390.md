@@ -158,6 +158,21 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   quantized CPU reference: `max_rel` `7e-6` Q8_0, `1.3e-3` IQ4_XS). No Q8_0/IQ4_XS Glimmer trunk
   was downloaded to run end-to-end here — the prefill path is the same `pipe_gemm_kq` the parity
   tests cover.
+- XMX int8 `gemm_kq_xmx` (Q8_0) vs the F16 XMX `qwen4_mm` GEMM at Glimmer / ViT shapes
+  (`cargo test -p kernels --test gemm_kq_q8 gemm_kq_xmx_q8_vs_f16_bench -- --ignored --nocapture`,
+  20 iterations/shape, Arc B390, 3 runs — iGPU noise is ±15 %):
+
+| rows × K × tokens | Q8_0 int8 XMX | F16 XMX | ratio (3 runs) |
+|---|---:|---:|---:|
+| 6144 × 1536 × 512 | 4.9 ms (1.9 TFLOP/s) | 5.4 ms (1.8) | 1.03–1.15× |
+| 6144 × 1536 × 2048 | 16.2 ms (2.4) | 18.8 ms (2.0) | **1.13–1.16×** |
+| 1536 × 6144 × 512 | 1.5–1.7 ms (~5.9) | 1.5–1.8 ms (~5.3) | 0.90–1.29× (noise) |
+| 8960 × 1536 × 512 | 6.0 ms (2.3) | 5.5–7.1 ms (~2.5) | 0.92–1.20× (noise) |
+
+  So the int8 kernel is **parity to ~1.16× over F16**, shape-dependent and noisy — it is not a
+  uniform win; the reliable edge is at the larger token count (2048). For the ViT W8A8 path it is
+  slower than Q8_0 weights + F16 activations on the real `mmproj` (1120×840 warm encode 4.04 s vs
+  3.43 s), so W8A8 stays RDNA-only.
 - ViT W8A8 (`LUNATIC_VISION_Q8=8`, int8 activations) stays **RDNA-only**: on Intel XMX it measured
   *slower* than Q8_0-weights/F16-activations for the real mmproj (1120×840 warm encode `4.04 s` vs
   `3.43 s`), so Intel keeps W8A16.
