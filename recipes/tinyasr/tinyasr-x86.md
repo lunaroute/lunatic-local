@@ -144,9 +144,25 @@ First run after cache creation still decompresses (and writes the `.cache` files
 
 | Clip | Lang / Arch | Audio | `total` | RTFx | `lid` | `load` | Transcript |
 |---|---|---:|---:|---:|---:|---:|---|
-| `en_us-1671__row_000110.wav` | en / Zipformer2 | 10.02 s | 161 ms | 62.4× | 32 ms | 35 ms | *"Congress began funding the Obsinity Initiative in Fiscal 2005 …"* |
-| `de_de-1756__row_000453.wav` | de / Zipformer2 | 10.02 s | 166 ms | 60.4× | 37 ms | 31 ms | *"Am späten Sonntag kündigte der Präsident …"* |
-| `ko_kr-1670__row_000138.wav` | ko / Zapformer | 25.80 s | 562 ms | 45.9× | 73 ms | 38 ms | *"미국 지질조사국 천문지질학팀 …"* |
+| `en_us-1671__row_000110.wav` | en / Zipformer2 | 10.02 s | 141–145 ms | 69–71× | 24 ms | 41 ms | *"Congress began funding the Obsinity Initiative in Fiscal 2005 …"* |
+| `de_de-1756__row_000453.wav` | de / Zipformer2 | 10.02 s | 146 ms | 68.6× | 27 ms | 41 ms | *"Am späten Sonntag kündigte der Präsident …"* |
+| `ko_kr-1670__row_000138.wav` | ko / Zapformer | 25.80 s | 471–478 ms | 54–55× | 31 ms | 45 ms | *"미국 지질조사국 천문지질학팀 …"* |
+
+(Lid cap at 10 s of speech + default 8 threads; with the upstream 30 s cap the KO clip's `lid` was 73 ms and `total` 562 ms.)
+
+### Kernel efficiency & auto-LID cap
+
+`cargo test -p model --lib quant_gemm_bench -- --ignored --nocapture` (INT4 GEMM at encoder shapes `m×k×n` = `25×512×2048`, `50×512×2048`, `25×2048×512`, `25×1024×1536`, `64×1536×512`, `1×512×2048`; median of 5×100 iters) reports achieved GMAC/s (one `vpdpbusd` ymm = 32 int8 MACs):
+
+| threads | chunk shapes | `m = 1` |
+|---|---:|---:|
+| 1 | 179–188 GMAC/s | 91 GMAC/s |
+| 4 | 535–640 GMAC/s | 254 GMAC/s |
+| 8 | 640–860 GMAC/s (4.5× of 1) | 290–320 GMAC/s |
+
+So the AVX-VNNI kernel is near its ceiling on this hybrid: 1 P-core ≈ 186 GMAC/s (≈ 77 % of 2 `vpdpbusd`/cycle at P-core clock), and 8 threads ≈ 4 P-cores + 4 E-cores (~2.3–2.9× over 4 threads). The 4×16 / 1×16 tiles are the most that fit AVX2's 16 ymm registers (8 accumulators for 4 tokens × 16 columns), and pre-split int8 panels would not remove µops (the nibble unpack is 2 loads + 4 `AND`/`SRLI`; int8 panels would be 4 loads + 4 `XOR`). Smaller `par_for` task granularity (32–64-column tasks) measured within noise of the current split.
+
+**Auto-LID cap** (`MAX_SAMPLES`, `crates/model/src/tinyasr/lid.rs`): `tinylid` now hears at most **10 s** of VAD speech (upstream 30 s); the positional table stays at upstream's 30 s so the comparison test is like-for-like (`lid_cap_tests::lid_top1_full_vs_10s_prefix`, ignored: 55/56 top-1 matches on the 28 FLEURS clips × {1×, 3× concatenated}, the one difference being a clip where the 30 s answer was random `ro 0.156` vs the correct `de 0.189` at 10 s). `lid` costs ~2.4 ms/s of speech, so auto-LID is now ~30 ms instead of ~75–85 ms on long clips.
 
 ### Live HTTP + Vulkan Nemotron-3-Diarization on the Arc B390
 

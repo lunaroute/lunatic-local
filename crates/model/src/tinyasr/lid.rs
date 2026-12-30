@@ -15,8 +15,15 @@ pub const SAMPLE_RATE: u32 = 16_000;
 const N_FFT: usize = 400;
 const HOP: usize = 160;
 const N_BINS: usize = N_FFT / 2 + 1;
-const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
-const MAX_POS: usize = MAX_SAMPLES / HOP / 2;
+/// Ceiling for the spoken-LID audio: 10 s of VAD speech (upstream caps at 30 s). Checked on the 28
+/// FLEURS clips + 3x concatenations (`lid_cap_tests::lid_top1_full_vs_10s_prefix`): 55/56 top-1
+/// matches between 10 s and 30 s, the one difference being a clip whose full-context answer was
+/// random (`ro 0.16` vs the correct `de 0.19`). `lid` costs ~2.4 ms per second of speech, so this
+/// caps auto-LID at ~30 ms instead of ~75-85 ms on long clips.
+const MAX_SAMPLES: usize = 10 * SAMPLE_RATE as usize;
+/// Positional table length: upstream's 30 s maximum (kept even though `MAX_SAMPLES` caps the input
+/// at 10 s, so `predict_fast_capped(.., 30 s)` compares correctly).
+const MAX_POS: usize = 30 * SAMPLE_RATE as usize / HOP / 2;
 
 const VAD_ON: f32 = 0.5;
 const VAD_OFF: f32 = 0.35;
@@ -359,7 +366,11 @@ impl LidModel {
     }
 
     fn predict_fast(&self, audio: &[f32]) -> Vec<f32> {
-        let n = audio.len().min(MAX_SAMPLES);
+        self.predict_fast_capped(audio, MAX_SAMPLES)
+    }
+
+    fn predict_fast_capped(&self, audio: &[f32], max_samples: usize) -> Vec<f32> {
+        let n = audio.len().min(max_samples);
         let padded = n.div_ceil(2 * HOP).max(1) * 2 * HOP;
         let mut x = vec![0.0f32; padded];
         x[..n].copy_from_slice(&audio[..n]);
@@ -726,4 +737,56 @@ fn pick(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], candidates: &[&
     let lang = langs[best].as_str();
     let code = listed(lang).filter(|c| c.len() >= lang.len()).unwrap_or(lang);
     Some((code.into(), probs[best]))
+}
+
+#[cfg(test)]
+mod lid_cap_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Compare full-context (30 s cap) vs 10 s-prefix top-1 language on the local FLEURS clips
+    /// and 3x-concatenated copies (`TINYASR_DIR=<dir with tinylid.bin.gz + silero_vad.onnx.gz>`
+    /// and `models/cohere-transcribe-2.0/tests/audio` present; ignored).
+    #[test]
+    #[ignore]
+    fn lid_top1_full_vs_10s_prefix() {
+        let Ok(dir) = std::env::var("TINYASR_DIR") else { return };
+        let d = Path::new(&dir);
+        let lid_p = [d.join("tinylid.bin"), d.join("tinylid.bin.gz")].into_iter().find(|p| p.exists());
+        let vad_p = [d.join("silero_vad.onnx"), d.join("silero_vad.onnx.gz")].into_iter().find(|p| p.exists());
+        let (Some(lid_p), Some(vad_p)) = (lid_p, vad_p) else { return };
+        let vad_bytes = crate::tinyasr::tzf::read_maybe_gz(&vad_p).unwrap();
+        let vad = Vad::from_onnx(&vad_bytes).unwrap();
+        let mut lid = LidModel::from_bytes(&crate::tinyasr::tzf::read_maybe_gz(&lid_p).unwrap()).unwrap();
+        lid.set_vad(&vad_bytes).unwrap();
+        let audio_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/cohere-transcribe-2.0/tests/audio");
+        let audio_dir = audio_dir.as_path();
+        let mut files: Vec<_> = std::fs::read_dir(audio_dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav")).collect()).unwrap_or_default();
+        files.sort();
+        let mut changed = 0usize;
+        let mut total = 0usize;
+        for f in files {
+            let Ok((pcm, _)) = crate::cohere_audio::load_wav_16k_mono(&f) else { continue };
+            let mut long = pcm.clone();
+            for _ in 0..2 { long.extend_from_slice(&pcm); }
+            for (label, audio) in [("1x", pcm), ("3x", long)] {
+                let probs = crate::tinyasr::text::compute_vad_probs(&vad, &audio);
+                let chunks = audio.len() / super::VAD_CHUNK;
+                let speech = lid.speech_from_probs(&audio, &probs[..chunks.min(probs.len())]);
+                if speech.len() < 16000 { continue; }
+                let full = lid.predict_fast_capped(&speech, 30 * 16000);
+                let cap10 = lid.predict_fast_capped(&speech, 10 * 16000);
+                let top = |pr: &[f32]| super::pick(&lid.langs, &lid.sisters, pr, &[]);
+                let (a, b) = (top(&full), top(&cap10));
+                total += 1;
+                if a.as_ref().map(|x| &x.0) != b.as_ref().map(|x| &x.0) {
+                    changed += 1;
+                    eprintln!("CHANGED {} {label} speech={:.1}s: full {:?} -> 10s {:?}", f.file_name().unwrap().to_string_lossy(), speech.len() as f32 / 16000.0, a, b);
+                } else {
+                    eprintln!("ok {} {label} speech={:.1}s: {:?}", f.file_name().unwrap().to_string_lossy(), speech.len() as f32 / 16000.0, a);
+                }
+            }
+        }
+        eprintln!("lid cap check: {changed}/{total} changed");
+    }
 }

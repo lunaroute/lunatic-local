@@ -2945,4 +2945,57 @@ mod tests {
             }
         }
     }
+
+    /// INT4 GEMM throughput per tier at Zipformer-encoder shapes (`cargo test -p model --lib
+    /// quant_gemm_bench -- --ignored --nocapture`). Reports achieved GMAC/s (1 vpdpbusd-ymm = 32
+    /// int8 MACs), median of 5 reps of 100 iterations; 1 / 4 / 8 threads.
+    #[test]
+    #[ignore]
+    fn quant_gemm_bench() {
+        use crate::tinyasr::kernels::{Linear, Quant, Weight};
+        use crate::tinyasr::par;
+        use std::time::Instant;
+        let tier = X86Simd::active();
+        let shapes = [
+            (25usize, 512usize, 2048usize),
+            (50, 512, 2048),
+            (25, 2048, 512),
+            (25, 1024, 1536),
+            (64, 1536, 512),
+            (1, 512, 2048),
+        ];
+        let mut cases = Vec::new();
+        for &(m, k, n) in &shapes {
+            let q = Quant::from_fn(n, k, 4, 64, |r, c| ((r * 31 + c * 17) % 16) as i8 - 8, |_, _| 0.05);
+            let lin = Linear { w: Weight::Int(q), b: None };
+            let a: Vec<f32> = (0..m * k).map(|i| ((i % 97) as f32 - 48.0) * 0.05).collect();
+            cases.push((m, k, n, lin, a, vec![0.0f32; m * n]));
+        }
+        for threads in [1usize, 4, 8] {
+            for (m, k, n, lin, a, out) in cases.iter_mut() {
+                let (m, k, n) = (*m, *k, *n);
+                par::with_threads(threads, || lin.run_into(a, m, out)); // warm
+                let iters = 100u32;
+                let mut reps = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    let t = Instant::now();
+                    par::with_threads(threads, || {
+                        for _ in 0..iters {
+                            lin.run_into(a, m, out);
+                        }
+                    });
+                    reps.push(t.elapsed().as_secs_f64() / iters as f64);
+                }
+                reps.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let secs = reps[2];
+                let gmac = (m * n * k) as f64 / secs / 1e9;
+                eprintln!(
+                    "simd={} threads={threads} m={m:3} k={k:4} n={n:4}: {:6.3} ms  {:6.1} GMAC/s",
+                    tier.as_str(),
+                    secs * 1e3,
+                    gmac
+                );
+            }
+        }
+    }
 }
