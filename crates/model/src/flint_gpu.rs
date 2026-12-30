@@ -11,14 +11,27 @@
 
 use crate::flint::{read_expert_scales, read_weight_scale_scalar, FlintConfig};
 use crate::sample::{sample_penalized, PresencePenalty, Rng, SampleCfg};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::flint::*;
 use kernels::inkling::*;
 use kernels::qwen4::*;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+
+fn fl_kv_snapshot_ident(path: &Path) -> [u64; 3] {
+    let md = std::fs::metadata(path).ok();
+    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
+}
 
 const PF_MAX_SEGS: usize = 256;
 
@@ -509,7 +522,9 @@ pub struct FlintGpu {
     i_h: usize,
     i_frame: usize,
     i_kv_swa: usize,
+    i_kv_glob: usize,
     swa_kv_bytes: usize,
+    kv_slot_bytes: usize,
     n_slots: usize,
     i_logits: usize,
     i_argmax: usize,
@@ -520,6 +535,7 @@ pub struct FlintGpu {
     gpu_kv_tokens: Vec<u32>,
     prefix_slots: Vec<FlPrefixSlot>,
     prefix_tick: u64,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
     prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
     // Must drop after every buffer importing the overlay's mapped weights.
@@ -985,7 +1001,9 @@ impl FlintGpu {
             i_h,
             i_frame,
             i_kv_swa,
+            i_kv_glob,
             swa_kv_bytes,
+            kv_slot_bytes: 2 * nkv * kv_head_u32 * 4,
             n_slots,
             i_logits,
             i_argmax,
@@ -996,10 +1014,255 @@ impl FlintGpu {
             gpu_kv_tokens: Vec::new(),
             prefix_slots,
             prefix_tick: 0,
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), fl_kv_snapshot_ident(&g.path))),
             prediction_tokens: None,
             shadow_views: Vec::new(),
             _dense_sc: overlay.map(|(_, sc)| sc),
         })
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, fl_kv_snapshot_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        const MAGIC: u32 = u32::from_le_bytes(*b"FLKS");
+        const VERSION: u32 = 1;
+        let mut w = Vec::with_capacity(8 * 12);
+        let mut put = |v: u64| w.extend_from_slice(&v.to_le_bytes());
+        put(MAGIC as u64 | ((VERSION as u64) << 32));
+        for v in ident.into_iter().chain([
+            self.ctx as u64,
+            self.swa_ring_len as u64,
+            self.kv_q8 as u64,
+            self.cfg.n_swa_layers() as u64,
+            self.cfg.n_global_layers() as u64,
+            self.kv_slot_bytes as u64,
+            self.n_slots as u64,
+        ]) {
+            put(v);
+        }
+        w
+    }
+
+    /// Persist live SWA + Global KV and populated SWA prefix-cache slots atomically to `<path>`.
+    pub fn save_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        if self.n_slots != 1 {
+            eprintln!("Flint: kv snapshot skipped: only single-slot configs are supported");
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        if self.tok_hist.len() >= prefix_cache::MIN_ANCHOR_LEN
+            && self.gpu_kv_tokens.len() >= self.tok_hist.len()
+        {
+            let _ = self.save_prefix_ckpt(gpu);
+        }
+        let kv_len = self.gpu_kv_tokens.len();
+        let populated_slots: Vec<usize> = self
+            .prefix_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, ps)| {
+                ps.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN
+                    && ps.tokens.len() <= kv_len
+                    && self.gpu_kv_tokens[..ps.tokens.len()] == ps.tokens[..]
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if kv_len < prefix_cache::MIN_ANCHOR_LEN || populated_slots.is_empty() {
+            eprintln!("Flint: kv snapshot skipped: no reusable prefix slot is populated");
+            return Ok(false);
+        }
+        let n_glob = self.cfg.n_global_layers() as u64;
+        let glob_stride = self.ctx as u64 * self.kv_slot_bytes as u64;
+        let glob_layer_bytes = kv_len as u64 * self.kv_slot_bytes as u64;
+        let swa_bytes = self.swa_kv_bytes as u64;
+        let stage_bytes = swa_bytes.max(glob_layer_bytes).max(16);
+        let stage = gpu.alloc_readback(stage_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        let hist_len = self.tok_hist.len().min(kv_len);
+        for v in [self.prefix_tick, kv_len as u64, hist_len as u64] {
+            out.write_all(&v.to_le_bytes())?;
+        }
+        out.write_all(bytemuck::cast_slice(&self.gpu_kv_tokens[..kv_len]))?;
+        out.write_all(bytemuck::cast_slice(&self.tok_hist[..hist_len]))?;
+
+        gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_swa], 0, &stage, 0, swa_bytes)], 1)?;
+        gpu.read_buf_at(&stage, 0, &mut buf[..swa_bytes as usize])?;
+        out.write_all(&buf[..swa_bytes as usize])?;
+
+        for l in 0..n_glob {
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_glob], l * glob_stride, &stage, 0, glob_layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..glob_layer_bytes as usize])?;
+            out.write_all(&buf[..glob_layer_bytes as usize])?;
+        }
+
+        out.write_all(&(populated_slots.len() as u64).to_le_bytes())?;
+        for &si in &populated_slots {
+            let ps = &self.prefix_slots[si];
+            for v in [ps.kind as u64, ps.last_used_tick, ps.tokens.len() as u64] {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            out.write_all(bytemuck::cast_slice(&ps.tokens))?;
+            gpu.run_items(&[Item::Copy(&self.keep[ps.i_swa_kv_copy], 0, &stage, 0, swa_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..swa_bytes as usize])?;
+            out.write_all(&buf[..swa_bytes as usize])?;
+        }
+        out.flush()?;
+        drop(out);
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        drop(stage);
+        drop(buf);
+        gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "Flint: wrote kv snapshot {} ({kv_len} tokens, {} slots, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            populated_slots.len(),
+            size as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a KV + SWA prefix-slot snapshot saved by the previous process.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        if self.n_slots != 1 {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        let header = self.kv_snapshot_header(ident);
+        let res = (|| -> Result<(usize, usize)> {
+            use prefix_cache::AnchorKind;
+            let mut pos = 0usize;
+            let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+                let s = bytes.get(*pos..pos.saturating_add(n)).context("truncated snapshot")?;
+                *pos += n;
+                Ok(s)
+            };
+            ensure!(
+                take(&mut pos, header.len())? == header.as_slice(),
+                "written for a different model, context, slots or KV geometry"
+            );
+            let read_u64 = |pos: &mut usize| -> Result<u64> {
+                Ok(u64::from_le_bytes(take(pos, 8)?.try_into()?))
+            };
+            let tick = read_u64(&mut pos)?;
+            let kv_len = read_u64(&mut pos)? as usize;
+            let hist_len = read_u64(&mut pos)? as usize;
+            ensure!(
+                kv_len >= prefix_cache::MIN_ANCHOR_LEN
+                    && kv_len <= self.ctx as usize
+                    && hist_len <= kv_len,
+                "invalid bounds kv_len={kv_len} hist_len={hist_len} (ctx {})",
+                self.ctx
+            );
+            let gpu_kv_tokens: Vec<u32> = take(&mut pos, kv_len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let tok_hist: Vec<u32> = take(&mut pos, hist_len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let swa_live = take(&mut pos, self.swa_kv_bytes)?;
+            let n_glob = self.cfg.n_global_layers();
+            let glob_layer_bytes = kv_len * self.kv_slot_bytes;
+            let mut glob_slices = Vec::with_capacity(n_glob);
+            for _ in 0..n_glob {
+                glob_slices.push(take(&mut pos, glob_layer_bytes)?);
+            }
+            let n_saved = read_u64(&mut pos)? as usize;
+            ensure!(n_saved >= 1 && n_saved <= self.prefix_slots.len(), "{n_saved} slots");
+            struct ParsedSlot<'a> {
+                kind: AnchorKind,
+                tick: u64,
+                tokens: Vec<u32>,
+                swa_copy: &'a [u8],
+            }
+            let mut parsed = Vec::with_capacity(n_saved);
+            for _ in 0..n_saved {
+                let kind = match read_u64(&mut pos)? {
+                    0 => AnchorKind::GenEnd,
+                    1 => AnchorKind::Periodic,
+                    2 => AnchorKind::Structural,
+                    3 => AnchorKind::PromptEnd,
+                    4 => AnchorKind::PinnedBase,
+                    k => bail!("anchor kind {k}"),
+                };
+                let s_tick = read_u64(&mut pos)?;
+                let s_len = read_u64(&mut pos)? as usize;
+                ensure!(
+                    s_len >= prefix_cache::MIN_ANCHOR_LEN && s_len <= kv_len,
+                    "slot len {s_len} > {kv_len}"
+                );
+                let tokens: Vec<u32> = take(&mut pos, s_len * 4)?
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let swa_copy = take(&mut pos, self.swa_kv_bytes)?;
+                parsed.push(ParsedSlot { kind, tick: s_tick, tokens, swa_copy });
+            }
+            ensure!(pos == bytes.len(), "{} trailing bytes", bytes.len() - pos);
+
+            gpu.write_buf(&self.keep[self.i_kv_swa], swa_live)?;
+            let glob_stride = self.ctx as u64 * self.kv_slot_bytes as u64;
+            for (l, data) in glob_slices.iter().enumerate() {
+                gpu.write_buf_at(&self.keep[self.i_kv_glob], l as u64 * glob_stride, data)?;
+            }
+            for ps in &mut self.prefix_slots {
+                ps.tokens.clear();
+                ps.last_used_tick = 0;
+            }
+            for (i, ps_in) in parsed.into_iter().enumerate() {
+                let dst = self.prefix_slots[i].i_swa_kv_copy;
+                gpu.write_buf(&self.keep[dst], ps_in.swa_copy)?;
+                let ps = &mut self.prefix_slots[i];
+                ps.tokens = ps_in.tokens;
+                ps.kind = ps_in.kind;
+                ps.last_used_tick = ps_in.tick;
+            }
+            self.gpu_kv_tokens = gpu_kv_tokens;
+            self.tok_hist = tok_hist;
+            self.prefix_tick = tick;
+            Ok((kv_len, n_saved))
+        })();
+
+        match res {
+            Ok((kv_len, n_saved)) => {
+                eprintln!(
+                    "Flint: restored kv snapshot {} ({kv_len} tokens, {n_saved} slots, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / (1u64 << 20) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Flint: kv snapshot {} ignored: {e:#}", path.display());
+                Ok(false)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

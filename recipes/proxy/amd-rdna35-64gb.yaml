@@ -15,7 +15,7 @@
 #       * `qwen36`  (lazy): Qwen3.6-35B-A3B UD-IQ4_XS, ctx 32768, `--slots 4`, `kv_cache: true` (20.63 GiB)
 #       * `glimmer` (lazy): Muse Glimmer 1.5 30B INT4-Q4_K + DFlash-2, ctx 16384, `kv_cache: true` (~17.7 GiB)
 #       * `inkling` (lazy): Inkling-2-Mini UD-IQ4_XS + dspark, ctx 16384, `kv_cache: true` (~15.8 GiB)
-#       * `dory2`   (lazy): Dory 2.0 4B (`--quant q4_1`), ctx 16384 (3.89 GiB)
+#       * `dory2`   (lazy): Dory 2.0 4B (`--quant q4_1`), ctx 16384, `kv_cache: true` (3.89 GiB)
 #   - Paths resolve from this file's directory (`../../models` -> repo-root `models/`).
 #
 # First serve builds rebuildable `.qsc` sidecars next to each GGUF; keep them
@@ -63,6 +63,7 @@ models:
     name: Dory 2.0 4B
     path: ../../models/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
     ctx: 16384
+    kv_cache: true
     args:
       - "--quant"
       - "q4_1"

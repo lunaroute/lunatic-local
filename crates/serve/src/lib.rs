@@ -3078,13 +3078,19 @@ impl Engine {
                 } else {
                     model::dory2::Dory2Quant::from_lookup(&lookup)?
                 };
-                let engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                let mut engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                if let Err(e) = engine.restore_kv_snapshot(&gpu) {
+                    eprintln!("Dory2: kv snapshot restore failed: {e:#}");
+                }
                 // Both of the template's stop ids (`</s>` and `<|im_end|>`), whichever the file
                 // declares as `eos_token_id`.
                 (ModelGraph::Dory2(Box::new(engine)), cfg.eos_ids.clone())
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
-                let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                let mut fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                if let Err(e) = fl.restore_kv_snapshot(&gpu) {
+                    eprintln!("Flint: kv snapshot restore failed: {e:#}");
+                }
                 let mut stops = Vec::new();
                 for s in ["<|end_of_text|>", "<|user|>", "<|observation|>"] {
                     if let Ok(v) = tok.encode(s) {
@@ -3563,6 +3569,8 @@ impl Engine {
                 ModelGraph::Inkling(ig, ds) => ig.save_kv_snapshot(gpu, ds.is_some()),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(gl, df2) => gl.save_kv_snapshot(gpu, df2.as_ref()),
+                ModelGraph::Dory2(d2) => d2.save_kv_snapshot(gpu),
+                ModelGraph::Flint(fl) => fl.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]

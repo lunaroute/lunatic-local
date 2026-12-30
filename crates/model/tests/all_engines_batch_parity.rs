@@ -1292,3 +1292,88 @@ fn moe_prefill_matches_single_steps() -> Result<()> {
 fn moe_prefill_matches_single_steps_as_on_macos_15() {
     common::rerun_as_macos_15("moe_prefill_matches_single_steps");
 }
+
+#[test]
+fn dory2_and_flint_kv_snapshot_round_trip() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else { return Ok(()); };
+    if !gpu.coopmat.supported {
+        return Ok(());
+    }
+
+    // --- 1. Dory2Gpu (saves at loops=3, restores into a fresh default-loops=2 engine!) ---
+    {
+        use model::dory2::{write_toy_dory2_gguf, Dory2KvMode, Dory2ToyOpts};
+        use model::dory2_gpu::{Dory2Gpu, Dory2Opts};
+        let tmp = tempfile::tempdir()?;
+        let gp = tmp.path().join("dory2-kvsnap.gguf");
+        let snap = tmp.path().join("dory2.kv");
+        write_toy_dory2_gguf(&gp, &Dory2ToyOpts { seed: 11, logit_bias: None })?;
+        let g = Gguf::open(&gp)?;
+        sidecar::build(&g, &gp.with_extension("qsc"), 16384)?;
+        let sc = Sidecar::open(&gp.with_extension("qsc"))?;
+        let opts = Dory2Opts { ctx: 96, loops: 2, max_loops: 4, kv_mode: Dory2KvMode::PerLoop, chunk: 8 };
+        let p1: Vec<u32> = (0..24).map(|i| 18 + (i * 7) % 250).collect();
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&[29, 31, 37, 41, 43, 47]);
+
+        let mut e1 = Dory2Gpu::new(&gpu, &g, &sc, opts)?;
+        e1.set_kv_snapshot(Some(snap.clone()), &gp);
+        e1.set_loops(&gpu, 3)?;
+        let _ = e1.eval_logits(&gpu, &p1)?;
+        assert!(e1.save_kv_snapshot(&gpu)?);
+        let (in_mem, hit1) = e1.eval_logits(&gpu, &p2)?;
+        assert_eq!(hit1, p1.len());
+        drop(e1);
+
+        let mut e2 = Dory2Gpu::new(&gpu, &g, &sc, opts)?;
+        e2.set_kv_snapshot(Some(snap.clone()), &gp);
+        assert!(e2.restore_kv_snapshot(&gpu)?);
+        assert_eq!(e2.loops(), 3);
+        let (restored, hit2) = e2.eval_logits(&gpu, &p2)?;
+        assert_eq!(hit2, p1.len());
+        let max_diff = in_mem.iter().zip(&restored).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "Dory2 kv_snapshot max_diff={max_diff}");
+
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        let mut e3 = Dory2Gpu::new(&gpu, &g, &sc, opts)?;
+        e3.set_kv_snapshot(Some(snap), &gp);
+        assert!(!e3.restore_kv_snapshot(&gpu)?);
+    }
+
+    // --- 2. FlintGpu (SWA ring + Global KV + prefix slot round-trip) ---
+    {
+        let (tmp, g, sc, vocab) = build_synth_flint(1024)?;
+        let snap = tmp.path().join("flint.kv");
+        let cfg = model::flint::FlintConfig::from_gguf(&g)?;
+        let p1: Vec<u32> = (0..36).map(|i| (i * 11 + 5) % vocab as u32).collect();
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&[7, 13, 19, 23, 29, 31]);
+
+        let mut f1 = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, 1024)?;
+        f1.set_kv_snapshot(Some(snap.clone()), &g.path);
+        let _ = f1.eval_logits(&gpu, &p1)?;
+        assert!(f1.save_kv_snapshot(&gpu)?);
+        let (in_mem, hit1) = f1.eval_logits(&gpu, &p2)?;
+        assert_eq!(hit1, p1.len());
+        drop(f1);
+
+        let mut f2 = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, 1024)?;
+        f2.set_kv_snapshot(Some(snap.clone()), &g.path);
+        assert!(f2.restore_kv_snapshot(&gpu)?);
+        let (restored, hit2) = f2.eval_logits(&gpu, &p2)?;
+        assert_eq!(hit2, p1.len());
+        let max_diff = in_mem.iter().zip(&restored).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "Flint kv_snapshot max_diff={max_diff}");
+
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        let mut f3 = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, 1024)?;
+        f3.set_kv_snapshot(Some(snap), &g.path);
+        assert!(!f3.restore_kv_snapshot(&gpu)?);
+    }
+
+    Ok(())
+}

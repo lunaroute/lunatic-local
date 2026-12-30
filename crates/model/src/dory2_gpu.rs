@@ -33,7 +33,20 @@ use kernels::nemotron_h::{nh_op_push, pipe_nh_attn, pipe_nh_op, PcNhAttn, NH_OP_
 use prefix_cache::{AnchorKind, PrefixReport, PromptHints, MIN_ANCHOR_LEN};
 use quant::Canonical;
 use sidecar::Sidecar;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+
+fn d2_kv_snapshot_ident(path: &Path) -> [u64; 3] {
+    let md = std::fs::metadata(path).ok();
+    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
+}
 
 const MSL: &str = include_str!("dory2.metal");
 
@@ -1054,6 +1067,7 @@ pub struct Dory2Gpu {
     /// Lazy snapshot buffers for multi-token speculative batch rollback (`BurstEdit`).
     spec_snap: Vec<GdpStateBufs>,
     spec_gov: SpecGovernor,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 impl Dory2Gpu {
@@ -1425,11 +1439,306 @@ impl Dory2Gpu {
             decode_cmd: None,
             spec_snap: Vec::new(),
             spec_gov: SpecGovernor::new(),
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), d2_kv_snapshot_ident(&g.path))),
         };
         (e.schedule, e.visit_gdp) = e.bind_schedule(gpu, e.loops)?;
         e.decode_cmd = Some(e.record_decode(gpu)?);
         e.reset_state(gpu)?;
         Ok(e)
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, d2_kv_snapshot_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        const MAGIC: u32 = u32::from_le_bytes(*b"D2KS");
+        const VERSION: u32 = 1;
+        let q_tag = match self.quant {
+            Dory2Quant::Native => 0u64,
+            Dory2Quant::Bf16 => 1,
+            Dory2Quant::Q8_0 => 2,
+            Dory2Quant::Q4_1 => 3,
+        };
+        let state_bytes = self.gdp_states.first().map_or(0, |s| s.state.size);
+        let conv_bytes = self.gdp_states.first().map_or(0, |s| s.conv_tail.size);
+        let mut w = Vec::with_capacity(8 * 12);
+        let mut put = |v: u64| w.extend_from_slice(&v.to_le_bytes());
+        put(MAGIC as u64 | ((VERSION as u64) << 32));
+        for v in ident.into_iter().chain([
+            self.opts.ctx as u64,
+            self.opts.max_loops as u64,
+            q_tag,
+            self.cfg.n_head_kv as u64,
+            self.cfg.head_dim as u64,
+            state_bytes,
+            conv_bytes,
+        ]) {
+            put(v);
+        }
+        w
+    }
+
+    /// Persist live KV (`[0..len)` for active loops), DeltaProduct states, and up to 3 prefix
+    /// anchors atomically to `<path>` so restarts and proxy switches skip cold re-prefill.
+    pub fn save_kv_snapshot(&self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let len = self.history.len();
+        if len < MIN_ANCHOR_LEN {
+            eprintln!("Dory2: kv snapshot skipped: live history holds only {len} tokens");
+            return Ok(false);
+        }
+        let n_caches = self.cfg.attn_caches(self.loops);
+        let n_gdp = self.cfg.gdp_instances(self.loops);
+        let row_bytes = (self.cfg.n_head_kv * self.cfg.head_dim * 4) as u64;
+        let cache_stride = self.opts.ctx as u64 * row_bytes;
+        let kv_layer_bytes = len as u64 * row_bytes;
+        let state_bytes = self.gdp_states.first().map_or(0, |s| s.state.size);
+        let conv_bytes = self.gdp_states.first().map_or(0, |s| s.conv_tail.size);
+        let gdp_pair_bytes = state_bytes + conv_bytes;
+        let stage_bytes = kv_layer_bytes.max(gdp_pair_bytes).max(16);
+
+        // Pick up to 3 distinct valid anchors: newest pinned base + 2 longest remaining.
+        let mut valid_anchors: Vec<usize> = self
+            .anchors
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.bufs.len() >= n_gdp
+                    && s.meta
+                        .as_ref()
+                        .is_some_and(|m| m.tokens.len() >= MIN_ANCHOR_LEN && m.tokens.len() <= len)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let mut picked: Vec<usize> = Vec::with_capacity(3);
+        if let Some(&pin_i) = valid_anchors
+            .iter()
+            .filter(|&&i| self.anchors[i].meta.as_ref().is_some_and(|m| m.pinned))
+            .max_by_key(|&&i| {
+                let m = self.anchors[i].meta.as_ref().unwrap();
+                (m.tick, m.tokens.len())
+            })
+        {
+            picked.push(pin_i);
+        }
+        valid_anchors.sort_by(|&a, &b| {
+            let ma = self.anchors[a].meta.as_ref().unwrap();
+            let mb = self.anchors[b].meta.as_ref().unwrap();
+            mb.tokens.len().cmp(&ma.tokens.len()).then_with(|| mb.tick.cmp(&ma.tick))
+        });
+        for idx in valid_anchors {
+            if picked.len() >= 3 {
+                break;
+            }
+            if !picked.contains(&idx) {
+                picked.push(idx);
+            }
+        }
+
+        let stage = gpu.alloc_readback(stage_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        for v in [self.loops as u64, self.tick, len as u64] {
+            out.write_all(&v.to_le_bytes())?;
+        }
+        out.write_all(bytemuck::cast_slice(&self.history))?;
+
+        for c in 0..n_caches as u64 {
+            gpu.run_items(&[Item::Copy(&self.kv_pool, c * cache_stride, &stage, 0, kv_layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_bytes as usize])?;
+            out.write_all(&buf[..kv_layer_bytes as usize])?;
+        }
+        for st in &self.gdp_states[..n_gdp] {
+            gpu.run_items(
+                &[
+                    Item::Copy(&st.state, 0, &stage, 0, state_bytes),
+                    Item::Copy(&st.conv_tail, 0, &stage, state_bytes, conv_bytes),
+                ],
+                1,
+            )?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..gdp_pair_bytes as usize])?;
+            out.write_all(&buf[..gdp_pair_bytes as usize])?;
+        }
+        out.write_all(&(picked.len() as u64).to_le_bytes())?;
+        for &ai in &picked {
+            let slot = &self.anchors[ai];
+            let m = slot.meta.as_ref().unwrap();
+            for v in [m.pinned as u64, m.tick, m.tokens.len() as u64] {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            out.write_all(bytemuck::cast_slice(&m.tokens))?;
+            for st in &slot.bufs[..n_gdp] {
+                gpu.run_items(
+                    &[
+                        Item::Copy(&st.state, 0, &stage, 0, state_bytes),
+                        Item::Copy(&st.conv_tail, 0, &stage, state_bytes, conv_bytes),
+                    ],
+                    1,
+                )?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..gdp_pair_bytes as usize])?;
+                out.write_all(&buf[..gdp_pair_bytes as usize])?;
+            }
+        }
+        out.flush()?;
+        drop(out);
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        drop(stage);
+        drop(buf);
+        gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "Dory2: wrote kv snapshot {} ({len} tokens, loops={}, {} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            self.loops,
+            picked.len(),
+            size as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a KV + DeltaProduct snapshot saved by the previous process. Missing, mismatched, or
+    /// corrupt files log and start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        let header = self.kv_snapshot_header(ident);
+        let state_bytes = self.gdp_states.first().map_or(0, |s| s.state.size) as usize;
+        let conv_bytes = self.gdp_states.first().map_or(0, |s| s.conv_tail.size) as usize;
+        let row_bytes = self.cfg.n_head_kv * self.cfg.head_dim * 4;
+
+        let res = (|| -> Result<(usize, u64, Vec<u32>, usize)> {
+            let mut pos = 0usize;
+            let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+                let s = bytes.get(*pos..pos.saturating_add(n)).context("truncated snapshot")?;
+                *pos += n;
+                Ok(s)
+            };
+            ensure!(
+                take(&mut pos, header.len())? == header.as_slice(),
+                "written for a different model, context, max_loops, quant or KV geometry"
+            );
+            let read_u64 = |pos: &mut usize| -> Result<u64> {
+                Ok(u64::from_le_bytes(take(pos, 8)?.try_into()?))
+            };
+            let loops = read_u64(&mut pos)? as usize;
+            let tick = read_u64(&mut pos)?;
+            let len = read_u64(&mut pos)? as usize;
+            ensure!(
+                (1..=self.opts.max_loops).contains(&loops)
+                    && len >= MIN_ANCHOR_LEN
+                    && len <= self.opts.ctx,
+                "invalid bounds loops={loops} len={len}"
+            );
+            let history: Vec<u32> = take(&mut pos, len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let n_caches = self.cfg.attn_caches(loops);
+            let n_gdp = self.cfg.gdp_instances(loops);
+            let kv_layer_bytes = len * row_bytes;
+            let mut kv_slices = Vec::with_capacity(n_caches);
+            for _ in 0..n_caches {
+                kv_slices.push(take(&mut pos, kv_layer_bytes)?);
+            }
+            let mut live_gdp = Vec::with_capacity(n_gdp);
+            for _ in 0..n_gdp {
+                let st = take(&mut pos, state_bytes)?;
+                let cv = take(&mut pos, conv_bytes)?;
+                live_gdp.push((st, cv));
+            }
+            let n_anchors = read_u64(&mut pos)? as usize;
+            ensure!(n_anchors <= 3, "{n_anchors} anchors");
+            struct ParsedAnchor<'a> {
+                pinned: bool,
+                tick: u64,
+                tokens: Vec<u32>,
+                gdp: Vec<(&'a [u8], &'a [u8])>,
+            }
+            let mut parsed_anchors = Vec::with_capacity(n_anchors);
+            for _ in 0..n_anchors {
+                let pinned = read_u64(&mut pos)? != 0;
+                let a_tick = read_u64(&mut pos)?;
+                let a_len = read_u64(&mut pos)? as usize;
+                ensure!(a_len >= MIN_ANCHOR_LEN && a_len <= len, "anchor len {a_len} > {len}");
+                let tokens: Vec<u32> = take(&mut pos, a_len * 4)?
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let mut gdp = Vec::with_capacity(n_gdp);
+                for _ in 0..n_gdp {
+                    let st = take(&mut pos, state_bytes)?;
+                    let cv = take(&mut pos, conv_bytes)?;
+                    gdp.push((st, cv));
+                }
+                parsed_anchors.push(ParsedAnchor { pinned, tick: a_tick, tokens, gdp });
+            }
+            ensure!(pos == bytes.len(), "{} trailing bytes", bytes.len() - pos);
+
+            // Switch to the saved loop count cleanly before writing GPU buffers.
+            self.set_loops(gpu, loops)?;
+            let cache_stride = (self.opts.ctx * row_bytes) as u64;
+            for (c, data) in kv_slices.iter().enumerate() {
+                gpu.write_buf_at(&self.kv_pool, c as u64 * cache_stride, data)?;
+            }
+            for (dst, (st, cv)) in self.gdp_states[..n_gdp].iter().zip(&live_gdp) {
+                gpu.write_buf(&dst.state, st)?;
+                gpu.write_buf(&dst.conv_tail, cv)?;
+            }
+            let mut new_anchors = Vec::with_capacity(n_anchors);
+            for a in parsed_anchors {
+                let mut bufs = Vec::with_capacity(n_gdp);
+                for (st, cv) in a.gdp {
+                    let g = GdpStateBufs::new(gpu, &self.cfg)?;
+                    gpu.write_buf(&g.state, st)?;
+                    gpu.write_buf(&g.conv_tail, cv)?;
+                    bufs.push(g);
+                }
+                new_anchors.push(AnchorSlot {
+                    bufs,
+                    meta: Some(AnchorMeta { tokens: a.tokens, pinned: a.pinned, tick: a.tick }),
+                });
+            }
+            self.anchors = new_anchors;
+            Ok((loops, tick, history, n_anchors))
+        })();
+
+        match res {
+            Ok((loops, tick, history, n_anchors)) => {
+                let len = history.len();
+                self.history = history;
+                self.tick = tick;
+                eprintln!(
+                    "Dory2: restored kv snapshot {} ({len} tokens, loops={loops}, {n_anchors} anchors, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / (1u64 << 20) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Dory2: kv snapshot {} ignored: {e:#}", path.display());
+                Ok(false)
+            }
+        }
     }
 
     /// Visit order for `loops`, and each DeltaProduct visit's ops bound to
