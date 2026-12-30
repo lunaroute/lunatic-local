@@ -187,7 +187,10 @@ impl HyWeights {
         let embed_w = {
             let emb_bf = gguf_2d_bf16(g, "token_embd.weight")?;
             // Prefer VRAM: host-mapped (PCIe) reads cost ~8 us per token vs ~1.5 us from HBM.
-            let (free, _total) = ctx.mem_info().unwrap_or((0, 0));
+            let free = ctx
+                .memory_for_slots()
+                .ok()
+                .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
             let force_dev = crate::runner::env_flag("HY_DEVICE_EMBED");
             let force_host = crate::runner::env_flag("HY_HOST_EMBED");
             if force_dev || (!force_host && free >= emb_bf.len().saturating_add(4usize << 30)) {
@@ -408,7 +411,10 @@ impl HunyuanCuda {
         let t0 = Instant::now();
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (free_before, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_before = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
@@ -433,7 +439,10 @@ impl HunyuanCuda {
 
         let scratch = HyScratch::allocate(&ctx, &cfg, eff_chunk)?;
 
-        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_now = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let used_mib = free_before.saturating_sub(free_now) as f64 / (1024.0 * 1024.0);
         let dev_name = dev.name().unwrap_or_else(|_| "CUDA".into());
         eprintln!(
@@ -501,7 +510,8 @@ impl HunyuanCuda {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        let (free_now, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        let free_now = self.ctx.memory_for_slots().unwrap_or(raw_free);
         if self.vram_baseline_free > free_now {
             self.vram_baseline_free - free_now
         } else {

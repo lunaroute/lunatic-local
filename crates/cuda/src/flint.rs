@@ -831,7 +831,10 @@ impl FlintCuda {
     ) -> Result<Self> {
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (free_before, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_before = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
         let full_cfg = FlintCudaConfig::from_gguf(g)?;
@@ -1039,7 +1042,11 @@ impl FlintCuda {
 
     pub fn attach_dflash(&mut self, draft_path: &std::path::Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
         self.ctx.bind()?;
-        let (free_b, _) = self.ctx.mem_info().unwrap_or((0, 0));
+        let free_b = self
+            .ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| self.ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         check_flint_dflash_vram_headroom(free_b, env_flag("LUNATIC_FORCE_DFLASH"))?;
         let lm_name = if sc_tgt.tensor("output.weight").is_some() {
             "output.weight"
@@ -1166,7 +1173,8 @@ impl FlintCuda {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        let (free_now, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free, total) = self.ctx.mem_info().unwrap_or((0, 0));
+        let free_now = self.ctx.memory_for_slots().unwrap_or(raw_free);
         if self.vram_baseline_free > free_now {
             self.vram_baseline_free - free_now
         } else {

@@ -41,7 +41,7 @@ First load builds `Flint-v1.1-NVFP4.qsc` once (`~62.5 s`); warm loads open in `~
 | **`tg128 @ 512` plain** (`LUNATIC_NO_BURST=1`) | `114.8 tok/s` (`8.71 ms/tok`) | **`118.0 tok/s`** (`8.48 ms/tok`) | `+3%` | Repacked `NVFP4` `W4A16` |
 | **`tg128` DFlash-2 JSON** (`--verify-dflash-parity`) | `164.9 tok/s` | **`177.5 tok/s`** | `+8%` | `128/128 × 3` exact greedy parity (`code`, `json`, `prose`) |
 | **`32K` NIAH** (`31,265` tok) | — | **PASS** (`3,267 t/s` pf, `85.6 t/s` dec) | — | `AMBER-QUARTZ-94812`, `25.9 GiB` |
-| **`2K` `--prefix-test`** (`--no-draft`, `99.2%` hit) | — | **`402.2 → 44.4 ms`** (**`9.0×`** TTFT) | — | `16/16` exact parity |
+| **`2K` `--prefix-test`** (`--no-draft` / DFlash, `99.2%` hit) | `434.1 ms` (DFlash) | **`44.1 / 49.2 ms`** (**`9.0–9.3×`** TTFT) | **`8.8×`** | `16/16` exact parity; device-to-device `DFlashKvSnapshot` |
 
 ## Key `sm_121a` Optimizations
 

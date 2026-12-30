@@ -1467,7 +1467,8 @@ fn build_rank(
         wbytes += t.nbytes;
     }
     let draft_bytes: u64 = if draft_path.is_some() { 160 << 20 } else { 0 };
-    let (free, total) = ctx.mem_info()?;
+    let (raw_free, total) = ctx.mem_info()?;
+    let free = ctx.memory_for_slots().unwrap_or(raw_free);
     let kv = model::neutrino::host::kv_bytes(ctx_len, if shard.is_some() { 2 } else { 1 }) as u64;
     let need = wbytes / 2 + kv + (1200 << 20) + draft_bytes;
     ensure!(

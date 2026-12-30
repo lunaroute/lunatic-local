@@ -217,7 +217,10 @@ impl NemotronDecisionCuda {
         let device_name = dev.name()?;
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (vram_baseline_free, _) = ctx.mem_info().unwrap_or((0, 0));
+        let vram_baseline_free = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
 
@@ -258,7 +261,10 @@ impl NemotronDecisionCuda {
         let _ = alloc_buf(&mut _keep, &ctx, 64)?;
         let _ = upload_f32_buf(&mut _keep, &ctx, &inv_freqs)?;
 
-        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        let free_now = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
         let used_mib = vram_baseline_free.saturating_sub(free_now) as f64 / (1024.0 * 1024.0);
         eprintln!(
             "NemotronDecisionCuda loaded ({device_name} {}): {}L mistral3 bidirectional (E={}, {}H/{}KV×{}D, labels={}) {:.1} MiB VRAM in {:.0} ms",

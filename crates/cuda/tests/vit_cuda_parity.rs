@@ -1086,35 +1086,46 @@ fn vit_rgb8_pack_and_interp_pos_match_cpu() {
 #[test]
 #[ignore]
 fn bench_real_mmproj_cuda() {
-    let models = [
-        ("Qwen3.5-27B", "/home/eran/work/lunatic-local/models/Qwen3.5-27B-IQ4_XS/mmproj-F16.gguf"),
-        ("Qwen4-35B-A3B", "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-F16.gguf"),
-        ("Inkling-2-Mini", "/home/eran/work/lunatic-local/models/Inkling-2-Mini-mmproj-F16.gguf"),
-    ];
-    let mut img = image::RgbImage::new(768, 768);
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        *px = image::Rgb([((x * 3 + y) & 255) as u8, ((y * 5) & 255) as u8, ((x ^ y) & 255) as u8]);
-    }
-    let mut png_bytes = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
-
+    let custom = std::env::var("VIT_BENCH_PATH").ok();
+    let models: Vec<(&str, String)> = if let Some(p) = custom {
+        vec![("custom", p)]
+    } else {
+        vec![
+            ("Qwen3.5-27B", "/home/eran/work/lunatic-local/models/Qwen3.5-27B-IQ4_XS/mmproj-F16.gguf".into()),
+            ("Qwen4-35B-A3B", "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-F16.gguf".into()),
+            ("Inkling-2-Mini", "/home/eran/work/lunatic-local/models/Inkling-2-Mini-mmproj-F16.gguf".into()),
+        ]
+    };
+    let sizes: &[(u32, u32)] = if std::env::var("VIT_BENCH_PATH").is_ok() {
+        &[(224, 224), (448, 448), (784, 560), (1120, 840)]
+    } else {
+        &[(768, 768)]
+    };
     for (label, path) in models {
-        let p = std::path::Path::new(path);
+        let p = std::path::Path::new(&path);
         if !p.exists() {
             continue;
         }
         let mut enc = cuda::VisionEncoderCuda::open(p, None).unwrap();
-        let warm = enc.encode_image_bytes(&png_bytes).unwrap();
-        let mut best = f64::INFINITY;
-        for _ in 0..5 {
-            best = best.min(enc.encode_image_bytes(&png_bytes).unwrap().encode_ms);
+        for &(w, h) in sizes {
+            let mut img = image::RgbImage::new(w, h);
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                *px = image::Rgb([((x * 3 + y) & 255) as u8, ((y * 5) & 255) as u8, ((x ^ y) & 255) as u8]);
+            }
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+            let warm = enc.encode_image_bytes(&png_bytes).unwrap();
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                best = best.min(enc.encode_image_bytes(&png_bytes).unwrap().encode_ms);
+            }
+            let finite = warm.embds.iter().all(|v| v.is_finite());
+            let l2: f64 = warm.embds.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+            eprintln!(
+                "=== {label} ({w}x{h} -> {}x{} = {}t, proj={}) === warm={:.2}ms best={best:.2}ms finite={finite} l2={l2:.2}",
+                warm.nx, warm.ny, warm.n_tokens, enc.cfg.proj_dim, warm.encode_ms
+            );
+            assert!(finite && l2 > 1.0);
         }
-        let finite = warm.embds.iter().all(|v| v.is_finite());
-        let l2: f64 = warm.embds.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
-        eprintln!(
-            "=== {label} (768x768 -> {}x{} = {}t, proj={}) === warm={:.2}ms best={best:.2}ms finite={finite} l2={l2:.2}",
-            warm.nx, warm.ny, warm.n_tokens, enc.cfg.proj_dim, warm.encode_ms
-        );
-        assert!(finite && l2 > 1.0);
     }
 }

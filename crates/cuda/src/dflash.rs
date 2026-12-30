@@ -327,9 +327,14 @@ struct DfShortlist {
     t2d: Vec<u32>,
 }
 
+pub enum DFlashKvBuf {
+    Device(DeviceBuffer),
+    Host(Vec<u8>),
+}
+
 pub struct DFlashKvSnapshot {
     pub pos: usize,
-    pub layers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub layers: Vec<(DFlashKvBuf, DFlashKvBuf)>,
 }
 
 /// Unified CUDA `DFlash v1` & `DFlash 2` speculative drafter.
@@ -2110,20 +2115,52 @@ impl DFlashCuda {
     }
 
     /// Snapshot per-layer FP16 KV rings (for multi-turn prefix caching).
+    /// Uses device-to-device async copies (`~0.4 ms`) whenever `>= 512 MiB` headroom remains,
+    /// avoiding ~250 ms pageable D2H stalls on unified memory (GB10) and discrete GPUs; falls
+    /// back to host `Vec<u8>` on VRAM-tight cards.
     pub fn snapshot_kv(&self, stream: &Stream, pos: usize) -> Result<DFlashKvSnapshot> {
-        stream.synchronize()?;
         let row_bytes = self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        let total_bytes: usize = self
+            .layers
+            .iter()
+            .map(|lyr| pos.min(lyr.ring_cap) * row_bytes * 2)
+            .sum();
+        let ctx = stream.context();
+        let avail = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
+        let use_device = total_bytes > 0 && avail >= total_bytes.saturating_add(512usize << 20);
+
         let mut layers = Vec::with_capacity(self.layers.len());
-        for lyr in &self.layers {
-            let n_rows = if pos >= lyr.ring_cap { lyr.ring_cap } else { pos };
-            let bytes = n_rows * row_bytes;
-            let mut kb = vec![0u8; bytes];
-            let mut vb = vec![0u8; bytes];
-            if bytes > 0 {
-                lyr.k_ring.read(0, &mut kb)?;
-                lyr.v_ring.read(0, &mut vb)?;
+        if use_device {
+            for lyr in &self.layers {
+                let n_rows = pos.min(lyr.ring_cap);
+                let bytes = n_rows * row_bytes;
+                if bytes > 0 {
+                    let kb = DeviceBuffer::alloc(ctx, bytes)?;
+                    let vb = DeviceBuffer::alloc(ctx, bytes)?;
+                    copy_dtod_async(kb.ptr(), lyr.k_ring.ptr(), bytes, stream)?;
+                    copy_dtod_async(vb.ptr(), lyr.v_ring.ptr(), bytes, stream)?;
+                    layers.push((DFlashKvBuf::Device(kb), DFlashKvBuf::Device(vb)));
+                } else {
+                    layers.push((DFlashKvBuf::Host(Vec::new()), DFlashKvBuf::Host(Vec::new())));
+                }
             }
-            layers.push((kb, vb));
+            stream.synchronize()?;
+        } else {
+            stream.synchronize()?;
+            for lyr in &self.layers {
+                let n_rows = pos.min(lyr.ring_cap);
+                let bytes = n_rows * row_bytes;
+                let mut kb = vec![0u8; bytes];
+                let mut vb = vec![0u8; bytes];
+                if bytes > 0 {
+                    lyr.k_ring.read(0, &mut kb)?;
+                    lyr.v_ring.read(0, &mut vb)?;
+                }
+                layers.push((DFlashKvBuf::Host(kb), DFlashKvBuf::Host(vb)));
+            }
         }
         Ok(DFlashKvSnapshot { pos, layers })
     }
@@ -2131,9 +2168,18 @@ impl DFlashCuda {
     /// Restore per-layer FP16 KV rings from a saved prefix snapshot.
     pub fn restore_kv(&mut self, stream: &Stream, snap: &DFlashKvSnapshot) -> Result<()> {
         for (lyr, (kb, vb)) in self.layers.iter().zip(&snap.layers) {
-            if !kb.is_empty() {
-                lyr.k_ring.write_async(0, kb, stream)?;
-                lyr.v_ring.write_async(0, vb, stream)?;
+            match (kb, vb) {
+                (DFlashKvBuf::Device(kd), DFlashKvBuf::Device(vd)) => {
+                    copy_dtod_async(lyr.k_ring.ptr(), kd.ptr(), kd.len(), stream)?;
+                    copy_dtod_async(lyr.v_ring.ptr(), vd.ptr(), vd.len(), stream)?;
+                }
+                (DFlashKvBuf::Host(kh), DFlashKvBuf::Host(vh)) => {
+                    if !kh.is_empty() {
+                        lyr.k_ring.write_async(0, kh, stream)?;
+                        lyr.v_ring.write_async(0, vh, stream)?;
+                    }
+                }
+                _ => unreachable!("mismatched DFlashKvBuf storage"),
             }
         }
         self.committed_len = snap.pos;
