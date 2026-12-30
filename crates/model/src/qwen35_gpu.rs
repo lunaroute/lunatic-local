@@ -886,10 +886,19 @@ pub(crate) struct ExpsW {
     pub exp_c_bytes: u32,
     pub exp_p_bytes: u32,
     pub pinned_params: bool,
+    /// Per-expert `[n_expert]` NVFP4 companion `.scale` buffer (`keep` index); `None` = all-1.0 or non-NVFP4.
+    pub ws: Option<usize>,
 }
 
 impl ExpsW {
-    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+    fn upload_nvfp4_scales(gpu: &Gpu, g: &Gguf, keep: &mut Vec<Buf>, name: &str, n_exp: usize) -> Result<Option<usize>> {
+        match crate::qwen35::nvfp4_expert_scales(g, name, n_exp)? {
+            Some(scales) => Ok(Some(upload_f32(keep, gpu, &scales)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn upload(gpu: &Gpu, g: &Gguf, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str, n_exp: usize) -> Result<Self> {
         let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
         let k = dims[0] as u32;
         let rows = dims[1] as u32;
@@ -917,8 +926,14 @@ impl ExpsW {
                 exp_c_bytes: 0,
                 exp_p_bytes: 0,
                 pinned_params: false,
+                ws: None,
             });
         }
+        let ws = if canon == Canonical::Nvfp4 {
+            Self::upload_nvfp4_scales(gpu, g, keep, name, n_exp)?
+        } else {
+            None
+        };
         Ok(Self {
             ci,
             pi,
@@ -930,6 +945,7 @@ impl ExpsW {
             exp_c_bytes: 0,
             exp_p_bytes: 0,
             pinned_params: false,
+            ws,
         })
     }
 
@@ -945,11 +961,16 @@ impl ExpsW {
             exp_c_bytes: 0,
             exp_p_bytes: 0,
             pinned_params: false,
+            ws: None,
         }
     }
 
-    fn from_stream(b: crate::moe_stream::StreamProjBinding) -> Self {
-        Self {
+    fn from_stream(b: crate::moe_stream::StreamProjBinding, ws: Option<usize>) -> Result<Self> {
+        anyhow::ensure!(
+            b.pinned_params || ws.is_none(),
+            "NVMe MoE streaming with per-expert NVFP4 .scale tensors requires pinned expert params"
+        );
+        Ok(Self {
             ci: b.pool_ci,
             pi: b.pool_pi,
             stage_ci: b.stage_ci,
@@ -960,7 +981,8 @@ impl ExpsW {
             exp_c_bytes: b.exp_c_bytes,
             exp_p_bytes: b.exp_p_bytes,
             pinned_params: b.pinned_params,
-        }
+            ws,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -980,6 +1002,7 @@ impl ExpsW {
         aux: Q35DecAux,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         if self.canon == Canonical::Nvfp4 {
+            let ws_buf = &keep[self.ws.unwrap_or(aux.i_ones_ws)];
             let p = if self.exp_c_bytes == 0 {
                 pipe_nvfp4_id_m(
                     gpu,
@@ -989,7 +1012,7 @@ impl ExpsW {
                     &keep[q8],
                     &keep[sa],
                     &keep[ids_or_dedup],
-                    &keep[aux.i_ones_ws],
+                    ws_buf,
                     &keep[rw],
                     &keep[out],
                 )?
@@ -1007,7 +1030,7 @@ impl ExpsW {
                     &keep[q8],
                     &keep[sa],
                     &keep[ids_or_dedup],
-                    &keep[aux.i_ones_ws],
+                    ws_buf,
                     &keep[rw],
                     &keep[out],
                 )?
@@ -1433,6 +1456,7 @@ pub struct Qwen35Gpu {
     emb_bytes: crate::moe_stream::HostEmbTable,
     emb_canon: Canonical,
     emb_row_bytes: usize,
+    emb_scale: f32,
     tok_hist: Vec<u32>,
     mrope_delta: Cell<i32>,
     stream_bridges: std::collections::HashMap<usize, Vec<RecordedCmd>>,
@@ -1794,6 +1818,7 @@ impl Qwen35Gpu {
         let emb_canon = Canonical::from_ggml(te.ty.context("emb ty")?).context("emb canon")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
         let emb_bytes = crate::moe_stream::HostEmbTable::load(g, "token_embd.weight", is_moe_streaming)?;
+        let emb_scale = crate::qwen35::nvfp4_weight_scale(g, "token_embd.weight")?.unwrap_or(1.0);
 
         // Helper: load one FFN block (trunk or MTP)
         let load_ffn = |keep: &mut Vec<Buf>, pfx: &dyn Fn(&str) -> String| -> Result<Q35FfnW> {
@@ -1818,15 +1843,15 @@ impl Qwen35Gpu {
                     }
                 } else {
                     let (ge, ue, gue) = if fused_gu {
-                        (None, None, Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_up_exps.weight"))?))
+                        (None, None, Some(ExpsW::upload(gpu, g, sc, keep, i_dummy, &pfx("ffn_gate_up_exps.weight"), n_exp)?))
                     } else {
                         (
-                            Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_gate_exps.weight"))?),
-                            Some(ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_up_exps.weight"))?),
+                            Some(ExpsW::upload(gpu, g, sc, keep, i_dummy, &pfx("ffn_gate_exps.weight"), n_exp)?),
+                            Some(ExpsW::upload(gpu, g, sc, keep, i_dummy, &pfx("ffn_up_exps.weight"), n_exp)?),
                             None,
                         )
                     };
-                    let de = ExpsW::upload(gpu, sc, keep, i_dummy, &pfx("ffn_down_exps.weight"))?;
+                    let de = ExpsW::upload(gpu, g, sc, keep, i_dummy, &pfx("ffn_down_exps.weight"), n_exp)?;
                     (ge, ue, gue, de)
                 };
                 let shexp = if sc.tensor(&pfx("ffn_up_shexp.weight")).is_some() {
@@ -1970,14 +1995,19 @@ impl Qwen35Gpu {
                 {
                     let lb = ms.layer_bindings(il);
                     if fused_gu {
-                        *w_gate_up_exps = Some(ExpsW::from_stream(lb.w13));
+                        let ws = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_gate_up_exps.weight"), n_exp)?;
+                        *w_gate_up_exps = Some(ExpsW::from_stream(lb.w13, ws)?);
                     } else {
-                        *w_gate_exps = Some(ExpsW::from_stream(lb.w13));
+                        let ws_g = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_gate_exps.weight"), n_exp)?;
+                        let ws_u = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_up_exps.weight"), n_exp)?;
+                        *w_gate_exps = Some(ExpsW::from_stream(lb.w13, ws_g)?);
                         *w_up_exps = Some(ExpsW::from_stream(
                             lb.up.context("Qwen35MoE split expects SplitGateUpDown bundle")?,
-                        ));
+                            ws_u,
+                        )?);
                     }
-                    *w_down_exps = ExpsW::from_stream(lb.down);
+                    let ws_d = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_down_exps.weight"), n_exp)?;
+                    *w_down_exps = ExpsW::from_stream(lb.down, ws_d)?;
                 }
             }
             Some(ms)
@@ -3088,6 +3118,7 @@ impl Qwen35Gpu {
             emb_bytes,
             emb_canon,
             emb_row_bytes,
+            emb_scale,
             tok_hist: Vec::new(),
             mrope_delta: Cell::new(0),
             moe_streamer,
@@ -4347,12 +4378,15 @@ impl Qwen35Gpu {
         let off = tok as usize * self.emb_row_bytes;
         let eb = self.emb_bytes.as_bytes();
         dequant_row(self.emb_canon, &eb[off..off + self.emb_row_bytes], out);
+        if self.emb_scale != 1.0 {
+            for v in out.iter_mut() { *v *= self.emb_scale; }
+        }
     }
 
     fn embed_tokens_into_buf(&self, gpu: &Gpu, dst_buf: &Buf, tokens: &[u32]) -> Result<()> {
         let e = self.cfg.n_embd as usize;
         let eb = self.emb_bytes.as_bytes();
-        let (canon, rb) = (self.emb_canon, self.emb_row_bytes);
+        let (canon, rb, esc) = (self.emb_canon, self.emb_row_bytes, self.emb_scale);
         let byte_len = tokens.len() * e * std::mem::size_of::<f32>();
         gpu.write_buf_with(dst_buf, 0, byte_len, |dst_bytes| {
             let dst_f32: &mut [f32] = bytemuck::cast_slice_mut(dst_bytes);
@@ -4364,7 +4398,7 @@ impl Qwen35Gpu {
                         s.spawn(move || {
                             for (mi, &tok) in tok_ch.iter().enumerate() {
                                 let off = tok as usize * rb;
-                                dequant_row(canon, &eb[off..off + rb], &mut out_ch[mi * e..(mi + 1) * e]);
+                                let row = &mut out_ch[mi * e..(mi + 1) * e]; dequant_row(canon, &eb[off..off + rb], row); if esc != 1.0 { for v in row.iter_mut() { *v *= esc; } }
                             }
                         });
                     }
@@ -4372,7 +4406,7 @@ impl Qwen35Gpu {
             } else {
                 for (mi, &tok) in tokens.iter().enumerate() {
                     let off = tok as usize * rb;
-                    dequant_row(canon, &eb[off..off + rb], &mut dst_f32[mi * e..(mi + 1) * e]);
+                    let row = &mut dst_f32[mi * e..(mi + 1) * e]; dequant_row(canon, &eb[off..off + rb], row); if esc != 1.0 { for v in row.iter_mut() { *v *= esc; } }
                 }
             }
         })

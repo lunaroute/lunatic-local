@@ -48,8 +48,8 @@ const int E2M1_C[16] = int[16](
     0, -1, -2, -3, -4, -6, -8, -12
 );
 
-const uint SH_ACT_SZ = (M > 1u) ? 144u : 1u;
-const uint SH_SA_SZ  = (M > 1u) ? 72u : 1u;
+const uint SH_ACT_SZ = (M > 1u) ? 192u : 1u;
+const uint SH_SA_SZ  = (M > 1u) ? 96u : 1u;
 const uint UE4_SZ    = (M > 1u) ? 256u : 1u;
 
 shared int   pair_tab[256];
@@ -251,7 +251,7 @@ void main() {
         return;
     }
 
-    // M > 1: LDS-pinned deduplicated expert GEMM (up to M = 8, k <= 2304).
+    // M > 1: LDS-pinned deduplicated expert GEMM (up to M = 8, k <= 3072).
     if (gl_WorkGroupID.y >= idb.ids[0]) { return; }
 
     pair_tab[t] = int((uint(E2M1_C[t & 15u]) & 0xFFu) | ((uint(E2M1_C[t >> 4u]) & 0xFFu) << 8u));

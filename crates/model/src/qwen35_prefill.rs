@@ -395,7 +395,11 @@ impl Qwen35Prefill {
                                   out_b: &Buf|
                      -> Result<[(usize, usize, usize); 3]> {
                         let fmt = moe_fmt(w.canon)?;
-                        let ws_b = if w.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
+                        let ws_b = if w.canon == Canonical::Nvfp4 {
+                            w.ws.map(|i| &keep[i]).unwrap_or(&bufs[i_ones_ws])
+                        } else {
+                            tab
+                        };
                         let build_one = |pipes: &mut Vec<Pipe>, ci: usize, pi: usize| -> Result<(usize, usize, usize)> {
                             let p32 = if w.exp_c_bytes == 0 {
                                 push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
@@ -435,9 +439,11 @@ impl Qwen35Prefill {
                         let pgu = mk_moe(pipes, 0, gu, &bufs[i_cur_f16], dummy, &bufs[i_big2])?;
                         steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pgu, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
+                        // Vulkan `qwen4_moe_mm` reads BF16 intermediates for NVFP4 `down` (FMT=3, MODE=2).
+                        let bf16_mid = u32::from(!cfg!(target_os = "macos") && w_down_exps.canon == Canonical::Nvfp4);
                         steps.push(PfStep::OpScaled {
                             pi: p_sw,
-                            push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_exp as u32, 0, 2, 0, 0, 0.0, 0.0),
+                            push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_exp as u32, 0, 2, bf16_mid, 0, 0.0, 0.0),
                             gx: ((n_ff_exp / 2) as u32).div_ceil(256),
                             n_mult: k_exp as u32,
                             bar: true,
@@ -445,6 +451,14 @@ impl Qwen35Prefill {
                     } else {
                         let ge = w_gate_exps.as_ref().unwrap();
                         let ue = w_up_exps.as_ref().unwrap();
+                        if !cfg!(target_os = "macos") {
+                            anyhow::ensure!(
+                                (ue.canon == Canonical::Nvfp4) == (w_down_exps.canon == Canonical::Nvfp4),
+                                "layer {layer_idx}: mixed NVFP4/non-NVFP4 ffn_up_exps ({:?}) and ffn_down_exps ({:?}) is not supported in Vulkan prefill",
+                                ue.canon,
+                                w_down_exps.canon
+                            );
+                        }
                         let pg = mk_moe(pipes, 0, ge, &bufs[i_cur_f16], dummy, &bufs[i_big2])?;
                         let pu = mk_moe(pipes, 1, ue, &bufs[i_cur_f16], &bufs[i_big2], &bufs[i_med0_f16])?;
                         steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pg, m: n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });

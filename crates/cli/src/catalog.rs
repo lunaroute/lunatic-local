@@ -349,6 +349,17 @@ const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
     "intel-arc",
 ];
 
+// MoE Qwen3.6 NVFP4 GGUF: CUDA plus Linux AMD RDNA 3/3.5 Vulkan (verified Qwen3.6-35B-A3B-NVFP4.gguf
+// with per-expert & shared-expert `.scale` companions on Radeon 890M; HF NVFP4 dirs stay CUDA-only).
+const QWEN35_MOE_NVFP4_HW: &[&str] = &[
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+];
+
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -740,8 +751,8 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 21.8,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 / unsloth NVFP4-MTP-GGUF + DFlash (B=16); native FP4 MMA on Blackwell & GB10",
+                hardware_ids: QWEN35_MOE_NVFP4_HW,
+                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M) & Blackwell/GB10",
             },
             QuantEntry {
                 name: "UD-IQ2_M",
@@ -2274,19 +2285,17 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_dense_nvfp4_lists_amd_vulkan() {
-        for id in ["qwen35-4b", "qwen35-9b", "qwen35-27b"] {
+    fn qwen35_nvfp4_lists_amd_vulkan() {
+        for id in ["qwen35-4b", "qwen35-9b", "qwen35-27b", "qwen36-35b-a3b"] {
             let m = MODELS.iter().find(|m| m.id == id).unwrap();
             let q = m.quants.iter().find(|q| q.name == "NVFP4").unwrap();
             for hw in ["amd-rdna-apu", "amd-rdna-dgpu"] {
                 assert!(q.hardware_ids.contains(&hw), "{id}/NVFP4 must list {hw}");
             }
         }
-        for id in ["qwen36-35b-a3b", "qwen35-122b-a10b"] {
-            let m = MODELS.iter().find(|m| m.id == id).unwrap();
-            let q = m.quants.iter().find(|q| q.name == "NVFP4").unwrap();
-            assert!(!q.hardware_ids.contains(&"amd-rdna-apu"), "{id}/NVFP4 MoE is not verified on AMD");
-        }
+        let m122 = MODELS.iter().find(|m| m.id == "qwen35-122b-a10b").unwrap();
+        let q122 = m122.quants.iter().find(|q| q.name == "NVFP4").unwrap();
+        assert!(!q122.hardware_ids.contains(&"amd-rdna-apu"), "qwen35-122b-a10b/NVFP4 is not verified on AMD");
     }
 
     #[test]

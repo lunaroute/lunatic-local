@@ -503,6 +503,13 @@ impl Qwen4Prefill {
             bufs.push(b);
             bufs.len() - 1
         };
+        let i_ones_ws = {
+            let ones = vec![1.0f32; n_exp.max(1)];
+            let b = gpu.alloc((ones.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&ones))?;
+            bufs.push(b);
+            bufs.len() - 1
+        };
 
         // Optional M5+ INT8 NAX dense prefill scratch (only allocated on Apple10+ when eligible Q8_0 projections exist).
         let int8_kgrps = pf_int8_kgrps(gpu);
@@ -697,7 +704,19 @@ impl Qwen4Prefill {
             };
             let fmt = mm_fmt(w.canon)?;
             let eff_m = if out_mode == 2 { w.rows / hc_arg } else { w.rows };
-            let eff_aux_in = if out_mode == 2 { aux_in } else { &bufs[i_pf_tab] };
+            if out_mode == 2 {
+                anyhow::ensure!(
+                    w.canon != Canonical::Nvfp4 || w.ws.is_none(),
+                    "NVFP4 hc_up with non-unit .scale is not supported in fused out_mode=2 prefill"
+                );
+            }
+            let eff_aux_in = if out_mode == 2 {
+                aux_in
+            } else if w.canon == Canonical::Nvfp4 {
+                w.ws.map(|i| &keep[i]).unwrap_or(&bufs[i_ones_ws])
+            } else {
+                &bufs[i_pf_tab]
+            };
             let parts = if adaptive_sk { PF_SPLIT_K } else { sk };
             let allow_int8 = x_f16 && n_mult == 1 && (sk == 1 || adaptive_sk);
             let int8 = if let (Some(kgrp), Some((i_wi8, i_wsc, i_xi8, i_xsc))) = (int8_kgrp, int8_scratch) {
@@ -1212,8 +1231,13 @@ impl Qwen4Prefill {
                             (p, p, true)
                         } else {
                             let iq_fmt = mm_fmt(w_idx_q.canon)?;
-                            let p0 = push_pipe(&mut pipes, pipe_q4_mm(gpu, iq_fmt, true, 0, 64, 64, &keep[w_idx_q.ci], &keep[w_idx_q.pi], &bufs[i_pf_cur_f16], &bufs[i_idx_q], dummy, dummy)?);
-                            let p1 = push_pipe(&mut pipes, pipe_q4_mm(gpu, iq_fmt, true, 0, 64, 128, &keep[w_idx_q.ci], &keep[w_idx_q.pi], &bufs[i_pf_cur_f16], &bufs[i_idx_q], dummy, dummy)?);
+                            let iq_aux = if w_idx_q.canon == Canonical::Nvfp4 {
+                                w_idx_q.ws.map(|i| &keep[i]).unwrap_or(&bufs[i_ones_ws])
+                            } else {
+                                &bufs[i_pf_tab]
+                            };
+                            let p0 = push_pipe(&mut pipes, pipe_q4_mm(gpu, iq_fmt, true, 0, 64, 64, &keep[w_idx_q.ci], &keep[w_idx_q.pi], &bufs[i_pf_cur_f16], &bufs[i_idx_q], iq_aux, dummy)?);
+                            let p1 = push_pipe(&mut pipes, pipe_q4_mm(gpu, iq_fmt, true, 0, 64, 128, &keep[w_idx_q.ci], &keep[w_idx_q.pi], &bufs[i_pf_cur_f16], &bufs[i_idx_q], iq_aux, dummy)?);
                             (p0, p1, false)
                         };
                         let pi_iq_prep = push_pipe(
@@ -1437,6 +1461,11 @@ impl Qwen4Prefill {
                                 out_b: &Buf|
              -> Result<[(usize, usize, usize); 3]> {
                 let fmt = moe_fmt(w.canon)?;
+                let ws_b = if w.canon == Canonical::Nvfp4 {
+                    w.ws.map(|i| &keep[i]).unwrap_or(&bufs[i_ones_ws])
+                } else {
+                    pf_tab
+                };
                 let nax = mode_m == 2 && moe_prefill_nax_supported(gpu, fmt, w.rows, w.k);
                 let build_one = |pipes: &mut Vec<Pipe>, ci: usize, pi: usize| -> Result<(usize, usize, usize)> {
                     if nax {
@@ -1444,20 +1473,20 @@ impl Qwen4Prefill {
                         return Ok((p, p, p));
                     }
                     let p32 = if w.exp_c_bytes == 0 {
-                        push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, pf_tab)?)
+                        push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
                     } else {
-                        push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, pf_tab)?)
+                        push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_SMALL, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
                     };
                     let p64 = if w.exp_c_bytes == 0 {
-                        push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_LARGE, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, pf_tab)?)
+                        push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_LARGE, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
                     } else {
-                        push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_LARGE, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, pf_tab)?)
+                        push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_LARGE, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
                     };
                     let p16 = if cfg!(target_os = "macos") {
                         if w.exp_c_bytes == 0 {
-                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_TINY, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, pf_tab)?)
+                            push_pipe(pipes, pipe_q4_moe_mm_ws(gpu, mode_m, fmt, PF_MOE_BN_TINY, true, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
                         } else {
-                            push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_TINY, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, pf_tab)?)
+                            push_pipe(pipes, pipe_q4_moe_mm_strided(gpu, mode_m, fmt, PF_MOE_BN_TINY, true, false, w.exp_c_bytes, w.exp_p_bytes, w.pinned_params, &keep[ci], &keep[pi], x_b, &bufs[i_sslots], &bufs[i_ttab], aux_b, out_b, ws_b)?)
                         }
                     } else {
                         p32
@@ -1550,6 +1579,14 @@ impl Qwen4Prefill {
                 };
                 trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pgu, int8_moe: int8_gu, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bm: if nax { PREFILL_NAX_GATE_UP_ROWS } else { 64 }, bar: true });
             } else {
+                if !cfg!(target_os = "macos") {
+                    anyhow::ensure!(
+                        (blk.w_up_exps.canon == Canonical::Nvfp4) == (blk.w_down_exps.canon == Canonical::Nvfp4),
+                        "layer {il}: mixed NVFP4/non-NVFP4 ffn_up_exps ({:?}) and ffn_down_exps ({:?}) is not supported in Vulkan prefill",
+                        blk.w_up_exps.canon,
+                        blk.w_down_exps.canon
+                    );
+                }
                 let pg = mk_moe_pipes(&mut pipes, 0, &blk.w_gate_exps, &bufs[i_pf_cur_f16], dummy, &bufs[i_big2])?;
                 let pu = mk_moe_pipes(&mut pipes, 1, &blk.w_up_exps, &bufs[i_pf_cur_f16], &bufs[i_big2], &bufs[i_med0])?;
                 trunk_steps.push(PfStep::Moe { layer_idx: il, pipes_by_src: pg, int8_moe: None, m: n_ff as u32, k: e as u32, k_exp: k_exp as u32, bm: 128, bar: true });

@@ -254,7 +254,44 @@ pub fn nvfp4_weight_scale(g: &Gguf, weight_name: &str) -> Result<Option<f32>> {
     if t.ty != Some(GgufType::Nvfp4) {
         return Ok(None);
     }
-    Ok(companion_scales(g, weight_name, GgufType::Nvfp4)?.and_then(|v| v.first().copied()))
+    let scale = companion_scales(g, weight_name, GgufType::Nvfp4)?.and_then(|v| v.first().copied());
+    if let Some(s) = scale {
+        anyhow::ensure!(s.is_finite(), "{weight_name}: non-finite NVFP4 scale {s}");
+    }
+    Ok(scale)
+}
+
+/// Per-expert `[n_expert]` F32 companion `<stem>.scale` values for an `NVFP4` 3D expert tensor.
+/// Returns `Ok(None)` when the tensor is not `NVFP4`, has no companion `.scale`, or all scales are `1.0`.
+pub fn nvfp4_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) -> Result<Option<Vec<f32>>> {
+    let Some(t) = g.tensors.iter().find(|t| t.name == weight_name) else {
+        return Ok(None);
+    };
+    if t.ty != Some(GgufType::Nvfp4) {
+        return Ok(None);
+    }
+    let Some(mut v) = companion_scales(g, weight_name, GgufType::Nvfp4)? else {
+        return Ok(None);
+    };
+    if v.is_empty() {
+        return Ok(None);
+    }
+    for &s in &v {
+        anyhow::ensure!(s.is_finite(), "{weight_name}: non-finite NVFP4 expert scale {s}");
+    }
+    if v.len() == 1 {
+        v.resize(n_expert, v[0]);
+    } else {
+        anyhow::ensure!(
+            v.len() == n_expert,
+            "{weight_name}: NVFP4 companion .scale length {} does not match n_expert={n_expert}",
+            v.len()
+        );
+    }
+    if v.iter().all(|&s| s == 1.0) {
+        return Ok(None);
+    }
+    Ok(Some(v))
 }
 
 /// F32 companion `<stem>.scale` values for `NVFP4` / `F8_E4M3` GGUF tensors (`None` for other types).

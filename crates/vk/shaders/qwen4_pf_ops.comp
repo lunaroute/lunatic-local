@@ -593,7 +593,13 @@ void main() {
         }
         float y0 = (g0 / (1.0 + exp(-g0))) * u0;
         float y1 = (g1 / (1.0 + exp(-g1))) * u1;
-        b2u.u[tok * n2 + p] = packHalf2x16(clamp(vec2(y0, y1), vec2(-65504.0), vec2(65504.0)));
+        if (pc.a3 != 0u) {
+            uint b0 = (floatBitsToUint(y0) + 0x7FFFu + ((floatBitsToUint(y0) >> 16u) & 1u)) >> 16u;
+            uint b1 = (floatBitsToUint(y1) + 0x7FFFu + ((floatBitsToUint(y1) >> 16u) & 1u)) >> 16u;
+            b2u.u[tok * n2 + p] = (b0 & 0xFFFFu) | (b1 << 16u);
+        } else {
+            b2u.u[tok * n2 + p] = packHalf2x16(clamp(vec2(y0, y1), vec2(-65504.0), vec2(65504.0)));
+        }
         return;
     }
 

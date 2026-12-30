@@ -261,7 +261,7 @@ fn upload_f32_as_f16(
     let cb = gpu.alloc(len)?;
     gpu.write_buf(&cb, bytes)?;
     keep.push(cb);
-    Ok(DenseW { ci: keep.len() - 1, pi: i_dummy, canon: Canonical::F16, k, rows, wht128: false })
+    Ok(DenseW { ci: keep.len() - 1, pi: i_dummy, canon: Canonical::F16, k, rows, wht128: false, ws: None })
 }
 
 /// Quantize the first `max_rows` rows of `output.weight` into canonical `Q4_K` (codes 128 B/blk,
@@ -377,7 +377,7 @@ fn upload_mtp_lm_head_q4k(
     gpu.write_buf(&pb, &params)?;
     keep.push(pb);
     let pi = keep.len() - 1;
-    Ok(DenseW { ci, pi, canon: Canonical::Q4K, k: k as u32, rows: rows as u32, wht128: false })
+    Ok(DenseW { ci, pi, canon: Canonical::Q4K, k: k as u32, rows: rows as u32, wht128: false, ws: None })
 }
 
 fn upload_sidecar_tensor(
@@ -412,6 +412,7 @@ struct QuantCtx {
     i_tab: usize,
     i_zero_ids: usize,
     i_ones_rw: usize,
+    i_ones_ws: usize,
     /// Pre-built `[1, 0, m, 0, 1, ..., m-1]` dedup descriptors for `m in 1..=8` so `DenseW::pipe_m`
     /// streams dense weights ONCE (`gy = 1`) across all `m` tokens instead of `m` separate times!
     i_dense_dedup: [usize; 9],
@@ -434,14 +435,24 @@ pub(crate) struct DenseW {
     /// When `true`, rows were rotated along K by block-128 normalized WHT (`H_128 / sqrt(128)`)
     /// at load time and quantized to `Q4_0`; callers must supply WHT-128 rotated activations.
     pub wht128: bool,
+    /// NVFP4 companion `.scale` buffer (`keep` index); `None` = 1.0 or non-NVFP4.
+    pub ws: Option<usize>,
 }
 
 impl DenseW {
-    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+    fn upload(gpu: &Gpu, g: &Gguf, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
         let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
         let k = dims[0] as u32;
         let rows = dims.get(1).copied().unwrap_or(1) as u32;
-        Ok(Self { ci, pi, canon, k, rows, wht128: false })
+        let ws = if canon == Canonical::Nvfp4 {
+            match crate::qwen35::nvfp4_weight_scale(g, name)? {
+                Some(scale) if scale != 1.0 => Some(upload_f32(keep, gpu, &[scale])?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(Self { ci, pi, canon, k, rows, wht128: false, ws })
     }
 
     /// Upload a `Q8_0` dense matrix rotated by block-128 WHT and quantized to `Q4_0` in RAM
@@ -449,6 +460,7 @@ impl DenseW {
     /// normal `upload` if the tensor is not `Q8_0` or incompatible with WHT-128.
     fn upload_wht128_q4_0(
         gpu: &Gpu,
+        g: &Gguf,
         sc: &Sidecar,
         keep: &mut Vec<Buf>,
         i_dummy: usize,
@@ -476,17 +488,18 @@ impl DenseW {
                 let pi = keep.len() - 1;
                 sc.advise_dontneed(e);
                 return Ok((
-                    Self { ci, pi, canon: Canonical::Q4_0, k: k as u32, rows: rows as u32, wht128: true },
+                    Self { ci, pi, canon: Canonical::Q4_0, k: k as u32, rows: rows as u32, wht128: true, ws: None },
                     orig_bytes.saturating_sub(new_bytes),
                 ));
             }
         }
-        Ok((Self::upload(gpu, sc, keep, i_dummy, name)?, 0))
+        Ok((Self::upload(gpu, g, sc, keep, i_dummy, name)?, 0))
     }
 
     /// Merge two equal-width sibling `Q8_0` projections and rotate+quantize to WHT-128 `Q4_0`.
     fn try_upload_merged_pair_wht128_q4_0(
         gpu: &Gpu,
+        g: &Gguf,
         sc: &Sidecar,
         keep: &mut Vec<Buf>,
         i_dummy: usize,
@@ -509,7 +522,7 @@ impl DenseW {
             || ea.dims[0] % 128 != 0
             || ea.dims[1] + eb.dims[1] < 32
         {
-            return Ok((Self::try_upload_merged_pair(gpu, sc, keep, i_dummy, name_a, name_b)?, 0));
+            return Ok((Self::try_upload_merged_pair(gpu, g, sc, keep, i_dummy, name_a, name_b)?, 0));
         }
         let k = ea.dims[0] as usize;
         let rows = (ea.dims[1] + eb.dims[1]) as usize;
@@ -529,7 +542,7 @@ impl DenseW {
         sc.advise_dontneed(ea);
         sc.advise_dontneed(eb);
         Ok((
-            Some(Self { ci, pi, canon: Canonical::Q4_0, k: k as u32, rows: rows as u32, wht128: true }),
+            Some(Self { ci, pi, canon: Canonical::Q4_0, k: k as u32, rows: rows as u32, wht128: true, ws: None }),
             orig_bytes.saturating_sub(new_bytes),
         ))
     }
@@ -546,7 +559,7 @@ impl DenseW {
         b_name: &str,
     ) -> Result<(Self, usize)> {
         if sc.tensor(fused_name).is_some() {
-            return Self::upload_wht128_q4_0(gpu, sc, keep, i_dummy, fused_name);
+            return Self::upload_wht128_q4_0(gpu, g, sc, keep, i_dummy, fused_name);
         }
         if let (Some(ea), Some(eb)) = (sc.tensor(a_name), sc.tensor(b_name)) {
             if ea.canonical == Canonical::Q8
@@ -576,7 +589,7 @@ impl DenseW {
                 sc.advise_dontneed(ea);
                 sc.advise_dontneed(eb);
                 return Ok((
-                    Self { ci, pi, canon: Canonical::Q4_0, k: k as u32, rows: rows as u32, wht128: true },
+                    Self { ci, pi, canon: Canonical::Q4_0, k: k as u32, rows: rows as u32, wht128: true, ws: None },
                     orig_bytes.saturating_sub(new_bytes),
                 ));
             }
@@ -589,6 +602,7 @@ impl DenseW {
     /// (or when `QWEN4_FUSE_SHEXP=1`), eliminating 41 dispatches/step and doubling GPU core occupancy!
     fn try_upload_merged_pair(
         gpu: &Gpu,
+        g: &Gguf,
         sc: &Sidecar,
         keep: &mut Vec<Buf>,
         i_dummy: usize,
@@ -603,6 +617,17 @@ impl DenseW {
         };
         if ea.canonical != eb.canonical || ea.dims.len() < 2 || eb.dims.len() < 2 || ea.dims[0] != eb.dims[0] {
             return Ok(None);
+        }
+        let mut ws = None;
+        if ea.canonical == Canonical::Nvfp4 {
+            let sa = crate::qwen35::nvfp4_weight_scale(g, name_a)?;
+            let sb = crate::qwen35::nvfp4_weight_scale(g, name_b)?;
+            if sa != sb {
+                return Ok(None);
+            }
+            if let Some(scale) = sa.filter(|&v| v != 1.0) {
+                ws = Some(upload_f32(keep, gpu, &[scale])?);
+            }
         }
         let k = ea.dims[0] as u32;
         let rows = (ea.dims[1] + eb.dims[1]) as u32;
@@ -633,13 +658,13 @@ impl DenseW {
             };
             sc.advise_dontneed(ea);
             sc.advise_dontneed(eb);
-            return Ok(Some(Self { ci, pi, canon: ea.canonical, k, rows, wht128: false }));
+            return Ok(Some(Self { ci, pi, canon: ea.canonical, k, rows, wht128: false, ws }));
         }
 
         if !allow_concat {
             return Ok(None);
         }
-        Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb).map(Some)
+        Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb, ws).map(Some)
     }
 
     /// Concatenate the rows of two same-format, equal-width sidecar tensors into one GPU matrix.
@@ -650,6 +675,7 @@ impl DenseW {
         i_dummy: usize,
         ea: &sidecar::Entry,
         eb: &sidecar::Entry,
+        ws: Option<usize>,
     ) -> Result<Self> {
         let k = ea.dims[0] as u32;
         let rows = (ea.dims[1] + eb.dims[1]) as u32;
@@ -680,7 +706,7 @@ impl DenseW {
         };
         sc.advise_dontneed(ea);
         sc.advise_dontneed(eb);
-        Ok(Self { ci, pi, canon: ea.canonical, k, rows, wht128: false })
+        Ok(Self { ci, pi, canon: ea.canonical, k, rows, wht128: false, ws })
     }
 
     /// Upload a fused `[a; b]` matrix from either a pre-fused tensor (`fused_name`) or the split GGUF pair
@@ -702,7 +728,7 @@ impl DenseW {
         b_name: &str,
     ) -> Result<Self> {
         if sc.tensor(fused_name).is_some() {
-            return Self::upload(gpu, sc, keep, i_dummy, fused_name);
+            return Self::upload(gpu, g, sc, keep, i_dummy, fused_name);
         }
         let ea = sc.tensor(a_name).with_context(|| format!("missing {fused_name} and split {a_name}"))?;
         let eb = sc.tensor(b_name).with_context(|| format!("missing {fused_name} and split {b_name}"))?;
@@ -710,20 +736,38 @@ impl DenseW {
             bail!("cannot join split tensors {a_name} {:?} and {b_name} {:?}", ea.dims, eb.dims);
         }
         if ea.canonical == eb.canonical {
-            return Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb);
+            if ea.canonical == Canonical::Nvfp4 {
+                let sa = crate::qwen35::nvfp4_weight_scale(g, a_name)?;
+                let sb = crate::qwen35::nvfp4_weight_scale(g, b_name)?;
+                if sa == sb {
+                    let ws = match sa.filter(|&v| v != 1.0) {
+                        Some(v) => Some(upload_f32(keep, gpu, &[v])?),
+                        None => None,
+                    };
+                    return Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb, ws);
+                }
+            } else {
+                return Self::upload_concat_rows(gpu, sc, keep, i_dummy, ea, eb, None);
+            }
         }
 
         let k = ea.dims[0] as usize;
         let rows_b = eb.dims[1] as usize;
         let rows = (ea.dims[1] + eb.dims[1]) as u32;
-        let vals_b = dequant_gguf_f32(g, b_name)?;
+        let mut vals_b = dequant_gguf_f32(g, b_name)?;
+        if let Some(sb) = crate::qwen35::nvfp4_weight_scale(g, b_name)?.filter(|&v| v != 1.0) {
+            for v in &mut vals_b { *v *= sb; }
+        }
         let b_is_float = matches!(eb.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
         let (codes, params, canon) = if ea.canonical == Canonical::Q8 && b_is_float {
             let (codes_b, params_b) = crate::cohere_asr::quantize_q8_0_rows(&vals_b, rows_b, k);
             let params_b: &[u8] = bytemuck::cast_slice(&params_b);
             ([sc.codes(ea), &codes_b].concat(), [sc.params(ea), params_b].concat(), Canonical::Q8)
         } else {
-            let vals_a = dequant_gguf_f32(g, a_name)?;
+            let mut vals_a = dequant_gguf_f32(g, a_name)?;
+            if let Some(sa) = crate::qwen35::nvfp4_weight_scale(g, a_name)?.filter(|&v| v != 1.0) {
+                for v in &mut vals_a { *v *= sa; }
+            }
             let bits: Vec<u16> = vals_a.iter().chain(&vals_b).map(|&v| half::bf16::from_f32(v).to_bits()).collect();
             (bytemuck::cast_slice(&bits).to_vec(), Vec::new(), Canonical::Bf16)
         };
@@ -737,7 +781,7 @@ impl DenseW {
         let pi = if params.is_empty() { i_dummy } else { upload(&params)? };
         sc.advise_dontneed(ea);
         sc.advise_dontneed(eb);
-        Ok(Self { ci, pi, canon, k: k as u32, rows, wht128: false })
+        Ok(Self { ci, pi, canon, k: k as u32, rows, wht128: false, ws: None })
     }
 
     /// `qwen4_mm` tile rows for an `M = 4 | 8` verify pass, or `None` to run the format's GEMV.
@@ -1144,6 +1188,46 @@ impl DenseW {
                     Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m))
                 }
             }
+            Canonical::Nvfp4 => {
+                let extra = !cfg!(target_os = "macos") && (m == 2 || m == 4);
+                let ws_buf = &keep[self.ws.unwrap_or(qctx.i_ones_ws)];
+                let p = if extra {
+                    kernels::inkling::pipe_nvfp4_id_dense_rows(
+                        gpu,
+                        m,
+                        self.k <= 2048,
+                        &keep[self.ci],
+                        &keep[self.pi],
+                        &keep[q8],
+                        &keep[sa],
+                        &keep[qctx.i_zero_ids],
+                        ws_buf,
+                        &keep[qctx.i_ones_rw],
+                        &keep[out],
+                    )?
+                } else {
+                    kernels::inkling::pipe_nvfp4_id_m(
+                        gpu,
+                        1,
+                        &keep[self.ci],
+                        &keep[self.pi],
+                        &keep[q8],
+                        &keep[sa],
+                        &keep[qctx.i_zero_ids],
+                        ws_buf,
+                        &keep[qctx.i_ones_rw],
+                        &keep[out],
+                    )?
+                };
+                let pc = kernels::inkling::PcNvfp4Id {
+                    n_rows: self.rows,
+                    n_blocks64: self.k / 64,
+                    act_stride_u32: self.k / 4,
+                    sa_stride: self.k / 32,
+                    apply_rw: 1,
+                };
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), if extra { 1 } else { m }))
+            }
             Canonical::F32 => {
                 let d = &keep[qctx.i_dummy];
                 let p = pipe_ink_op_m(gpu, OP_GEMV_F32, m, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
@@ -1152,24 +1236,6 @@ impl DenseW {
                 let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
                 Ok((push_pipe(pipes, p), push, gx, 1))
             }
-            _ if m == 1 && x_f32 != qctx.i_dummy => {
-                let d = &keep[qctx.i_dummy];
-                let (p, push, gx) = kernels::gemv_generic_pipe(
-                    gpu,
-                    self.canon,
-                    self.rows,
-                    self.k,
-                    &keep[self.ci],
-                    &keep[self.pi],
-                    &keep[x_f32],
-                    &keep[out],
-                    d,
-                    d,
-                    &keep[qctx.i_tab],
-                )?;
-                Ok((push_pipe(pipes, p), push, gx, 1))
-            }
-            other => bail!("DenseW::pipe_m unsupported quant {other:?} (m={m})"),
         }
     }
 }
@@ -1185,13 +1251,27 @@ pub(crate) struct ExpsW {
     pub exp_c_bytes: u32,
     pub exp_p_bytes: u32,
     pub pinned_params: bool,
+    /// Per-expert `[n_expert]` NVFP4 companion `.scale` buffer (`keep` index); `None` = all-1.0 or non-NVFP4.
+    pub ws: Option<usize>,
 }
 
 impl ExpsW {
-    fn upload(gpu: &Gpu, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str) -> Result<Self> {
+    fn upload_nvfp4_scales(gpu: &Gpu, g: &Gguf, keep: &mut Vec<Buf>, name: &str, n_exp: usize) -> Result<Option<usize>> {
+        match crate::qwen35::nvfp4_expert_scales(g, name, n_exp)? {
+            Some(scales) => Ok(Some(upload_f32(keep, gpu, &scales)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn upload(gpu: &Gpu, g: &Gguf, sc: &Sidecar, keep: &mut Vec<Buf>, i_dummy: usize, name: &str, n_exp: usize) -> Result<Self> {
         let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
         let k = dims[0] as u32;
         let rows = dims[1] as u32;
+        let ws = if canon == Canonical::Nvfp4 {
+            Self::upload_nvfp4_scales(gpu, g, keep, name, n_exp)?
+        } else {
+            None
+        };
         Ok(Self {
             ci,
             pi,
@@ -1203,6 +1283,7 @@ impl ExpsW {
             exp_c_bytes: 0,
             exp_p_bytes: 0,
             pinned_params: false,
+            ws,
         })
     }
 
@@ -1218,11 +1299,16 @@ impl ExpsW {
             exp_c_bytes: 0,
             exp_p_bytes: 0,
             pinned_params: false,
+            ws: None,
         }
     }
 
-    fn from_stream(b: crate::moe_stream::StreamProjBinding) -> Self {
-        Self {
+    fn from_stream(b: crate::moe_stream::StreamProjBinding, ws: Option<usize>) -> Result<Self> {
+        anyhow::ensure!(
+            b.pinned_params || ws.is_none(),
+            "NVMe MoE streaming with per-expert NVFP4 .scale tensors requires pinned expert params"
+        );
+        Ok(Self {
             ci: b.pool_ci,
             pi: b.pool_pi,
             stage_ci: b.stage_ci,
@@ -1233,7 +1319,8 @@ impl ExpsW {
             exp_c_bytes: b.exp_c_bytes,
             exp_p_bytes: b.exp_p_bytes,
             pinned_params: b.pinned_params,
-        }
+            ws,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1252,6 +1339,49 @@ impl ExpsW {
         k_exp: u32,
         qctx: QuantCtx,
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
+        if self.canon == Canonical::Nvfp4 {
+            let ws_buf = &keep[self.ws.unwrap_or(qctx.i_ones_ws)];
+            let p = if self.exp_c_bytes == 0 {
+                kernels::inkling::pipe_nvfp4_id_m(
+                    gpu,
+                    m,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[ids_or_dedup],
+                    ws_buf,
+                    &keep[rw],
+                    &keep[out],
+                )?
+            } else {
+                kernels::inkling::pipe_nvfp4_id_m_strided(
+                    gpu,
+                    m,
+                    false,
+                    false,
+                    self.exp_c_bytes,
+                    self.exp_p_bytes,
+                    self.pinned_params,
+                    &keep[self.ci],
+                    &keep[self.pi],
+                    &keep[q8],
+                    &keep[sa],
+                    &keep[ids_or_dedup],
+                    ws_buf,
+                    &keep[rw],
+                    &keep[out],
+                )?
+            };
+            let pc = kernels::inkling::PcNvfp4Id {
+                n_rows: self.rows,
+                n_blocks64: self.k / 64,
+                act_stride_u32: if apply_rw != 0 || m > 1 { self.k / 4 } else { 0 },
+                sa_stride: if apply_rw != 0 || m > 1 { self.k / 32 } else { 0 },
+                apply_rw,
+            };
+            return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), m * k_exp));
+        }
         let fmt = misc_fmt(self.canon)?;
         let nb = if matches!(self.canon, Canonical::Bf16 | Canonical::F16) {
             self.k / 32
@@ -1784,6 +1914,7 @@ pub struct Qwen4Gpu {
     emb_bytes: crate::moe_stream::HostEmbTable,
     emb_canon: Canonical,
     emb_row_bytes: usize,
+    emb_scale: f32,
     ple_table: Option<PleTable>,
     _ext_mtp_sc: Option<Sidecar>,
     tok_hist: Vec<u32>,
@@ -2479,7 +2610,8 @@ impl Qwen4Gpu {
             keep.push(b);
             i_dense_dedup[dm] = keep.len() - 1;
         }
-        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup, exact: exact_verify(gpu), nax_rows: m_cap.min(16) as u32 };
+        let i_ones_ws = upload_f32(&mut keep, gpu, &vec![1.0f32; n_exp.max(1)])?;
+        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_ones_ws, i_dense_dedup, exact: exact_verify(gpu), nax_rows: m_cap.min(16) as u32 };
 
         // ---- Upload weights ----
         let wht_group_a = crate::qwen4_wht::wht_dense_enabled();
@@ -2503,8 +2635,8 @@ impl Qwen4Gpu {
                 w
             };
             let ple = if cfg.ple_layer == Some(il as u32) {
-                let w_key = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ple_key.weight"))?;
-                let w_val = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ple_value.weight"))?;
+                let w_key = DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ple_key.weight"))?;
+                let w_val = DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ple_value.weight"))?;
                 let mut norms_cat = dequant_gguf_f32(bg, &pfx("ple_norm_key.weight"))?;
                 norms_cat.extend(dequant_gguf_f32(bg, &pfx("ple_norm_query.weight"))?);
                 norms_cat.extend(dequant_gguf_f32(bg, &pfx("ple_norm_conv.weight"))?);
@@ -2518,7 +2650,7 @@ impl Qwen4Gpu {
 
             let i_hc_attn_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("hc_attn_norm.weight"))?)?;
             let w_hc_attn_down = upload_pair(keep, "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight")?;
-            let w_hc_attn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_attn_up.weight"))?;
+            let w_hc_attn_up = DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("hc_attn_up.weight"))?;
 
             let mixer = if is_recr {
                 let gi = *gdn_idx;
@@ -2538,53 +2670,53 @@ impl Qwen4Gpu {
                 let i_ssm_a = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_a"))?)?;
                 let i_ssm_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("ssm_norm.weight"))?)?;
                 let w_out = if use_wht_gdn_out {
-                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("ssm_out.weight"))?;
+                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("ssm_out.weight"))?;
                     record_wht(w, saved)
                 } else {
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ssm_out.weight"))?
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ssm_out.weight"))?
                 };
                 MixerW::Gdn { gdn_idx: gi, w_qkvz, w_ba, i_conv_w, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out }
             } else {
                 let qi = *qsa_idx;
                 *qsa_idx += 1;
                 let w_q = if use_wht_e {
-                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("attn_q.weight"))?;
+                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("attn_q.weight"))?;
                     record_wht(w, saved)
                 } else {
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("attn_q.weight"))?
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("attn_q.weight"))?
                 };
                 let w_k = if use_wht_e {
-                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("attn_k.weight"))?;
+                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("attn_k.weight"))?;
                     record_wht(w, saved)
                 } else {
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("attn_k.weight"))?
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("attn_k.weight"))?
                 };
                 let w_v = if use_wht_e {
-                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("attn_v.weight"))?;
+                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("attn_v.weight"))?;
                     record_wht(w, saved)
                 } else {
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("attn_v.weight"))?
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("attn_v.weight"))?
                 };
                 let mut qkn = dequant_gguf_f32(bg, &pfx("attn_q_norm.weight"))?;
                 qkn.extend(dequant_gguf_f32(bg, &pfx("attn_k_norm.weight"))?);
                 let i_qk_norms = upload_f32(keep, gpu, &qkn)?;
-                let w_idx_q = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("indexer.q_proj.weight"))?;
-                let w_idx_k = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("indexer.k_proj.weight"))?;
+                let w_idx_q = DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("indexer.q_proj.weight"))?;
+                let w_idx_k = DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("indexer.k_proj.weight"))?;
                 let mut inorms = dequant_gguf_f32(bg, &pfx("indexer.q_norm.weight"))?;
                 inorms.extend(dequant_gguf_f32(bg, &pfx("indexer.k_norm.weight"))?);
                 let i_idx_norms = upload_f32(keep, gpu, &inorms)?;
                 let w_out = if use_wht_qsa_out {
-                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("attn_output.weight"))?;
+                    let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("attn_output.weight"))?;
                     record_wht(w, saved)
                 } else {
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("attn_output.weight"))?
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("attn_output.weight"))?
                 };
                 MixerW::Qsa { qsa_idx: qi, w_q, w_k, w_v, i_qk_norms, w_idx_q, w_idx_k, i_idx_norms, w_out }
             };
 
             let i_hc_ffn_norm = upload_f32(keep, gpu, &dequant_gguf_f32(bg, &pfx("hc_ffn_norm.weight"))?)?;
             let w_hc_ffn_down = upload_pair(keep, "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight")?;
-            let w_hc_ffn_up = DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("hc_ffn_up.weight"))?;
+            let w_hc_ffn_up = DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("hc_ffn_up.weight"))?;
 
             let w_router = upload_f32_as_f16(gpu, bg, keep, i_dummy, &pfx("ffn_gate_inp.weight"))?;
             let (w_gate_exps, w_up_exps, w_down_exps) = if !bsc.bundles().is_empty()
@@ -2593,9 +2725,9 @@ impl Qwen4Gpu {
                 (ExpsW::stub(i_dummy), ExpsW::stub(i_dummy), ExpsW::stub(i_dummy))
             } else {
                 (
-                    ExpsW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_gate_exps.weight"))?,
-                    ExpsW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_up_exps.weight"))?,
-                    ExpsW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_down_exps.weight"))?,
+                    ExpsW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_gate_exps.weight"), n_exp)?,
+                    ExpsW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_up_exps.weight"), n_exp)?,
+                    ExpsW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_down_exps.weight"), n_exp)?,
                 )
             };
             // `qwen4_moe_mm` / `gemv_id_misc` address expert rows in 256-element groups. A row whose
@@ -2630,6 +2762,7 @@ impl Qwen4Gpu {
             let w_sh_gate_up = if use_wht_e {
                 let (w_opt, saved) = DenseW::try_upload_merged_pair_wht128_q4_0(
                     gpu,
+                    bg,
                     bsc,
                     keep,
                     i_dummy,
@@ -2640,6 +2773,7 @@ impl Qwen4Gpu {
             } else {
                 DenseW::try_upload_merged_pair(
                     gpu,
+                    bg,
                     bsc,
                     keep,
                     i_dummy,
@@ -2649,26 +2783,26 @@ impl Qwen4Gpu {
             };
             let (w_sh_gate, w_sh_up) = if let Some(ref gu) = w_sh_gate_up {
                 // Keep lightweight metadata stubs (pointing to `i_dummy`) when `w_sh_gate_up` is active so zero duplicate buffers are wired!
-                let stub = DenseW { ci: i_dummy, pi: i_dummy, canon: gu.canon, k: gu.k, rows: gu.rows / 2, wht128: gu.wht128 };
+                let stub = DenseW { ci: i_dummy, pi: i_dummy, canon: gu.canon, k: gu.k, rows: gu.rows / 2, wht128: gu.wht128, ws: None };
                 (
-                    DenseW { ci: stub.ci, pi: stub.pi, canon: stub.canon, k: stub.k, rows: stub.rows, wht128: stub.wht128 },
+                    DenseW { ci: stub.ci, pi: stub.pi, canon: stub.canon, k: stub.k, rows: stub.rows, wht128: stub.wht128, ws: None },
                     stub,
                 )
             } else if use_wht_e {
-                let (wg, sg) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("ffn_gate_shexp.weight"))?;
-                let (wu, su) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("ffn_up_shexp.weight"))?;
+                let (wg, sg) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_gate_shexp.weight"))?;
+                let (wu, su) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_up_shexp.weight"))?;
                 (record_wht(wg, sg), record_wht(wu, su))
             } else {
                 (
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_gate_shexp.weight"))?,
-                    DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_up_shexp.weight"))?,
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_gate_shexp.weight"))?,
+                    DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_up_shexp.weight"))?,
                 )
             };
             let w_sh_down = if use_wht_sh_down {
-                let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bsc, keep, i_dummy, &pfx("ffn_down_shexp.weight"))?;
+                let (w, saved) = DenseW::upload_wht128_q4_0(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_down_shexp.weight"))?;
                 record_wht(w, saved)
             } else {
-                DenseW::upload(gpu, bsc, keep, i_dummy, &pfx("ffn_down_shexp.weight"))?
+                DenseW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_down_shexp.weight"))?
             };
 
             Ok(BlockW {
@@ -2714,15 +2848,15 @@ impl Qwen4Gpu {
         }
 
         let i_out_hc_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, "output_hc_norm.weight")?)?;
-        let w_out_hc_down = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_down.weight")?;
-        let w_out_hc_up = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_up.weight")?;
+        let w_out_hc_down = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, "output_hc_down.weight")?;
+        let w_out_hc_up = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, "output_hc_up.weight")?;
         let mut split_lm_weights: Option<(usize, usize, usize)> = None;
         let (w_output, q6kp_lo2_u32) = if sc.tensor("output.weight.q6kp").is_some()
             && vocab >= 16_384
             && e % 256 == 0
             && std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1")
         {
-            let w = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output.weight.q6kp")?;
+            let w = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, "output.weight.q6kp")?;
             let lo2_off_u32 = (vocab * (e / 256) * 32) as u32;
             (w, Some(lo2_off_u32))
         } else {
@@ -2797,9 +2931,9 @@ impl Qwen4Gpu {
                 keep.push(pb);
                 let pi = keep.len() - 1;
                 sc.advise_dontneed(ent);
-                (DenseW { ci, pi, canon: Canonical::Q6K, k: e as u32, rows: vocab as u32, wht128: false }, Some(lo2_off_u32))
+                (DenseW { ci, pi, canon: Canonical::Q6K, k: e as u32, rows: vocab as u32, wht128: false, ws: None }, Some(lo2_off_u32))
             } else {
-                let w = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output.weight")?;
+                let w = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, "output.weight")?;
                 if use_split_q8_lm {
                     // Build 5-bit leading plane `w0` (303 MiB) + 3-bit residual plane `w1` (182 MiB) + `norms` (1 MiB)
                     // for true 5+3 split ranking; zero-copy `w.ci`/`w.pi` handles single-pass full-vocab calls (`most=0`).
@@ -2847,11 +2981,15 @@ impl Qwen4Gpu {
             )?;
             for (il, blk) in blocks.iter_mut().enumerate() {
                 let lb = ms.layer_bindings(il);
-                blk.w_gate_exps = ExpsW::from_stream(lb.w13);
+                let ws_g = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_gate_exps.weight"), n_exp)?;
+                let ws_u = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_up_exps.weight"), n_exp)?;
+                let ws_d = ExpsW::upload_nvfp4_scales(gpu, g, &mut keep, &format!("blk.{il}.ffn_down_exps.weight"), n_exp)?;
+                blk.w_gate_exps = ExpsW::from_stream(lb.w13, ws_g)?;
                 blk.w_up_exps = ExpsW::from_stream(
                     lb.up.context("Qwen4 expects SplitGateUpDown bundle")?,
-                );
-                blk.w_down_exps = ExpsW::from_stream(lb.down);
+                    ws_u,
+                )?;
+                blk.w_down_exps = ExpsW::from_stream(lb.down, ws_d)?;
             }
             Some(ms)
         } else {
@@ -2891,6 +3029,7 @@ impl Qwen4Gpu {
                         k: e as u32,
                         rows: (h_la * n_exp) as u32,
                         wht128: false,
+                        ws: None,
                     },
                     h_la,
                 ));
@@ -2927,12 +3066,12 @@ impl Qwen4Gpu {
             let mut eh_norms = dequant_gguf_f32(mg, &pfx("nextn.enorm.weight"))?;
             eh_norms.extend(dequant_gguf_f32(mg, &pfx("nextn.hnorm.weight"))?);
             let i_enorm_hnorm = upload_f32(&mut keep, gpu, &eh_norms)?;
-            let w_eh_proj = DenseW::upload(gpu, msc, &mut keep, i_dummy, &pfx("nextn.eh_proj.weight"))?;
+            let w_eh_proj = DenseW::upload(gpu, mg, msc, &mut keep, i_dummy, &pfx("nextn.eh_proj.weight"))?;
             let mtp_recr = cfg.is_recr.get(il).copied().unwrap_or(false);
             let block = load_block(mg, msc, mtp_recr, il, false, &mut gdn_idx, &mut qsa_idx, &mut keep, &mut wht_matrices, &mut wht_saved_bytes)?;
             let i_hc_head_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(mg, &pfx("nextn.hc_head_norm.weight"))?)?;
-            let w_hc_head_down = DenseW::upload(gpu, msc, &mut keep, i_dummy, &pfx("nextn.hc_head_down.weight"))?;
-            let w_hc_head_up = DenseW::upload(gpu, msc, &mut keep, i_dummy, &pfx("nextn.hc_head_up.weight"))?;
+            let w_hc_head_down = DenseW::upload(gpu, mg, msc, &mut keep, i_dummy, &pfx("nextn.hc_head_down.weight"))?;
+            let w_hc_head_up = DenseW::upload(gpu, mg, msc, &mut keep, i_dummy, &pfx("nextn.hc_head_up.weight"))?;
             if let Some((ref eg, ref esc)) = ext_mtp {
                 eg.advise_dontneed();
                 esc.advise_dontneed_all();
@@ -2950,6 +3089,7 @@ impl Qwen4Gpu {
         let emb_canon = Canonical::from_ggml(te.ty.context("unknown emb type")?).context("unmapped emb type")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
         let emb_bytes = crate::moe_stream::HostEmbTable::load(g, "token_embd.weight", is_moe_streaming)?;
+        let emb_scale = crate::qwen35::nvfp4_weight_scale(g, "token_embd.weight")?.unwrap_or(1.0);
         g.advise_dontneed();
         sc.advise_dontneed_all();
 
@@ -3929,7 +4069,7 @@ impl Qwen4Gpu {
                                 gpu, 0, canonical_moe_fmt(blk.w_gate_exps.canon), bn, true,
                                 &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi],
                                 &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
-                                d, &keep[i_exp_gate], &keep[i_tab],
+                                d, &keep[i_exp_gate], if blk.w_gate_exps.canon == Canonical::Nvfp4 { &keep[blk.w_gate_exps.ws.unwrap_or(i_ones_ws)] } else { &keep[i_tab] },
                             )?,
                         );
                         let pc_g = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
@@ -3943,7 +4083,7 @@ impl Qwen4Gpu {
                                 gpu, 1, canonical_moe_fmt(blk.w_up_exps.canon), bn, true,
                                 &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
                                 &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
-                                &keep[i_exp_gate], &keep[i_exp_up], &keep[i_tab],
+                                &keep[i_exp_gate], &keep[i_exp_up], if blk.w_up_exps.canon == Canonical::Nvfp4 { &keep[blk.w_up_exps.ws.unwrap_or(i_ones_ws)] } else { &keep[i_tab] },
                             )?,
                         );
                         let pc_u = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
@@ -3966,7 +4106,7 @@ impl Qwen4Gpu {
                             gpu, 3, canonical_moe_fmt(blk.w_down_exps.canon), bn, false,
                             &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi],
                             &keep[i_exp_up], &keep[i_sslots], &keep[i_ttab],
-                            &keep[i_exp_rw], &keep[i_exp_down], &keep[i_tab],
+                            &keep[i_exp_rw], &keep[i_exp_down], if blk.w_down_exps.canon == Canonical::Nvfp4 { &keep[blk.w_down_exps.ws.unwrap_or(i_ones_ws)] } else { &keep[i_tab] },
                         )?
                     };
                     let p_dmm = push_pipe(pipes, p_dmm);
@@ -5214,6 +5354,7 @@ impl Qwen4Gpu {
             emb_bytes,
             emb_canon,
             emb_row_bytes,
+            emb_scale,
             ple_table,
             _ext_mtp_sc: ext_mtp_sc,
             tok_hist: Vec::new(),
@@ -5811,6 +5952,7 @@ impl Qwen4Gpu {
             let tok = toks[m.min(b - 1)];
             let row = &self.emb_bytes.as_bytes()[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
             dequant_row(self.emb_canon, row, emb_sl);
+            if self.emb_scale != 1.0 { for v in emb_sl.iter_mut() { *v *= self.emb_scale; } }
             for s in 0..hc {
                 let dst = (m * hc + s) * e;
                 self.scratch_res_in[dst..dst + e].copy_from_slice(emb_sl);
@@ -7707,6 +7849,7 @@ impl Qwen4Gpu {
     fn embed_token(&self, tok: u32, out: &mut [f32]) {
         let row = &self.emb_bytes.as_bytes()[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
         dequant_row(self.emb_canon, row, out);
+        if self.emb_scale != 1.0 { for v in out.iter_mut() { *v *= self.emb_scale; } }
     }
 
     fn write_inputs_m(&mut self, gpu: &Gpu, tokens: &[u32], pos0: u32) -> Result<()> {
@@ -7738,6 +7881,7 @@ impl Qwen4Gpu {
         for (mi, &tok) in padded.iter().enumerate() {
             let row = &self.emb_bytes.as_bytes()[tok as usize * self.emb_row_bytes..(tok as usize + 1) * self.emb_row_bytes];
             dequant_row(self.emb_canon, row, emb_sl);
+            if self.emb_scale != 1.0 { for v in emb_sl.iter_mut() { *v *= self.emb_scale; } }
             for s in 0..hc {
                 let dst = (mi * hc + s) * e;
                 self.scratch_res_in[dst..dst + e].copy_from_slice(emb_sl);
@@ -8972,7 +9116,7 @@ impl Qwen4Gpu {
             // (eliminates up to 80 MiB of per-chunk `Vec<f32>` page-fault zero-fill + `memcpy`).
             {
                 let eb = self.emb_bytes.as_bytes();
-                let (canon, rb) = (self.emb_canon, self.emb_row_bytes);
+                let (canon, rb, esc) = (self.emb_canon, self.emb_row_bytes, self.emb_scale);
                 let pf = self.prefill.as_ref().unwrap();
                 let res_bytes = chunk_n * hc_dim * std::mem::size_of::<f32>();
                 gpu.write_buf_with(pf.buf(pf.i_pf_res_hc), 0, res_bytes, |dst_bytes| {
@@ -8987,6 +9131,7 @@ impl Qwen4Gpu {
                                         let base = mi * hc_dim;
                                         let row = &eb[tok as usize * rb..(tok as usize + 1) * rb];
                                         dequant_row(canon, row, &mut out_ch[base..base + e]);
+                                        if esc != 1.0 { for v in &mut out_ch[base..base + e] { *v *= esc; } }
                                         let (first, rest) = out_ch[base..base + hc_dim].split_at_mut(e);
                                         for s in 0..(hc - 1) {
                                             rest[s * e..(s + 1) * e].copy_from_slice(first);
@@ -9000,6 +9145,7 @@ impl Qwen4Gpu {
                             let base = mi * hc_dim;
                             let row = &eb[tok as usize * rb..(tok as usize + 1) * rb];
                             dequant_row(canon, row, &mut res_out[base..base + e]);
+                        if esc != 1.0 { for v in &mut res_out[base..base + e] { *v *= esc; } }
                             let (first, rest) = res_out[base..base + hc_dim].split_at_mut(e);
                             for s in 0..(hc - 1) {
                                 rest[s * e..(s + 1) * e].copy_from_slice(first);
@@ -11817,7 +11963,8 @@ fn dense_verify_projections_match_cpu() -> Result<()> {
         let desc: Vec<u32> = [1, 0, m].into_iter().chain(0..m).collect();
         i_dense_dedup[m as usize] = upload(&mut keep, bytemuck::cast_slice(&desc))?;
     }
-    let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup, exact: false, nax_rows: 8 };
+    let i_ones_ws = upload_f32(&mut keep, gpu, &[1.0f32; 8]).unwrap();
+    let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_ones_ws, i_dense_dedup, exact: false, nax_rows: 8 };
     let base = keep.len();
     let half = |v: f32| half::f16::from_f32(v).to_le_bytes();
     use Canonical::*;
