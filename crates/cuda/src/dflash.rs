@@ -1479,7 +1479,7 @@ impl DFlashCuda {
                     anc_flags,
                     pos0,
                     bs,
-                    false,
+                    0,
                     ra_ptr,
                 )?;
                 self.propose_warmed_mask |= bit;
@@ -1493,7 +1493,7 @@ impl DFlashCuda {
                     anc_flags,
                     pos0,
                     bs,
-                    false,
+                    0,
                     ra_ptr,
                 )
             })? {
@@ -1509,11 +1509,11 @@ impl DFlashCuda {
                 anc_flags,
                 pos0,
                 bs,
-                false,
+                0,
                 self.d_round_args.ptr(),
             )?;
         }
-        self.read_proposal_host(stream, bs, steps, None)
+        self.read_proposal_host(stream, bs, steps, 0, None)
     }
 
     /// With `parents`, return nodes in parent-before-child order. Row zero
@@ -1532,6 +1532,7 @@ impl DFlashCuda {
         parents: Option<&mut [u32; 16]>,
     ) -> Result<DFlashProposal> {
         let bs = block_len.clamp(2, self.cfg.block_size);
+        let tree_nodes = if parents.is_some() { block_len.clamp(2, 16) } else { 0 };
         ensure!(parents.is_none() || (bs <= 16 && self.selector.is_some()), "invalid tree geometry");
         let steps = bs - 1;
         let h = self.cfg.n_embd;
@@ -1557,10 +1558,10 @@ impl DFlashCuda {
             u32::from(anc_is_bf16),
             pos0,
             bs,
-            parents.is_some(),
+            tree_nodes,
             0,
         )?;
-        self.read_proposal_host(stream, bs, steps, parents)
+        self.read_proposal_host(stream, bs, steps, tree_nodes, parents)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1574,9 +1575,10 @@ impl DFlashCuda {
         anc_flags: u32,
         pos0: usize,
         bs: usize,
-        is_tree: bool,
+        tree_nodes: usize,
         round_args_ptr: u64,
     ) -> Result<()> {
+        let is_tree = tree_nodes >= 2;
         let steps = bs - 1;
         let h = self.cfg.n_embd;
         let ff = self.cfg.n_ff;
@@ -1974,8 +1976,10 @@ impl DFlashCuda {
                     .clamp(0.1, 1.0);
                 let b0_bits = half::f16::from_f32(beta0).to_bits() as u32;
                 let bd_bits = half::f16::from_f32(beta_deep).to_bits() as u32;
+                // Low 16 bits = edges (`tree_nodes - 1` in 1..=15); bits 16..23 = max depth (`steps = bs - 1`).
+                let tree_edges = (tree_nodes - 1).clamp(1, 15) as u32;
                 (
-                    0x8000_0000u32 | (steps as u32),
+                    0x8000_0000u32 | ((steps as u32) << 16) | tree_edges,
                     (k as u32) | (b0_bits << 16),
                     (self.cfg.selector_rank as u32) | (bd_bits << 16),
                     inv_temp,
@@ -2060,6 +2064,7 @@ impl DFlashCuda {
         stream: &Stream,
         bs: usize,
         steps: usize,
+        tree_nodes: usize,
         parents: Option<&mut [u32; 16]>,
     ) -> Result<DFlashProposal> {
         stream.synchronize()?;
@@ -2067,12 +2072,13 @@ impl DFlashCuda {
             let mut out_i32 = vec![0i32; steps + 1];
             let mut out_p1 = vec![0.0f32; steps];
             if let Some(parents) = parents {
-                // Tree walk: up to 16 nodes / 15 edges; `parent == u32::MAX` marks frontier exhaustion.
+                // Tree walk: `tree_nodes` (2..=16) nodes / `tree_nodes - 1` edges; `u32::MAX` marks exhaustion.
+                let cap = tree_nodes.clamp(2, 16);
                 let mut toks16 = [0i32; 16];
                 let mut par15 = [0u32; 15];
-                sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut toks16))?;
-                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut par15))?;
-                let n = (1..16).find(|&i| par15[i - 1] == u32::MAX).unwrap_or(16).max(2);
+                sel.d_out_toks.read(0, bytemuck::cast_slice_mut(&mut toks16[..cap]))?;
+                sel.d_out_p1.read(0, bytemuck::cast_slice_mut(&mut par15[..cap - 1]))?;
+                let n = (1..cap).find(|&i| par15[i - 1] == u32::MAX).unwrap_or(cap).max(2);
                 let tokens: Vec<u32> = toks16[1..n].iter().map(|&x| x as u32).collect();
                 parents[0] = 0;
                 parents[1..n].copy_from_slice(&par15[..n - 1]);

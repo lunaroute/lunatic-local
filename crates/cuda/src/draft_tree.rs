@@ -224,11 +224,11 @@ pub fn tree_enabled() -> bool {
     matches!(std::env::var("LUNATIC_Q4_TREE").ok().as_deref().map(str::trim), Some("1" | "on" | "true"))
 }
 
-/// Maximum tree nodes for the Qwen4 GGUF engine (`LUNATIC_Q4_TREE_MAXNODES`, default 16, clamped 2..=16).
+/// Maximum tree nodes for the Qwen4 GGUF engine (`LUNATIC_Q4_TREE_MAXNODES`, default 8, clamped 2..=16).
 pub fn tree_max_nodes() -> usize {
     std::env::var("LUNATIC_Q4_TREE_MAXNODES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(16)
+        .unwrap_or(8)
         .clamp(2, 16)
 }

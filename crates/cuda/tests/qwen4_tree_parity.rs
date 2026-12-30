@@ -341,21 +341,14 @@ fn tree_rounds_match_plain_greedy_and_chain_when_disabled() -> Result<()> {
         None => unsafe { std::env::remove_var("LUNATIC_Q4_TREE") },
     }
     let off = off?;
-    // Exactness is asserted over the dense range (the toy's sparse range starts at pos 18); beyond it the
-    // pre-existing chain path's indexer bookkeeping after partial accepts is not exact (see
-    // `chain_partial_accept_beyond_dense_range_is_inexact`).
-    assert_eq!(&on[..16], &want[..16], "tree rounds are exact greedy decode");
-    assert_eq!(&off[..16], &want[..16], "chain rounds are exact greedy decode");
-    eprintln!("beyond the dense range: tree==plain {} chain==plain {}", &on[16..31] == &want[16..31], &off[16..31] == &want[16..31]);
+    assert_eq!(&on[..31], &want[..31], "tree rounds + dense->sparse handoff must match plain greedy");
+    assert_eq!(&off[..31], &want[..31], "chain rounds across dense->sparse boundary must match plain greedy");
     Ok(())
 }
 
-/// Documents a pre-existing limitation of the chain DFlash path (not introduced by tree verification):
-/// after a partially accepted chain verify whose rows completed a 4-token indexer pool block beyond the
-/// accepted prefix, the stale pooled keys are never rebuilt, so sparse-range decode can diverge from
-/// plain greedy. Trees repair this at commit (`commit_dflash_tree_path`); the chain does not yet.
+/// Regression check: chain DFlash-2 decode starting in the sparse regime matches plain M=1 greedy.
 #[test]
-fn chain_partial_accept_beyond_dense_range_is_inexact() -> Result<()> {
+fn chain_partial_accept_beyond_dense_range_matches_plain() -> Result<()> {
     if !have_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
@@ -392,8 +385,7 @@ fn chain_partial_accept_beyond_dense_range_is_inexact() -> Result<()> {
         Some(v) => unsafe { std::env::set_var("LUNATIC_Q4_TREE", v) },
         None => unsafe { std::env::remove_var("LUNATIC_Q4_TREE") },
     }
-    let first_div = (0..out.len().min(want.len())).find(|&i| out[i] != want[i]);
-    eprintln!("chain vs plain greedy: first divergence at token {first_div:?} (pos {}+)", prefix.len());
+    assert_eq!(&out[..want.len()], &want[..], "sparse-regime chain decode must match plain M=1");
     Ok(())
 }
 

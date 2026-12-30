@@ -6992,18 +6992,24 @@ fn selector_tree_emits_up_to_16_nodes_within_depth_cap() -> Result<()> {
     let stream = Stream::new(&ctx, 0)?;
     let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
     let (mut df, lm_head, g_tgt) = open_toy_dflash(&kernels, &ctx, tmp.path(), 8, 16)?;
-    let (prop, parents) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 8)?;
+    let (prop8, par8) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 8)?;
+    assert_eq!(prop8.tokens.len() + 1, 8, "requesting 8 tree nodes yields 8 nodes");
+    let _ = par8.expect("selector drafter returns parents");
+    let (prop, parents) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 16)?;
     let parents = parents.expect("selector drafter returns parents");
     let n = prop.tokens.len() + 1;
-    assert!(n >= 2 && n <= 16, "nodes {n}");
-    assert!(n == 16, "a block_size-8 selector tree with top_k 16 fills 16 nodes");
+    assert!(n == 16, "a block_size-8 selector tree with top_k 16 fills 16 nodes (got {n})");
     let mut depth = [0u32; 16];
+    let mut max_d = 0u32;
     for i in 1..n {
         let p = parents[i] as usize;
         assert!(p < i, "node {i} parent {p} must precede it (DFS order)");
         depth[i] = depth[p] + 1;
+        max_d = max_d.max(depth[i]);
         assert!(depth[i] <= 7, "depth {} exceeds block_size - 1", depth[i]);
     }
+    assert!(prop.tokens.iter().any(|&t| t != 0), "nodes 8..15 must not be stale zero tokens");
+    assert!(max_d >= 2, "tree should grow past depth 1 (got max_d={max_d})");
     Ok(())
 }
 
@@ -7018,7 +7024,7 @@ fn selector_tree_exhaustion_yields_fewer_valid_nodes() -> Result<()> {
     let stream = Stream::new(&ctx, 0)?;
     let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
     let (mut df, lm_head, g_tgt) = open_toy_dflash(&kernels, &ctx, tmp.path(), 8, 2)?;
-    let (prop, parents) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 8)?;
+    let (prop, parents) = df.propose_block_tree(&kernels, &stream, Some(&g_tgt), &lm_head, 7, None, 0, 16)?;
     let parents = parents.expect("selector drafter returns parents");
     let n = prop.tokens.len() + 1;
     assert!((2..=16).contains(&n), "nodes {n}");

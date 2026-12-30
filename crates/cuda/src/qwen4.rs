@@ -3272,6 +3272,8 @@ struct Q4DFlashState {
     ba_row_bytes: usize,
     verify_warmed_mask: u32,
     verify_graphs: std::collections::HashMap<usize, GraphExec>,
+    verify_tree_warmed_mask: u32,
+    verify_tree_graphs: std::collections::HashMap<usize, GraphExec>,
     verify_sample_warmed_mask: u32,
     verify_sample_graphs: std::collections::HashMap<usize, GraphExec>,
 }
@@ -5456,6 +5458,8 @@ impl Qwen4Cuda {
             ba_row_bytes,
             verify_warmed_mask: 0,
             verify_graphs: std::collections::HashMap::new(),
+            verify_tree_warmed_mask: 0,
+            verify_tree_graphs: std::collections::HashMap::new(),
             verify_sample_warmed_mask: 0,
             verify_sample_graphs: std::collections::HashMap::new(),
         });
@@ -5477,7 +5481,7 @@ impl Qwen4Cuda {
     }
 
     pub fn attach_dflash(&mut self, draft_path: &Path, g_tgt: &Gguf, sc_tgt: &Sidecar) -> Result<()> {
-        self.attach_dflash_inner(draft_path, g_tgt, sc_tgt, false)
+        self.attach_dflash_inner(draft_path, g_tgt, sc_tgt, crate::draft_tree::tree_enabled())
     }
 
     /// [`Self::attach_dflash`] with calibrated best-first tree proposals enabled on the drafter
@@ -5495,7 +5499,7 @@ impl Qwen4Cuda {
         self.kv_stage_tok_cap = 0;
         let dflash = if tree {
             crate::dflash::DFlashCuda::open_from_path_with_tree(
-                &self.ctx, draft_path, g_tgt, sc_tgt, self.full_cfg.vocab_size as usize, self.ctx_cap, self.chunk.max(16), None,
+                &self.ctx, draft_path, g_tgt, sc_tgt, self.full_cfg.vocab_size as usize, self.ctx_cap, self.chunk.max(16), Some(0.85),
             )?
         } else {
             crate::dflash::DFlashCuda::open_from_path(
@@ -12035,8 +12039,14 @@ impl Qwen4Cuda {
                 }
             }
         }
-        self.record_kv_written(pos0, &accepted_toks[..k], self.dflash.is_some());
-        self.tok_hist.extend_from_slice(&accepted_toks[..k]);
+        self.record_kv_written(pos0, &accepted_toks[..k], false);
+        for (j, &t) in accepted_toks[..k].iter().enumerate() {
+            let p = pos0 + j;
+            if self.tok_hist.len() <= p {
+                self.tok_hist.resize(p + 1, 0);
+            }
+            self.tok_hist[p] = t;
+        }
         self.suffix.push_tokens(&accepted_toks[..k]);
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
@@ -12082,7 +12092,26 @@ impl Qwen4Cuda {
         self.ensure_tree_scratch()?;
         self.stage_trunk_inputs_tree(tree, pos0)?;
         let cap_taps = self.has_dflash();
-        self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, Some(tree))?;
+        let use_graph = self.dflash.is_some()
+            && !env_flag("QWEN4_NO_GRAPH")
+            && self.moe_stream.is_none()
+            && self.pp.pp_stages == 1;
+        if use_graph {
+            let bit = 1u32 << m;
+            let warmed = (self.dflash.as_ref().unwrap().verify_tree_warmed_mask & bit) != 0;
+            if let Some(ge) = self.dflash.as_ref().unwrap().verify_tree_graphs.get(&m) {
+                ge.launch(&self.stream)?;
+            } else if !warmed {
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, Some(tree))?;
+                self.dflash.as_mut().unwrap().verify_tree_warmed_mask |= bit;
+            } else if let Some(ge) = try_capture_graph(&self.stream, || {
+                self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, Some(tree))
+            })? {
+                self.dflash.as_mut().unwrap().verify_tree_graphs.insert(m, ge);
+            }
+        } else {
+            self.launch_trunk_body_dflash(m, m, false, false, false, cap_taps, true, Some(tree))?;
+        }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
@@ -12356,9 +12385,11 @@ impl Qwen4Cuda {
             let use_pred_burst = burst_ok && self.suffix.has_prediction_seed && burst_cooldown == 0 && block_len >= 4;
             // Best-first tree round: greedy, TP=1, no BurstEdit round, drafter returns >= 2 nodes, dense range.
             let block_size = self.dflash.as_ref().and_then(|d| d.dflash.as_ref().map(|x| x.cfg.block_size)).unwrap_or(8);
+            let req_tree_nodes = crate::draft_tree::tree_max_nodes().min(rem_ctx).min(rem_gen + 1);
             if row_sample.is_none()
                 && draft_sync.is_none()
                 && !use_pred_burst
+                && req_tree_nodes >= 2
                 && crate::draft_tree::tree_enabled()
                 && self.tree_round_allowed(pos, block_size.saturating_sub(1), false)
             {
@@ -12369,41 +12400,73 @@ impl Qwen4Cuda {
                 let df_state = self.dflash.as_mut().unwrap();
                 let w_out = df_state.dflash_w_out.as_ref().unwrap_or(head_wo);
                 let (prop, parents) = df_state.dflash.as_mut().unwrap().propose_block_tree(
-                    &self.kernels, &self.stream, None, w_out, next_tok, Some((anc_ptr, true)), pos, block_len,
+                    &self.kernels, &self.stream, None, w_out, next_tok, Some((anc_ptr, true)), pos, req_tree_nodes,
                 )?;
                 stats.draft_secs += td.elapsed().as_secs_f64();
-                let tree = parents.filter(|p| prop.tokens.len() >= 1 && p[1] != u32::MAX).map(|p| {
-                    let d = crate::draft_tree::build_q35_tree_from_selector_parents(next_tok, &prop.tokens, &p, crate::draft_tree::tree_max_nodes());
+                let tree = parents.filter(|p| !prop.tokens.is_empty() && p[1] != u32::MAX).map(|p| {
+                    let d = crate::draft_tree::build_q35_tree_from_selector_parents(next_tok, &prop.tokens, &p, req_tree_nodes);
                     TreeFrame::from_draft_tree(&d)
                 });
                 if let Some(tree) = tree.filter(|t| t.len() >= 2) {
                     let tv = std::time::Instant::now();
-                    let preds = self.verify_dflash_tree(&tree, pos)?;
+                    let is_linear = tree.save_mask == 0;
+                    let preds = if is_linear {
+                        self.verify_dflash(&tree.tokens, pos)?
+                    } else {
+                        self.verify_dflash_tree(&tree, pos)?
+                    };
                     let (path, acc) = accept_tree_path(&tree, &preds);
-                    // Rows to keep: anchor + accepted drafts (the bonus token has no row yet); stopping the
-                    // sink mid-path keeps only the rows before the stop.
+                    let n_acc = path.len() - 1;
+                    let bonus = acc[path.len()];
                     let mut stopped_at: Option<usize> = None;
-                    let mut eff_keep = path.len();
-                    for (j, &dt) in acc[1..=path.len()].iter().enumerate() {
+                    for (j, &dt) in acc[1..1 + n_acc].iter().enumerate() {
                         emitted += 1;
                         if !sink(dt) || emitted >= max_new {
-                            stopped_at = Some(j);
-                            eff_keep = eff_keep.min(j);
+                            stopped_at = Some(j + 1);
                             break;
                         }
                     }
-                    if eff_keep > 0 {
+                    let eff_keep = stopped_at.unwrap_or(path.len());
+                    if is_linear {
+                        if eff_keep == tree.len() {
+                            self.live_slot = (self.live_slot + 1) % self.n_state_slots;
+                        } else {
+                            self.replay_state_accepted(pos, eff_keep)?;
+                        }
+                        if let Some(df) = &mut self.dflash {
+                            if let Some(ref mut d) = df.dflash {
+                                let wo = df.dflash_w_out.as_ref().or_else(|| self.weights.head.as_ref().map(|h| &h.w_output));
+                                if let Some(w) = wo {
+                                    d.ensure_shortlist_tokens_async(&self.kernels, &self.stream, w, &acc[..eff_keep])?;
+                                }
+                                d.commit_taps_async(&self.kernels, &self.stream, pos, 0, eff_keep)?;
+                            }
+                        }
+                        self.record_kv_written(pos, &acc[..eff_keep], false);
+                        for (j, &t) in acc[..eff_keep].iter().enumerate() {
+                            let p = pos + j;
+                            if self.tok_hist.len() <= p {
+                                self.tok_hist.resize(p + 1, 0);
+                            }
+                            self.tok_hist[p] = t;
+                        }
+                        self.suffix.push_tokens(&acc[..eff_keep]);
+                    } else {
                         self.commit_dflash_tree_path(pos, &path[..eff_keep], &acc[..=eff_keep])?;
                     }
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     stats.drafted += tree.len() - 1;
-                    stats.accepted += eff_keep;
+                    stats.accepted += eff_keep - 1;
                     pos += eff_keep;
-                    if stopped_at.is_some() || emitted >= max_new || eff_keep == 0 {
+                    if stopped_at.is_some() || emitted >= max_new {
                         break;
                     }
-                    next_tok = acc[path.len()];
+                    emitted += 1;
+                    next_tok = bonus;
+                    if !sink(bonus) {
+                        break;
+                    }
                     continue;
                 }
             }
