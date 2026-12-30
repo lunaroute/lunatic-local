@@ -1414,7 +1414,7 @@ pub struct Qwen35Cuda {
     gdn_slot_bytes: usize,
     d_kv_cache: DeviceBuffer,
     d_mtp_kv_cache: Option<DeviceBuffer>,
-    n_state_slots: usize,
+    pub(crate) n_state_slots: usize,
     live_slot: usize,
     mrope_delta: i32,
     tok_hist: Vec<u32>,
@@ -6007,6 +6007,157 @@ impl Qwen35Cuda {
                 } else {
                     self.replay_gdn_accepted(pos, eff_keep)?;
                 }
+                self.record_kv_written(pos, &batch[..eff_keep]);
+                self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                pos += eff_keep;
+                if done {
+                    break;
+                }
+            }
+        }
+
+        let _ = self.save_generation_prefix();
+        Ok(stats)
+    }
+
+    /// Lockstep `TP=2` greedy `BurstEdit` / `"prediction"` speculative decoding:
+    /// Rank 0 (`is_leader == true`) owns `ShadowBurstDrafter` + `SpecGovernor` and broadcasts
+    /// proposed bursts & commit lengths via `TpDraftSync`; Rank 1 mirrors trunk verification
+    /// and GDN/KV bookkeeping in exact lockstep.
+    pub fn generate_stream_burst_synced(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        draft_sync: (&crate::qwen4::TpDraftSync, bool),
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let (sync, is_leader) = draft_sync;
+        let mut stats = CudaSpecStats::default();
+        let t0 = std::time::Instant::now();
+        let mut next_tok = self.prefill(prompt, false)?;
+        let _ = self.save_generation_prefix();
+        stats.prefill_secs = t0.elapsed().as_secs_f64();
+
+        if max_new == 0 {
+            if is_leader {
+                sync.abort();
+            }
+            return Ok(stats);
+        }
+        if is_leader && !sink(next_tok) {
+            sync.abort();
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        let mut pos = self.tok_hist.len();
+        let mut round = 0u64;
+
+        if is_leader {
+            let mut drafter = model::burst_draft::ShadowBurstDrafter::new(
+                &self.tok_hist,
+                prediction_tokens,
+                shadow_views,
+            );
+            let mut gov = model::burst_draft::SpecGovernor::new();
+            while emitted < max_new && pos < self.ctx_cap {
+                round += 1;
+                let cap = crate::host::max_burst_draft_tokens(emitted, max_new, pos, self.ctx_cap);
+                if let Some(prop) = (cap > 0)
+                    .then(|| drafter.propose(next_tok, cap))
+                    .flatten()
+                    .filter(|p| gov.allow_spec(p))
+                {
+                    let n_draft = prop.tokens.len().min(Q35_STATE_SLOTS - 1);
+                    let mut batch = Vec::with_capacity(1 + n_draft);
+                    batch.push(next_tok);
+                    batch.extend_from_slice(&prop.tokens[..n_draft]);
+                    sync.publish_batch(round, batch.len(), n_draft, &batch);
+
+                    let tv = std::time::Instant::now();
+                    let preds = self.verify_batch(&batch, pos)?;
+                    let elapsed = tv.elapsed().as_secs_f64();
+                    stats.verify_secs += elapsed;
+                    stats.rounds += 1;
+                    stats.drafted += n_draft;
+
+                    let n_acc = (0..n_draft).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    stats.accepted += n_acc;
+                    let bonus = preds[n_acc];
+
+                    let mut stopped_at: Option<usize> = None;
+                    for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                        emitted += 1;
+                        if !sink(dt) {
+                            stopped_at = Some(j + 1);
+                            break;
+                        }
+                    }
+                    let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                    self.live_slot = (self.live_slot + eff_keep) % self.n_state_slots;
+                    self.record_kv_written(pos, &batch[..eff_keep]);
+                    self.tok_hist.extend_from_slice(&batch[..eff_keep]);
+                    pos += eff_keep;
+                    drafter.record_outcome(&prop, n_acc, bonus);
+                    drafter.push_committed(&batch[..eff_keep]);
+                    gov.record_spec_step(elapsed * 1e3, eff_keep);
+
+                    let done = if stopped_at.is_some() || emitted >= max_new {
+                        true
+                    } else {
+                        emitted += 1;
+                        next_tok = bonus;
+                        !sink(bonus) || emitted >= max_new || pos >= self.ctx_cap
+                    };
+                    sync.publish_post(round, eff_keep, bonus as usize, done);
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+
+                sync.publish_batch(round, 1, 0, &[next_tok]);
+                let tv = std::time::Instant::now();
+                let pred = self.step_m1(next_tok, pos)?;
+                let elapsed = tv.elapsed().as_secs_f64();
+                stats.verify_secs += elapsed;
+                stats.rounds += 1;
+                drafter.push_committed(&[next_tok]);
+                gov.record_plain_step(elapsed * 1e3);
+                pos += 1;
+                emitted += 1;
+                next_tok = pred;
+                let done = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
+                sync.publish_post(round, 1, next_tok as usize, done);
+                if done {
+                    break;
+                }
+            }
+            sync.abort();
+        } else {
+            let mut batch = [0u32; 16];
+            loop {
+                round += 1;
+                let Some((verify_m, _d_use)) = sync.wait_batch(round, &mut batch) else {
+                    break;
+                };
+                if verify_m == 1 {
+                    let _ = self.step_m1(batch[0], pos)?;
+                    pos += 1;
+                    let Some((_keep, _bonus, done)) = sync.wait_post(round) else {
+                        break;
+                    };
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                let _ = self.verify_batch(&batch[..verify_m], pos)?;
+                let Some((eff_keep, _bonus, done)) = sync.wait_post(round) else {
+                    break;
+                };
+                self.live_slot = (self.live_slot + eff_keep) % self.n_state_slots;
                 self.record_kv_written(pos, &batch[..eff_keep]);
                 self.tok_hist.extend_from_slice(&batch[..eff_keep]);
                 pos += eff_keep;

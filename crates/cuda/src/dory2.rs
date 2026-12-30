@@ -855,6 +855,8 @@ pub struct Dory2Cuda {
     schedule: Vec<Dory2Visit>,
     history: Vec<u32>,
     anchors: Vec<AnchorSlot>,
+    burst_state: Option<DeviceBuffer>,
+    burst_tail: Option<DeviceBuffer>,
     tick: u64,
     hints: PromptHints,
     report: PrefixReport,
@@ -1011,6 +1013,8 @@ impl Dory2Cuda {
             schedule,
             history: Vec::new(),
             anchors: Vec::new(),
+            burst_state: None,
+            burst_tail: None,
             tick: 0,
             hints: PromptHints::default(),
             report: PrefixReport::default(),
@@ -2298,11 +2302,137 @@ impl Dory2Cuda {
     /// at the context limit. No speculation: `stats.cached_tokens` and
     /// `prefill_secs` describe the prompt prefill, `rounds` and `verify_secs`
     /// the `M = 1` decode steps.
+    /// Verify `batch` (`2..=8` tokens = `[anchor, draft_1, ...]`) in one batched trunk pass,
+    /// returning the greedy next-token prediction for every row `0..batch.len()`.
+    /// Snapshots `(gdp_state, gdp_tail)` before running so [`Self::commit_burst_batch`] can
+    /// roll back and replay only the accepted prefix on a partial accept (zero rollback on full accept).
+    fn verify_burst_batch(&mut self, batch: &[u32]) -> Result<Vec<u32>> {
+        let n = batch.len();
+        ensure!((2..=self.chunk).contains(&n), "verify_burst_batch n={n} out of 2..={}", self.chunk);
+        self.drop_anchors_beyond(self.history.len());
+        if self.burst_state.is_none() {
+            self.burst_state = Some(DeviceBuffer::alloc(&self.ctx, self.sc.gdp_state.len())?);
+            self.burst_tail = Some(DeviceBuffer::alloc(&self.ctx, self.sc.gdp_tail.len())?);
+        }
+        copy_dtod_async(
+            self.burst_state.as_ref().unwrap().ptr(),
+            self.sc.gdp_state.ptr(),
+            self.sc.gdp_state.len(),
+            &self.stream,
+        )?;
+        copy_dtod_async(
+            self.burst_tail.as_ref().unwrap().ptr(),
+            self.sc.gdp_tail.ptr(),
+            self.sc.gdp_tail.len(),
+            &self.stream,
+        )?;
+        let toks: Vec<i32> = batch.iter().map(|&t| t as i32).collect();
+        self.sc.tokens.write_async(0, bytemuck::cast_slice(&toks), &self.stream)?;
+        self.sc.pos.write_async(0, &(self.history.len() as i32).to_le_bytes(), &self.stream)?;
+        self.launch_batch_body(n, 0)?;
+
+        let d = self.cfg.n_embd;
+        let out_w = &self.weights.output;
+        let use_q8p = out_w.is_q8p();
+        let mut preds = Vec::with_capacity(n);
+        let mut logits = if use_q8p { Vec::new() } else { vec![0f32; self.cfg.n_vocab] };
+        for r in 0..n {
+            let mut e = self.elem_args(DORY2_OP_NORM, 1, d);
+            e.x = self.sc.x.ptr() + (r * d * 4) as u64;
+            e.w = self.weights.output_norm.ptr();
+            (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
+                &self.sc.hn,
+                self.lin_uses_f32x(out_w, 1),
+                self.lin_needs_bf16(out_w, 1),
+                self.lin_needs_q8(out_w, 1),
+            );
+            self.launch_elem(&mut e, [1, 1, 1])?;
+            if use_q8p {
+                let (_, q8, ds) = self.sc.hn.x_ptrs(0);
+                out_w.launch_q8p_screened_argmax(
+                    &self.kernels,
+                    &self.stream,
+                    q8,
+                    ds,
+                    self.sc.q8p_xabs.ptr(),
+                    self.sc.logits.ptr(),
+                    self.sc.q8p_meta.ptr(),
+                    0,
+                    self.sc.d_argmax.ptr(),
+                    1,
+                    0,
+                )?;
+                self.stream.synchronize()?;
+                let mut id = [0u8; 4];
+                self.sc.d_argmax.read(0, &mut id)?;
+                preds.push(i32::from_le_bytes(id) as u32);
+            } else {
+                self.launch_proj(out_w, &self.sc.hn, 0, self.sc.logits.ptr(), 1)?;
+                self.stream.synchronize()?;
+                self.sc.logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+                preds.push(argmax(&logits));
+            }
+        }
+        Ok(preds)
+    }
+
+    fn commit_burst_batch(&mut self, batch: &[u32], eff_keep: usize) -> Result<()> {
+        ensure!(eff_keep >= 1 && eff_keep <= batch.len(), "commit_burst_batch eff_keep={eff_keep}");
+        if eff_keep < batch.len() {
+            copy_dtod_async(
+                self.sc.gdp_state.ptr(),
+                self.burst_state.as_ref().unwrap().ptr(),
+                self.sc.gdp_state.len(),
+                &self.stream,
+            )?;
+            copy_dtod_async(
+                self.sc.gdp_tail.ptr(),
+                self.burst_tail.as_ref().unwrap().ptr(),
+                self.sc.gdp_tail.len(),
+                &self.stream,
+            )?;
+            let toks: Vec<i32> = batch[..eff_keep].iter().map(|&t| t as i32).collect();
+            self.sc.tokens.write_async(0, bytemuck::cast_slice(&toks), &self.stream)?;
+            self.sc.pos.write_async(0, &(self.history.len() as i32).to_le_bytes(), &self.stream)?;
+            self.launch_batch_body(eff_keep, 0)?;
+        }
+        self.history.extend_from_slice(&batch[..eff_keep]);
+        Ok(())
+    }
+
     pub fn generate_stream(
         &mut self,
         ids: &[u32],
         max_new: usize,
         sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.generate_stream_inner(ids, max_new, sample, None, &[], false, sink)
+    }
+
+    /// Generate at most `max_new` tokens after `ids`, with lossless greedy `BurstEdit` /
+    /// `"prediction"` (`M <= 8`) speculative verification when `sample` is greedy and
+    /// `LUNATIC_NO_BURST` is not set.
+    pub fn generate_stream_with_burst(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.generate_stream_inner(ids, max_new, sample, prediction_tokens, shadow_views, true, sink)
+    }
+
+    fn generate_stream_inner(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        allow_burst: bool,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
         ensure!(!ids.is_empty(), "empty prompt");
@@ -2323,15 +2453,105 @@ impl Dory2Cuda {
             Some((cfg, _)) => sample_host_logits(&logits, cfg, &mut rng),
             None => argmax(&logits),
         };
-        loop {
-            out.push(tok);
-            if !sink(tok)
-                || self.cfg.eos_ids.contains(&tok)
-                || out.len() >= max_new
-                || self.history.len() >= self.ctx_cap
-            {
-                break;
+        out.push(tok);
+        if !sink(tok)
+            || self.cfg.eos_ids.contains(&tok)
+            || out.len() >= max_new
+            || self.history.len() >= self.ctx_cap
+        {
+            return Ok((out, stats));
+        }
+
+        let use_burst = allow_burst
+            && sampling.is_none()
+            && !env_flag("LUNATIC_NO_BURST")
+            && model::suffix::suffix_enabled()
+            && self.chunk >= 2;
+        if use_burst {
+            let mut drafter = model::burst_draft::ShadowBurstDrafter::new(
+                &self.history,
+                prediction_tokens,
+                shadow_views,
+            );
+            let mut gov = model::burst_draft::SpecGovernor::new();
+            let max_draft = (self.chunk - 1).min(7);
+            while out.len() < max_new && self.history.len() < self.ctx_cap {
+                let cap = crate::host::max_burst_draft_tokens(out.len(), max_new, self.history.len(), self.ctx_cap)
+                    .min(max_draft);
+                if let Some(prop) = (cap > 0)
+                    .then(|| drafter.propose(tok, cap))
+                    .flatten()
+                    .filter(|p| gov.allow_spec(p))
+                {
+                    let n_draft = prop.tokens.len();
+                    let mut batch = Vec::with_capacity(1 + n_draft);
+                    batch.push(tok);
+                    batch.extend_from_slice(&prop.tokens);
+                    let tv = Instant::now();
+                    let preds = self.verify_burst_batch(&batch)?;
+                    let n_acc = (0..n_draft).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    let bonus = preds[n_acc];
+
+                    let mut stopped_at: Option<usize> = None;
+                    for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
+                        out.push(dt);
+                        if !sink(dt) || self.cfg.eos_ids.contains(&dt) || out.len() >= max_new {
+                            stopped_at = Some(j + 1);
+                            break;
+                        }
+                    }
+                    let eff_keep = stopped_at.unwrap_or(n_acc + 1);
+                    self.commit_burst_batch(&batch, eff_keep)?;
+                    let elapsed = tv.elapsed().as_secs_f64();
+                    stats.verify_secs += elapsed;
+                    stats.rounds += 1;
+                    stats.drafted += n_draft;
+                    stats.accepted += n_acc;
+                    drafter.record_outcome(&prop, n_acc, bonus);
+                    drafter.push_committed(&batch[..eff_keep]);
+                    gov.record_spec_step(elapsed * 1e3, eff_keep);
+
+                    if stopped_at.is_some() || out.len() >= max_new {
+                        break;
+                    }
+                    tok = bonus;
+                    out.push(tok);
+                    if !sink(tok)
+                        || self.cfg.eos_ids.contains(&tok)
+                        || out.len() >= max_new
+                        || self.history.len() >= self.ctx_cap
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                let tv = Instant::now();
+                let next = if fast_greedy {
+                    self.step_greedy(tok)?
+                } else {
+                    logits = self.step(tok)?;
+                    argmax(&logits)
+                };
+                let elapsed = tv.elapsed().as_secs_f64();
+                stats.verify_secs += elapsed;
+                stats.rounds += 1;
+                drafter.push_committed(&[tok]);
+                gov.record_plain_step(elapsed * 1e3);
+                tok = next;
+                out.push(tok);
+                if !sink(tok)
+                    || self.cfg.eos_ids.contains(&tok)
+                    || out.len() >= max_new
+                    || self.history.len() >= self.ctx_cap
+                {
+                    break;
+                }
             }
+            return Ok((out, stats));
+        }
+
+        loop {
             let tv = Instant::now();
             tok = if fast_greedy {
                 self.step_greedy(tok)?
@@ -2344,6 +2564,14 @@ impl Dory2Cuda {
             };
             stats.rounds += 1;
             stats.verify_secs += tv.elapsed().as_secs_f64();
+            out.push(tok);
+            if !sink(tok)
+                || self.cfg.eos_ids.contains(&tok)
+                || out.len() >= max_new
+                || self.history.len() >= self.ctx_cap
+            {
+                break;
+            }
         }
         Ok((out, stats))
     }

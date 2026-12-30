@@ -491,7 +491,9 @@ impl CudaGraph {
             Self::Hunyuan(r) => r
                 .generate_stream_with_burst(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
-            Self::Dory2(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Dory2(r) => r
+                .generate_stream_with_burst(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+                .map(|(_, st)| st),
             Self::Neutrino(r) => {
                 r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
             }

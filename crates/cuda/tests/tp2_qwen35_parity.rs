@@ -685,3 +685,47 @@ fn qwen35_calibrated_dflash_tree_matches_plain_m1_exact() -> Result<()> {
     }
     res
 }
+
+#[test]
+fn tp2_qwen35_burst_edit_matches_plain_greedy() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    init()?;
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_qwen35_tp2_burst.gguf");
+    let sc_path = gguf_path.with_extension("qsc");
+    build_toy_qwen35(&gguf_path, Head::Separate)?;
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let n_dev = Device::count()?;
+    let prompt: Vec<u32> = vec![3, 7, 11, 19, 23, 29, 31, 37];
+    let mut eng = if n_dev >= 2 {
+        CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 2, Some("0,1"))?
+    } else {
+        CudaEngine::open_qwen35_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 0)?
+    };
+    let (plain_out, plain_st) = eng.generate_stream(&prompt, 24, None, &mut |_| true)?;
+    assert_eq!(plain_out.len(), 24);
+
+    eng.reset()?;
+    let (burst_out, burst_st) =
+        eng.chat_stream_with_prediction(&prompt, 24, None, Some(&plain_out), &[], &mut |_| true)?;
+    assert_eq!(burst_out, plain_out, "Qwen35 TP=2 BurstEdit diverged from plain TP=2");
+    assert!(burst_st.accepted > 0, "expected Qwen35 TP=2 BurstEdit to accept drafted tokens");
+    assert!(burst_st.rounds < plain_st.rounds);
+
+    // Partial mismatch + early disconnect must not deadlock rank 1.
+    let mut partial = plain_out.clone();
+    partial[6] = (partial[6] + 1) % 256;
+    eng.reset()?;
+    let mut seen = 0usize;
+    let (short_out, _) = eng.chat_stream_with_prediction(&prompt, 24, None, Some(&partial), &[], &mut |_| {
+        seen += 1;
+        seen < 12
+    })?;
+    assert_eq!(short_out, plain_out[..12]);
+    Ok(())
+}

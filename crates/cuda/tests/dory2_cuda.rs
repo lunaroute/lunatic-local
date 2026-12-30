@@ -1182,3 +1182,34 @@ fn dory2_fast_kernels_match_generic_and_step_greedy() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn dory2_cuda_burst_edit_matches_plain_greedy() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let ord = 0usize;
+    let t = toy();
+    let p = prompt();
+    let mut eng = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (plain, plain_st) = eng.generate_stream(&p, 24, None, &mut |_| true)?;
+    assert_eq!(plain.len(), 24);
+    assert_eq!(plain_st.rounds, 23);
+
+    // 1. Exact prediction match -> full BurstEdit acceleration + bit-exact token parity.
+    let mut eng1 = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (burst_exact, st_exact) = eng1.generate_stream_with_burst(&p, 24, None, Some(&plain), &[], &mut |_| true)?;
+    assert_eq!(burst_exact, plain, "Dory2 BurstEdit exact prediction diverged from plain M=1");
+    assert!(st_exact.accepted > 0, "expected Dory2 BurstEdit to accept drafted tokens");
+    assert!(st_exact.rounds < plain_st.rounds, "expected fewer rounds ({} < {})", st_exact.rounds, plain_st.rounds);
+
+    // 2. Partially corrupted prediction (exercises rollback + partial replay!) -> still bit-exact!
+    let mut partial = plain.clone();
+    partial[5] = (partial[5] + 1) % 288;
+    partial[14] = (partial[14] + 2) % 288;
+    let mut eng2 = engine(ord, &t, opts(CTX, 2, 4, 32))?;
+    let (burst_partial, st_partial) = eng2.generate_stream_with_burst(&p, 24, None, Some(&partial), &[], &mut |_| true)?;
+    assert_eq!(burst_partial, plain, "Dory2 BurstEdit partial-accept rollback diverged from plain M=1");
+    assert!(st_partial.drafted > 0, "expected Dory2 BurstEdit to draft on partial prediction");
+    Ok(())
+}

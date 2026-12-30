@@ -927,6 +927,7 @@ enum FlRank1Cmd {
     AttachDFlashWorker { model_path: std::path::PathBuf },
     GenerateGreedy { ids: Vec<u32>, max_new: usize, gate: Arc<TpSinkGate> },
     GenerateDFlash { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
+    GenerateBurst { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
     VramUsed,
     Shutdown,
 }
@@ -1000,6 +1001,9 @@ impl Tp2Flint {
                         }
                         FlRank1Cmd::GenerateDFlash { ids, max_new, draft_sync } => rank1
                             .generate_stream_dflash_synced(&ids, max_new, (&draft_sync, false), &mut |_| true)
+                            .map(|_| FlRank1Ack::Ok),
+                        FlRank1Cmd::GenerateBurst { ids, max_new, draft_sync } => rank1
+                            .generate_stream_burst_synced(&ids, max_new, None, &[], (&draft_sync, false), &mut |_| true)
                             .map(|_| FlRank1Ack::Ok),
                         FlRank1Cmd::VramUsed => Ok(FlRank1Ack::Vram(rank1.vram_used_bytes())),
                     };
@@ -1142,6 +1146,7 @@ enum Q35Rank1Cmd {
     EvalLogitsMm { segs: Vec<OwnedSegment> },
     PrefillMm { segs: Vec<OwnedSegment> },
     GenerateMmGreedy { segs: Vec<OwnedSegment>, max_new: usize, gate: Arc<TpSinkGate> },
+    GenerateBurst { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
     VramUsed,
     Shutdown,
 }
@@ -1240,6 +1245,9 @@ impl Tp2Qwen35 {
                         }
                         Q35Rank1Cmd::GenerateDFlash { ids, max_new, tree_sync } => rank1
                             .generate_stream_dflash_tree_synced(&ids, max_new, (&tree_sync, false), &mut |_| true)
+                            .map(|_| Q35Rank1Ack::Ok),
+                        Q35Rank1Cmd::GenerateBurst { ids, max_new, draft_sync } => rank1
+                            .generate_stream_burst_synced(&ids, max_new, None, &[], (&draft_sync, false), &mut |_| true)
                             .map(|_| Q35Rank1Ack::Ok),
                         Q35Rank1Cmd::VramUsed => Ok(Q35Rank1Ack::Vram(rank1.vram_used_bytes())),
                     };
@@ -4253,6 +4261,70 @@ impl CudaEngine {
                             },
                         )?;
                         (out, st)
+                    }
+                    Self::FlintTp2(tp)
+                        if greedy
+                            && !tp.rank0.has_dflash()
+                            && !crate::runner::env_flag("LUNATIC_NO_BURST")
+                            && model::suffix::suffix_enabled() =>
+                    {
+                        let draft_sync = Arc::new(crate::qwen4::TpDraftSync::new());
+                        tp.cmd_tx.send(FlRank1Cmd::GenerateBurst {
+                            ids: suffix.to_vec(),
+                            max_new,
+                            draft_sync: Arc::clone(&draft_sync),
+                        })?;
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let r0 = tp.rank0.generate_stream_burst_synced(
+                            suffix,
+                            max_new,
+                            prediction_tokens,
+                            shadow_views,
+                            (&draft_sync, true),
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        );
+                        if r0.is_err() {
+                            draft_sync.abort();
+                        }
+                        let r1 = tp.wait_ok();
+                        r1?;
+                        (out, r0?)
+                    }
+                    Self::Qwen35Tp2(tp)
+                        if greedy
+                            && !tp.rank0.has_dflash()
+                            && !(tp.rank0.has_mtp && tp.n_draft > 0 && prediction_tokens.is_none())
+                            && tp.rank0.n_state_slots >= 5
+                            && !crate::runner::env_flag("LUNATIC_NO_BURST")
+                            && model::suffix::suffix_enabled() =>
+                    {
+                        let draft_sync = Arc::new(crate::qwen4::TpDraftSync::new());
+                        tp.cmd_tx.send(Q35Rank1Cmd::GenerateBurst {
+                            ids: suffix.to_vec(),
+                            max_new,
+                            draft_sync: Arc::clone(&draft_sync),
+                        })?;
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let r0 = tp.rank0.generate_stream_burst_synced(
+                            suffix,
+                            max_new,
+                            prediction_tokens,
+                            shadow_views,
+                            (&draft_sync, true),
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        );
+                        if r0.is_err() {
+                            draft_sync.abort();
+                        }
+                        let r1 = tp.wait_ok();
+                        r1?;
+                        (out, r0?)
                     }
                     _ => self.generate_stream(suffix, max_new, sample, sink)?,
                 };
