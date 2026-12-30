@@ -351,9 +351,10 @@ const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
 
 // MoE Qwen3.6 NVFP4 GGUF: CUDA plus Linux Vulkan — AMD RDNA 3/3.5 (verified Qwen3.6-35B-A3B-NVFP4.gguf
 // with per-expert & shared-expert `.scale` companions on Radeon 890M) and Intel Arc XMX (verified on
-// Arc B390 with the `.scale`-free 18.35 GiB `FreedomAISVR` NVFP4 GGUF; the 20.95 GiB `.scale` file
-// needs ~21.9 GiB resident and NVMe MoE streaming refuses per-expert `.scale` without pinned params,
-// so it does not fit a 23 GiB heap). HF NVFP4 dirs stay CUDA-only.
+// Arc B390 with the `.scale`-free 18.35 GiB `FreedomAISVR` NVFP4 GGUF resident, and the 20.95 GiB
+// per-expert `.scale` file via NVMe MoE streaming — its sidecar pins expert params so the streamed
+// id word carries the logical expert id the per-expert scale is indexed by). HF NVFP4 dirs stay
+// CUDA-only.
 const QWEN35_MOE_NVFP4_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -756,7 +757,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: QWEN35_MOE_NVFP4_HW,
-                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M), Intel Arc B390 XMX (`.scale`-free 18.35 GiB FreedomAISVR file: 77 tok/s decode, 1,063 tok/s prefill) & Blackwell/GB10",
+                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M), Intel Arc B390 XMX (`.scale`-free 18.35 GiB FreedomAISVR file resident: 77 tok/s decode, 1,063 tok/s prefill; 20.95 GiB `.scale` file via NVMe streaming: 18.4 tok/s decode, 755 tok/s prefill) & Blackwell/GB10",
             },
             QuantEntry {
                 name: "UD-IQ2_M",

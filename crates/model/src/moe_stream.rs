@@ -132,6 +132,16 @@ fn available_disk_bytes(path: & std::path::Path) -> Option<u64> {
     None
 }
 
+/// True when any routed-expert tensor has a `.scale` companion (per-expert NVFP4 scales).
+/// Streaming indexes the per-expert scale by the *logical* expert id, which the streamed id word
+/// (`slot_id | logical_eid << 16`) only carries when the bundle pins its expert params — so a
+/// sidecar for such a model must be built with `pin_params = Some(true)`.
+pub fn routed_experts_need_pinned_params(g: &Gguf) -> bool {
+    g.tensors
+        .iter()
+        .any(|t| t.name.strip_suffix(".scale").is_some_and(|stem| stem.contains("exps")))
+}
+
 /// Open or atomically build `<model>.moe.qsc` v2 for streaming MoE execution.
 /// Automatically selects `direct_gguf = true` (trunk-only ~2 GiB `.moe.qsc` + direct `F_NOCACHE` GGUF expert streaming,
 /// saving ~18-20 GiB of disk & 85s of first-boot build!) when free disk space `< 1.35 * model_bytes` or `LUNATIC_MOE_DIRECT_GGUF=1`.
@@ -154,6 +164,9 @@ pub fn open_or_build_moe_sidecar(g: &Gguf, align: u64, gpu_working_set_bytes: u6
         };
         let pin_params = if direct_gguf {
             Some(false)
+        } else if routed_experts_need_pinned_params(g) {
+            // Per-expert NVFP4 `.scale` needs the logical expert id in the streamed id word.
+            Some(true)
         } else if gpu_working_set_bytes > trunk_b.saturating_add(10u64 << 30) && routed_b > 0 {
             Some(true)
         } else {
@@ -2738,5 +2751,57 @@ impl Drop for ModelMoeStreamer {
         if self.shutdown().is_ok() {
             let _ = self.flush_profile();
         }
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::routed_experts_need_pinned_params;
+    use gguf::Gguf;
+
+    fn gguf_with(path: &std::path::Path, names: &[&str]) {
+        let align = 32usize;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(names.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // one KV: general.alignment
+        let k = "general.alignment";
+        buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k.as_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&(align as u32).to_le_bytes());
+        let mut off = 0usize;
+        for n in names {
+            buf.extend_from_slice(&(n.len() as u64).to_le_bytes());
+            buf.extend_from_slice(n.as_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&(off as u64).to_le_bytes());
+            off += align;
+        }
+        while buf.len() % align != 0 {
+            buf.push(0);
+        }
+        buf.resize(buf.len() + off, 0);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn detects_per_expert_scale_companions() {
+        let dir = std::env::temp_dir().join(format!("moe_pin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("exps_scale.gguf");
+        gguf_with(&p, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_gate_exps.scale"]);
+        assert!(routed_experts_need_pinned_params(&Gguf::open(&p).unwrap()));
+        let p2 = dir.join("dense_scale.gguf");
+        gguf_with(&p2, &["blk.0.ffn_gate.weight", "blk.0.ffn_gate.scale"]);
+        assert!(!routed_experts_need_pinned_params(&Gguf::open(&p2).unwrap()));
+        let p3 = dir.join("shexp_scale.gguf");
+        gguf_with(&p3, &["blk.0.ffn_gate_shexp.weight", "blk.0.ffn_gate_shexp.scale"]);
+        assert!(!routed_experts_need_pinned_params(&Gguf::open(&p3).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

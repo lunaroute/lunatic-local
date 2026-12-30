@@ -300,13 +300,13 @@ Measured on the 31 GiB laptop (`--ctx 4096`, warm, greedy; `--no-draft` unless n
 So MoE NVFP4 is ~2.2× the decode speed and ~8 % the prefill of the `UD-IQ4_XS` MoE baseline on the
 Arc; answers are coherent ("the capital of France … Paris", "the fox").
 
-**Blocked on this 23 GiB heap — the `.scale`-companion NVFP4 GGUF (`knoopx/Qwen3.6-35B-A3B-NVFP4-GGUF`,
-20.95 GiB file, 280 NVFP4 tensors each with a `.scale`):**
-- with `--moe-stream off`: `MoE needs 23506489088 bytes, 20518640026 available (short by 2987849062)`
-  — the experts alone need ~21.9 GiB, more than the heap leaves after the rest of the model;
-- with the default `--moe-stream auto`: streaming is selected and refused by
-  `ExpsW::from_stream` — *"NVMe MoE streaming with per-expert NVFP4 .scale tensors requires pinned
-  expert params"* (the packed stream id word only carries the logical expert id when params are
-  pinned, which NVFP4's param size ratio does not trigger). That path was never exercised on the
-  60 GiB Radeon 890M (resident); enabling NVMe streaming for per-expert `.scale` NVFP4 is a
-  follow-up.
+**The `.scale`-companion NVFP4 GGUF (`knoopx/Qwen3.6-35B-A3B-NVFP4-GGUF`, 20.95 GiB file, 280 NVFP4
+tensors each with a `.scale`, 120 of them per-expert F32 `[256]`) does not fit resident on a 23 GiB
+heap** (`--moe-stream off`: *"MoE needs 23506489088 bytes, 20518640026 available"*), so it runs via
+**NVMe MoE streaming** (`--moe-stream auto`, `vulkan (qwen35moe+moe-stream)`): the sidecar pins the
+expert params (`pin_params = Some(true)` whenever routed experts carry `.scale` companions, so the
+streamed id word `slot_id | logical_eid << 16` carries the logical expert id the per-expert scale is
+indexed by; `moe-stream: 14676393984 bytes in 4 groups, non-pool 6278 MiB`). Measured streamed:
+624-token prefill **`755 tok/s`** (`first_ms 827`), decode **`18.4 tok/s`** (54.4 ms/tok; NVMe
+expert reads per token) — coherent ("the fox", "Paris"). Resident `.scale`-free file above stays
+the fast path (`76.9 tok/s`).

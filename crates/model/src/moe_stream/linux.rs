@@ -715,6 +715,12 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
     if compact {
         return attempt(true, Some(false));
     }
+    if crate::moe_stream::routed_experts_need_pinned_params(g) {
+        // Per-expert NVFP4 `.scale` is indexed by the logical expert id, which only the pinned-params
+        // streamed id word carries — an unpinned (or compact) bundle would fail at load.
+        let pinned = attempt(false, Some(true))?;
+        return Ok(pinned);
+    }
     let result = attempt(false, None).or_else(|_| attempt(false, Some(false)));
     if explicit.is_ok() {
         result
