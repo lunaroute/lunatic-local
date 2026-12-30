@@ -551,9 +551,10 @@ impl<'a> LinearWeightRef<'a> {
         let base_mode = mode & 15;
         let w_flag = if is_mxfp8 { 16 } else { 0 };
 
-        // 1a. Ampere (`!has_fp8_hw()`, e.g. sm_86 RTX A6000 / 3090): direct `W8(E4M3/MXFP8) x A16(BF16)`
-        //     `128x128x64` `HMMA.16816.F32.BF16` — skips `ink2_mxfp8_quant_x` and inner-loop E4M3 dequant!
-        if !kernels.sm.has_fp8_hw()
+        // 1a. Pre-Blackwell (`!has_nvfp4_hw()`, e.g. sm_86 RTX 3090 / sm_89 RTX 4090): direct
+        //     `W8(E4M3/MXFP8) x A16(BF16)` `128x128x64` `HMMA.16816.F32.BF16` — avoids software-emulated
+        //     `QMMA.SF.16832` (`#if LF_ARCH >= 1200`), skips `ink2_mxfp8_quant_x`, and enables Split-K!
+        if !kernels.sm.has_nvfp4_hw()
             && m > 16
             && (k >= 1024 || n >= 2048)
             && k.is_multiple_of(64)

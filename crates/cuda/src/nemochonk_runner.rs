@@ -1645,7 +1645,7 @@ impl NemoChonkCuda {
         let tk_row_bytes = topk * 4;
         let use_amp_h4 = seq_cap >= 128
             && m <= MAX_SPEC_W
-            && !self.sm.has_fp8_hw()
+            && !self.sm.has_nvfp4_hw()
             && self.cfg.dsa_n_heads == 4
             && self.cfg.dsa_head_dim == 128
             && !env_flag("LUNATIC_NO_AMP_INDEXER");

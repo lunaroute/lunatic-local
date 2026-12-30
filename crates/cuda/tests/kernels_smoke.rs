@@ -1883,6 +1883,8 @@ fn rtx5060ti_16gib_and_36sm_policies() {
     assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 16 << 20, false, false));
     assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 36, 32 << 20, false, true));
     assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm120a, 170, 96 << 20, false, false));
+    assert!(!cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm89, 128, 72 << 20, false, false));
+    assert!(cuda::runner::should_enable_l2_prefetch(cuda::runtime::Sm::Sm89, 128, 72 << 20, true, false));
     assert!(cuda::runner::should_auto_fp8_kv(16 * GIB, 1, 32_768));
     assert!(!cuda::runner::should_auto_fp8_kv(32 * GIB, 1, 32_768));
 }
@@ -1899,6 +1901,7 @@ fn glimmer_q4k_enables_64x128_prefill_and_tree_verify_on_blackwell_sm120a() {
     assert_eq!(cuda::glimmer_q4k::glimmer_tree_inv_temp_for(Sm::Sm120a, 16, 2, true), None);
     assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm120a, 2048, 40, 6656, 1));
     assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm86, 2048, 512, 6656, 0));
+    assert!(cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm89, 2048, 512, 6656, 0));
     assert!(!cuda::glimmer_q4k::glimmer_use_64x128_prefill(Sm::Sm120a, 2000, 40, 6656, 1));
 }
 

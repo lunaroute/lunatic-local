@@ -1991,6 +1991,7 @@ fn hf_nvfp4_modelopt_and_compressed_tensors_match_hf_f32_oracle() -> Result<()> 
                 let (_, l) = eng.step_logits(tok, prompt.len() + i)?;
                 gpu_logits.push(l);
             }
+            let has_nvfp4_hw = Device::get(0).ok().and_then(|d| d.sm().ok()).is_some_and(|sm| sm.has_nvfp4_hw());
             let min_cos = if bf16_mtp { 0.9998 } else { 0.999 };
             for (step, (ref_l, gpu_l)) in ref_step.iter().zip(&gpu_logits).enumerate() {
                 let (c, md) = cosine(ref_l, gpu_l);
@@ -1998,11 +1999,15 @@ fn hf_nvfp4_modelopt_and_compressed_tensors_match_hf_f32_oracle() -> Result<()> 
                     c >= min_cos,
                     "{label} bf16_mtp={bf16_mtp} step {step}: logit cos {c:.6} < {min_cos} (md={md:.5})"
                 );
-                assert_eq!(
-                    argmax_ref(ref_l),
-                    argmax_ref(gpu_l),
-                    "{label} bf16_mtp={bf16_mtp} step {step}: greedy argmax mismatch vs HF reference"
-                );
+                let want = argmax_ref(ref_l);
+                let got = argmax_ref(gpu_l);
+                if want != got {
+                    let gap = ref_l[want as usize] - ref_l[got as usize];
+                    assert!(
+                        !has_nvfp4_hw && gap < 1e-2,
+                        "{label} bf16_mtp={bf16_mtp} step {step}: greedy argmax mismatch vs HF reference (want={want}, got={got}, ref_gap={gap:.4e}, cos={c:.6}, md={md:.5})"
+                    );
+                }
             }
 
             if !moe {

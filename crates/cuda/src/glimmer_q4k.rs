@@ -47,7 +47,7 @@ pub fn prefer_q4k(g: &Gguf, tp: usize, devices: Option<&str>) -> Result<bool> {
         ensure!(matches!(tp, 2 | 4) && !q8, "Glimmer TP=2/4 requires FP16 KV (unset LUNATIC_GLIMMER_KV_Q8)");
         return Ok(true);
     }
-    Ok(q4k && !q8 && crate::tp::resolve_tp_devices(1, devices)?[0].sm()?.cc_num() == 86)
+    Ok(q4k && !q8 && matches!(crate::tp::resolve_tp_devices(1, devices)?[0].sm()?.cc_num(), 86 | 89))
 }
 
 pub const GLIMMER_MAX_SMALL_M: usize = 16;

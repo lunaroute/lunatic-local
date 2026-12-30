@@ -158,13 +158,13 @@ pub const AUTO_FP8_KV_CTX_THRESHOLD: usize = 196_608;
 /// Enable side-stream L2 prefetch on Blackwell GPUs with `>= 32 MiB` L2 (proven `+4.3%` on 2x RTX 5060 Ti
 /// 32 MiB L2 Inkling speculative decode and `+2.4%` plain decode) unless disabled via `INK_NO_L2_PREFETCH=1`.
 pub fn should_enable_l2_prefetch(sm: Sm, _sm_count: u32, l2_bytes: usize, force_on: bool, force_off: bool) -> bool {
-    if force_off || !sm.has_clusters() {
+    if force_off || !sm.has_cp_async() {
         return false;
     }
     if force_on {
         return true;
     }
-    l2_bytes >= (32 << 20)
+    sm.has_clusters() && l2_bytes >= (32 << 20)
 }
 
 /// Auto-enable FP8/INT8 KV cache on `< 20 GiB` single-card GPUs (e.g. 1× RTX 5060 Ti 16GB)
@@ -6287,7 +6287,9 @@ impl InklingCuda {
             if env_default_on("LUNATIC_INK_VERIFY_SKIP_UNIT_RESCALE") {
                 gqa._pad |= 0x100000;
             }
-            let use_fp8_fa = (self.sm.has_fp8_hw() || self.force_fp8_prefill_attn)
+            // `ink2_gqa_prefill_fp8_tc` uses Blackwell `QMMA.SF.16832` (`#if LF_ARCH >= 1200`);
+            // on Ada (`sm_89`) and Ampere (`sm_86`) `ink2_gqa_prefill_tc` (HMMA BF16) is native.
+            let use_fp8_fa = (self.sm.has_nvfp4_hw() || self.force_fp8_prefill_attn)
                 && self.opts.fp8_prefill_attn_auto
                 && !is_local
                 && vslot.cache_mode == 2

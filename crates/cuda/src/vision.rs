@@ -1767,13 +1767,13 @@ impl VisionEncoderCuda {
         //    `split * N * M * 4` partial planes cost ~2.8 ms; below 16 the output is too small to split;
         //  - `split = clamp(ceil(4 * sm_count / ctas), 2, 4)`, capped by `K / 64` (>= 2 `BK` tiles per
         //    plane) and by the 48 MiB partial budget;
-        //  - `sm_86` only: the band and split ceiling above come from Ampere measurements, and the
+        //  - `sm_86` / `sm_89`: the band and split ceiling above come from Ampere/Ada measurements, and the
         //    Blackwell / GB10 targets keep their previous schedule untouched until measured there.
         let splitk_on = std::env::var("LUNATIC_VIT_SPLITK").ok().as_deref() != Some("0");
         let slots = 4 * self.kernels.sm_count as usize;
         let mut split = 1usize;
         if splitk_on
-            && self.kernels.sm.cc_num() == 86
+            && matches!(self.kernels.sm.cc_num(), 86 | 89)
             && !out_f16
             && (16..=160).contains(&ctas_128)
             && m_rows % 4 == 0
@@ -1887,13 +1887,13 @@ impl VisionEncoderCuda {
             }
         }
 
-        // Split-K: same rule as the F16 path (`sm_86`, `!out_f16` only).
+        // Split-K: same rule as the F16 path (`sm_86` / `sm_89`, `!out_f16` only).
         let ctas = m_rows.div_ceil(128) * n_tok.div_ceil(128);
         let splitk_on = std::env::var("LUNATIC_VIT_SPLITK").ok().as_deref() != Some("0");
         let slots = 4 * self.kernels.sm_count as usize;
         let mut split = 1usize;
         if splitk_on
-            && self.kernels.sm.cc_num() == 86
+            && matches!(self.kernels.sm.cc_num(), 86 | 89)
             && !out_f16
             && (16..=160).contains(&ctas)
             && m_rows % 4 == 0

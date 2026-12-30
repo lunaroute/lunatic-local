@@ -6418,7 +6418,11 @@ impl Qwen35Cuda {
         n_draft: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        if !self.has_mtp || n_draft == 0 || !(self.tok_hist.is_empty() || self.mtp_kv_len + 1 == self.tok_hist.len()) {
+        if !self.has_mtp
+            || n_draft == 0
+            || self.dflash.is_some()
+            || !(self.tok_hist.is_empty() || self.mtp_kv_len + 1 == self.tok_hist.len())
+        {
             return self.generate_stream(prompt, max_new, None, sink);
         }
         let nd = n_draft.min(1); // clean exact 1-draft verified loop (zero chain drift!)
