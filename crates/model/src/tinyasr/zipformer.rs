@@ -3,7 +3,7 @@
 
 use super::fbank::Fbank;
 use super::kernels::{
-    exp, gemm_attn_qk, gemm_attn_wv, log_sum_exp, sigmoid, sigmoid_gate_mul_inplace,
+    add_tanh_into, exp, gemm_attn_qk, gemm_attn_wv, log_sum_exp, max_slice, sigmoid, sigmoid_gate_mul_inplace,
     softmax_inplace, swoosh_l_inplace, swoosh_r_inplace, tanh, tanh_mul_inplace, vec_add_inplace,
     vec_axpy_inplace, vec_fmadd_slice_inplace, Linear, Packed, Quant, Weight,
 };
@@ -1342,16 +1342,13 @@ impl PackModel {
         dec.out = self.decoder_out(&dec.ctx, &dec.h, dec.lang);
     }
 
-    fn joint_rows(&self, ep: &[f32], i: usize, decs: &[&Decoding]) -> Vec<f32> {
+    fn joint_rows_into(&self, ep: &[f32], i: usize, hyps: &[Hyp], h: &mut Vec<f32>) {
         let jd = self.joiner.enc.n();
-        let mut h = Vec::with_capacity(decs.len() * jd);
+        h.resize(hyps.len() * jd, 0.0);
         let e = &ep[i * jd..(i + 1) * jd];
-        for dec in decs {
-            for (&ev, &ov) in e.iter().zip(&dec.out) {
-                h.push(tanh(ev + ov));
-            }
+        for (idx, hy) in hyps.iter().enumerate() {
+            add_tanh_into(&mut h[idx * jd..(idx + 1) * jd], e, &hy.dec.out);
         }
-        h
     }
 
     pub fn head_on(&self, enc: &[f32], te: usize, lang: usize) -> (Vec<Token>, Option<f32>) {
@@ -1488,27 +1485,40 @@ impl PackModel {
             pending: false,
         }];
         let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1);
+        let mut hrows: Vec<f32> = Vec::new();
+        let mut lg: Vec<f32> = Vec::new();
+        let vn = out.n();
         for i in 0..t {
             cand.clear();
             let nh = hyps.len();
-            let dec_refs: Vec<&Decoding> = hyps.iter().map(|h| &h.dec).collect();
-            let hrows = self.joint_rows(&ep, i, &dec_refs);
-            let lg = out.run(&hrows, nh);
-            let vn = lg.len() / nh;
+            self.joint_rows_into(&ep, i, &hyps, &mut hrows);
+            lg.resize(nh * vn, 0.0);
+            out.run_into(&hrows, nh, &mut lg);
             for (hi, hy) in hyps.iter().enumerate() {
                 let logit = &lg[hi * vn..(hi + 1) * vn];
-                let m = logit.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let m = max_slice(logit);
                 let lse = log_sum_exp(logit, m);
+                let base = hy.logp - lse;
+                let mut thresh_v = if cand.len() < beam {
+                    f32::NEG_INFINITY
+                } else {
+                    cand[beam - 1].0 - base
+                };
                 for (k, &v) in logit.iter().enumerate() {
-                    let score = hy.logp + v - lse;
-                    if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
-                        let pos = cand
-                            .iter()
-                            .position(|c| score.total_cmp(&c.0).is_gt())
-                            .unwrap_or(cand.len());
-                        cand.insert(pos, (score, hi, k, v - lse));
-                        if cand.len() > beam {
-                            cand.pop();
+                    if v > thresh_v || cand.len() < beam {
+                        let score = base + v;
+                        if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
+                            let pos = cand
+                                .iter()
+                                .position(|c| score.total_cmp(&c.0).is_gt())
+                                .unwrap_or(cand.len());
+                            cand.insert(pos, (score, hi, k, v - lse));
+                            if cand.len() > beam {
+                                cand.pop();
+                            }
+                            if cand.len() == beam {
+                                thresh_v = cand[beam - 1].0 - base;
+                            }
                         }
                     }
                 }
@@ -1569,8 +1579,12 @@ impl PackModel {
         };
         let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
         let mut done: Vec<Hyp> = Vec::new();
-        let mut lt = Vec::new();
         let mut ld = Vec::new();
+        let mut hrows: Vec<f32> = Vec::new();
+        let mut lgall: Vec<f32> = Vec::new();
+        let mut ldall: Vec<f32> = Vec::new();
+        let vn = out.n();
+        let dn = dur.n();
         let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
         let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
         buckets[0] = vec![Hyp {
@@ -1596,24 +1610,33 @@ impl PackModel {
                 }
                 let mut stay: Vec<Hyp> = Vec::new();
                 let nh = cur.len();
-                let dec_refs: Vec<&Decoding> = cur.iter().map(|h| &h.dec).collect();
-                let hrows = self.joint_rows(&ep, i, &dec_refs);
-                let lgall = out.run(&hrows, nh);
-                let ldall = dur.run(&hrows, nh);
-                let (vn, dn) = (lgall.len() / nh, ldall.len() / nh);
+                self.joint_rows_into(&ep, i, &cur, &mut hrows);
+                lgall.resize(nh * vn, 0.0);
+                ldall.resize(nh * dn, 0.0);
+                out.run_into(&hrows, nh, &mut lgall);
+                dur.run_into(&hrows, nh, &mut ldall);
                 for (hi, hy) in cur.iter().enumerate() {
-                    lsm_into(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
+                    let logit = &lgall[hi * vn..(hi + 1) * vn];
+                    let m = max_slice(logit);
+                    let lse = log_sum_exp(logit, m);
                     lsm_into(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
-                    let kk = beam.min(lt.len());
+                    let kk = beam.min(vn);
                     top.clear();
-                    for (idx, &val) in lt.iter().enumerate() {
-                        if top.len() < kk || val > top.last().unwrap().0 {
+                    let mut thresh = f32::NEG_INFINITY;
+                    for (idx, &val) in logit.iter().enumerate() {
+                        if val > thresh || top.len() < kk {
                             let pos = top.iter().position(|&(v, _)| val > v).unwrap_or(top.len());
                             top.insert(pos, (val, idx));
                             if top.len() > kk {
                                 top.pop();
                             }
+                            if top.len() == kk {
+                                thresh = top[kk - 1].0;
+                            }
                         }
+                    }
+                    for entry in &mut top {
+                        entry.0 -= lse;
                     }
                     cand.clear();
                     for &(val, k) in &top {
@@ -1639,7 +1662,7 @@ impl PackModel {
                         let mut nh = hy.clone();
                         nh.logp = score;
                         if id != 0 {
-                            nh.toks.push(Token { id, frame: i as u32, logp: lt[k] });
+                            nh.toks.push(Token { id, frame: i as u32, logp: logit[k] - lse });
                             nh.pending = true;
                         }
                         if d == 0 {

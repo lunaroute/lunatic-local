@@ -14,16 +14,104 @@ thread_local! {
 }
 
 /// Minimum MACs/ops before fanning out to worker threads.
-/// Under x86_64 AVX2/AVX-512 SIMD, 100K ops finishes in <2 us on a single core.
-#[cfg(target_arch = "x86_64")]
+/// Under x86_64 AVX2/AVX-512 and AArch64 NEON+i8mm, <400K ops finishes in a few us on a single core.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MIN_PAR_WORK: usize = 400_000;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const MIN_PAR_WORK: usize = 100_000;
 
+#[cfg(target_os = "linux")]
+fn p_core_mask() -> Option<&'static (libc::cpu_set_t, usize)> {
+    static MASK: OnceLock<Option<(libc::cpu_set_t, usize)>> = OnceLock::new();
+    MASK.get_or_init(|| unsafe {
+        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed) != 0 {
+            return None;
+        }
+        let mut freqs: Vec<(usize, u64)> = Vec::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if !libc::CPU_ISSET(cpu, &allowed) {
+                continue;
+            }
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            if let Ok(s) = std::fs::read_to_string(&path) {
+                if let Ok(f) = s.trim().parse::<u64>() {
+                    if f > 0 {
+                        freqs.push((cpu, f));
+                    }
+                }
+            }
+        }
+        if freqs.len() < 2 {
+            return None;
+        }
+        let min_f = freqs.iter().map(|&(_, f)| f).min().unwrap_or(0);
+        let max_f = freqs.iter().map(|&(_, f)| f).max().unwrap_or(0);
+        if max_f <= min_f {
+            return None;
+        }
+        let cutoff = max_f.saturating_mul(95) / 100;
+        let mut pset: libc::cpu_set_t = std::mem::zeroed();
+        let mut count = 0usize;
+        for (cpu, f) in freqs {
+            if f >= cutoff {
+                libc::CPU_SET(cpu, &mut pset);
+                count += 1;
+            }
+        }
+        if count >= 2 {
+            Some((pset, count))
+        } else {
+            None
+        }
+    })
+    .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+struct AffinityGuard(Option<libc::cpu_set_t>);
+
+#[cfg(target_os = "linux")]
+impl AffinityGuard {
+    fn pin_p_cores(threads: usize) -> Self {
+        let Some((pmask, pcount)) = p_core_mask() else {
+            return Self(None);
+        };
+        if threads > *pcount {
+            return Self(None);
+        }
+        unsafe {
+            let mut prev: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut prev) != 0 {
+                return Self(None);
+            }
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), pmask) == 0 {
+                Self(Some(prev))
+            } else {
+                Self(None)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AffinityGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            unsafe {
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &prev);
+            }
+        }
+    }
+}
+
 pub fn with_threads<R>(threads: usize, body: impl FnOnce() -> R) -> R {
-    let prev = THREADS.with(|t| t.replace(threads.max(1)));
+    let t = threads.max(1);
+    #[cfg(target_os = "linux")]
+    let _affinity = AffinityGuard::pin_p_cores(t);
+    let prev = THREADS.with(|c| c.replace(t));
     let res = body();
-    THREADS.with(|t| t.set(prev));
+    THREADS.with(|c| c.set(prev));
     res
 }
 
@@ -98,6 +186,18 @@ impl Pool {
                 .name(format!("tinyasr-w{worker_id}"))
                 .spawn(move || {
                     IN_WORKER.with(|w| w.set(true));
+                    #[cfg(target_os = "linux")]
+                    if let Some((pmask, pcount)) = p_core_mask() {
+                        if worker_id + 1 < *pcount {
+                            unsafe {
+                                let _ = libc::sched_setaffinity(
+                                    0,
+                                    std::mem::size_of::<libc::cpu_set_t>(),
+                                    pmask,
+                                );
+                            }
+                        }
+                    }
                     let slot = &p.slots[worker_id];
                     let mut last_epoch = 0usize;
                     loop {

@@ -621,7 +621,15 @@ impl TinyAsrEngine {
         if std::env::var("LUNATIC_TINYASR_TIMING").is_ok_and(|v| v == "1") {
             #[cfg(target_arch = "x86_64")]
             let simd_tag = x86::X86Simd::active().as_str();
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let simd_tag = if std::arch::is_aarch64_feature_detected!("i8mm") {
+                "aarch64+i8mm"
+            } else if std::arch::is_aarch64_feature_detected!("dotprod") {
+                "aarch64+dotprod"
+            } else {
+                "aarch64+neon"
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let simd_tag = std::env::consts::ARCH;
             eprintln!(
                 "[tinyasr] simd={simd_tag} threads={threads} audio={audio_s:.2}s total={total_ms:.1}ms \
