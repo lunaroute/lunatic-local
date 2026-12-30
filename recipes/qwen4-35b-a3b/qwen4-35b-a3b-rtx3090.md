@@ -149,3 +149,25 @@ Measured on the same `AMD EPYC 7262` + RTX 3090 PCIe host (`driver 620.70.10`, C
 ```
 
 - **External `DFlash 2` Speculative Decoding (`1×` RTX 3090, `19.40 GiB` VRAM):** Pair with `dflash-Qwen4-35B-A3B-Q8_0.gguf` (`--draft` or sibling auto-discovery) for up to **`509.4 tok/s`** JSON (**`2.99×`**, `7.11 tok/rnd`), **`453.2 tok/s`** Python (`2.68×`), **`322.0 tok/s`** math (`1.91×`), and **`301 ms`** live `/v1/chat/completions` (128 tok JSON). See [`recipes/dflash-rtx3090.md`](../dflash-rtx3090.md).
+
+---
+
+## 6. Multi-Slot Concurrent Batching (`--slots 1..64` at `TP=2` and `TP=4`)
+
+`Qwen4-35B-A3B` GGUF supports `--slots 1..64` with `VramSharded` PLE and per-slot prefix snapshots at `--tp 1`, `--tp 2`, and `--tp 4` (requiring GPU-resident PLE and VRAM KV):
+
+```bash
+./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --tp 2 --devices 3,4 --slots 16 --ctx 8192 --no-draft --host 127.0.0.1 --port 8080
+```
+
+Measured on PCIe x16 RTX 3090s (`Qwen4-35B-A3B-UD-IQ4_XS`, `--slots 16 --ctx 8192 --no-draft`, `128` output tokens/req over `/v1/chat/completions`):
+
+| Concurrency | **`TP=2` (`18.0 GiB`/card)** | **`TP=4` (`11.8 GiB`/card)** |
+|---|---:|---:|
+| `C = 1` (`T = 0.0`) | `187.8 tok/s` (`0.68 s`) | `193.0 tok/s` (`0.66 s`) |
+| `C = 2` (`T = 0.0`) | **`309.0 tok/s`** (`0.83 s`) | **`340.2 tok/s`** (`0.75 s`) |
+| `C = 4` (`T = 0.0`) | **`425.6 tok/s`** (`1.20 s`) | **`469.8 tok/s`** (`1.09 s`) |
+| `C = 8` (`T = 0.0`) | **`536.4 tok/s`** (`1.91 s`) | **`614.6 tok/s`** (`1.67 s`) |
+| `C = 16` (`T = 0.0`) | **`647.6 tok/s`** (`3.16 s`, **3.45×**) | `566.3 tok/s` (early EOS on short rows) |
+| `C = 8 / 16` (`T = 0.6` sampled) | **`424.5 / 491.1 tok/s`** | **`480.1 / 499.6 tok/s`** |

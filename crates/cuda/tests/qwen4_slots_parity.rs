@@ -362,8 +362,65 @@ fn qwen4_tp1_engine_exposes_slots() -> Result<()> {
     assert_eq!(got, vec![want_a, want_b]);
     let step = eng.step_batched_slots(&[0, 2], &got, &[24, 9], &[None, None])?;
     assert_eq!(step.len(), 2);
-    let e = cuda::qwen4_slots::batch_slots_policy(4, 2, 1, false, false, false, 128).unwrap_err().to_string();
+    let e = cuda::qwen4_slots::batch_slots_policy(4, 3, 1, false, false, false, 128).unwrap_err().to_string();
     assert!(e.contains("--tp"), "{e}");
+    Ok(())
+}
+
+#[test]
+fn qwen4_tp2_batched_slots_parity() -> Result<()> {
+    if !have_gpu() || cuda::runtime::Device::count().unwrap_or(0) < 2 {
+        eprintln!("skipping qwen4 TP=2 slots test: fewer than 2 CUDA GPUs");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let mut tp2_single = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(
+        &g, &sc, 1024, 32, 0, Some(&shard2), PleModePref::GpuVram, 1, 2, Some("0,1"), 1,
+    )?;
+    let mut tp2 = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(
+        &g, &sc, 1024, 32, 0, Some(&shard2), PleModePref::GpuVram, 1, 2, Some("0,1"), 4,
+    )?;
+    assert_eq!(tp2.num_slots(), 4);
+    assert_eq!(tp2.slot_ctx_cap(), 1024);
+
+    let (a, b) = (prompt(24, 1), prompt(11, 5));
+    let tok_a = tp2_single.prefill(&a, false)?;
+    tp2_single.reset()?;
+    let mut tok_b = tp2_single.prefill(&b, false)?;
+    let mut tok2 = tp2.prefill_ragged_slots(&[(0, &a, None), (2, &b, None)])?;
+    assert_eq!(tok2, vec![tok_a, tok_b], "TP=2 prefill_ragged_slots greedy mismatch vs single-slot TP=2");
+
+    // Verify 4 steps of batched decode against single-slot TP=2 on prompt b (slot 2)
+    let mut pos = [24usize, 11usize];
+    for step in 0..4 {
+        tok_b = tp2_single.step_m1(tok_b, pos[1])?;
+        tok2 = tp2.step_batched_slots(&[0, 2], &tok2, &pos, &[None, None])?;
+        assert_eq!(tok2[1], tok_b, "TP=2 step_batched_slots greedy mismatch on slot 2 at step {step}");
+        pos[0] += 1;
+        pos[1] += 1;
+    }
+
+    // Per-slot prefix snapshot reuse + slot hint on TP=2
+    tp2.reset_seq_slot(0)?;
+    let a_ext = [a.as_slice(), &[7, 8, 9]].concat();
+    assert_eq!(tp2.batched_slot_hint(&a_ext, &[0, 1, 3]), Some(0));
+    let t_reuse = tp2.prefill_ragged_slots(&[(0, &a_ext, None)])?;
+    tp2_single.reset()?;
+    let t_cold = tp2_single.prefill(&a_ext, false)?;
+    assert_eq!(t_reuse, vec![t_cold], "TP=2 batched prefix snapshot reuse mismatch vs cold TP=2");
+
+    // Mixed greedy + sampled batch on TP=2
+    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 20, top_p: 0.9, min_p: 0.0 };
+    let t_samp = tp2.prefill_ragged_slots(&[(3, &b, Some((scfg, 42)))])?;
+    assert_eq!(t_samp.len(), 1);
+    let step_mixed = tp2.step_batched_slots(&[0, 3], &[t_reuse[0], t_samp[0]], &[a_ext.len(), b.len()], &[None, Some((scfg, 43))])?;
+    assert_eq!(step_mixed.len(), 2);
     Ok(())
 }
 

@@ -423,6 +423,20 @@ enum Q4Rank1Cmd {
         max_new: usize,
         gate: Arc<TpSinkGate>,
     },
+    ResetSeqSlot {
+        slot: usize,
+    },
+    PrefillSlot {
+        slot: usize,
+        ids: Vec<u32>,
+        need_logits: bool,
+    },
+    StepBatched {
+        slots: Vec<usize>,
+        toks: Vec<u32>,
+        pos: Vec<usize>,
+        need_logits: bool,
+    },
     Shutdown,
 }
 
@@ -479,6 +493,28 @@ impl Tp2Qwen4 {
                     let res: Result<Q4Rank1Ack> = match cmd {
                         Q4Rank1Cmd::Shutdown => break,
                         Q4Rank1Cmd::Reset => runner.reset().map(|()| Q4Rank1Ack::Ok),
+                        Q4Rank1Cmd::ResetSeqSlot { slot } => {
+                            runner.reset_seq_slot(slot).map(|()| Q4Rank1Ack::Ok)
+                        }
+                        Q4Rank1Cmd::PrefillSlot { slot, ids, need_logits } => {
+                            if need_logits {
+                                runner.prefill_slot_local_logits(slot, &ids).map(Q4Rank1Ack::Logits)
+                            } else {
+                                runner.prefill_slot(slot, &ids).map(|_| Q4Rank1Ack::Ok)
+                            }
+                        }
+                        Q4Rank1Cmd::StepBatched { slots, toks, pos, need_logits } => {
+                            if need_logits {
+                                runner
+                                    .step_batched_slots_local_logits(&slots, &toks, &pos)
+                                    .map(Q4Rank1Ack::Logits)
+                            } else {
+                                let greedy_none = vec![None; slots.len()];
+                                runner
+                                    .step_batched_slots(&slots, &toks, &pos, &greedy_none)
+                                    .map(|_| Q4Rank1Ack::Ok)
+                            }
+                        }
                         Q4Rank1Cmd::Prefill { ids, with_mtp } => {
                             runner.prefill(&ids, with_mtp).map(|_| Q4Rank1Ack::Ok)
                         }
@@ -2461,13 +2497,13 @@ impl CudaEngine {
                 });
             }
             if tp_size == 2 {
-                let (r0, r1, comm) = Qwen4Cuda::open_tp2(
-                    [devs[0], devs[1]], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
+                let (r0, r1, comm) = Qwen4Cuda::open_tp2_with_slots(
+                    [devs[0], devs[1]], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp, n_slots,
                 )?;
                 return Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))));
             }
             if tp_size == 4 {
-                let (runners, comm) = Qwen4Cuda::open_tp4(
+                let (runners, comm) = Qwen4Cuda::open_tp4_with_slots(
                     [devs[0], devs[1], devs[2], devs[3]],
                     g,
                     sc,
@@ -2477,6 +2513,7 @@ impl CudaEngine {
                     ple_path,
                     ple_pref,
                     load_mtp,
+                    n_slots,
                 )?;
                 return Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn_tp4(runners, comm, n_draft))));
             }
@@ -3124,6 +3161,7 @@ impl CudaEngine {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
             Self::Qwen4Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
+            Self::Qwen4Tp2(tp) => tp.rank0.batched_slot_hint(ids, candidates),
             _ => None,
         }
     }
@@ -3176,6 +3214,7 @@ impl CudaEngine {
             Self::InklingTpN(tp) => tp.rank0.num_slots(),
             Self::Qwen35Tp1 { runner, .. } => runner.num_slots(),
             Self::Qwen4Tp1 { runner, .. } => runner.num_slots(),
+            Self::Qwen4Tp2(tp) => tp.rank0.num_slots(),
             _ => 1,
         }
     }
@@ -4657,6 +4696,12 @@ impl CudaEngine {
             }
             Self::Qwen35Tp1 { runner, .. } => runner.reset_seq_slot(slot),
             Self::Qwen4Tp1 { runner, .. } => runner.reset_seq_slot(slot),
+            Self::Qwen4Tp2(tp) => {
+                tp.send_peers(Q4Rank1Cmd::ResetSeqSlot { slot })?;
+                let r0 = tp.rank0.reset_seq_slot(slot);
+                let r1 = tp.wait_ok();
+                r0.and(r1)
+            }
             _ => self.reset(),
         }
     }
@@ -4680,7 +4725,32 @@ impl CudaEngine {
             }
             Self::Qwen35Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
             Self::Qwen4Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
-            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1)"),
+            Self::Qwen4Tp2(tp) => {
+                let mut out = Vec::with_capacity(reqs.len());
+                for &(slot, ids, sample) in reqs {
+                    let sampled = sample.filter(|(c, _)| c.temp > 0.0);
+                    let need_logits = sampled.is_some();
+                    tp.send_peers(Q4Rank1Cmd::PrefillSlot {
+                        slot,
+                        ids: ids.to_vec(),
+                        need_logits,
+                    })?;
+                    if let Some((cfg, seed)) = sampled {
+                        let r0 = tp.rank0.prefill_slot_local_logits(slot, ids);
+                        let mut full = r0?;
+                        tp.extend_peer_logits(&mut full)?;
+                        let mut rng = seed.max(1);
+                        out.push(crate::runner::sample_host_logits(&full, &cfg, &mut rng));
+                    } else {
+                        let r0 = tp.rank0.prefill_slot(slot, ids);
+                        let r1 = tp.wait_ok();
+                        r1?;
+                        out.push(r0?);
+                    }
+                }
+                Ok(out)
+            }
+            _ => bail!("multi-slot ragged prefill is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1/2/4)"),
         }
     }
 
@@ -4707,7 +4777,63 @@ impl CudaEngine {
             }
             Self::Qwen35Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
             Self::Qwen4Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
-            _ => bail!("multi-slot batched decode is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1)"),
+            Self::Qwen4Tp2(tp) => {
+                let any_sampled = samp.iter().any(|s| s.is_some_and(|(c, _)| c.temp > 0.0));
+                tp.send_peers(Q4Rank1Cmd::StepBatched {
+                    slots: slots.to_vec(),
+                    toks: toks.to_vec(),
+                    pos: pos.to_vec(),
+                    need_logits: any_sampled,
+                })?;
+                if !any_sampled {
+                    let greedy_none = vec![None; slots.len()];
+                    let r0 = tp.rank0.step_batched_slots(slots, toks, pos, &greedy_none);
+                    let r1 = tp.wait_ok();
+                    r1?;
+                    r0
+                } else {
+                    let b = slots.len();
+                    let l0 = tp.rank0.step_batched_slots_local_logits(slots, toks, pos)?;
+                    let lv0 = l0.len() / b;
+                    let mut peer_bufs: Vec<Vec<f32>> = Vec::with_capacity(tp.peers.len());
+                    for p in &tp.peers {
+                        match p.ack_rx.recv().with_context(|| format!("recv from Qwen4 TP rank {}", p.rank))? {
+                            Q4Rank1Ack::Logits(v) => peer_bufs.push(v),
+                            Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} step_batched_slots failed: {e}", p.rank),
+                            _ => bail!("unexpected ack from Qwen4 TP rank {}", p.rank),
+                        }
+                    }
+                    let full_v = tp.rank0.full_cfg.vocab_size as usize;
+                    let mut row_buf = Vec::with_capacity(full_v);
+                    let mut out = Vec::with_capacity(b);
+                    for bi in 0..b {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(&l0[bi * lv0..(bi + 1) * lv0]);
+                        for pv in &peer_bufs {
+                            let plv = pv.len() / b;
+                            row_buf.extend_from_slice(&pv[bi * plv..(bi + 1) * plv]);
+                        }
+                        if row_buf.len() > full_v {
+                            row_buf.truncate(full_v);
+                        }
+                        let tok = match samp[bi].filter(|(c, _)| c.temp > 0.0) {
+                            Some((cfg, seed)) => {
+                                let mut rng = seed.max(1);
+                                crate::runner::sample_host_logits(&row_buf, &cfg, &mut rng)
+                            }
+                            None => row_buf
+                                .iter()
+                                .enumerate()
+                                .max_by(|a, b| a.1.total_cmp(b.1))
+                                .map(|(i, _)| i as u32)
+                                .unwrap_or(0),
+                        };
+                        out.push(tok);
+                    }
+                    Ok(out)
+                }
+            }
+            _ => bail!("multi-slot batched decode is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1/2/4)"),
         }
     }
 }

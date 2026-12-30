@@ -71,8 +71,11 @@ pub fn batch_slots_policy(
     if slots == 1 {
         return Ok(1);
     }
-    ensure!(slots <= MAX_BATCH_SLOTS, "--slots {slots} exceeds the {MAX_BATCH_SLOTS} batched decode slots supported on CUDA TP=1");
-    ensure!(tp_size == 1, "--slots {slots} requires --tp 1 (batched decode is TP=1 only; got --tp {tp_size})");
+    ensure!(slots <= MAX_BATCH_SLOTS, "--slots {slots} exceeds the {MAX_BATCH_SLOTS} batched decode slots supported on CUDA");
+    ensure!(
+        tp_size == 1 || tp_size == 2 || tp_size == 4,
+        "--slots {slots} requires --tp 1, --tp 2, or --tp 4 (got --tp {tp_size})"
+    );
     ensure!(pp_stages <= 1, "--slots {slots} requires --pp 1 (batched decode is single-stage only)");
     ensure!(!moe_stream, "--slots {slots} cannot be combined with NVMe MoE expert streaming (--moe-stream)");
     ensure!(!use_host_kv, "--slots {slots} cannot be combined with host-RAM KV spill (--host-kv)");
