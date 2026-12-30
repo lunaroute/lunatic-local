@@ -153,11 +153,15 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   attached (the default) `reusable_prefix_len_with_draft` returns 0 unless the prefix equals
   `df_prefix_len`, so repeated image prompts get no reuse — the engine's documented DFlash rule.
 - Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain.
-- Trunk quants on Intel Arc: K-quants `Q2_K`..`Q6_K` (dp4a prefill) **and now `Q8_0` / `IQ4_XS`**
-  via the XMX int8 coopmat GEMM (`gemm_kq_xmx.comp`, `8×16×32 S8×S8→S32`; kernel parity vs the
-  quantized CPU reference: `max_rel` `7e-6` Q8_0, `1.3e-3` IQ4_XS). No Q8_0/IQ4_XS Glimmer trunk
-  was downloaded to run end-to-end here — the prefill path is the same `pipe_gemm_kq` the parity
-  tests cover.
+- Trunk quants on Intel Arc: K-quants `Q2_K`..`Q6_K` (dp4a prefill) **and `Q8_0` / `IQ4_XS`** via
+  the XMX int8 coopmat GEMM (`gemm_kq_xmx.comp`, `8×16×32 S8×S8→S32`; kernel parity vs the quantized
+  CPU reference: `max_rel` `7e-6` Q8_0, `1.3e-3` IQ4_XS). Verified end to end with
+  `AtomicChat/Muse-Glimmer-1.5-30B-GGUF:Muse-Glimmer-1.5-30B-IQ4_XS.gguf` (`14.17 GiB` weights,
+  `--ctx 4096`, `--no-draft`): loads and answers coherently ("the fox", "Paris … Rome"), 624-token
+  prefill **`98 tok/s`** (`first_ms 6.39 s`) and `6.6 tok/s` decode — parity with `INT4-Q4_K`
+  (`100 tok/s` / `6.5 tok/s`, K-quant dp4a). Caveats: `unsloth`'s **`UD-IQ4_XS` is refused** (its
+  dynamic mix has `IQ3_S` tensors; `GlimmerGpu` takes `Q2_K..Q6_K`, `Q8_0` or `IQ4_XS` only), and
+  `Q8_0` (`27.6 GiB` weights) does not fit this laptop's `23.16 GiB` heap.
 - XMX int8 `gemm_kq_xmx` (Q8_0) vs the F16 XMX `qwen4_mm` GEMM at Glimmer / ViT shapes
   (`cargo test -p kernels --test gemm_kq_q8 gemm_kq_xmx_q8_vs_f16_bench -- --ignored --nocapture`,
   20 iterations/shape, Arc B390, 3 runs — iGPU noise is ±15 %):
