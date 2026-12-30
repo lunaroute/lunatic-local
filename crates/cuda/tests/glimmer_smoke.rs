@@ -1135,6 +1135,37 @@ fn glimmer_q4k_mm_tp1_and_tp2_parity() -> Result<()> {
     let (tp1_toks, _) = q4k_tp1.chat_stream_mm(&segs, 8, None, &mut |_| true)?;
     assert_eq!(tp1_toks, c64_toks, "GlimmerQ4kCuda chunk=16 vs chunk=64 chat_stream_mm mismatch");
 
+    // 2b. Multimodal prefix KV reuse parity (same image + different suffix, and different image collision guard)
+    let segs_b = [
+        InputSegment::Text(&[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45]),
+        InputSegment::Image(&img),
+        InputSegment::Text(&[80, 85, 90, 95, 100]),
+    ];
+    let (warm_b, hit_b) = q4k_c64.eval_logits_mm(&segs_b)?;
+    assert_eq!(hit_b, 20, "expected full 12 text + 8 image prefix hit on TP=1");
+    q4k_c64.reset()?;
+    let (cold_b, hit_cold) = q4k_c64.eval_logits_mm(&segs_b)?;
+    assert_eq!(hit_cold, 0);
+    let reuse_diff = warm_b.iter().zip(&cold_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("GlimmerQ4kCuda TP=1 mm prefix-reuse vs cold max_diff={reuse_diff:.6} (hit={hit_b})");
+    assert!(reuse_diff < 5e-2, "TP=1 mm prefix reuse diff={reuse_diff:.6}");
+
+    let img_other = EncodedImage {
+        n_tokens: 8,
+        nx: 4,
+        ny: 2,
+        is_mrope: false,
+        embds: gen_f32(8 * h, 999, 0.8),
+        encode_ms: 0.0,
+    };
+    let segs_other = [
+        InputSegment::Text(&[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45]),
+        InputSegment::Image(&img_other),
+        InputSegment::Text(&[80, 85, 90, 95, 100]),
+    ];
+    let (_, hit_other) = q4k_c64.eval_logits_mm(&segs_other)?;
+    assert_eq!(hit_other, 12, "different image must not match previous image rows");
+
     // 3. TpNGlimmer TP=2 with chunk=16 (if >= 2 GPUs)
     if Device::count()? >= 2 {
         let mut q4k_tp2 = TpNGlimmer::open(vec![Device::get(0)?, Device::get(1)?], g.clone(), &qsc, 128, 16, None)?;
@@ -1145,6 +1176,15 @@ fn glimmer_q4k_mm_tp1_and_tp2_parity() -> Result<()> {
         assert!(max_diff_tp2 < 0.1, "TpNGlimmer TP=2 eval_logits_mm diff={max_diff_tp2:.5} vs TP=1");
         let (tp2_toks, _) = q4k_tp2.chat_stream_mm(&segs, 8, None, &mut |_| true)?;
         assert_eq!(tp2_toks, tp1_toks, "TpNGlimmer TP=2 chat_stream_mm mismatch vs TP=1");
+
+        // TP=2 multimodal prefix KV reuse
+        let (tp2_warm_b, tp2_hit_b) = q4k_tp2.eval_logits_mm(&segs_b)?;
+        assert_eq!(tp2_hit_b, 20, "expected full 12 text + 8 image prefix hit on TP=2");
+        q4k_tp2.reset()?;
+        let (tp2_cold_b, _) = q4k_tp2.eval_logits_mm(&segs_b)?;
+        let tp2_reuse_diff = tp2_warm_b.iter().zip(&tp2_cold_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("TpNGlimmer TP=2 mm prefix-reuse vs cold max_diff={tp2_reuse_diff:.6} (hit={tp2_hit_b})");
+        assert!(tp2_reuse_diff < 5e-2, "TP=2 mm prefix reuse diff={tp2_reuse_diff:.6}");
     }
 
     let _ = std::fs::remove_file(&tmp);

@@ -71,15 +71,15 @@ LUNATIC_CUDA_DEVICE=0 LUNATIC_PROFILE_VISION=1 target/release/lunatic-local serv
   --host 127.0.0.1 --port 8080
 ```
 
-**Vision works at `--tp 1`, `--tp 2`, and `--tp 4`** and keeps the faster tiled `GlimmerQ4kCuda` / `TpNGlimmer` engine (and `DFlash-2` tree speculative decoding) active whenever a projector is registered. The lazy 50-layer W8A8 ViT materializes on Rank 0 on the first image request (`0 MiB` idle, `1.97 GiB` materialized) and broadcasts `EncodedImage` rows to all TP ranks during `PrefillChunkMm`.
+**Vision works at `--tp 1`, `--tp 2`, and `--tp 4`** and keeps the faster tiled `GlimmerQ4kCuda` / `TpNGlimmer` engine (and `DFlash-2` tree speculative decoding) active whenever a projector is registered. The lazy 50-layer W8A8 ViT materializes on Rank 0 on the first image request (`0 MiB` idle, `1.97 GiB` materialized), caches up to 8 recent encoded images (`128 MiB` cap, `LUNATIC_NO_VISION_CACHE=1` disables), broadcasts `EncodedImage` rows zero-copy via `Arc` during `PrefillChunkMm`, and reuses live SWA-safe KV + `DFlash-2` prefixes across both text and multimodal turns (`mm_hist` FNV-1a digest guard).
 
-Measured on `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (W8A8 default) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`--ctx 4096`, 448×448 PNG, 256-token greedy / `T=0.6` sampled `/v1/chat/completions` + `/v1/decisions`):
+Measured on PCIe x16 RTX 3090s (`--devices 3`, `3,4`, `3,4,5,6`) with `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (W8A8 default) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`--ctx 4096`, 448×448 PNG):
 
-| Config | Warm 448×448 TTFT | 256-tok Greedy E2E (Decode) | Sampled `T=0.6` E2E | VRAM (after lazy ViT) |
-|---|---:|---:|---:|---|
-| **1× RTX 3090 (`--tp 1`, tiled `GlimmerQ4kCuda`)** | **`289 ms`** | **`106.5 tok/s`** (`122.5` dec) | **`69.5 tok/s`** | `20.3 GiB` (`20,783 MiB`) |
-| **2× RTX 3090 (`--tp 2`, `TpNGlimmer`)** | **`210 ms`** | **`128.0 tok/s`** (`145.0` dec) | **`79.0 tok/s`** | `14.2 / 7.6 GiB` (`14,555 / 7,825 MiB`) |
-| **4× RTX 3090 (`--tp 4`, `TpNGlimmer`)** | **`253 ms`** | **`127.6 tok/s`** (`148.1` dec) | **`79.7 tok/s`** | `11.0 / 4.4 / 4.1 / 4.1 GiB` |
+| Config | Cold / Warm-Prefix TTFT | 256-tok Greedy E2E | Multi-Turn T2 (`592/613` cached) | 3-Q `/v1/decisions` (`cached=632`) | VRAM (after lazy ViT) |
+|---|---:|---:|---:|---:|---|
+| **1× RTX 3090 (`--tp 1`, GPU 3)** | `289 ms` / **`56 ms`** | **`123.4 tok/s`** | **`141.8 tok/s`** (`56 ms` TTFT) | **`363.5 ms`** | `20.3 GiB` |
+| **2× RTX 3090 (`--tp 2`, GPUs 3,4)** | `210 ms` / **`44 ms`** | **`159.8 tok/s`** | **`146.4 tok/s`** (`44 ms` TTFT) | **`266.9 ms`** | `14.2 / 7.6 GiB` |
+| **4× RTX 3090 (`--tp 4`, GPUs 3,4,5,6)** | `253 ms` / **`39 ms`** | **`187.5 tok/s`** | **`170.7 tok/s`** (`39 ms` TTFT) | **`235.9 ms`** | `11.0 / 4.4 / 4.1 / 4.1 GiB` |
 
 Measured with `1×` RTX 3090 (`--ctx 4096`, Q4_K trunk + `Q8_0` `mmproj`, driver `620.70.10`, CUDA `13.5`):
 

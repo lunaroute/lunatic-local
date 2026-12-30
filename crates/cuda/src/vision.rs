@@ -725,6 +725,9 @@ pub struct VisionEncoderCuda {
 
     // Per-(rw, rh, nx_p, ny_p) CUDA Graph cache
     graphs: HashMap<(usize, usize, usize, usize), GraphExec>,
+    /// Bounded LRU cache of encoded image embeddings keyed by `(len, fnv1a_64, salted_fnv1a_64)`.
+    /// Eliminates redundant PNG/JPEG decode + 50L ViT encode on multi-turn chats and `/v1/decisions`.
+    img_cache: Vec<((usize, u64, u64), EncodedImage)>,
 }
 
 struct ScratchSizes {
@@ -1649,6 +1652,7 @@ impl VisionEncoderCuda {
             q8_k_max,
             q8_w_scales: q8_pairs.into_iter().collect(),
             graphs: HashMap::new(),
+            img_cache: Vec::new(),
         })
     }
 
@@ -2463,6 +2467,34 @@ impl VisionEncoderCuda {
 
     pub fn encode_image_bytes(&mut self, bytes: &[u8]) -> Result<EncodedImage> {
         let t0 = Instant::now();
+        let use_cache = std::env::var("LUNATIC_NO_VISION_CACHE").ok().as_deref() != Some("1");
+        let cache_key = if use_cache {
+            let mut h1: u64 = 0xcbf29ce484222325;
+            let mut h2: u64 = 0x84222325cbf29ce4;
+            for &b in bytes {
+                h1 ^= b as u64;
+                h1 = h1.wrapping_mul(0x100000001b3);
+                h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64).wrapping_add(0x517cc1b727220a95);
+            }
+            Some((bytes.len(), h1, h2))
+        } else {
+            None
+        };
+        if let Some(ck) = cache_key {
+            if let Some(pos) = self.img_cache.iter().position(|(k, _)| *k == ck) {
+                let entry = self.img_cache.remove(pos);
+                let mut hit = entry.1.clone();
+                hit.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
+                self.img_cache.push(entry);
+                if std::env::var_os("LUNATIC_PROFILE_VISION").is_some() {
+                    eprintln!(
+                        "  [vision cuda prof] cache hit ({}t) total={:.2}ms",
+                        hit.n_tokens, hit.encode_ms
+                    );
+                }
+                return Ok(hit);
+            }
+        }
         let t_pre = Instant::now();
         let (rw, rh, pw, ph, rgb_u8) = preprocess_image_rgb8(&self.cfg, bytes)?;
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
@@ -2525,13 +2557,27 @@ impl VisionEncoderCuda {
             );
         }
 
-        Ok(EncodedImage {
+        let out = EncodedImage {
             embds,
             nx,
             ny,
             n_tokens: n_merged,
             is_mrope: self.cfg.arch == VisionArch::Qwen3Vl,
             encode_ms: t0.elapsed().as_secs_f64() * 1e3,
-        })
+        };
+        if let Some(ck) = cache_key {
+            const MAX_IMG_CACHE_ENTRIES: usize = 8;
+            const MAX_IMG_CACHE_BYTES: usize = 128 << 20;
+            let entry_bytes = out.embds.len() * 4;
+            if entry_bytes <= MAX_IMG_CACHE_BYTES {
+                self.img_cache.push((ck, out.clone()));
+                while self.img_cache.len() > MAX_IMG_CACHE_ENTRIES
+                    || self.img_cache.iter().map(|(_, e)| e.embds.len() * 4).sum::<usize>() > MAX_IMG_CACHE_BYTES
+                {
+                    self.img_cache.remove(0);
+                }
+            }
+        }
+        Ok(out)
     }
 }

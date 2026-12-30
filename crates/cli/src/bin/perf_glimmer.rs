@@ -803,7 +803,9 @@ use model::flint::dequant_gguf_row;
 use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
 #[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::glimmer_gpu::{pad_df2_tree, walk_df2_tree_greedy, GlimmerGpu};
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::qwen4_dflash2_gpu::Df2DraftTree;
+#[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::qwen4_spec::{DraftPolicy, StepCosts};
 #[cfg(all(not(target_os = "macos"), feature = "vulkan", not(feature = "cuda")))]
 use model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu;
