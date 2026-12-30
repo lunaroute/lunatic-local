@@ -1481,10 +1481,7 @@ enum Q35Arena {
 }
 
 /// `LUNATIC_SLOTS` -> batched slot count: `0` on `TP = 2`, `0` for unset / `1` / unparsable, else `2..=MAX_BATCH_ROWS`.
-fn parse_batch_slots(tp: bool, raw: Option<&str>) -> usize {
-    if tp {
-        return 0;
-    }
+fn parse_batch_slots(raw: Option<&str>) -> usize {
     match raw.and_then(|v| v.parse::<usize>().ok()) {
         Some(v) if v >= 2 => v.min(MAX_BATCH_ROWS),
         _ => 0,
@@ -1593,6 +1590,7 @@ impl Qwen35Cuda {
             free_before,
             total_vram,
             None,
+            None,
         )?;
         if !sc.bundles().is_empty() {
             let ms = crate::moe_stream::CudaMoeStreamer::new(&q35.ctx, &q35.dev, &q35.kernels, &q35.stream, g, sc)?;
@@ -1608,6 +1606,19 @@ impl Qwen35Cuda {
         ctx_len: usize,
         chunk: usize,
         load_mtp: bool,
+    ) -> Result<(Self, Self, Arc<Tp2Comm>)> {
+        let slots = parse_batch_slots(std::env::var("LUNATIC_SLOTS").ok().as_deref());
+        Self::open_tp2_with_slots(devices, g, sc, ctx_len, chunk, load_mtp, slots)
+    }
+
+    pub fn open_tp2_with_slots(
+        devices: [Device; 2],
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        load_mtp: bool,
+        slots: usize,
     ) -> Result<(Self, Self, Arc<Tp2Comm>)> {
         let full_cfg = Qwen35CudaConfig::from_gguf(g)?;
         let local_cfg = full_cfg.sharded(2)?;
@@ -1664,6 +1675,7 @@ impl Qwen35Cuda {
             free0_before,
             cluster_total_vram,
             Some(cluster_free_after),
+            Some(slots),
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -1680,6 +1692,7 @@ impl Qwen35Cuda {
             free1_before,
             cluster_total_vram,
             Some(cluster_free_after),
+            Some(slots),
         )?;
         Ok((r0, r1, comm))
     }
@@ -1700,6 +1713,7 @@ impl Qwen35Cuda {
         free_before: usize,
         cluster_total_vram: usize,
         cluster_free_after: Option<usize>,
+        slots_override: Option<usize>,
     ) -> Result<Self> {
         weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         if !weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?
@@ -1737,13 +1751,10 @@ impl Qwen35Cuda {
             }
         };
         let has_mtp = weights.mtp.is_some();
-        let n_batch_slots = {
-            let raw = std::env::var("LUNATIC_SLOTS").ok();
-            let n = parse_batch_slots(tp_ep.is_some(), raw.as_deref());
-            if tp_ep.is_some() && raw.is_some() {
-                eprintln!("Qwen35 CUDA: LUNATIC_SLOTS is ignored at TP=2");
-            }
-            n
+        let n_batch_slots = match slots_override {
+            Some(v) if v >= 2 => v.min(MAX_BATCH_ROWS),
+            Some(_) => 0,
+            None => parse_batch_slots(std::env::var("LUNATIC_SLOTS").ok().as_deref()),
         };
         let n_slots = Q35_STATE_SLOTS;
         let n_gdn = full_cfg.n_gdn_layers();
@@ -3167,49 +3178,64 @@ impl Qwen35Cuda {
                     )
                 };
                 if let Some(ep) = &self.tp_ep {
-                    if self.weights.w_output.is_q6kp() {
-                        self.weights.w_output.launch_q6kp_screened_argmax(
+                    let mut done = 0usize;
+                    let mut slab = 0usize;
+                    while done < head_m {
+                        let cm = (head_m - done).min(16);
+                        let q8 = q8_ptr + (done * e) as u64;
+                        let ds = ds_ptr + (done * (e / 16) * 8) as u64;
+                        let upper = logits_ptr + (done * self.weights.local_vocab * 4) as u64;
+                        let vals = am_vals_ptr + (done * 64 * 4) as u64;
+                        let idxs = am_idxs_ptr + (done * 64 * 4) as u64;
+                        let argmax = argmax_ptr + (done * 4) as u64;
+                        let xabs = self.scratch.d_q6kp_xabs.ptr();
+                        let meta = self.scratch.d_q6kp_meta.ptr();
+                        if self.weights.w_output.is_q6kp() {
+                            self.weights.w_output.launch_q6kp_screened_argmax(
+                                &self.kernels,
+                                &self.stream,
+                                q8,
+                                ds,
+                                xabs,
+                                upper,
+                                meta,
+                                vals,
+                                idxs,
+                                cm,
+                                0,
+                            )?;
+                        } else {
+                            self.weights.w_output.launch_q8p_screened_argmax(
+                                &self.kernels,
+                                &self.stream,
+                                q8,
+                                ds,
+                                xabs,
+                                upper,
+                                meta,
+                                vals,
+                                idxs,
+                                cm,
+                                0,
+                            )?;
+                        }
+                        ep.launch_vocab_argmax_ex(
                             &self.kernels,
                             &self.stream,
-                            q8_ptr,
-                            ds_ptr,
-                            self.scratch.d_q6kp_xabs.ptr(),
-                            logits_ptr,
-                            self.scratch.d_q6kp_meta.ptr(),
-                            am_vals_ptr,
-                            am_idxs_ptr,
-                            head_m,
-                            0,
+                            (4 * n_layer + slab) as i32,
+                            vals,
+                            idxs,
+                            argmax,
+                            cm,
+                            1,
+                            self.weights.vocab_offset,
+                            self.full_cfg.vocab_size as usize,
+                            0.0,
+                            2,
                         )?;
-                    } else {
-                        self.weights.w_output.launch_q8p_screened_argmax(
-                            &self.kernels,
-                            &self.stream,
-                            q8_ptr,
-                            ds_ptr,
-                            self.scratch.d_q6kp_xabs.ptr(),
-                            logits_ptr,
-                            self.scratch.d_q6kp_meta.ptr(),
-                            am_vals_ptr,
-                            am_idxs_ptr,
-                            head_m,
-                            0,
-                        )?;
+                        done += cm;
+                        slab += 1;
                     }
-                    ep.launch_vocab_argmax_ex(
-                        &self.kernels,
-                        &self.stream,
-                        (4 * n_layer) as i32,
-                        am_vals_ptr,
-                        am_idxs_ptr,
-                        argmax_ptr,
-                        head_m,
-                        1,
-                        self.weights.vocab_offset,
-                        self.full_cfg.vocab_size as usize,
-                        0.0,
-                        2,
-                    )?;
                 } else {
                     // The screen kernels take `1 <= m <= 16` rows: chunk wider waves. `d_q6kp_xabs` /
                     // `d_q6kp_meta` are per-chunk scratch (row-indexed from 0 each launch); the logits
@@ -3339,20 +3365,27 @@ impl Qwen35Cuda {
                     unsafe {
                         self.kernels.launch("q4_argmax_stage1", &pdl_cfg([num_parts as u32, head_m as u32, 1], [256, 1, 1], &self.stream, head_m <= 4), &mut aa)?;
                     }
-                    ep.launch_vocab_argmax_ex(
-                        &self.kernels,
-                        &self.stream,
-                        (4 * n_layer) as i32,
-                        am_vals_ptr,
-                        am_idxs_ptr,
-                        argmax_ptr,
-                        head_m,
-                        num_parts as usize,
-                        self.weights.vocab_offset,
-                        self.full_cfg.vocab_size as usize,
-                        0.0,
-                        2,
-                    )?;
+                    let mut done = 0usize;
+                    let mut slab = 0usize;
+                    while done < head_m {
+                        let cm = (head_m - done).min(16);
+                        ep.launch_vocab_argmax_ex(
+                            &self.kernels,
+                            &self.stream,
+                            (4 * n_layer + slab) as i32,
+                            am_vals_ptr + (done * num_parts as usize * 4) as u64,
+                            am_idxs_ptr + (done * num_parts as usize * 4) as u64,
+                            argmax_ptr + (done * 4) as u64,
+                            cm,
+                            num_parts as usize,
+                            self.weights.vocab_offset,
+                            self.full_cfg.vocab_size as usize,
+                            0.0,
+                            2,
+                        )?;
+                        done += cm;
+                        slab += 1;
+                    }
                 } else {
                     let num_parts = 64.min(self.weights.local_vocab.max(1)) as i32;
                     let mut aa = Q4ArgmaxArgs {
@@ -4204,13 +4237,22 @@ impl Qwen35Cuda {
         Ok(next_tok)
     }
 
-    fn prefill_batched_slot(&mut self, slot: usize, ids: &[u32]) -> Result<u32> {
+    pub fn prefill_batched_slot(&mut self, slot: usize, ids: &[u32]) -> Result<u32> {
         self.prefill_batched_slot_head(slot, ids, Head::LastArgmax)
     }
 
     fn prefill_batched_slot_logits(&mut self, slot: usize, ids: &[u32]) -> Result<()> {
         self.prefill_batched_slot_head(slot, ids, Head::LastLogits)?;
         Ok(())
+    }
+
+    pub fn prefill_slot_local_logits(&mut self, slot: usize, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_batched_slot_logits(slot, ids)?;
+        self.read_local_logits()
+    }
+
+    pub fn set_last_batch_prefix_hits(&mut self, hits: Vec<usize>) {
+        self.last_batch_prefix_hits = hits;
     }
 
     /// Serial per-slot prefill of the batched requests: greedy rows read `d_argmax`, sampled rows draw from
@@ -4338,6 +4380,32 @@ impl Qwen35Cuda {
         } else {
             self.sample_logits_rows_per_row(self.scratch.d_logits.ptr(), samples)
         }
+    }
+
+    /// Run one batched wave across `B` slots returning `[B * local_vocab]` raw local logits (for TP=2 host sampling).
+    pub fn step_batched_slots_local_logits(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+    ) -> Result<Vec<f32>> {
+        let b = slot_ids.len();
+        ensure!(self.n_batch_slots > 0, "batched decode requires LUNATIC_SLOTS >= 2");
+        ensure!(b > 0, "empty batched wave");
+        ensure!(toks.len() == b && positions.len() == b, "batched wave length mismatch");
+        ensure!(b <= MAX_BATCH_ROWS && b <= self.n_batch_slots && b <= self.chunk);
+        self.ctx.bind()?;
+        self.write_row_slots(slot_ids, positions)?;
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(toks), &self.stream)?;
+        self.write_frame_slot(0, 0, 0)?;
+        if !self.try_launch_batched_graph(b, false)? {
+            self.launch_trunk_body_ex(b, Head::AllLogits, false, false, false, false, Q35Arena::BatchRows)?;
+        }
+        self.stream.synchronize()?;
+        let lv = self.weights.local_vocab;
+        let mut out = vec![0.0f32; b * lv];
+        self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
     }
 
     /// Per-row sampling of a batched logits wave: `None` rows draw the argmax (`ink2_sample_rows_f32`
@@ -6734,11 +6802,11 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_parse_batch_slots_ignores_tp2_and_clamps() {
-        assert_eq!(parse_batch_slots(true, Some("8")), 0);
-        assert_eq!(parse_batch_slots(false, Some("16")), 16);
-        assert_eq!(parse_batch_slots(false, Some("1")), 0);
-        assert_eq!(parse_batch_slots(false, Some("999")), MAX_BATCH_ROWS);
+    fn qwen35_parse_batch_slots_clamps_for_tp1_and_tp2() {
+        assert_eq!(parse_batch_slots(Some("8")), 8);
+        assert_eq!(parse_batch_slots(Some("16")), 16);
+        assert_eq!(parse_batch_slots(Some("1")), 0);
+        assert_eq!(parse_batch_slots(Some("999")), MAX_BATCH_ROWS);
     }
 
     #[test]

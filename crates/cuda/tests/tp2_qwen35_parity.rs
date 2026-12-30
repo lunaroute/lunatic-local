@@ -729,3 +729,135 @@ fn tp2_qwen35_burst_edit_matches_plain_greedy() -> Result<()> {
     assert_eq!(short_out, plain_out[..12]);
     Ok(())
 }
+
+#[test]
+fn tp2_qwen35_batched_slots_parity() -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        eprintln!("skipping tp2_qwen35_batched_slots_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("routed_tp2_slots.gguf");
+    build_toy_qwen35(&path, Head::Routed { fused: true })?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let n_dev = Device::count()?;
+    // Test with 18 slots (> 16 so slab-16 TP vocab argmax is exercised!)
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "18") };
+    let eng_res = if n_dev >= 2 {
+        CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 2, Some("0,1"))
+    } else {
+        CudaEngine::open_qwen35_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 0)
+    };
+    unsafe { std::env::remove_var("LUNATIC_SLOTS") };
+    let mut eng = eng_res?;
+    assert_eq!(eng.num_slots(), 18, "expected 18 batched slots on Qwen35 TP=2");
+
+    // 1. Greedy B=18 wave (exercises 2 slabs of TP vocab argmax: 16 + 2) must match
+    //    exact B=18 AllLogits + host argmax bit-for-bit across all 18 slots!
+    let prompts: Vec<Vec<u32>> = (0..18u32)
+        .map(|s| (0..12 + (s % 5)).map(|i| 1 + ((s * 17 + i * 7) % 110)).collect())
+        .collect();
+    for s in 0..18 {
+        eng.reset_seq_slot(s)?;
+    }
+    let reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> =
+        prompts.iter().enumerate().map(|(s, p)| (s, p.as_slice(), None)).collect();
+    let first = eng.prefill_ragged_slots(&reqs)?;
+    let mut got_b18: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+    let slots_all: Vec<usize> = (0..18).collect();
+    let mut cur_toks = first.clone();
+    let mut cur_pos: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let greedy_none = vec![None; 18];
+    for _ in 1..5 {
+        let next = eng.step_batched_slots(&slots_all, &cur_toks, &cur_pos, &greedy_none)?;
+        for s in 0..18 {
+            got_b18[s].push(next[s]);
+            cur_pos[s] += 1;
+        }
+        cur_toks = next;
+    }
+
+    // Re-run B=18 forcing Head::AllLogits + TP gather (via temp=1e-7 on row 0, None on rows 1..18)
+    // to verify slab-16 TP vocab argmax matches full-vocab host argmax on all 18 rows (incl. slab 2: rows 16..18)!
+    let near_greedy = cuda::CudaSampleCfg {
+        temp: 1e-6,
+        top_k: 1,
+        top_p: 1.0,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+    };
+    for s in 0..18 {
+        eng.reset_seq_slot(s)?;
+    }
+    let first_lg = eng.prefill_ragged_slots(&reqs)?;
+    assert_eq!(first_lg, first);
+    let mut cur_toks = first_lg;
+    let mut cur_pos: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let mut force_logits = vec![None; 18];
+    force_logits[0] = Some((near_greedy, 1));
+    for step in 1..5 {
+        let next = eng.step_batched_slots(&slots_all, &cur_toks, &cur_pos, &force_logits)?;
+        for s in 0..18 {
+            assert_eq!(
+                next[s], got_b18[s][step],
+                "TP=2 Qwen35 B=18 slab-16 TP argmax vs AllLogits host argmax mismatch at slot {s} step {step}"
+            );
+            cur_pos[s] += 1;
+        }
+        cur_toks = next;
+    }
+
+    // 2. Mixed greedy + sampled B=4 wave (exercises Head::AllLogits + TP gather + host sampling + CUDA graphs)
+    let scfg = cuda::CudaSampleCfg {
+        temp: 0.7,
+        top_k: 16,
+        top_p: 0.95,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+    };
+    let mut single_ref = Vec::with_capacity(4);
+    for s in 0..4 {
+        eng.reset()?;
+        let (toks, _) = eng.generate_stream(&prompts[s], 4, None, &mut |_| true)?;
+        single_ref.push(toks);
+    }
+    for s in 0..4 {
+        eng.reset_seq_slot(s)?;
+    }
+    let samp_reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = vec![
+        (0, &prompts[0], None),
+        (1, &prompts[1], Some((scfg, 42))),
+        (2, &prompts[2], None),
+        (3, &prompts[3], Some((scfg, 99))),
+    ];
+    let f_mix = eng.prefill_ragged_slots(&samp_reqs)?;
+    assert_eq!(f_mix[0], single_ref[0][0]);
+    assert_eq!(f_mix[2], single_ref[2][0]);
+    let mut pos_mix: Vec<usize> = (0..4).map(|s| prompts[s].len()).collect();
+    let mut tok_mix = f_mix;
+    for step in 1..4 {
+        let row_samp = [None, Some((scfg, 42 + step as u64)), None, Some((scfg, 99 + step as u64))];
+        tok_mix = eng.step_batched_slots(&[0, 1, 2, 3], &tok_mix, &pos_mix, &row_samp)?;
+        assert_eq!(tok_mix.len(), 4);
+        for p in &mut pos_mix {
+            *p += 1;
+        }
+    }
+
+    // 3. Per-slot prefix snapshot reuse (`batched_slot_hint` + `last_batch_prefix_hits`)
+    let long_p: Vec<u32> = (0..24u32).map(|i| 1 + (i * 11) % 110).collect();
+    eng.reset_seq_slot(0)?;
+    let _ = eng.prefill_ragged_slots(&[(0, &long_p, None)])?;
+    let mut ext_p = long_p.clone();
+    ext_p.extend_from_slice(&[5, 6, 7, 8]);
+    assert_eq!(eng.batched_slot_hint(&ext_p, &[0, 1]), Some(0));
+    eng.reset_seq_slot(0)?;
+    let _ = eng.prefill_ragged_slots(&[(0, &ext_p, None)])?;
+    assert_eq!(eng.last_batch_prefix_hits(), &[long_p.len()]);
+    eprintln!("Qwen35 TP=2 multi-slot (B=18 greedy + B=4 mixed sampled + prefix snapshot) PASSED!");
+    Ok(())
+}

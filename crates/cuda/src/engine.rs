@@ -1155,6 +1155,9 @@ enum Q35Rank1Cmd {
     PrefillMm { segs: Vec<OwnedSegment> },
     GenerateMmGreedy { segs: Vec<OwnedSegment>, max_new: usize, gate: Arc<TpSinkGate> },
     GenerateBurst { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
+    ResetSeqSlot { slot: usize },
+    PrefillSlot { slot: usize, ids: Vec<u32>, need_logits: bool },
+    StepBatchedSlots { slots: Vec<usize>, toks: Vec<u32>, pos: Vec<usize>, need_logits: bool },
     VramUsed,
     Shutdown,
 }
@@ -1257,6 +1260,28 @@ impl Tp2Qwen35 {
                         Q35Rank1Cmd::GenerateBurst { ids, max_new, draft_sync } => rank1
                             .generate_stream_burst_synced(&ids, max_new, None, &[], (&draft_sync, false), &mut |_| true)
                             .map(|_| Q35Rank1Ack::Ok),
+                        Q35Rank1Cmd::ResetSeqSlot { slot } => {
+                            rank1.reset_seq_slot(slot).map(|()| Q35Rank1Ack::Ok)
+                        }
+                        Q35Rank1Cmd::PrefillSlot { slot, ids, need_logits } => {
+                            if need_logits {
+                                rank1.prefill_slot_local_logits(slot, &ids).map(Q35Rank1Ack::Logits)
+                            } else {
+                                rank1.prefill_batched_slot(slot, &ids).map(|_| Q35Rank1Ack::Ok)
+                            }
+                        }
+                        Q35Rank1Cmd::StepBatchedSlots { slots, toks, pos, need_logits } => {
+                            if need_logits {
+                                rank1
+                                    .step_batched_slots_local_logits(&slots, &toks, &pos)
+                                    .map(Q35Rank1Ack::Logits)
+                            } else {
+                                let greedy_none = vec![None; slots.len()];
+                                rank1
+                                    .step_batched_slots(&slots, &toks, &pos, &greedy_none)
+                                    .map(|_| Q35Rank1Ack::Ok)
+                            }
+                        }
                         Q35Rank1Cmd::VramUsed => Ok(Q35Rank1Ack::Vram(rank1.vram_used_bytes())),
                     };
                     let msg = match res {
@@ -3176,15 +3201,17 @@ impl CudaEngine {
     pub fn batched_sampling_with_draft(&self) -> bool {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.batched_sampling_with_draft(),
+            Self::Qwen35Tp2(tp) => tp.rank0.batched_sampling_with_draft(),
             Self::Qwen4Tp1 { runner, .. } => runner.num_slots() > 1,
             _ => false,
         }
     }
 
-    /// Free batched slot whose cached prompt is the longest usable prefix of `ids` (`Qwen35Tp1` / `Qwen4Tp1`).
+    /// Free batched slot whose cached prompt is the longest usable prefix of `ids`.
     pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
+            Self::Qwen35Tp2(tp) => tp.rank0.batched_slot_hint(ids, candidates),
             Self::Qwen4Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
             Self::Qwen4Tp2(tp) => tp.rank0.batched_slot_hint(ids, candidates),
             _ => None,
@@ -3195,6 +3222,7 @@ impl CudaEngine {
     pub fn last_batch_prefix_hits(&self) -> &[usize] {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.last_batch_prefix_hits(),
+            Self::Qwen35Tp2(tp) => tp.rank0.last_batch_prefix_hits(),
             Self::Qwen4Tp1 { runner, .. } => runner.last_batch_prefix_hits(),
             Self::Qwen4Tp2(tp) => tp.rank0.last_batch_prefix_hits(),
             _ => &[],
@@ -3248,6 +3276,7 @@ impl CudaEngine {
             Self::InklingTp1(r) => r.num_slots(),
             Self::InklingTpN(tp) => tp.rank0.num_slots(),
             Self::Qwen35Tp1 { runner, .. } => runner.num_slots(),
+            Self::Qwen35Tp2(tp) => tp.rank0.num_slots(),
             Self::Qwen4Tp1 { runner, .. } => runner.num_slots(),
             Self::Qwen4Tp2(tp) => tp.rank0.num_slots(),
             _ => 1,
@@ -4847,6 +4876,12 @@ impl CudaEngine {
                 r0.and(r1)
             }
             Self::Qwen35Tp1 { runner, .. } => runner.reset_seq_slot(slot),
+            Self::Qwen35Tp2(tp) => {
+                tp.cmd_tx.send(Q35Rank1Cmd::ResetSeqSlot { slot })?;
+                let r0 = tp.rank0.reset_seq_slot(slot);
+                let r1 = tp.wait_ok();
+                r0.and(r1)
+            }
             Self::Qwen4Tp1 { runner, .. } => runner.reset_seq_slot(slot),
             Self::Qwen4Tp2(tp) => {
                 tp.send_peers(Q4Rank1Cmd::ResetSeqSlot { slot })?;
@@ -4876,6 +4911,39 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
+            Self::Qwen35Tp2(tp) => {
+                let mut out = Vec::with_capacity(reqs.len());
+                let mut hits = Vec::with_capacity(reqs.len());
+                for &(slot, ids, sample) in reqs {
+                    let sampled = sample.filter(|(c, _)| c.temp > 0.0);
+                    let need_logits = sampled.is_some();
+                    tp.cmd_tx.send(Q35Rank1Cmd::PrefillSlot {
+                        slot,
+                        ids: ids.to_vec(),
+                        need_logits,
+                    })?;
+                    if let Some((cfg, seed)) = sampled {
+                        let r0 = tp.rank0.prefill_slot_local_logits(slot, ids);
+                        let l1 = tp.wait_logits();
+                        let mut full = r0?;
+                        full.extend_from_slice(&l1?);
+                        let full_v = tp.rank0.full_cfg.vocab_size as usize;
+                        if full.len() > full_v {
+                            full.truncate(full_v);
+                        }
+                        let mut rng = seed.max(1);
+                        out.push(crate::runner::sample_host_logits(&full, &cfg, &mut rng));
+                    } else {
+                        let r0 = tp.rank0.prefill_batched_slot(slot, ids);
+                        let r1 = tp.wait_ok();
+                        r1?;
+                        out.push(r0?);
+                    }
+                    hits.push(tp.rank0.last_batch_prefix_hit());
+                }
+                tp.rank0.set_last_batch_prefix_hits(hits);
+                Ok(out)
+            }
             Self::Qwen4Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
             Self::Qwen4Tp2(tp) => {
                 let mut out = Vec::with_capacity(reqs.len());
@@ -4931,6 +4999,53 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
+            Self::Qwen35Tp2(tp) => {
+                let any_sampled = samp.iter().any(|s| s.is_some_and(|(c, _)| c.temp > 0.0));
+                tp.cmd_tx.send(Q35Rank1Cmd::StepBatchedSlots {
+                    slots: slots.to_vec(),
+                    toks: toks.to_vec(),
+                    pos: pos.to_vec(),
+                    need_logits: any_sampled,
+                })?;
+                if !any_sampled {
+                    let greedy_none = vec![None; slots.len()];
+                    let r0 = tp.rank0.step_batched_slots(slots, toks, pos, &greedy_none);
+                    let r1 = tp.wait_ok();
+                    r1?;
+                    r0
+                } else {
+                    let b = slots.len();
+                    let l0 = tp.rank0.step_batched_slots_local_logits(slots, toks, pos)?;
+                    let l1 = tp.wait_logits()?;
+                    let lv0 = l0.len() / b;
+                    let lv1 = l1.len() / b;
+                    let full_v = tp.rank0.full_cfg.vocab_size as usize;
+                    let mut row_buf = Vec::with_capacity(full_v);
+                    let mut out = Vec::with_capacity(b);
+                    for bi in 0..b {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(&l0[bi * lv0..(bi + 1) * lv0]);
+                        row_buf.extend_from_slice(&l1[bi * lv1..(bi + 1) * lv1]);
+                        if row_buf.len() > full_v {
+                            row_buf.truncate(full_v);
+                        }
+                        let tok = match samp[bi].filter(|(c, _)| c.temp > 0.0) {
+                            Some((cfg, seed)) => {
+                                let mut rng = seed.max(1);
+                                crate::runner::sample_host_logits(&row_buf, &cfg, &mut rng)
+                            }
+                            None => row_buf
+                                .iter()
+                                .enumerate()
+                                .max_by(|a, b| a.1.total_cmp(b.1))
+                                .map(|(i, _)| i as u32)
+                                .unwrap_or(0),
+                        };
+                        out.push(tok);
+                    }
+                    Ok(out)
+                }
+            }
             Self::Qwen4Tp1 { runner, .. } => runner.step_batched_slots(slots, toks, pos, samp),
             Self::Qwen4Tp2(tp) => {
                 let any_sampled = samp.iter().any(|s| s.is_some_and(|(c, _)| c.temp > 0.0));

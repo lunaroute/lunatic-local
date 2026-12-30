@@ -504,7 +504,7 @@ impl ModelSpec {
             return false;
         }
         match self.arch {
-            "qwen35" | "qwen35moe" => tp == 1,
+            "qwen35" | "qwen35moe" => matches!(tp, 1 | 2),
             "qwen4exp" => matches!(tp, 1 | 2 | 4),
             _ => false,
         }
