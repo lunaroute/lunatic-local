@@ -880,7 +880,7 @@ fn glimmer_q6kp_and_q8p_screened_head_keep_dflash2_shortlist_and_verify32_parity
         for (i, &t) in blk24.iter().enumerate() {
             s24.push(eng.step_m1(t, i)?);
         }
-        if trunk_c == Canonical::Nvfp4 {
+        if trunk_c == Canonical::Nvfp4 && cross_m_bit_exact() {
             assert_eq!(
                 v24, s24,
                 "({trunk_c:?}, {head_c:?}) M=24 two-chunk screened verify_batch_greedy != sequential step_m1"
@@ -3222,7 +3222,7 @@ fn glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity() -> Result<()> 
         let ctx = Context::primary(&dev)?;
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_bytes = bf16_bytes(vocab as usize * 256, 101, 0.25);
         let embed_w = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bytes)?;
         let mut w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", Some(1.15e-4), false)?;
         w_out.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;

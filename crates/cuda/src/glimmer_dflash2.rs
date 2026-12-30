@@ -2363,6 +2363,24 @@ impl GlimmerDFlash2Cuda {
     }
 
     /// Enqueue `propose_block` onto `stream` without host synchronization, returning `(want, d_out_block_ptr)`.
+    fn ensure_mask_embed_ready(&mut self, target_embed: &MemBuffer, stream: &Stream) -> Result<()> {
+        if self.mask_embed_ready {
+            return Ok(());
+        }
+        let row_bytes = self.cfg.h * 2;
+        let off = (self.cfg.mask_token_id as usize).saturating_mul(row_bytes);
+        ensure!(
+            off.saturating_add(row_bytes) <= target_embed.len(),
+            "DFlash-2 target_embed too small for mask_token_id={} (need {} bytes, got {})",
+            self.cfg.mask_token_id,
+            off + row_bytes,
+            target_embed.len()
+        );
+        copy_uva_async(self.d_mask_embed.ptr(), target_embed.ptr() + off as u64, row_bytes, stream)?;
+        self.mask_embed_ready = true;
+        Ok(())
+    }
+
     pub fn enqueue_propose_block(
         &mut self,
         kernels: &Kernels,
@@ -2402,12 +2420,7 @@ impl GlimmerDFlash2Cuda {
             self.propose16_graph = None;
         }
 
-        if !self.mask_embed_ready {
-            let row_bytes = self.cfg.h * 2;
-            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_uva_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
-            self.mask_embed_ready = true;
-        }
+        self.ensure_mask_embed_ready(target_embed, stream)?;
         let frame = [pos as u32, anchor, pos as u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
@@ -2566,12 +2579,7 @@ impl GlimmerDFlash2Cuda {
             "unsupported Glimmer DFlash-2 tree_nodes={tree_nodes} (expected 16, 32, 48, or 64)"
         );
         ensure!(self.cfg.block_size == 16, "DFlash-2 tree requires block_size=16");
-        if !self.mask_embed_ready {
-            let row_bytes = self.cfg.h * 2;
-            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_uva_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
-            self.mask_embed_ready = true;
-        }
+        self.ensure_mask_embed_ready(target_embed, stream)?;
         let default_tree_temp = if self.cfg.logit_scale < 0.5 {
             2.0
         } else if let Some(ov) = tree_temp_override {
@@ -3110,12 +3118,7 @@ impl GlimmerDFlash2Cuda {
             self.max_batch_rows
         );
 
-        if !self.mask_embed_ready {
-            let row_bytes = self.cfg.h * 2;
-            let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_uva_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
-            self.mask_embed_ready = true;
-        }
+        self.ensure_mask_embed_ready(target_embed, stream)?;
 
         let (pages_ptr, pt_ptr, batch_slots_ptr, batch_pos_ptr, batch_anc_ptr, mp_slot) = {
             let ms = self
