@@ -1008,3 +1008,146 @@ fn glimmer_q8_m1_splitk_bench() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glimmer_q4k_mm_tp1_and_tp2_parity() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    use cuda::glimmer_q4k::TpNGlimmer;
+    use cuda::GlimmerCuda;
+    use model::vision::{EncodedImage, InputSegment};
+
+    init()?;
+    let tmp = std::env::temp_dir().join(format!("toy_glimmer_mm_{}.gguf", std::process::id()));
+    let qsc = tmp.with_extension("qsc");
+    let h = 512usize;
+    let n_layer = 2usize;
+    let n_head = 4usize;
+    let n_kv = 2usize;
+    let hd = 128usize;
+    let n_ff = 512usize;
+    let vocab = 256usize;
+    let mut kv = Vec::new();
+    let mut n_kv_cnt = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "muse-glimmer"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Glimmer-MM"));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.block_count", n_layer as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.embedding_length", h as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.head_count", n_head as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.head_count_kv", n_kv as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.rope.freq_base_swa", 500000.0));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.logit_scale", 0.25));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.final_logit_softcapping", 20.0));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.sliding_window", 16));
+    kv!(put_kv_bool_arr(&mut kv, "muse-glimmer.attention.sliding_window_pattern", &[true, false]));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.context_length", 1024));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.bos_token_id", 1));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.eos_token_id", 2));
+
+    let mut tensors = Vec::new();
+    let push_t = |tensors: &mut Vec<TensorDef>, name: &str, dims: Vec<u64>, seed: u64, scale: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        if dims.len() == 2 && (dims[0] as usize) % 256 == 0 {
+            let n_blocks = ne / 256;
+            let mut bytes = Vec::with_capacity(n_blocks * 144);
+            for blk in 0..n_blocks {
+                bytes.extend_from_slice(&q4k_block_bytes(seed.wrapping_mul(131).wrapping_add(blk as u64)));
+            }
+            tensors.push(TensorDef { name: name.into(), dims, ty: 12, bytes });
+        } else {
+            let vals = gen_f32(ne, seed, scale);
+            let mut bytes = Vec::with_capacity(ne * 4);
+            for v in vals { bytes.extend_from_slice(&v.to_le_bytes()); }
+            tensors.push(TensorDef { name: name.into(), dims, ty: 0, bytes });
+        }
+    };
+    let qd = (n_head * hd) as u64;
+    let kvd = (n_kv * hd) as u64;
+    push_t(&mut tensors, "token_embd.weight", vec![h as u64, vocab as u64], 11, 0.5);
+    push_t(&mut tensors, "output.weight", vec![h as u64, vocab as u64], 12, 0.1);
+    push_t(&mut tensors, "output_norm.weight", vec![h as u64], 13, 1.0);
+    for l in 0..n_layer {
+        let s = 100 + l as u64 * 40;
+        push_t(&mut tensors, &format!("blk.{l}.attn_q.weight"), vec![h as u64, qd], s + 1, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_k.weight"), vec![h as u64, kvd], s + 2, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_v.weight"), vec![h as u64, kvd], s + 3, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_gate.weight"), vec![h as u64, qd], s + 4, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_output.weight"), vec![qd, h as u64], s + 5, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_gate.weight"), vec![h as u64, n_ff as u64], s + 6, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_up.weight"), vec![h as u64, n_ff as u64], s + 7, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_down.weight"), vec![n_ff as u64, h as u64], s + 8, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_norm.weight"), vec![h as u64], s + 9, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.post_attention_norm.weight"), vec![h as u64], s + 10, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_norm.weight"), vec![h as u64], s + 11, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.post_ffw_norm.weight"), vec![h as u64], s + 12, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.attn_q_norm.weight"), vec![hd as u64], s + 13, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.attn_k_norm.weight"), vec![hd as u64], s + 14, 1.0);
+    }
+    write_gguf(&tmp, &kv, n_kv_cnt, &tensors)?;
+    let g = Arc::new(Gguf::open(&tmp)?);
+    sidecar::build(&g, &qsc, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc)?;
+
+    // 12 text tokens + 8 image tokens + 5 text tokens = 25 tokens (crosses chunk=16 boundary inside image!).
+    let img = EncodedImage {
+        n_tokens: 8,
+        nx: 4,
+        ny: 2,
+        is_mrope: false,
+        embds: gen_f32(8 * h, 777, 0.8),
+        encode_ms: 0.0,
+    };
+    let segs = [
+        InputSegment::Text(&[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45]),
+        InputSegment::Image(&img),
+        InputSegment::Text(&[50, 55, 60, 65, 70]),
+    ];
+
+    // 1. Reference general GlimmerCuda (W4A16, chunk=64)
+    let mut ref_eng = GlimmerCuda::open_default(&g, &sc, 128, 64, false, None, 1, Some(0))?;
+    let (ref_logits, ref_cached) = ref_eng.eval_logits_mm(&segs)?;
+    assert_eq!(ref_cached, 0);
+
+    // 2. Tiled GlimmerQ4kCuda TP=1 single-chunk (chunk=64) vs split-chunk (chunk=16, splits image across chunks 0 & 1)
+    let mut q4k_c64 = GlimmerQ4kCuda::open(Device::get(0)?, g.clone(), &sc, 128, 64, None)?;
+    let (c64_logits, c64_cached) = q4k_c64.eval_logits_mm(&segs)?;
+    assert_eq!(c64_cached, 0);
+    let dot: f64 = ref_logits.iter().zip(&c64_logits).map(|(&a, &b)| a as f64 * b as f64).sum();
+    let n_ref: f64 = ref_logits.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+    let n_c64: f64 = c64_logits.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+    let cos_ref = dot / (n_ref * n_c64);
+    eprintln!("GlimmerQ4kCuda (W4A8) vs GlimmerCuda (W4A16) eval_logits_mm cosine={cos_ref:.6}");
+    assert!(cos_ref > 0.99, "GlimmerQ4kCuda vs GlimmerCuda cosine={cos_ref:.6}");
+
+    let mut q4k_tp1 = GlimmerQ4kCuda::open(Device::get(0)?, g.clone(), &sc, 128, 16, None)?;
+    let (tp1_logits, tp1_cached) = q4k_tp1.eval_logits_mm(&segs)?;
+    assert_eq!(tp1_cached, 0);
+    let max_diff_chunk = c64_logits.iter().zip(&tp1_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("GlimmerQ4kCuda chunk=16 vs chunk=64 eval_logits_mm max_diff={max_diff_chunk:.6}");
+    assert!(max_diff_chunk < 0.12, "GlimmerQ4kCuda chunk=16 vs chunk=64 diff={max_diff_chunk:.5}");
+    let (c64_toks, _) = q4k_c64.chat_stream_mm(&segs, 8, None, &mut |_| true)?;
+    let (tp1_toks, _) = q4k_tp1.chat_stream_mm(&segs, 8, None, &mut |_| true)?;
+    assert_eq!(tp1_toks, c64_toks, "GlimmerQ4kCuda chunk=16 vs chunk=64 chat_stream_mm mismatch");
+
+    // 3. TpNGlimmer TP=2 with chunk=16 (if >= 2 GPUs)
+    if Device::count()? >= 2 {
+        let mut q4k_tp2 = TpNGlimmer::open(vec![Device::get(0)?, Device::get(1)?], g.clone(), &qsc, 128, 16, None)?;
+        let (tp2_logits, tp2_cached) = q4k_tp2.eval_logits_mm(&segs)?;
+        assert_eq!(tp2_cached, 0);
+        let max_diff_tp2 = tp1_logits.iter().zip(&tp2_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("TpNGlimmer TP=2 vs TP=1 eval_logits_mm max_diff={max_diff_tp2:.6}");
+        assert!(max_diff_tp2 < 0.1, "TpNGlimmer TP=2 eval_logits_mm diff={max_diff_tp2:.5} vs TP=1");
+        let (tp2_toks, _) = q4k_tp2.chat_stream_mm(&segs, 8, None, &mut |_| true)?;
+        assert_eq!(tp2_toks, tp1_toks, "TpNGlimmer TP=2 chat_stream_mm mismatch vs TP=1");
+    }
+
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&qsc);
+    Ok(())
+}

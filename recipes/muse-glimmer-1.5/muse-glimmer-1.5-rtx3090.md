@@ -71,7 +71,15 @@ LUNATIC_CUDA_DEVICE=0 LUNATIC_PROFILE_VISION=1 target/release/lunatic-local serv
   --host 127.0.0.1 --port 8080
 ```
 
-**Vision requires `--tp 1`** and, on `sm_86`, registering a projector switches the Q4_K target from the tiled `native CUDA Q4_K` engine to the general `GlimmerCuda` engine (which carries the multimodal path and uses `swa_f16 + glob_q8_0` KV). Decode measured `47.6 tok/s` (general, with vision) vs `49.7 tok/s` (tiled, `--no-mmproj`) on the same prompt; text-only serving should pass `--no-mmproj` or omit the projector.
+**Vision works at `--tp 1`, `--tp 2`, and `--tp 4`** and keeps the faster tiled `GlimmerQ4kCuda` / `TpNGlimmer` engine (and `DFlash-2` tree speculative decoding) active whenever a projector is registered. The lazy 50-layer W8A8 ViT materializes on Rank 0 on the first image request (`0 MiB` idle, `1.97 GiB` materialized) and broadcasts `EncodedImage` rows to all TP ranks during `PrefillChunkMm`.
+
+Measured on `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (W8A8 default) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`--ctx 4096`, 448×448 PNG, 256-token greedy / `T=0.6` sampled `/v1/chat/completions` + `/v1/decisions`):
+
+| Config | Warm 448×448 TTFT | 256-tok Greedy E2E (Decode) | Sampled `T=0.6` E2E | VRAM (after lazy ViT) |
+|---|---:|---:|---:|---|
+| **1× RTX 3090 (`--tp 1`, tiled `GlimmerQ4kCuda`)** | **`289 ms`** | **`106.5 tok/s`** (`122.5` dec) | **`69.5 tok/s`** | `20.3 GiB` (`20,783 MiB`) |
+| **2× RTX 3090 (`--tp 2`, `TpNGlimmer`)** | **`210 ms`** | **`128.0 tok/s`** (`145.0` dec) | **`79.0 tok/s`** | `14.2 / 7.6 GiB` (`14,555 / 7,825 MiB`) |
+| **4× RTX 3090 (`--tp 4`, `TpNGlimmer`)** | **`253 ms`** | **`127.6 tok/s`** (`148.1` dec) | **`79.7 tok/s`** | `11.0 / 4.4 / 4.1 / 4.1 GiB` |
 
 Measured with `1×` RTX 3090 (`--ctx 4096`, Q4_K trunk + `Q8_0` `mmproj`, driver `620.70.10`, CUDA `13.5`):
 

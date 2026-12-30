@@ -3782,9 +3782,8 @@ impl CudaEngine {
                 bail!("multimodal vision input is not supported by Flint")
             }
             Self::Glimmer(r) => r.eval_logits_mm(segs),
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
-                bail!("multimodal vision input for Glimmer Q4_K TP engine requires GlimmerCuda (TP=1)")
-            }
+            Self::GlimmerTp1(r) => r.eval_logits_mm(segs),
+            Self::GlimmerTpN(g) => g.eval_logits_mm(segs),
         }
     }
 
@@ -3990,9 +3989,8 @@ impl CudaEngine {
                 bail!("multimodal vision input is not supported by Flint")
             }
             Self::Glimmer(r) => r.chat_stream_mm(segs, max_new, sample, sink),
-            Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {
-                bail!("multimodal vision input for Glimmer Q4_K TP engine requires GlimmerCuda (TP=1)")
-            }
+            Self::GlimmerTp1(r) => r.chat_stream_mm(segs, max_new, sample, sink),
+            Self::GlimmerTpN(g) => g.chat_stream_mm(segs, max_new, sample, sink),
         }
     }
 

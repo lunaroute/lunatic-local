@@ -2263,21 +2263,20 @@ impl Engine {
                         glimmer_slots <= 1 || tp_size <= 1,
                         "Muse Glimmer CUDA multi-slot (--slots {glimmer_slots}) requires TP=1 (--tp 1, got --tp {tp_size})"
                     );
-                    if tp_size > 1 && mmproj_path.is_some() {
-                        anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
-                    }
                 }
-                let glimmer_vision = if is_glimmer && tp_size == 1 {
-                    let gl_embd = g.meta.get_u32("muse-glimmer.embedding_length").unwrap_or(0) as usize;
-                    resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, gl_embd, devices_spec)?
-                } else {
-                    None
-                };
                 if is_glimmer
                     && (glimmer_slots > 1
-                        || glimmer_vision.is_some()
                         || !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)?)
                 {
+                    let glimmer_vision = if tp_size == 1 {
+                        let gl_embd = g.meta.get_u32("muse-glimmer.embedding_length").unwrap_or(0) as usize;
+                        resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, gl_embd, devices_spec)?
+                    } else {
+                        if mmproj_path.is_some() {
+                            anyhow::bail!("Muse Glimmer NVFP4 multi-GPU vision is only supported on TP=1 or Q4_K/canonical TP=2/4");
+                        }
+                        None
+                    };
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let sc_path = model.with_extension("qsc");
@@ -2524,7 +2523,7 @@ impl Engine {
                             extra_stops.push(t);
                         }
                     }
-                    let expected_proj = if is_flint || is_glimmer { 0 } else { runner.n_embd() };
+                    let expected_proj = if is_flint { 0 } else { runner.n_embd() };
                     let vision = resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, expected_proj, devices_spec)?;
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {

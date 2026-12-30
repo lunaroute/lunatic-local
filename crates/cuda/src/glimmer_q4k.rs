@@ -2110,6 +2110,16 @@ impl GlimmerRank {
 
     /// Launch one full trunk forward (`m` tokens starting at `frame[0]`) and head.
     pub fn launch_trunk(&self, m: usize, head: GlimmerHead, capture_taps: bool) -> Result<()> {
+        self.launch_trunk_mm(m, head, capture_taps, &[])
+    }
+
+    pub fn launch_trunk_mm(
+        &self,
+        m: usize,
+        head: GlimmerHead,
+        capture_taps: bool,
+        mm_overrides: &[(usize, &[f32])],
+    ) -> Result<()> {
         ensure!(m >= 1 && m <= self.chunk, "launch_trunk m={m} out of 1..={}", self.chunk);
         let cfg = &self.full_cfg;
         let sh = self.shard;
@@ -2141,6 +2151,42 @@ impl GlimmerRank {
                     &pdl_cfg([m as u32, 1, 1], [tpb, 1, 1], &self.stream, use_pdl),
                     &mut ea,
                 )?;
+            }
+            // 1b. Multimodal image spans: `EncodedImage` rows already hold `perception_emb_norm`
+            // features, so write them directly into `h` (skipping `embed_norm`) and run `blk.0.attn_norm`.
+            for &(row_off, img_f32) in mm_overrides {
+                let span_m = img_f32.len() / h;
+                if span_m == 0 {
+                    continue;
+                }
+                self.scratch
+                    .h
+                    .write_async(row_off * h * 4, bytemuck::cast_slice(img_f32), &self.stream)?;
+                let mut mm_emb = crate::params::GlimmerElemArgs {
+                    tokens: 0,
+                    embed_w: 0,
+                    h: self.scratch.h.ptr() + (row_off * h * 4) as u64,
+                    sub_in: 0,
+                    post_norm_w: 0,
+                    pre_norm_w: self.layers[0].attn_norm.ptr(),
+                    taps_bf16: 0,
+                    out_bf16: self.scratch.xn_bf16.ptr() + (row_off * h * 2) as u64,
+                    out_q8: self.scratch.xn_q8.ptr() + (row_off * h) as u64,
+                    out_ds: self.scratch.xn_ds.ptr() + (row_off * (h / 16) * 8) as u64,
+                    m: span_m as i32,
+                    dim: h as i32,
+                    tap_or_flags: -1,
+                    n_taps: 0,
+                    post_eps: cfg.post_norm_eps,
+                    pre_eps: cfg.rms_eps,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "gl_prenorm_from_h_q8",
+                        &pdl_cfg([span_m as u32, 1, 1], [tpb, 1, 1], &self.stream, use_pdl),
+                        &mut mm_emb,
+                    )?;
+                }
             }
         }
 
@@ -2620,13 +2666,25 @@ impl GlimmerRank {
 
     /// Prefill one chunk (no graph), caller synchronizes and reads head.
     pub fn prefill_chunk(&mut self, toks: &[u32], pos: usize, head: GlimmerHead, capture_taps: bool) -> Result<()> {
+        self.prefill_chunk_mm(toks, pos, head, capture_taps, &[])
+    }
+
+    /// Prefill one multimodal chunk (text tokens + optional `mm_overrides` image rows), no graph.
+    pub fn prefill_chunk_mm(
+        &mut self,
+        toks: &[u32],
+        pos: usize,
+        head: GlimmerHead,
+        capture_taps: bool,
+        mm_overrides: &[(usize, &[f32])],
+    ) -> Result<()> {
         let m = toks.len();
         ensure!(m >= 1 && m <= self.chunk, "prefill_chunk m={m} out of 1..={}", self.chunk);
         ensure!(pos + m <= self.ctx_cap, "prefill_chunk exceeds ctx");
         self.ctx.bind()?;
         self.upload_embeds(toks)?;
         self.write_frame(pos, m)?;
-        self.launch_trunk(m, head, capture_taps)?;
+        self.launch_trunk_mm(m, head, capture_taps, mm_overrides)?;
         self.stream.synchronize()?;
         Ok(())
     }
@@ -3286,14 +3344,25 @@ impl GlimmerQ4kCuda {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         ensure!(self.dflash.is_some(), "generate_stream_dflash requires DFlash");
-        let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = if let Some((cfg, seed)) = sampling {
+        let next_tok = if let Some((cfg, seed)) = sampling {
             self.prefill_sampled(prompt, true, cfg, seed, 0)?
         } else {
             self.prefill(prompt, true)?
         };
-        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        let prefill_secs = t0.elapsed().as_secs_f64();
+        self.decode_after_prefill_dflash(next_tok, prefill_secs, max_new, sampling, sink)
+    }
+
+    fn decode_after_prefill_dflash(
+        &mut self,
+        mut next_tok: u32,
+        prefill_secs: f64,
+        max_new: usize,
+        sampling: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats { prefill_secs, ..Default::default() };
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
         }
@@ -3443,6 +3512,192 @@ pub fn discover_glimmer_dflash(model_path: &std::path::Path, explicit: Option<&s
     })
 }
 
+impl GlimmerQ4kCuda {
+    pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        self.reset()?;
+        let h = self.rank.full_cfg.n_embd as usize;
+        let (flat_ids, img_spans) = flatten_mm_segments(segs, h)?;
+        let n_tok = flat_ids.len();
+        ensure!(n_tok <= self.rank.ctx_cap, "multimodal prompt ({n_tok}) exceeds ctx {}", self.rank.ctx_cap);
+        let mut off = 0usize;
+        while off < n_tok {
+            let take = (n_tok - off).min(self.rank.chunk);
+            let slice = &flat_ids[off..off + take];
+            let is_last = off + take == n_tok;
+            let head = if is_last { GlimmerHead::LastLogits } else { GlimmerHead::Skip };
+            let chunk_mm = slice_mm_overrides(&img_spans, off, take, h);
+            self.rank.prefill_chunk_mm(slice, off, head, false, &chunk_mm)?;
+            self.tok_hist.extend_from_slice(slice);
+            off += take;
+        }
+        let local = self.rank.read_local_logits(1)?;
+        let logits = self.full_logits_from_local(local, 1);
+        Ok((logits, 0))
+    }
+
+    pub fn chat_stream_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.reset()?;
+        let h = self.rank.full_cfg.n_embd as usize;
+        let (flat_ids, img_spans) = flatten_mm_segments(segs, h)?;
+        let n_tok = flat_ids.len();
+        ensure!(n_tok <= self.rank.ctx_cap, "multimodal prompt ({n_tok}) exceeds ctx {}", self.rank.ctx_cap);
+        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
+        let use_df = self.dflash.is_some() && !crate::runner::env_flag("LUNATIC_NO_DFLASH");
+        let t0 = std::time::Instant::now();
+        let mut off = 0usize;
+        let mut first_tok = 0u32;
+        while off < n_tok {
+            let take = (n_tok - off).min(self.rank.chunk);
+            let slice = &flat_ids[off..off + take];
+            let is_last = off + take == n_tok;
+            let head = if !is_last {
+                GlimmerHead::Skip
+            } else if sampling.is_some() {
+                GlimmerHead::LastLogits
+            } else {
+                GlimmerHead::LastArgmax
+            };
+            let chunk_mm = slice_mm_overrides(&img_spans, off, take, h);
+            self.rank.prefill_chunk_mm(slice, off, head, use_df, &chunk_mm)?;
+            if use_df {
+                if let Some(df) = &mut self.dflash {
+                    let mut r = 0usize;
+                    while r < take {
+                        let cnt = (take - r).min(GLIMMER_MAX_SMALL_M);
+                        df.commit_taps_async(&self.rank.kernels, &self.rank.stream, off + r, r, cnt)?;
+                        r += cnt;
+                    }
+                    df.ensure_shortlist_tokens_async(
+                        &self.rank.kernels,
+                        &self.rank.stream,
+                        &self.rank.w_output,
+                        slice,
+                    )?;
+                    self.rank.stream.synchronize()?;
+                }
+            }
+            self.tok_hist.extend_from_slice(slice);
+            if is_last {
+                first_tok = if let Some((cfg, seed)) = sampling {
+                    self.rank.sample_logits_rows_gpu(1, cfg, seed, 0, None)?[0]
+                } else {
+                    self.rank.read_argmax(1)?[0]
+                };
+            }
+            off += take;
+        }
+        let prefill_secs = t0.elapsed().as_secs_f64();
+        let mut out = Vec::with_capacity(max_new.min(256));
+        let mut wrapped = |t: u32| -> bool {
+            out.push(t);
+            sink(t)
+        };
+        let stats = if use_df {
+            self.decode_after_prefill_dflash(first_tok, prefill_secs, max_new, sampling, &mut wrapped)?
+        } else {
+            let mut stats = CudaSpecStats { prefill_secs, ..Default::default() };
+            if max_new > 0 && wrapped(first_tok) {
+                let mut next = first_tok;
+                let mut pos = self.tok_hist.len();
+                let mut emitted = 1usize;
+                while emitted < max_new && pos < self.rank.ctx_cap {
+                    let tv = std::time::Instant::now();
+                    next = if let Some((cfg, seed)) = sampling {
+                        self.step_m1_sampled(next, pos, cfg, seed, emitted)?
+                    } else {
+                        self.step_m1(next, pos)?
+                    };
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    if !wrapped(next) {
+                        break;
+                    }
+                }
+            }
+            stats
+        };
+        Ok((out, stats))
+    }
+}
+
+struct MmImgSpan<'a> {
+    start: usize,
+    n_tokens: usize,
+    embds: &'a [f32],
+}
+
+fn flatten_mm_segments<'a>(
+    segs: &'a [model::vision::InputSegment<'a>],
+    h: usize,
+) -> Result<(Vec<u32>, Vec<MmImgSpan<'a>>)> {
+    let total: usize = segs
+        .iter()
+        .map(|s| match s {
+            model::vision::InputSegment::Text(ids) => ids.len(),
+            model::vision::InputSegment::Image(img) => img.n_tokens,
+        })
+        .sum();
+    ensure!(total > 0, "empty multimodal prompt");
+    let mut flat_ids = Vec::with_capacity(total);
+    let mut spans = Vec::new();
+    for seg in segs {
+        match seg {
+            model::vision::InputSegment::Text(ids) => flat_ids.extend_from_slice(ids),
+            model::vision::InputSegment::Image(img) => {
+                if img.n_tokens == 0 {
+                    continue;
+                }
+                ensure!(
+                    img.embds.len() == img.n_tokens * h,
+                    "Glimmer EncodedImage embds len {} != n_tokens({}) * n_embd({h})",
+                    img.embds.len(),
+                    img.n_tokens
+                );
+                let start = flat_ids.len();
+                flat_ids.resize(start + img.n_tokens, 0u32);
+                spans.push(MmImgSpan {
+                    start,
+                    n_tokens: img.n_tokens,
+                    embds: &img.embds,
+                });
+            }
+        }
+    }
+    Ok((flat_ids, spans))
+}
+
+fn slice_mm_overrides<'a>(
+    spans: &'a [MmImgSpan<'a>],
+    chunk_off: usize,
+    chunk_len: usize,
+    h: usize,
+) -> Vec<(usize, &'a [f32])> {
+    let g0 = chunk_off;
+    let g1 = chunk_off + chunk_len;
+    let mut out = Vec::new();
+    for sp in spans {
+        let s0 = sp.start;
+        let s1 = sp.start + sp.n_tokens;
+        let ov0 = s0.max(g0);
+        let ov1 = s1.min(g1);
+        if ov0 < ov1 {
+            let local_off = ov0 - g0;
+            let row0 = ov0 - s0;
+            let len = ov1 - ov0;
+            out.push((local_off, &sp.embds[row0 * h..(row0 + len) * h]));
+        }
+    }
+    out
+}
+
 /// The verifier block includes the anchor in addition to the proposed tokens.
 /// Apply the user cap after allocating the checkpoint's full-size scratch.
 pub fn limit_proposals(draft: &mut Option<DFlashCuda>, n_draft: usize) {
@@ -3459,6 +3714,13 @@ pub fn limit_proposals(draft: &mut Option<DFlashCuda>, n_draft: usize) {
 enum TpCmd {
     Reset,
     PrefillChunk { toks: Vec<u32>, pos: usize, head: GlimmerHead, capture_taps: bool },
+    PrefillChunkMm {
+        toks: Vec<u32>,
+        pos: usize,
+        head: GlimmerHead,
+        capture_taps: bool,
+        mm_overrides: Vec<(usize, Vec<f32>)>,
+    },
     Verify { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
     VerifyLogits { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
     Compact { pos: usize, path: [usize; GLIMMER_MAX_SMALL_M], keep: usize },
@@ -3595,6 +3857,24 @@ impl TpNGlimmer {
                             TpCmd::VramUsed => TpAck::Vram(r.vram_used_bytes()),
                             TpCmd::PrefillChunk { toks, pos, head, capture_taps } => {
                                 match r.prefill_chunk(&toks, pos, head, capture_taps) {
+                                    Ok(()) => match head {
+                                        GlimmerHead::LastArgmax => match r.read_argmax(1) {
+                                            Ok(v) => TpAck::Argmax(v),
+                                            Err(e) => TpAck::Err(format!("{e:#}")),
+                                        },
+                                        GlimmerHead::LastLogits => match r.read_local_logits(1) {
+                                            Ok(v) => TpAck::Logits(v),
+                                            Err(e) => TpAck::Err(format!("{e:#}")),
+                                        },
+                                        _ => TpAck::Ok,
+                                    },
+                                    Err(e) => TpAck::Err(format!("{e:#}")),
+                                }
+                            }
+                            TpCmd::PrefillChunkMm { toks, pos, head, capture_taps, mm_overrides } => {
+                                let refs: Vec<(usize, &[f32])> =
+                                    mm_overrides.iter().map(|(o, v)| (*o, v.as_slice())).collect();
+                                match r.prefill_chunk_mm(&toks, pos, head, capture_taps, &refs) {
                                     Ok(()) => match head {
                                         GlimmerHead::LastArgmax => match r.read_argmax(1) {
                                             Ok(v) => TpAck::Argmax(v),
@@ -4140,16 +4420,27 @@ impl TpNGlimmer {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         ensure!(self.dflash.is_some(), "generate_stream_dflash requires DFlash");
-        let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let mut next_tok = if let Some((cfg, seed)) = sampling {
+        let next_tok = if let Some((cfg, seed)) = sampling {
             let logits = self.prefill_logits(prompt, true)?;
             let mut rng = inkling_sample_seed(seed, 0);
             sample_host_logits(&logits, cfg, &mut rng)
         } else {
             self.prefill(prompt, true)?
         };
-        stats.prefill_secs = t0.elapsed().as_secs_f64();
+        let prefill_secs = t0.elapsed().as_secs_f64();
+        self.decode_after_prefill_dflash(next_tok, prefill_secs, max_new, sampling, sink)
+    }
+
+    fn decode_after_prefill_dflash(
+        &mut self,
+        mut next_tok: u32,
+        prefill_secs: f64,
+        max_new: usize,
+        sampling: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let mut stats = CudaSpecStats { prefill_secs, ..Default::default() };
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
         }
@@ -4268,6 +4559,134 @@ impl TpNGlimmer {
             }
         }
         Ok(stats)
+    }
+
+    pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
+        self.reset()?;
+        let h = self.rank0.full_cfg.n_embd as usize;
+        let (flat_ids, img_spans) = flatten_mm_segments(segs, h)?;
+        let n_tok = flat_ids.len();
+        ensure!(n_tok <= self.rank0.ctx_cap, "multimodal prompt ({n_tok}) exceeds ctx {}", self.rank0.ctx_cap);
+        let mut off = 0usize;
+        let mut full_logits = Vec::new();
+        while off < n_tok {
+            let take = (n_tok - off).min(self.rank0.chunk);
+            let slice = &flat_ids[off..off + take];
+            let is_last = off + take == n_tok;
+            let head = if is_last { GlimmerHead::LastLogits } else { GlimmerHead::Skip };
+            let chunk_mm = slice_mm_overrides(&img_spans, off, take, h);
+            let owned_mm: Vec<(usize, Vec<f32>)> = chunk_mm.iter().map(|&(o, s)| (o, s.to_vec())).collect();
+            let toks_v = slice.to_vec();
+            self.send_workers(|| TpCmd::PrefillChunkMm {
+                toks: toks_v.clone(),
+                pos: off,
+                head,
+                capture_taps: false,
+                mm_overrides: owned_mm.clone(),
+            })?;
+            self.rank0.prefill_chunk_mm(slice, off, head, false, &chunk_mm)?;
+            let acks = self.wait_workers()?;
+            self.tok_hist.extend_from_slice(slice);
+            if is_last {
+                let l0 = self.rank0.read_local_logits(1)?;
+                full_logits = self.combine_logits(l0, &acks, 1);
+            }
+            off += take;
+        }
+        Ok((full_logits, 0))
+    }
+
+    pub fn chat_stream_mm(
+        &mut self,
+        segs: &[model::vision::InputSegment<'_>],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.reset()?;
+        let h = self.rank0.full_cfg.n_embd as usize;
+        let (flat_ids, img_spans) = flatten_mm_segments(segs, h)?;
+        let n_tok = flat_ids.len();
+        ensure!(n_tok <= self.rank0.ctx_cap, "multimodal prompt ({n_tok}) exceeds ctx {}", self.rank0.ctx_cap);
+        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
+        let use_df = self.dflash.is_some() && !crate::runner::env_flag("LUNATIC_NO_DFLASH");
+        let t0 = std::time::Instant::now();
+        let mut off = 0usize;
+        let mut first_tok = 0u32;
+        while off < n_tok {
+            let take = (n_tok - off).min(self.rank0.chunk);
+            let slice = &flat_ids[off..off + take];
+            let is_last = off + take == n_tok;
+            let head = if !is_last {
+                GlimmerHead::Skip
+            } else if sampling.is_some() {
+                GlimmerHead::LastLogits
+            } else {
+                GlimmerHead::LastArgmax
+            };
+            let chunk_mm = slice_mm_overrides(&img_spans, off, take, h);
+            let owned_mm: Vec<(usize, Vec<f32>)> = chunk_mm.iter().map(|&(o, s)| (o, s.to_vec())).collect();
+            let toks_v = slice.to_vec();
+            self.send_workers(|| TpCmd::PrefillChunkMm {
+                toks: toks_v.clone(),
+                pos: off,
+                head,
+                capture_taps: false,
+                mm_overrides: owned_mm.clone(),
+            })?;
+            self.rank0.prefill_chunk_mm(slice, off, head, use_df, &chunk_mm)?;
+            if use_df {
+                self.dflash_commit_prefill(off, slice)?;
+            }
+            let acks = self.wait_workers()?;
+            self.tok_hist.extend_from_slice(slice);
+            if is_last {
+                first_tok = if let Some((cfg, seed)) = sampling {
+                    let l0 = self.rank0.read_local_logits(1)?;
+                    let logits = self.combine_logits(l0, &acks, 1);
+                    let mut rng = inkling_sample_seed(seed, 0);
+                    sample_host_logits(&logits, cfg, &mut rng)
+                } else {
+                    self.rank0.read_argmax(1)?[0]
+                };
+            }
+            off += take;
+        }
+        let prefill_secs = t0.elapsed().as_secs_f64();
+        let mut out = Vec::with_capacity(max_new.min(256));
+        let mut wrapped = |t: u32| -> bool {
+            out.push(t);
+            sink(t)
+        };
+        let stats = if use_df {
+            self.decode_after_prefill_dflash(first_tok, prefill_secs, max_new, sampling, &mut wrapped)?
+        } else {
+            let mut stats = CudaSpecStats { prefill_secs, ..Default::default() };
+            if max_new > 0 && wrapped(first_tok) {
+                let mut next = first_tok;
+                let mut pos = self.tok_hist.len();
+                let mut emitted = 1usize;
+                while emitted < max_new && pos < self.rank0.ctx_cap {
+                    let tv = std::time::Instant::now();
+                    next = if let Some((cfg, seed)) = sampling {
+                        let (_, logits) = self.step_logits(next, pos)?;
+                        let mut rng = inkling_sample_seed(seed, emitted);
+                        sample_host_logits(&logits, cfg, &mut rng)
+                    } else {
+                        self.step_m1(next, pos)?
+                    };
+                    stats.verify_secs += tv.elapsed().as_secs_f64();
+                    stats.rounds += 1;
+                    pos += 1;
+                    emitted += 1;
+                    if !wrapped(next) {
+                        break;
+                    }
+                }
+            }
+            stats
+        };
+        Ok((out, stats))
     }
 }
 
