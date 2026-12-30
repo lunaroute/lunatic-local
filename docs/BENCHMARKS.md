@@ -1673,6 +1673,8 @@ Parity against the Radeon 890M Vulkan engine on the same Strix Point host: exact
 
 ### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
 
+Full end-to-end Strix Point recipe (dense `4B / 9B / 27B` + MoE `35B-A3B`, K/IQ & `NVFP4`, inline MTP vs Wave32 DFlash, `BurstEdit`, `mmproj` vision & `box`, 16K/32K NIAH, `--slots 4` concurrency + prefix reuse, `--kv-snapshot`, and `/v1/systemone`): [`recipes/qwen35-qwen36/qwen35-qwen36-rdna35.md`](../recipes/qwen35-qwen36/qwen35-qwen36-rdna35.md).
+
 Wave32 devices with 16×16×16 FP16 cooperative matrices and FP32 accumulation use batched dense projections, chunked Gated DeltaNet, causal attention and grouped MoE. Large graphs are submitted in smaller batches to stay below the AMD compute-ring watchdog. Image prompts use the same prefill engine with 3D M-RoPE.
 
 On a Radeon 890M (RADV), a 131-token prompt gave the following **single-run** times excluding model loading. Serial means replaying the same IDs through `Qwen35Gpu::step` one at a time, not the old HTTP server. Cosine compares the final vocabulary logits. These are not Strix Halo measurements.
