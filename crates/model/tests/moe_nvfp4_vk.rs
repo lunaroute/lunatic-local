@@ -1076,3 +1076,128 @@ fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+/// Verifies `Qwen35Gpu::save_kv_snapshot` + `restore_kv_snapshot` across BOTH:
+/// 1. Single-slot banked history cache (`--slots 1`, `Q35HistoryCache` banks + anchors), and
+/// 2. Multi-slot batched snapshots (`--slots 2`, `Q35BatchSlotSnap` + per-slot KV regions),
+/// plus header-mismatch/corruption rejection.
+#[test]
+fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else {
+        eprintln!("skipping: no Vulkan GPU available");
+        return Ok(());
+    };
+    if !Qwen35Gpu::supports_prefill(&gpu) {
+        eprintln!("skipping: device lacks Qwen35 prefill support");
+        return Ok(());
+    }
+    let tmp = std::env::temp_dir().join(format!("lunatic_q35_kvsnap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = tmp.join("toy_q35_snap.gguf");
+    let sc_path = tmp.join("toy_q35_snap.qsc");
+    let snap_banked = tmp.join("q35_banked.kv");
+    let snap_batched = tmp.join("q35_batched.kv");
+    build_qwen35moe_nvfp4_toy(&gguf_path, 1.0, false, false)?;
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = Sidecar::open(&sc_path)?;
+    let cfg = Qwen35Config::from_gguf(&g)?;
+
+    let p1: Vec<u32> = (0..39).map(|i| ((i * 7 + 3) % 63 + 1) as u32).collect();
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&[5, 11, 17, 23, 29, 31, 37, 41, 43, 47]);
+    let pb1: Vec<u32> = (0..39).map(|i| ((i * 11 + 5) % 63 + 1) as u32).collect();
+    let mut pb2 = pb1.clone();
+    pb2.extend_from_slice(&[9, 13, 19, 25, 33, 39, 45, 51, 55, 59]);
+
+    // --- 1. Single-slot banked mode (`--slots 1`) ---
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "1") };
+    let mut cold = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    let (ref_logits, _) = cold.eval_logits(&gpu, &p2)?;
+    drop(cold);
+
+    let mut eng1 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    eng1.set_kv_snapshot(Some(snap_banked.clone()), &gguf_path);
+    let _ = eng1.eval_logits(&gpu, &p1)?;
+    assert!(eng1.save_kv_snapshot(&gpu)?, "expected banked snapshot write");
+    assert!(snap_banked.is_file());
+    let (in_mem_logits, _) = eng1.eval_logits(&gpu, &p2)?;
+    assert_eq!(eng1.last_prefix_hit, p1.len());
+    drop(eng1);
+
+    let mut eng2 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    eng2.set_kv_snapshot(Some(snap_banked.clone()), &gguf_path);
+    assert!(eng2.restore_kv_snapshot(&gpu)?, "expected banked snapshot restore");
+    let (warm_logits, _) = eng2.eval_logits(&gpu, &p2)?;
+    assert_eq!(eng2.last_prefix_hit, p1.len());
+    let max_diff_mem = in_mem_logits
+        .iter()
+        .zip(&warm_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let cos_cold = cosine(&ref_logits, &warm_logits);
+    assert!(max_diff_mem < 1e-3, "banked kv_snapshot vs in-memory bank max_diff={max_diff_mem}");
+    assert!(cos_cold > 0.999, "banked kv_snapshot vs cold cos={cos_cold}");
+    assert_eq!(argmax(&in_mem_logits), argmax(&warm_logits));
+    assert_eq!(argmax(&ref_logits), argmax(&warm_logits));
+
+    // Corrupt header byte -> ignored cleanly (returns Ok(false)).
+    let mut bad = std::fs::read(&snap_banked)?;
+    bad[0] ^= 0xff;
+    std::fs::write(&snap_banked, &bad)?;
+    let mut eng_bad = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    eng_bad.set_kv_snapshot(Some(snap_banked.clone()), &gguf_path);
+    assert!(!eng_bad.restore_kv_snapshot(&gpu)?);
+    drop(eng_bad);
+    drop(eng2);
+
+    // --- 2. Multi-slot batched mode (`--slots 2`) ---
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "2") };
+    let mut cold_b = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
+    let ref_a = cold_b.prefill_ragged_slots(&gpu, &[(0, &p2)])?[0];
+    let ref_b = cold_b.prefill_ragged_slots(&gpu, &[(1, &pb2)])?[0];
+    let mut ref_a_seq = vec![ref_a];
+    let mut ref_b_seq = vec![ref_b];
+    let mut pair = vec![ref_a, ref_b];
+    for s in 0..4 {
+        pair = cold_b.step_decode_slots(&gpu, &[0, 1], &pair, &[p2.len() + s, pb2.len() + s])?;
+        ref_a_seq.push(pair[0]);
+        ref_b_seq.push(pair[1]);
+    }
+    drop(cold_b);
+
+    let mut b1 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
+    b1.set_kv_snapshot(Some(snap_batched.clone()), &gguf_path);
+    let _ = b1.prefill_ragged_slots(&gpu, &[(0, &p1), (1, &pb1)])?;
+    assert!(b1.save_kv_snapshot(&gpu)?, "expected batched snapshot write");
+    drop(b1);
+
+    let mut b2 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
+    b2.set_kv_snapshot(Some(snap_batched.clone()), &gguf_path);
+    assert!(b2.restore_kv_snapshot(&gpu)?, "expected batched snapshot restore");
+    assert_eq!(b2.batched_slot_hint(&p2, &[0, 1]), Some(0));
+    assert_eq!(b2.batched_slot_hint(&pb2, &[0, 1]), Some(1));
+    let t0s = b2.prefill_ragged_slots(&gpu, &[(1, &pb2), (0, &p2)])?;
+    assert_eq!(b2.last_batch_prefix_hits(), &[pb1.len(), p1.len()]);
+    let mut got_a_seq = vec![t0s[1]];
+    let mut got_b_seq = vec![t0s[0]];
+    let mut pair = vec![t0s[1], t0s[0]];
+    for s in 0..4 {
+        pair = b2.step_decode_slots(&gpu, &[0, 1], &pair, &[p2.len() + s, pb2.len() + s])?;
+        got_a_seq.push(pair[0]);
+        got_b_seq.push(pair[1]);
+    }
+    assert_eq!(got_a_seq, ref_a_seq, "batched kv_snapshot slot 0 diverged from cold");
+    assert_eq!(got_b_seq, ref_b_seq, "batched kv_snapshot slot 1 diverged from cold");
+
+    // Banked snapshot rejected when loaded into batched engine (n_conc_slots mismatch in header).
+    let mut b_mismatch = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
+    b_mismatch.set_kv_snapshot(Some(snap_banked), &gguf_path);
+    assert!(!b_mismatch.restore_kv_snapshot(&gpu)?);
+    unsafe { std::env::remove_var("LUNATIC_SLOTS") };
+
+    eprintln!("qwen35moe kv_snapshot round-trip PASS (banked vs in-mem max_diff={max_diff_mem:.2e}, cos_cold={cos_cold:.6}, batched 2-slot exact)");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

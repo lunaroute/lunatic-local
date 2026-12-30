@@ -3170,7 +3170,7 @@ impl Engine {
                 };
                 #[cfg(target_os = "linux")]
                 let mtp_nd = if plan.as_ref().is_some_and(|p| !p.draft) { 0 } else { mtp_nd };
-                let (q35, eff_nd) = if let Some(path) = df {
+                let (mut q35, eff_nd) = if let Some(path) = df {
                     let df_nd = if n_draft == usize::MAX {
                         if cfg!(target_os = "macos") && cfg.is_moe() {
                             7
@@ -3203,6 +3203,9 @@ impl Engine {
                     (model::qwen35_gpu::Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp, None,
                         #[cfg(target_os = "linux")] plan.as_ref())?, mtp_nd)
                 };
+                if let Err(e) = q35.restore_kv_snapshot(&gpu) {
+                    eprintln!("Qwen35: kv snapshot restore failed: {e:#}");
+                }
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -3548,6 +3551,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, gpu, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.save_kv_snapshot(gpu),
+                ModelGraph::Qwen35(q35, _) => q35.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]

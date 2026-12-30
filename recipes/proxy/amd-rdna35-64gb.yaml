@@ -12,7 +12,7 @@
 #       * `coding`  (eager, default): Qwen4-35B-A3B UD-IQ4_XS, ctx 32768 (19.60 GiB)
 #         with `kv_cache: true` so switching out saves its GPU KV bank to tmpfs
 #         (`/dev/shm/lunatic-kv/qwen4.kv`) and restores it on return.
-#       * `qwen36`  (lazy): Qwen3.6-35B-A3B UD-IQ4_XS, ctx 32768, `--slots 4` (20.63 GiB)
+#       * `qwen36`  (lazy): Qwen3.6-35B-A3B UD-IQ4_XS, ctx 32768, `--slots 4`, `kv_cache: true` (20.63 GiB)
 #       * `glimmer` (lazy): Muse Glimmer 1.5 30B INT4-Q4_K + DFlash-2, ctx 16384 (~17.7 GiB)
 #       * `inkling` (lazy): Inkling-2-Mini UD-IQ4_XS + dspark, ctx 16384 (~15.8 GiB)
 #       * `dory2`   (lazy): Dory 2.0 4B (`--quant q4_1`), ctx 16384 (3.89 GiB)
@@ -39,6 +39,7 @@ models:
     name: Qwen3.6-35B-A3B
     path: ../../models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
     ctx: 32768
+    kv_cache: true
     args:
       - "--slots"
       - "4"
