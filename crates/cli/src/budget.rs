@@ -64,7 +64,7 @@ const DRIVER_GIB: f64 = 0.29; // driver + allocator reserve
 pub const LIMIT_GIB: f64 = 15.43;
 /// Warn below the limit too: a config within 5 % of it is marginal, and the
 /// design table calls those out (2 slots at 8k, 1 slot at 32k).
-const MARGIN: f64 = 0.95;
+pub const MARGIN: f64 = 0.95;
 
 #[derive(Debug, Clone)]
 pub struct Hparams {

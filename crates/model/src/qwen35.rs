@@ -716,6 +716,25 @@ pub fn discover_qwen35_external_mtp(model_path: &std::path::Path, embd: u32) -> 
     })
 }
 
+/// Footprint of the auto-discovered external Qwen3.5/3.8 MTP donor: `(path, block index, bytes)`
+/// where `bytes` is the donor's `blk.{mi}.*` nextn block — what the Vulkan engine uploads into
+/// VRAM (the donor's `token_embd`/`output` are never uploaded).
+pub fn external_mtp_footprint(
+    model_path: &std::path::Path,
+    embd: u32,
+) -> Option<(std::path::PathBuf, usize, u64)> {
+    let p = discover_qwen35_external_mtp(model_path, embd)?;
+    let (_, tensors, _) = Gguf::open_header_only(&p).ok()?;
+    let mi = find_qwen35_mtp_block_in(&tensors, embd)?;
+    let pfx = format!("blk.{mi}.");
+    let bytes = tensors
+        .iter()
+        .filter(|t| t.name.starts_with(&pfx))
+        .map(|t| t.nbytes)
+        .sum();
+    Some((p, mi, bytes))
+}
+
 #[cfg(test)]
 mod external_mtp_tests {
     use super::*;
@@ -764,6 +783,30 @@ mod external_mtp_tests {
         write_gguf(&dir.join("mtp-b-good.gguf"), &[("blk.64.nextn.eh_proj.weight", vec![10240, 5120], 0)]);
         assert_eq!(discover_qwen35_external_mtp(&trunk, 5120), Some(dir.join("mtp-b-good.gguf")));
         assert_eq!(discover_qwen35_external_mtp(&trunk, 998), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footprint_counts_only_the_donor_block() {
+        let dir = std::env::temp_dir().join(format!("q35_mtp_fp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let trunk = dir.join("Qwen3.8-27B-NVFP4.gguf");
+        write_gguf(&trunk, &[("blk.0.attn_q.weight", vec![5120, 5120], 0)]);
+        let donor = dir.join("mtp-donor.gguf");
+        write_gguf(
+            &donor,
+            &[
+                ("blk.64.nextn.eh_proj.weight", vec![10240, 5120], 0),
+                ("blk.64.attn_q.weight", vec![5120, 5120], 0),
+                ("token_embd.weight", vec![100, 100], 0),
+                ("output.weight", vec![100, 100], 0),
+            ],
+        );
+        let (p, mi, bytes) = external_mtp_footprint(&trunk, 5120).unwrap();
+        assert_eq!((p, mi), (donor, 64));
+        assert_eq!(bytes, (10240u64 * 5120 + 5120 * 5120) * 4);
+        assert_eq!(external_mtp_footprint(&trunk, 998), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

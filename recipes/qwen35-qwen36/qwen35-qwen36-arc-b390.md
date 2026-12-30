@@ -170,7 +170,10 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
   `probe` list the dense `NVFP4` rows for `intel-arc`.
 - **External MTP donor (27B):** with `mtp-Qwen3.8-27B-Q8_0.gguf` beside the model, the engine
   auto-discovers it (`lunatic-local: external MTP loaded (blk.64)` after a one-time `.qsc` build of
-  the donor, ~1.4 GiB of VRAM for its block tensors) and `serve` enables MTP in automatic mode;
+  the donor, `0.42 GiB` of VRAM for its 15 `blk.64.*` block tensors — the donor's `token_embd`/`output`
+  are never uploaded — plus the `65,536`-row Q4_K draft LM head copy `0.18 GiB` from the trunk
+  `output.weight`; `info` folds both into `weights` and prints an `mtp` line, `--ctx 4096`:
+  `18.53 → 19.13 GiB` total, `--no-draft` stays `18.53`) and `serve` enables MTP in automatic mode;
   `--no-draft` turns it off. Dense NVFP4 verify at `m = 2 / 4` reads the weights once
   (`gemv_nvfp4_id` `M = 1` + `EXTRA_ROWS`, the same trick Flint's Vulkan verify uses): with it the
   verify step is `186 ms` vs `285 ms` before, 100% draft acceptance (`LUNATIC_SPEC_PROFILE=1`), and

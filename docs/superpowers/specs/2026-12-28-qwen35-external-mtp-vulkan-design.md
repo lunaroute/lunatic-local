@@ -56,8 +56,9 @@ own donors. This mirrors the CUDA behaviour for the Vulkan `qwen35` engine.
 - **Default-on is provisional**: measurement decides. If MTP-2 is neutral on the 27B NVFP4 on this
   DRAM-bound Arc (as the 9B's inline MTP turned out to be), automatic mode is flipped to opt-in
   (`--n-draft 1` only) and the docs say so.
-- **Memory**: only the donor's block tensors go to VRAM (~1.4 GiB Q8_0 for the 27B donor); the
-  donor's 2.5 GiB `token_embd`/`output` are never uploaded. 18.53 + ~1.4 GiB + 1 KV layer vs the
+- **Memory**: only the donor's block tensors go to VRAM (`0.42 GiB` Q8_0 for the 27B donor — measured,
+  the estimate above was high; the `65,536`-row Q4_K draft LM head copy adds `0.18 GiB`); the
+  donor's 2.5 GiB `token_embd`/`output` are never uploaded. 18.53 + ~0.6 GiB + 1 KV layer vs the
   23.16 GiB heap.
 - **Non-goals**: CUDA/TP changes, MoE MTP donors, DFlash changes, 9B/4B behaviour (no sibling donor →
   identical code path), model-agnostic `--mtp` flag.

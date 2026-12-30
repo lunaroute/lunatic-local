@@ -712,7 +712,7 @@ fn main() -> Result<()> {
                 hidden,
                 arch,
             );
-            let b = lunatic_local::budget::report_gguf_tp_backend_with_family(
+            let mut b = lunatic_local::budget::report_gguf_tp_backend_with_family(
                 &g,
                 ctx,
                 slots,
@@ -721,10 +721,66 @@ fn main() -> Result<()> {
                 is_cuda,
                 apple_family,
             )?;
+            // MTP (default on): an auto-discovered external Qwen3.x donor (`mtp-*.gguf` sibling /
+            // `MTP/`) contributes its `blk.{mi}.*` nextn block (not part of the trunk GGUF), and
+            // both inline and donor MTP upload a `QWEN35_MTP_VOCAB`-row Q4_K draft LM head copy.
+            // Dense `qwen35` only: Vulkan MoE planning enables inline MTP only and disables external
+            // donor drafts (`plan_vulkan_moe` -> `plan.draft == false` -> `n_draft = 0`), so a donor
+            // found beside a `qwen35moe` trunk is never loaded.
+            let q35_cfg = if arch == "qwen35" {
+                model::qwen35::Qwen35Config::from_gguf(&g).ok()
+            } else {
+                None
+            };
+            let mtp_on = !no_draft && flag_opt("--n-draft") != Some(0);
+            let ext_mtp = q35_cfg
+                .as_ref()
+                .filter(|_| mtp_on)
+                .and_then(|c| {
+                    (!c.has_mtp_block())
+                        .then(|| model::qwen35::external_mtp_footprint(model, c.n_embd))
+                        .flatten()
+                });
+            let mtp_head_bytes = q35_cfg
+                .as_ref()
+                .filter(|_| mtp_on)
+                .filter(|c| c.has_mtp_block() || ext_mtp.is_some())
+                .map(|c| {
+                    let mtp_vocab = std::env::var("QWEN35_MTP_VOCAB")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(65_536);
+                    if mtp_vocab == 0 || c.n_embd % 256 != 0 {
+                        0
+                    } else {
+                        (mtp_vocab.min(c.vocab_size) as u64) * (c.n_embd as u64) * 9 / 16
+                    }
+                })
+                .unwrap_or(0);
+            let mtp_extra = ext_mtp.as_ref().map_or(0, |(_, _, bytes)| *bytes) + mtp_head_bytes;
+            if mtp_extra > 0 {
+                let gib = mtp_extra as f64 / (1u64 << 30) as f64;
+                b.weights_gib += gib;
+                b.total_gib += gib;
+                b.warn = b.total_gib > limit_gib * lunatic_local::budget::MARGIN;
+            }
             println!(
                 "\n  ctx {} x {} slot(s) @ TP={} (per-card footprint)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
+            if let Some((mp, mi, bytes)) = &ext_mtp {
+                println!(
+                    "  mtp     {} (blk.{mi} nextn block +{:.2} GiB, Q4_K draft head +{:.2} GiB; both included in weights)",
+                    mp.display(),
+                    *bytes as f64 / (1u64 << 30) as f64,
+                    mtp_head_bytes as f64 / (1u64 << 30) as f64
+                );
+            } else if mtp_head_bytes > 0 {
+                println!(
+                    "  mtp     inline nextn block; Q4_K draft head +{:.2} GiB included in weights",
+                    mtp_head_bytes as f64 / (1u64 << 30) as f64
+                );
+            }
             if arch == "qwen4exp" && g.meta.get_u32_array("qwen4exp.ple.layers").is_some_and(|v| !v.is_empty()) {
                 if !is_cuda && matches!(std::env::var("LUNATIC_PLE_MODE").ok().as_deref(), Some("gpu" | "vram" | "1")) {
                     eprintln!(
