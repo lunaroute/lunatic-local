@@ -28,6 +28,9 @@ sidecar = { path = "../sidecar" }
 tokenizer = { path = "../tokenizer" }
 cudarc = { workspace = true, optional = true }
 
+[build-dependencies]
+sha2.workspace = true
+
 [dev-dependencies]
 image.workspace = true
 tempfile.workspace = true

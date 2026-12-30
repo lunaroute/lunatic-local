@@ -13,6 +13,7 @@ deps-spirv-build/
 deps-spirv-headers/
 deps-spirv/
 /target/
+/.cubin-cache/
 /.worktrees/
 /.superpowers/
 /dist/

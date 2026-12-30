@@ -1,8 +1,10 @@
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 fn find_nvcc() -> PathBuf {
     if let Ok(v) = std::env::var("NVCC") {
@@ -25,6 +27,53 @@ fn find_nvcc() -> PathBuf {
     PathBuf::from("nvcc")
 }
 
+fn cubin_base_hash(nvcc: &Path, cu_dir: &Path, out_root: &Path, lineinfo: bool) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"lunatic-cubin-v1\0");
+    let ver = Command::new(nvcc).arg("--version").output().ok();
+    if let Some(o) = ver {
+        h.update(&o.stdout);
+        h.update(&o.stderr);
+    }
+    h.update(if lineinfo { b"lineinfo=1\0" } else { b"lineinfo=0\0" });
+    // Hash generated `qsc_tables.cuh` and every non-`.cu` header under `cu/` in sorted order.
+    let qsc_tbl = out_root.join("qsc_tables.cuh");
+    h.update(b"qsc_tables.cuh\0");
+    h.update(std::fs::read(&qsc_tbl).expect("read generated qsc_tables.cuh"));
+    let mut hdrs: Vec<PathBuf> = std::fs::read_dir(cu_dir)
+        .expect("read cu/")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) != Some("cu"))
+        .collect();
+    hdrs.sort();
+    for p in hdrs {
+        let name = p.file_name().unwrap().to_string_lossy();
+        let bytes = std::fs::read(&p).expect("read cu header");
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    }
+    h.finalize().into()
+}
+
+fn cubin_cache_path(cache_dir: &Path, base_hash: &[u8; 32], arch: &str, src: &Path) -> PathBuf {
+    let mut h = Sha256::new();
+    h.update(base_hash);
+    h.update(arch.as_bytes());
+    h.update(b"\0");
+    let stem = src.file_stem().unwrap().to_str().unwrap();
+    h.update(stem.as_bytes());
+    h.update(b"\0");
+    h.update(std::fs::read(src).expect("read .cu source"));
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    cache_dir.join(format!("{arch}-{stem}-{hex}.cubin"))
+}
+
 fn compile_all_archs(
     nvcc: &Path,
     archs: &[String],
@@ -32,6 +81,15 @@ fn compile_all_archs(
     out_root: &Path,
     cu_dir: &Path,
 ) -> BTreeMap<String, Vec<(String, PathBuf)>> {
+    let lineinfo = std::env::var_os("CUDA_LINEINFO").is_some();
+    let cache_dir = std::env::var_os("LUNATIC_CUBIN_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let base_hash = cache_dir.as_ref().map(|d| {
+        std::fs::create_dir_all(d).expect("create LUNATIC_CUBIN_CACHE_DIR");
+        cubin_base_hash(nvcc, cu_dir, out_root, lineinfo)
+    });
+
     let mut jobs_list: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for arch in archs {
         let arch_dir = out_root.join(format!("cubins-{arch}"));
@@ -52,6 +110,7 @@ fn compile_all_archs(
 
     let next = Mutex::new(0usize);
     let errors = Mutex::new(Vec::<String>::new());
+    let pid = std::process::id();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
@@ -63,6 +122,21 @@ fn compile_all_archs(
                 };
                 let Some((arch, src, out)) = jobs_list.get(i) else { break };
                 let stem = src.file_stem().unwrap().to_str().unwrap();
+                let cached = cache_dir
+                    .as_ref()
+                    .zip(base_hash.as_ref())
+                    .map(|(d, bh)| cubin_cache_path(d, bh, arch, src));
+                if let Some(ref cp) = cached {
+                    if cp.is_file() {
+                        // Touch mtime so CI cache pruning retains active entries.
+                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(cp) {
+                            let _ = f.set_modified(SystemTime::now());
+                        }
+                        if std::fs::copy(cp, out).is_ok() {
+                            continue;
+                        }
+                    }
+                }
                 let mut inc = OsString::from("-I");
                 inc.push(cu_dir);
                 let mut inc_out = OsString::from("-I");
@@ -80,11 +154,20 @@ fn compile_all_archs(
                     "-o".into(),
                     out.as_os_str().to_owned(),
                 ];
-                if std::env::var_os("CUDA_LINEINFO").is_some() {
+                if lineinfo {
                     args.insert(4, "-lineinfo".into());
                 }
                 match Command::new(nvcc).args(&args).output() {
-                    Ok(o) if o.status.success() => {}
+                    Ok(o) if o.status.success() => {
+                        if let Some(ref cp) = cached {
+                            let tmp = cp.with_extension(format!("cubin.{pid}.{i}.tmp"));
+                            if std::fs::copy(out, &tmp).is_ok() {
+                                if std::fs::rename(&tmp, cp).is_err() {
+                                    let _ = std::fs::remove_file(&tmp);
+                                }
+                            }
+                        }
+                    }
                     Ok(o) => errors.lock().unwrap().push(format!(
                         "nvcc failed ({arch} {stem}):\n{}{}",
                         String::from_utf8_lossy(&o.stdout),
@@ -238,7 +321,7 @@ fn generate_qsc_tables_header(manifest: &Path, out: &Path) {
 
 fn main() {
     println!("cargo:rerun-if-changed=cu");
-    for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "CUDA_LINEINFO", "NUM_JOBS"] {
+    for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "CUDA_LINEINFO", "NUM_JOBS", "LUNATIC_CUBIN_CACHE_DIR"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
