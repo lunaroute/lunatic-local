@@ -225,3 +225,36 @@ fn ecapa_vk_real_shape_latency() -> Result<()> {
     }
     Ok(())
 }
+
+/// Stage breakdown with the real checkpoint (`VOICE_ID_DIR`): GPU fbank kernel vs the network
+/// (GEMM/post ops). Ignored; prints medians of 3 runs.
+#[test]
+#[ignore = "needs the real checkpoint: VOICE_ID_DIR"]
+fn ecapa_vk_stage_profile() -> Result<()> {
+    let Some(dir) = std::env::var_os("VOICE_ID_DIR") else { return Ok(()) };
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let eng = EcapaVk::load(&gpu, std::path::Path::new(&dir))?;
+    for secs in [1usize, 5, 15, 30] {
+        let pcm = speech_like(secs * SAMPLE_RATE, 31 + secs as u64);
+        let mut fbank_ms = Vec::new();
+        let mut net_ms = Vec::new();
+        let mut frames = 0;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let (feats, t_frames) = eng.extract_fbank(&gpu, &pcm)?;
+            fbank_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            frames = t_frames;
+            let t = Instant::now();
+            let _ = eng.forward_fbank(&gpu, &feats, t_frames)?;
+            net_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        fbank_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        net_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "Arc {secs:>2}s ({frames} frames): fbank={:7.1} ms  net={:7.1} ms  sum={:7.1} ms ({:.0}x RT)",
+            fbank_ms[1], net_ms[1], fbank_ms[1] + net_ms[1],
+            secs as f64 * 1000.0 / (fbank_ms[1] + net_ms[1])
+        );
+    }
+    Ok(())
+}

@@ -473,6 +473,23 @@ VOICE_ID_DIR=/path/to/ecapa-tdnn-voxceleb cargo test --release --locked -p model
 ./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1      # backend=vulkan
 ```
 
+### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Intel Arc Xe3 Vulkan (Arc B390)
+
+The same `model::speaker_embedding::EcapaVk` shaders run on Intel Arc through ANV unchanged (`backend=vulkan`, `268.6 MiB` GPU arena, cold load `207–234 ms`, `380 MB` peak RSS). Real pinned `speechbrain/spkrec-ecapa-voxceleb` export (`model_key ecapa_tdnn_speaker:v1:192:e980bb75f097ab8e`, 233 tensors) on **Intel Core Ultra X7 358H / Arc B390**:
+
+| clip | **Arc B390 Vulkan** | **RTFx** | x86 CPU (`--device cpu`) | Speedup vs CPU | Cosine vs CPU |
+|---:|---:|---:|---:|---:|---:|
+| 1 s | 38.5 ms | 26× | 333 ms | 8.6× | `1.00000000` |
+| 5 s | 141 ms | 35× | 1,481 ms | 10.5× | `1.00000000` |
+| 11 s (`jfk.wav`, `perf_voice_id`) | **251 ms** (`380 MB` RSS, 1,000-candidate gallery `0.52 ms`) | 43.8× | 3,296 ms | 13.1× | `1.00000000` |
+| 15 s | 320 ms | 47× | 4,952 ms | 15.5× | `1.00000000` |
+| 30 s | 614 ms (`47.4×` in `perf_voice_id`) | 49–60× | 10,941 ms | 17.8× | `1.00000000` |
+| 45 s | 974 ms | 46× | 14,621 ms | 15.0× | `1.00000000` |
+
+- All 23 layer taps `max_abs <= 6.9e-5`, embedding max `|diff|` `6.4e-7`; the 2 non-ignored synthetic `voice_id_vk` tests pass on the Arc.
+- **~8–9× slower than Radeon 890M** (30 s `67.9 ms`): stage profile (`ecapa_vk_stage_profile`) is network-bound in the `VI_OP_GEMM` kernel — 15 s `fbank 5.9 ms / net 272 ms`, 30 s `fbank 12.5 / net 486 ms`; the `128×64` FP32 tile is RDNA-tuned (XMX/tile variant = follow-up).
+- HTTP `serve <spk_dir>` on the Arc: `/v1/audio/embeddings` `200`, `/v1/audio/voiceprints/identify` `matched (jfk)` with thresholds and `400 model_uncalibrated` without; triple stack (`serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model <spk_dir>`) diarised `identify_speakers=true` → `speaker_identities [{A, matched, jfk}]` + 192-d `speaker_embeddings` in `0.42 s` wall.
+
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Apple Silicon Metal
 
 The same `model::speaker_embedding::EcapaVk` engine runs on Apple Silicon through the Metal shim (`metal` feature, the default macOS build). The fbank ops (`8, 9`, `voice_id_fbank.comp`) are transpiled to MSL (17 KiB of static threadgroup memory, inside Metal's 32 KiB limit); the network ops (`0..=7`) are a **native Metal port** (`crates/vk/metal_shaders/voice_id_ops.metal`, same arena layout, `PcVi` push-constant ABI and op numbering as `voice_id_ops.comp`), because an Apple GPU gives a thread ~64 FP32 registers before spilling: the Vulkan GEMM tile (16 rows x 4 frames = 64 accumulators per thread) ran at **0.23 TFLOPS** on an M4 (455 ms for the 30 s network pass), the native 8 x 4 = 32-accumulator tile (`VI_GEMM_BN = 64` on macOS) at **1.7 TFLOPS** (57% of the 2.96 TFLOPS raw FP32 FMA ceiling; `simdgroup_float8x8` FP32 was slower at 0.73 TFLOPS). Math ops in the native shader use `precise::` — Metal's fast-math `tanh(x)` returns `0` for `x >= 44` and `NaN` for `x > ~44.4` (it evaluates `exp(2x)`) and produced `NaN` on real-shape activations. `perf_voice_id --json` reports `backend: "metal"`; `SpeakerEmbeddingEngine::load` picks it automatically, and `--device cpu` still forces the CPU engine.
