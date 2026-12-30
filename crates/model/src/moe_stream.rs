@@ -156,15 +156,24 @@ pub fn open_or_build_moe_sidecar(g: &Gguf, align: u64, gpu_working_set_bytes: u6
         let (trunk_b, routed_b) = split_gguf_moe_bytes(g);
         let total_b = trunk_b.saturating_add(routed_b);
         let direct_env = std::env::var("LUNATIC_MOE_DIRECT_GGUF").ok();
+        let needs_pinned = routed_experts_need_pinned_params(g);
         let direct_gguf = match direct_env.as_deref().map(str::trim) {
             Some("1" | "true" | "on") => true,
             Some("0" | "false" | "off") => false,
-            _ => available_disk_bytes(&sc_path)
-                .is_some_and(|free_b| free_b < total_b.saturating_add(total_b / 8)),
+            // Per-expert `.scale` needs pinned expert params, which the compact direct-GGUF layout
+            // cannot carry; fall through to the bundled layout so short disk reports its size.
+            _ => !needs_pinned
+                && available_disk_bytes(&sc_path)
+                    .is_some_and(|free_b| free_b < total_b.saturating_add(total_b / 8)),
         };
+        if direct_gguf && needs_pinned {
+            anyhow::bail!(
+                "per-expert NVFP4 `.scale` tensors need pinned expert params, which the compact direct-GGUF MoE layout cannot carry; set LUNATIC_MOE_DIRECT_GGUF=0 and free disk for the bundled `.moe.qsc`"
+            );
+        }
         let pin_params = if direct_gguf {
             Some(false)
-        } else if routed_experts_need_pinned_params(g) {
+        } else if needs_pinned {
             // Per-expert NVFP4 `.scale` needs the logical expert id in the streamed id word.
             Some(true)
         } else if gpu_working_set_bytes > trunk_b.saturating_add(10u64 << 30) && routed_b > 0 {

@@ -686,10 +686,13 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
     let disk = available_disk_bytes(&path);
     let model = trunk.saturating_add(routed);
     let explicit = std::env::var("LUNATIC_MOE_DIRECT_GGUF");
+    let needs_pinned = crate::moe_stream::routed_experts_need_pinned_params(g);
     let compact = match explicit.as_deref() {
         Ok("1" | "true" | "on") => true,
         Ok("0" | "false" | "off") => false,
-        _ => disk.is_some_and(|bytes| bytes < model.saturating_add(model / 8)),
+        // A compact direct-GGUF bundle cannot pin expert params, which per-expert `.scale` needs;
+        // fall through to the bundled layout so a short disk reports its real disk requirement.
+        _ => !needs_pinned && disk.is_some_and(|bytes| bytes < model.saturating_add(model / 8)),
     };
     let mut attempt = |direct_gguf, pin_params| {
         let opts = MoeBundleOpts {
@@ -713,11 +716,15 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
         cost(&layout.header, Some(opts))
     };
     if compact {
+        ensure!(
+            !needs_pinned,
+            "per-expert NVFP4 `.scale` tensors need pinned expert params, which the compact direct-GGUF MoE layout cannot carry; set LUNATIC_MOE_DIRECT_GGUF=0 and free disk for the bundled `.moe.qsc`"
+        );
         return attempt(true, Some(false));
     }
-    if crate::moe_stream::routed_experts_need_pinned_params(g) {
+    if needs_pinned {
         // Per-expert NVFP4 `.scale` is indexed by the logical expert id, which only the pinned-params
-        // streamed id word carries — an unpinned (or compact) bundle would fail at load.
+        // streamed id word carries — an unpinned bundle would fail at load.
         let pinned = attempt(false, Some(true))?;
         return Ok(pinned);
     }

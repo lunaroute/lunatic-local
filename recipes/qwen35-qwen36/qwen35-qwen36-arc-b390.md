@@ -306,7 +306,11 @@ heap** (`--moe-stream off`: *"MoE needs 23506489088 bytes, 20518640026 available
 **NVMe MoE streaming** (`--moe-stream auto`, `vulkan (qwen35moe+moe-stream)`): the sidecar pins the
 expert params (`pin_params = Some(true)` whenever routed experts carry `.scale` companions, so the
 streamed id word `slot_id | logical_eid << 16` carries the logical expert id the per-expert scale is
-indexed by; `moe-stream: 14676393984 bytes in 4 groups, non-pool 6278 MiB`). Measured streamed:
+indexed by; `moe-stream: 14676393984 bytes in 4 groups, non-pool 6278 MiB`). The compact
+direct-GGUF layout (`LUNATIC_MOE_DIRECT_GGUF=1` / short-disk `--moe-stream on`) cannot pin expert
+params, so it is refused up front with an actionable message instead of building a sidecar that
+fails at load; auto-selection falls back to the bundled `.moe.qsc` (which then reports its real
+disk requirement if the disk really is short). Measured streamed:
 624-token prefill **`755 tok/s`** (`first_ms 827`), decode **`18.4 tok/s`** (54.4 ms/tok; NVMe
 expert reads per token) — coherent ("the fox", "Paris"). Resident `.scale`-free file above stays
 the fast path (`76.9 tok/s`).
