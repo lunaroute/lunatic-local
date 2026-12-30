@@ -606,6 +606,7 @@ Measured on **Intel Core Ultra X7 358H / Arc B390 (`Xe3`, ANV Vulkan 1.4.363)** 
 
 ---
 
+
 ## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB` GDDR7, CC `12.0` / `sm_120a`, `188` SMs, `600 W`, driver `580.178.04`) and `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`450 W`, driver `595.99.02`, `0` `cuBLAS`/`NCCL`/`libcudart` dependencies, `GLIBC <= 2.34` on Ubuntu 22.04, `STACK:0, LOCAL:0`, `0` `compute-sanitizer` `memcheck`/`racecheck` errors) running `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB`, `24/24` identical greedy replies vs `--no-draft` on `scripts/glimmer_quality.py`) head-to-head on the **exact same physical GPU** against Meta's [`muse-inference`](https://github.com/meta-models/muse-inference) `0.1.0rc7` (`cuda-nvfp4-text` ExecuTorch AOTI + Helion `sm_120` kernels + `DFlash-2` `w = 16`, `--concurrency 1`). Full tables & methodology in [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md), saved per-trial JSON in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json), and step-by-step guide in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md):
@@ -2255,6 +2256,8 @@ bidirectional FlashAttention-2 (`vit_fa_xmx.comp`, `10–16×` faster than scala
 | **Qwen3.6-27B** | `qwen3vl` (27L) | 300 × 5120 | **~220 ms** | **7.95 s** (`0.999`, `The New York Times`) | **16.43 s** (`noul=1.000`, `moon_landing`, `box=[0.53..0.96]`) |
 | **Qwen3.8-27B** | `qwen3vl` (27L) | 300 × 5120 | **221.9 ms** | **28.13 s** (`0.996`, `The New York Times`) | **34.46 s** (`noul=0.999`, `box=[0.465..0.952]`) |
 | **Flint v1.1** *(text-only)* | — | — | — | `422` (`vision: false`) | `422` on image/`box`; text-only `200` |
+
+- **Nemotron-3.5-Lightning-30B-A3B (IQ4_XS, inline MTP) on Arc B390:** the `nemotron_h_moe` Vulkan engine runs on Intel XMX with no kernel change (`vulkan (nemotron_h/mtp)`, 128 experts top-6, IQ4_NL/Q4_0 experts, 18.17 GiB of the 23.16 GiB heap @ `--ctx 4096`; `Q4_K_M` 23.5 GiB does not fit). Greedy on the Arc: decode MTP **`48.9 tok/s`** (counting 48 tok, 20.4 ms/tok) vs `--no-draft` `38.4 tok/s` (1.27×), prose 64 tok `43.2` vs `38.4` (1.12×), MTP/plain outputs identical; prefill ~`545 tok/s` at 624 tok, ~`537` at 2,984 tok, ~`268` at 11,864 tok (ctx 32768, no reset); needle `7519` recalled at 2,984 and 11,864 tokens; `/v1/decisions` works. Engine parity for Nano-4B Q4_K_M and Decision-8B Q4_K_M on the same host: `recipes/nemotron-3.5/nemotron-3.5-arc-b390.md`.
 
 ## Accuracy Validation
 

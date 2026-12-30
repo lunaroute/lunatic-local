@@ -1216,6 +1216,14 @@ pub const MODELS: &[ModelSpec] = &[
                 notes: "default fast 4-bit with inline MTP; fits 2x 16 GiB at TP=2",
             },
             QuantEntry {
+                name: "IQ4_XS",
+                weights_gib: 17.6,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: ALL_HW,
+                notes: "bartowski/unsloth 4-bit (IQ4_NL/Q4_0 experts, inline MTP); fits a 24 GiB UMA/iGPU heap — verified on Intel Arc B390 (18.17 GiB @ 4K, 49 tok/s MTP / 38 plain, ~540 tok/s prefill, 11.9K-token recall)",
+            },
+            QuantEntry {
                 name: "Q4_0",
                 weights_gib: 17.6,
                 recommended: false,

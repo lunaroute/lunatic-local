@@ -1862,6 +1862,21 @@ mod tests {
     }
 
     #[test]
+    fn nemotron_lightning_iq4xs_runnable_on_intel_arc() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        let e = rows
+            .iter()
+            .find(|e| e.model.id == "nemotron-35-lightning-30b-a3b" && e.quant.name == "IQ4_XS")
+            .expect("nemotron-35-lightning/IQ4_XS must be listed on Intel Arc");
+        assert!(e.status.runnable(), "nemotron-35-lightning/IQ4_XS on Intel Arc: {:?}", e.status);
+    }
+
+    #[test]
     fn transcribe_30b_probe_on_apple_silicon() {
         let mac64 = mock_mac(64.0, 48.0);
         let opts_all = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };

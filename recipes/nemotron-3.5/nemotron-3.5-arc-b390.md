@@ -1,6 +1,6 @@
 # Nemotron on Intel Arc B390
 
-Core Ultra X7 358H, 32 GB UMA, Mesa ANV 26.3.1 on AC. One Vulkan process at a time, context 32,768, one slot. [Raw Responses observations, Decision payloads and latencies](nemotron-3.5-arc-b390-2026-12-21.json). Both targets are Q4_K_M; these results do not cover Lightning, Super or other quants.
+Core Ultra X7 358H, 32 GB UMA, Mesa ANV 26.3.1 on AC. One Vulkan process at a time, context 32,768, one slot. [Raw Responses observations, Decision payloads and latencies](nemotron-3.5-arc-b390-2026-12-21.json). Nano-4B and Decision-8B are Q4_K_M; Lightning-30B-A3B (IQ4_XS) is covered at the end; Super and other quants are not covered.
 
 | Hugging Face checkpoint | Revision | File SHA-256 | `info` estimate |
 |---|---|---|---:|
@@ -44,6 +44,31 @@ Mean HTTP wall ms across four fresh processes (same code path). Each served `/v1
 |---|---:|---:|---:|---:|---:|
 | `/v1/decisions` | 503 | 1,421 | 1,512 | 444 | 1,543 |
 | `/v1/systemone` | 401 | 1,336 | 1,337 | 397 | 1,324 |
+
+## Nemotron-3.5-Lightning-30B-A3B (IQ4_XS, inline MTP)
+
+`nemotron_h_moe`: 52 trunk blocks + inline `blk.52.nextn.*` MTP (53 blocks in the file), 128 experts top-6, hidden 2688, expert FF 1856; `bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf` (`17.62 GiB`; experts `IQ4_NL`/`Q4_0`, dense `IQ4_XS`/`IQ4_NL`/`Q5_K`/`Q8_0`). Runs on the same Vulkan `nemotron_h` engine on Intel XMX with **no kernel change**; `Q4_K_M` (`23.5 GiB`) does not fit this 23.16 GiB heap, the `IQ4_XS` quant does.
+
+```bash
+hf download bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF \
+  NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf --local-dir models/nemotron-lightning-30b
+./target/release/lunatic-local info models/nemotron-lightning-30b/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf --ctx 4096
+./target/release/lunatic-local serve models/nemotron-lightning-30b/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf \
+  --host 127.0.0.1 --port 18094 --ctx 4096          # `--no-draft` for plain M=1
+```
+
+`info --ctx 4096`: weights `17.43` GiB, kv `0.03`, state `0.23`, fixed `0.48` → **`18.17 GiB / card`** of the `23.16 GiB` heap (first run builds the `.qsc` sidecar, 417 tensors). Engine line: `vulkan (nemotron_h/mtp)` by default, `vulkan (nemotron_h/plain)` with `--no-draft`; `serve` uses the inline MTP draft by default. Measured greedy (`temperature: 0`, default 8-thread CPU for tokenization; GPU is the Arc):
+
+| Check | Result |
+|---|---|
+| Decode, counting prompt (`Count from 1 to 30: 1, 2, 3,`, 48 tok) | MTP **`20.4 ms/tok` = `48.9 tok/s`** vs `--no-draft` `26.0 ms/tok` = `38.4 tok/s` (**1.27×**) |
+| Decode, prose (`Write a short paragraph … Roman Empire.`, 64 tok) | MTP **`23.1 ms/tok` = `43.2 tok/s`** vs `--no-draft` `26.0 ms/tok` = `38.4 tok/s` (1.12×) |
+| Output parity | MTP and `--no-draft` produced **identical outputs** on both prompts (48 and 299 chars) |
+| Prefill | `624` tok `1.15 s` (≈545 tok/s), `2,984` tok `5.56 s` (≈537 tok/s), `11,864` tok (ctx 32768) `44.2 s` (≈268 tok/s), no device reset |
+| Long-context recall | prompt with needle `The secret code is 7519.` at 2,984 and at 11,864 tokens → **` 7519.`** both times |
+| `/v1/decisions` | works (`dup 0.804`, `team billing`), `2.6 s` cold |
+
+The `nemotron_h_moe` MoE expert path (IQ4_NL/Q4_0 experts on `Q4_MOE_IQ4NL`/`Q4_MOE_Q4_0` grouped prefill + `gemv_id_misc` decode) and the Mamba-2 + NoPE-GQA layers need no Intel-specific shader; the same 64-dispatch submission split that Nano-4B needs for long prefills (>512 tokens) applies here (11.9K-token prefill completes).
 
 ## Reproduction
 
