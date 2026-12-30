@@ -85,6 +85,32 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 
 Observed on the 16 GiB M4: `audio` loaded in 15.5 s after caches existed; Qwen4 answered in 0.4 s warm (13.5 s reload) and Glimmer in 2.6 s; TTS 8.2 s WAV in 4.2 s; ASR ~0.4 s; diarization found both synthetic speakers with `speakers: 2`, and Hy-MT3 returned a French translation in 0.55 s.
 
+## `amd-rdna35-64gb.yaml` (AMD Strix Point 64 GB, Vulkan + AVX-512 VNNI CPU Audio)
+
+Tested end-to-end on Linux / **AMD Ryzen AI 9 HX 370 (Zen 5 AVX-512 VNNI) / Radeon 890M RADV Vulkan / 60.43 GiB UMA** (`--features vulkan`):
+
+- **`audio` (unpooled, eager — always resident):** `tinyasr` (75-language INT4 Zipformer2/Zapformer + `tinylid` auto-LID running on Zen 5 AVX-512 VNNI CPU, ~200 MiB RAM, `0 MiB` VRAM) with attached `nemotron-3-diarization` on Radeon 890M Vulkan (~204 MiB VRAM). Because `audio` is unpooled, speech transcription + diarization runs **concurrently** alongside any 30–35B LLM without ever evicting it.
+- **`exclusive_pool: large` (one GPU LLM resident at a time, `kv_cache_dir: /dev/shm/lunatic-kv`):**
+  - `coding` (eager, default): `qwen4` — Qwen4-35B-A3B `UD-IQ4_XS`, `ctx 32768`, `kv_cache: true`, `mmproj-F16.gguf` (`info`: 19.60 GiB).
+  - `qwen36` (lazy): `qwen36` — Qwen3.6-35B-A3B `UD-IQ4_XS`, `ctx 32768`, `--slots 4 --no-draft`, sibling `mmproj-F16.gguf` (`info`: 20.63 GiB).
+  - `glimmer` (lazy): `glimmer` — Muse Glimmer 1.5 30B `INT4-Q4_K` + auto-discovered `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K`, `ctx 16384` (`info`: 15.76 GiB + ~1.9 GiB drafter).
+  - `inkling` (lazy): `inkling` — Inkling-2-Mini `UD-IQ4_XS` + `dspark` Q8_0 + `mmproj-F16.gguf`, `ctx 16384` (`info`: 15.30 GiB).
+  - `dory2` (lazy): `dory2` — NVIDIA Dory 2.0 4B (`--quant q4_1`), `ctx 16384` (`info`: 3.89 GiB).
+
+### Run and verify
+
+```bash
+./lunatic-local proxy recipes/proxy/amd-rdna35-64gb.yaml --check
+./lunatic-local proxy recipes/proxy/amd-rdna35-64gb.yaml
+```
+
+Verified live on Radeon 890M (pre-built `.qsc` sidecars, `/dev/shm/lunatic-kv` tmpfs):
+1. **Eager startup (`audio` + `coding`):** ready in **8.52 s** (`tinyasr` + Vulkan diarizer + `qwen4` resident together).
+2. **Concurrent LLM + Audio+Diarization:** while `qwen4` processed a 3,231-token prompt (5.87 s), `tinyasr` + Vulkan `nemotron-3-diarization` transcribed and diarized a 22.84 s 2-speaker clip in parallel (**398.3 ms** cold EN pack load, `speakers: 2`, `diar_ms: 35.9 ms`) with zero pool eviction.
+3. **Pooled LLM switches:** `qwen36` (9.63 s incl. load, dumping a **138.5 MiB** Qwen4 KV snapshot to `/dev/shm/lunatic-kv/qwen4.kv`) → `glimmer` (8.30 s) → `inkling` (6.29 s) → `dory2` (`num_loops: 2`, 6.36 s).
+4. **Always-resident audio after 4 LLM switches:** German `tinyasr` auto-LID completed in **172.4 ms** (still `loaded`).
+5. **Switch back to `qwen4` with KV snapshot restore:** reloaded in **10.19 s** and resumed Turn 2 with **`cached_tokens: 3,235 / 3,258`** (`x-lunatic-prefix-reason: prefix-hit`, 99.3% prefix hit across 4 full model switches).
+
 ## `apple-silicon-m4-16gb-dubbing.yaml` (ASR + Diarization → Hy-MT3 → Caramel-2)
 
 Runs all four models simultaneously in one eager `dub` group (`cohere` `q4_1` with attached `nemotron-3-diarization`, `hy-mt3` `Q4_K_M`, and `caramel` `naklecha/caramel-2` 48 kHz TTS) behind one base URL for speaker-preserving foreign-language-to-English voice dubbing:

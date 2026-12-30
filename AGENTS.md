@@ -721,7 +721,7 @@ lunatic-local proxy models.yaml                    # serve
 
 `quickstart` is general guidance and neither it nor `--example-config` writes a file or starts the server. `--check` reports resolved membership, diarizer attachments/copies and warnings, exits `0` on warnings and nonzero on errors, and never loads weights, builds sidecars, binds ports or promises the combination fits. Check per-model memory with `lunatic-local info <model> --ctx N` and hardware with `probe`.
 
-A tested 16 GiB Apple Silicon config (Qwen4, Muse Glimmer, Cohere + Nemotron ASR with diarization, Qwen3-TTS and Hy-MT3 in one pool) lives at [`recipes/proxy/apple-silicon-m4-16gb.yaml`](recipes/proxy/apple-silicon-m4-16gb.yaml) with checkpoint sources and request examples in [`recipes/proxy/README.md`](recipes/proxy/README.md).
+Tested proxy configs live at [`recipes/proxy/apple-silicon-m4-16gb.yaml`](recipes/proxy/apple-silicon-m4-16gb.yaml) (16 GiB Apple Silicon, all groups pooled) and [`recipes/proxy/amd-rdna35-64gb.yaml`](recipes/proxy/amd-rdna35-64gb.yaml) (64 GiB AMD Strix Point: always-resident unpooled CPU AVX-512 VNNI TinyASR + Vulkan Nemotron-3-Diarization alongside pooled Qwen4 `kv_cache: true`, Qwen3.6 `--slots 4`, Muse Glimmer, Inkling-2-Mini, and Dory 2.0 4B), with checkpoint sources and verified request runs in [`recipes/proxy/README.md`](recipes/proxy/README.md).
 
 On macOS, a GGUF text model gets `--sidecar file` when its weights and those of the models that can be resident beside it (its group, every unpooled group, and the largest group of each other pool) come within 8 GiB of installed RAM, because each child sizes itself against the whole Mac; a model's own `--sidecar` or `LUNATIC_SIDECAR` takes precedence.
 
