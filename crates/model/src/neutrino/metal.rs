@@ -1637,7 +1637,7 @@ impl Engine {
         }
         let mut winners = vec![[0u32; 2]; WINNERS];
         let mut rng = Rng::new(sample.map_or(1, |(_, seed)| seed));
-        let mut presence = PresencePenalty::from_sample(sample, V);
+        let mut presence = PresencePenalty::from_sample(sample, VOCAB);
         for n in 0..max_new {
             let tok = match sample {
                 Some((cfg, _)) if !cfg.is_greedy_plain() => {
