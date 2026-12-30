@@ -3119,10 +3119,11 @@ impl CudaEngine {
         }
     }
 
-    /// Free batched slot whose cached prompt is the longest usable prefix of `ids` (`Qwen35Tp1` only).
+    /// Free batched slot whose cached prompt is the longest usable prefix of `ids` (`Qwen35Tp1` / `Qwen4Tp1`).
     pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
         match self {
             Self::Qwen35Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
+            Self::Qwen4Tp1 { runner, .. } => runner.batched_slot_hint(ids, candidates),
             _ => None,
         }
     }

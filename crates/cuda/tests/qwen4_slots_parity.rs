@@ -391,3 +391,135 @@ fn batched_step_allows_rows_above_the_chunk() -> Result<()> {
     assert_eq!(got.len(), 18);
     Ok(())
 }
+
+#[test]
+fn batched_prefix_snapshot_reuses_prompt_and_matches_cold_prefill() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    // Non-multiple-of-4 prompt length (39, tail=3) past chunk=32 & top_blk*4=16 so GDN, conv,
+    // PLE conv history, idx_pool, and the 3 trailing idx_raw slots are all exercised.
+    let turn1 = prompt(39, 1);
+    let mut turn2 = turn1.clone();
+    turn2.extend_from_slice(&prompt(15, 7));
+
+    let mut batch = open(&g, &sc, &shard2, 1024, 2)?;
+    let mut tok = batch.prefill_slot(0, &turn1)?;
+    assert_eq!(batch.last_batch_prefix_hit(), 0, "cold turn 1 must report 0 hit");
+    // Decode 6 steps on slot 0 to mutate GDN, conv, PLE history, and idx_raw past turn1.
+    for i in 0..6 {
+        tok = batch.step_batched_slots(&[0], &[tok], &[turn1.len() + i], &[None])?[0];
+    }
+    // Simulate `serve` admission: hint finds slot 0, then reset_seq_slot(0) + prefill_slot(0, turn2).
+    assert_eq!(batch.batched_slot_hint(&turn2, &[0, 1]), Some(0));
+    batch.reset_seq_slot(0)?;
+    let warm_first = batch.prefill_slot(0, &turn2)?;
+    assert_eq!(batch.last_batch_prefix_hit(), turn1.len(), "turn 2 must restore the 39-token snapshot");
+
+    // Cold reference in slot 1 (same batched arena FP16 GDN state precision, no snapshot hit).
+    let cold_first = batch.prefill_slot(1, &turn2)?;
+    assert_eq!(batch.last_batch_prefix_hit(), 0);
+    assert_eq!(warm_first, cold_first, "warm turn-2 first token must match cold prefill");
+
+    let mut wt = warm_first;
+    let mut ct = cold_first;
+    for i in 0..4 {
+        let pos = turn2.len() + i;
+        let got = batch.step_batched_slots(&[0, 1], &[wt, ct], &[pos, pos], &[None, None])?;
+        let lg = batch.read_rows_logits(2)?;
+        let dmax = lg[0].iter().zip(&lg[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(dmax < 1e-2, "step {i}: warm vs cold max |logit diff| {dmax}");
+        assert_eq!(got[0], got[1], "step {i}: warm vs cold decode token mismatch");
+        wt = got[0];
+        ct = got[1];
+    }
+    Ok(())
+}
+
+#[test]
+fn batched_slot_hint_picks_longest_free_matching_slot_and_engine_forwards() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(
+        &g, &sc, 1024, 32, 0, Some(&shard2), PleModePref::GpuVram, 1, 1, None, 3,
+    )?;
+    let p_short = prompt(20, 3);
+    let mut p_long = p_short.clone();
+    p_long.extend_from_slice(&prompt(12, 9));
+    let p_other = prompt(25, 11);
+
+    eng.prefill_ragged_slots(&[(0, &p_short, None), (1, &p_long, None), (2, &p_other, None)])?;
+
+    // Extending `p_long`: both slots 0 and 1 match, hint must pick slot 1 (longest prefix).
+    let mut ext_long = p_long.clone();
+    ext_long.extend_from_slice(&[5, 6, 7]);
+    assert_eq!(eng.batched_slot_hint(&ext_long, &[0, 1, 2]), Some(1));
+    // If slot 1 is busy (omitted from candidates), hint falls back to slot 0.
+    assert_eq!(eng.batched_slot_hint(&ext_long, &[0, 2]), Some(0));
+    // Exact same length (`ids.len() == cached.len()`) is not a strict proper prefix -> None.
+    assert_eq!(eng.batched_slot_hint(&p_other, &[0, 1, 2]), None);
+    // Extending `p_other` picks slot 2.
+    let mut ext_other = p_other.clone();
+    ext_other.push(42);
+    assert_eq!(eng.batched_slot_hint(&ext_other, &[0, 1, 2]), Some(2));
+    Ok(())
+}
+
+#[test]
+fn batched_prefix_snapshot_respects_disable_env_and_clears_on_miss() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let saved = std::env::var_os("LUNATIC_NO_BATCH_PREFIX");
+    unsafe { std::env::set_var("LUNATIC_NO_BATCH_PREFIX", "1") };
+    let batch_off = open(&g, &sc, &shard2, 1024, 2);
+    match saved {
+        Some(v) => unsafe { std::env::set_var("LUNATIC_NO_BATCH_PREFIX", v) },
+        None => unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") },
+    }
+    let mut batch_off = batch_off?;
+    let p1 = prompt(24, 2);
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&[1, 2, 3]);
+    batch_off.prefill_slot(0, &p1)?;
+    assert_eq!(batch_off.batched_slot_hint(&p2, &[0, 1]), None, "LUNATIC_NO_BATCH_PREFIX=1 disables snapshots");
+    batch_off.reset_seq_slot(0)?;
+    batch_off.prefill_slot(0, &p2)?;
+    assert_eq!(batch_off.last_batch_prefix_hit(), 0);
+
+    // With snapshots enabled: overwriting slot 0 with an unrelated prompt replaces the cached tag.
+    let mut batch = open(&g, &sc, &shard2, 1024, 2)?;
+    batch.prefill_slot(0, &p1)?;
+    assert_eq!(batch.batched_slot_hint(&p2, &[0]), Some(0));
+    batch.reset_seq_slot(0)?;
+    let unrelated = prompt(10, 13); // shorter than Q4_BATCH_PREFIX_MIN (16) -> clears tag, saves nothing
+    batch.prefill_slot(0, &unrelated)?;
+    assert_eq!(batch.last_batch_prefix_hit(), 0);
+    assert_eq!(batch.batched_slot_hint(&p2, &[0]), None, "short unrelated prompt must invalidate old tag");
+    Ok(())
+}

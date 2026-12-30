@@ -3356,6 +3356,8 @@ pub struct Qwen4Cuda {
     tok_hist: Vec<u32>,
     /// Batched `--slots N` decode arena; `None` on the single-slot path.
     batch: Option<crate::qwen4_slots::BatchArena>,
+    /// Tokens reused from the batched slot's prefix snapshot on the most recent `prefill_slot`.
+    last_batch_prefix_hit: usize,
     /// Request slot whose state the next single-sequence launch (prefill) addresses; `None` = the single-slot arena.
     active_slot: Option<usize>,
     /// Rows every `[max_m, …]` scratch buffer holds (`max(chunk, ring_m, slots).max(16)`); bounds a batched step.
@@ -4853,7 +4855,8 @@ impl Qwen4Cuda {
                 idx_head_dim: idx_hd,
                 ple_hist: full_cfg.ple_conv_hist().max(1) as usize,
             };
-            Some(BatchArena::allocate(&ctx, &dims, ctx_aligned, n_slots, kv_q8, gdn_fp16)?)
+            let batch_prefix_cache = !env_flag("LUNATIC_NO_BATCH_PREFIX");
+            Some(BatchArena::allocate(&ctx, &dims, ctx_aligned, n_slots, kv_q8, gdn_fp16, batch_prefix_cache)?)
         } else {
             None
         };
@@ -5028,6 +5031,7 @@ impl Qwen4Cuda {
             kv_snapshot: None,
             tok_hist: Vec::new(),
             batch,
+            last_batch_prefix_hit: 0,
             active_slot: None,
             scratch_rows: max_rows.max(16),
             max_logit_rows: scratch_row_caps(max_rows, n_slots).0,
@@ -11023,7 +11027,20 @@ impl Qwen4Cuda {
         self.batch.as_ref().map_or(0, |b| b.slots[slot].pos)
     }
 
-    /// Clears batched request `slot` (admission / cancellation).
+    /// Tokens reused from a batched slot's prefix snapshot on the most recent `prefill_slot`.
+    pub fn last_batch_prefix_hit(&self) -> usize {
+        self.last_batch_prefix_hit
+    }
+
+    /// Free batched slot in `candidates` whose cached prompt is the longest strict proper prefix of `ids`
+    /// (`>= Q4_BATCH_PREFIX_MIN` tokens).
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        self.batch.as_ref()?.batched_slot_hint(ids, candidates)
+    }
+
+    /// Clears batched request `slot`'s live working recurrent state (admission / cancellation).
+    /// Leaves KV, indexer pool/raw, and the slot's prefix snapshot intact so a follow-up prefill
+    /// extending the cached prompt can reuse it (matching `Qwen35Cuda::reset_seq_slot`).
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
         if self.batch.is_none() {
             ensure!(slot == 0, "slot {slot} out of range (1)");
@@ -11031,7 +11048,7 @@ impl Qwen4Cuda {
         }
         let b = self.batch.as_mut().unwrap();
         ensure!(slot < b.n_slots, "slot {slot} out of range ({})", b.n_slots);
-        crate::qwen4_slots::reset_slot_all(b, slot, &self.stream)?;
+        b.reset_slot_recurrent(slot, &self.stream)?;
         self.stream.synchronize()?;
         b.slots[slot] = Default::default();
         Ok(())
@@ -11070,17 +11087,47 @@ impl Qwen4Cuda {
         let hist_len = self.batch.as_ref().unwrap().slots[slot].pos;
         ensure!(hist_len + ids.len() <= self.ctx_cap, "prompt len {} at pos {hist_len} exceeds ctx {}", ids.len(), self.ctx_cap);
         self.ctx.bind()?;
+        // Check per-slot prefix snapshot when starting a fresh prompt on `slot` (`hist_len == 0`).
+        // Clear the cached tag before touching the arena so a mid-prefill error never leaves a stale tag.
+        let reuse = if hist_len == 0 {
+            let b = self.batch.as_mut().unwrap();
+            let hit = b.prefix_snaps.get(slot).and_then(|s| {
+                (s.tokens.len() >= crate::qwen4_slots::Q4_BATCH_PREFIX_MIN
+                    && ids.len() > s.tokens.len()
+                    && ids.starts_with(&s.tokens))
+                    .then_some(s.tokens.len())
+            });
+            if let Some(s) = b.prefix_snaps.get_mut(slot) {
+                s.tokens.clear();
+            }
+            if let Some(pos0) = hit {
+                b.restore_prefix_snap(slot, pos0, &self.stream)?;
+                b.slots[slot].tok_hist.clear();
+                b.slots[slot].tok_hist.extend_from_slice(&ids[..pos0]);
+                b.slots[slot].pos = pos0;
+            } else {
+                b.reset_slot_recurrent(slot, &self.stream)?;
+            }
+            hit.unwrap_or(0)
+        } else {
+            if let Some(s) = self.batch.as_mut().unwrap().prefix_snaps.get_mut(slot) {
+                s.tokens.clear();
+            }
+            0
+        };
+        self.last_batch_prefix_hit = reuse;
         let (saved_live, saved_banks, saved_mrope) = (self.live_slot, self.n_state_slots, self.mrope_delta);
         self.active_slot = Some(slot);
         // Slots have no rollback ring: frame[1]/[2] = bank 0 of 1.
         self.live_slot = 0;
         self.n_state_slots = 1;
         self.mrope_delta = 0;
-        let mut pos = hist_len;
-        let mut off = 0usize;
+        let mut pos = hist_len + reuse;
+        let mut off = reuse;
         let mut last_pred = 0u32;
         let res = (|| -> Result<()> {
             while off < ids.len() {
+                cancel::check_single_rank(false)?;
                 let take = next_prefill_chunk_take(pos, ids.len() - off, self.chunk, &[], 0);
                 let slice = &ids[off..off + take];
                 let is_last = off + take == ids.len();
@@ -11111,6 +11158,13 @@ impl Qwen4Cuda {
             b.slots[slot].pos = hist_len;
             return Err(e);
         }
+        {
+            let b = self.batch.as_mut().unwrap();
+            b.slots[slot].pos = pos;
+            if hist_len == 0 {
+                b.save_prefix_snap(slot, ids, &self.stream)?;
+            }
+        }
         if let Some((cfg, seed)) = sample.filter(|(c, _)| c.temp > 0.0) {
             // The greedy head left the last row's mixed hidden in `d_cur_*`; project it and sample.
             let head = self.weights.head.as_ref().context("output head missing")?;
@@ -11120,8 +11174,6 @@ impl Qwen4Cuda {
             self.scratch.d_argmax.read(0, &mut id_bytes)?;
             last_pred = i32::from_le_bytes(id_bytes) as u32;
         }
-        let b = self.batch.as_mut().unwrap();
-        b.slots[slot].pos = pos;
         Ok(last_pred)
     }
 

@@ -515,12 +515,15 @@ pub fn report_gguf_tp_backend_with_family(
             kv_gib
         };
         let state_gib = if cuda_batched {
-            // Single-slot FP32 ring + per batched slot: one FP16 GDN bank, conv state, PLE conv history.
+            // Single-slot FP32 ring + per batched slot: one FP16 GDN bank, conv state, PLE conv history,
+            // plus an equal-sized per-slot prefix snapshot copy (+ 3-row `idx_raw` tail per QSA layer;
+            // `LUNATIC_NO_BATCH_PREFIX=1` disables the snapshot).
             let n_gdn = cfg.n_gdn_layers() as f64;
-            let per_slot = n_gdn * cfg.d_inner as f64 * cfg.d_state as f64 * 2.0
+            let live_per_slot = n_gdn * cfg.d_inner as f64 * cfg.d_state as f64 * 2.0
                 + n_gdn * cfg.conv_dim() as f64 * 3.0 * 4.0
                 + cfg.hc_dim() as f64 * cfg.ple_conv_hist() as f64 * 4.0;
-            (gdn_state + kv_mul * per_slot) / GIB
+            let idx_tail_per_slot = cfg.n_qsa_layers() as f64 * 3.0 * (cfg.idx_head_dim as f64 / 2.0) * 4.0;
+            (gdn_state + kv_mul * (2.0 * live_per_slot + idx_tail_per_slot)) / GIB
         } else {
             gdn_state * kv_mul / GIB
         };
@@ -1361,9 +1364,11 @@ fn qwen4_cuda_batched_slots_budget_counts_per_slot_indexer_arena() {
     assert!(eight.total_gib > one.total_gib);
     // GB10-class parts keep FP16 KV at 32K (mirrors `default_qwen4_kv_q8`).
     assert!((eight.kv_gib - one.kv_gib) / 8.0 * GIB / (kv_per_slot + idx_per_slot) >= 128.0 / 256.0);
-    // Per-slot GDN state: one FP16 bank (not 3 FP32 ring banks) + conv + PLE history.
+    // Per-slot GDN state: live FP16 bank + conv + PLE history, plus the per-slot prefix snapshot copy (+ idx_raw tail).
     let n_gdn = cfg.n_gdn_layers() as f64;
-    let state_per_slot = n_gdn * cfg.d_inner as f64 * cfg.d_state as f64 * 2.0 + n_gdn * cfg.conv_dim() as f64 * 3.0 * 4.0 + cfg.hc_dim() as f64 * cfg.ple_conv_hist() as f64 * 4.0;
+    let live_per_slot = n_gdn * cfg.d_inner as f64 * cfg.d_state as f64 * 2.0 + n_gdn * cfg.conv_dim() as f64 * 3.0 * 4.0 + cfg.hc_dim() as f64 * cfg.ple_conv_hist() as f64 * 4.0;
+    let idx_tail_per_slot = n_qsa * 3.0 * (idx_hd / 2.0) * 4.0;
+    let state_per_slot = 2.0 * live_per_slot + idx_tail_per_slot;
     let got_state = eight.state_gib - one.state_gib;
     assert!((got_state - 8.0 * state_per_slot / GIB).abs() < 1e-6, "extra state per slot: got {got_state:.6} want {}", 8.0 * state_per_slot / GIB);
 }
@@ -1395,9 +1400,21 @@ fn qwen4_cuda_batched_slots_budget_matches_the_engine_arena_formula() {
         false,
         true,
     );
-    // The batched arena's KV + indexer and its FP16 state/conv/PLE are exactly what `info` adds per slot.
+    let snaps = cuda::qwen4_slots::batch_prefix_snap_bytes(
+        cfg.n_qsa_layers() as usize,
+        cfg.n_gdn_layers() as usize,
+        cfg.dt_rank as usize,
+        cfg.d_state as usize,
+        cfg.conv_dim() as usize,
+        cfg.hc_dim() as usize,
+        cfg.idx_head_dim as usize,
+        cfg.ple_conv_hist() as usize,
+        4,
+        true,
+    );
+    // The batched arena's KV + indexer and its live + snapshot state are exactly what `info` adds per slot.
     let kv_idx = (arena.kv + arena.idx_raw + arena.idx_pool) as f64 / GIB;
-    let state = (arena.gdn_state + arena.gdn_conv + arena.ple_hist) as f64 / GIB;
+    let state = (arena.gdn_state + arena.gdn_conv + arena.ple_hist + snaps) as f64 / GIB;
     assert!((four.kv_gib - one.kv_gib - kv_idx).abs() < 1e-9, "KV+indexer: {} vs arena {kv_idx}", four.kv_gib - one.kv_gib);
     assert!((four.state_gib - one.state_gib - state).abs() < 1e-9, "state: {} vs arena {state}", four.state_gib - one.state_gib);
 }
