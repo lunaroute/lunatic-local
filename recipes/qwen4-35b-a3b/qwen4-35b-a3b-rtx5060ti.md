@@ -114,4 +114,10 @@ Measured on **RTX 5060 Ti 16 GB (PCIe Gen4 x8, 126 GB cgroup RAM)**:
 # 1x RTX 5060 Ti 16GB: 256K Sparse-QSA context (auto UVA host KV: 15.09 GiB VRAM + 2.92 GiB pinned RAM)
 ./target/release/lunatic-local serve ./models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf \
   --tp 1 --devices 0 --ctx 262144 --n-draft 2 --port 8080
+
+# 1x RTX 5060 Ti 16GB: Full 4-bit UD-IQ4_XS via CUDA NVMe MoE streaming (101.9 tok/s E2E warm, 81 ms TTFT, 11.74 GiB pool!)
+./target/release/lunatic-local serve ./models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --tp 1 --devices 0 --ctx 8192 --moe-stream on --no-draft --port 8080
 ```
+
+- **PCIe Gen5 x8 `PHB` + `<64`-SM `chunk16` GDN update:** `1× UD-IQ2_M` `pp2048` rose from `2,893.3 -> 3,390.3 tok/s` (`+17.2%`), and `2× UD-IQ4_XS` reached **`5,111.3 tok/s`** `pp2048` and **`434.2 tok/s`** Python / **`449.6 tok/s`** JSON `DFlash-2` (`128/128` exact, `6.74 tok/rnd`). Note: GGUF `--slots N > 1` requires a GPU-resident PLE table (`>= 48 GiB`); use `Qwen3.5/3.6/3.8` for multi-slot batching on `1× 16 GB`.

@@ -1550,6 +1550,8 @@ impl GlimmerCuda {
             8usize
         } else if total_vram >= 30 * GIB && free_after_kv >= 4 * GIB {
             4usize
+        } else if free_after_kv >= 2 * GIB && slot_snap_bytes <= 24 * (1 << 20) {
+            4usize
         } else if free_after_kv >= GIB || slot_snap_bytes <= 24 * (1 << 20) {
             2usize
         } else {
@@ -1585,10 +1587,11 @@ impl GlimmerCuda {
             * GLIMMER_MXFP8_BLK32_HEAD_BYTES)
             .max(16);
         let shadow_total_bytes = swa_shadow_bytes.saturating_add(glob_shadow_bytes);
-        let (mxfp8_kv_shadow, mxfp8_alloc_bytes) = if sm == Sm::Sm121a
+        let shadow_margin = if is_uma_sm121a { 2 * GIB } else { GIB };
+        let (mxfp8_kv_shadow, mxfp8_alloc_bytes) = if kernels.is_compact_blackwell()
             && !glob_kv_q8
             && cfg.head_dim == 128
-            && free_after_prefix >= shadow_total_bytes.saturating_add(2 * GIB)
+            && free_after_prefix >= shadow_total_bytes.saturating_add(shadow_margin)
         {
             let d_swa = DeviceBuffer::alloc(&ctx, swa_shadow_bytes)?;
             let d_glob = DeviceBuffer::alloc(&ctx, glob_shadow_bytes)?;
@@ -1797,7 +1800,7 @@ impl GlimmerCuda {
             .layers
             .first()
             .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
-        if matches!(self.kernels.sm, Sm::Sm121a) && trunk_nvfp4_rep && self.tp.is_none() {
+        if self.kernels.is_compact_blackwell() && trunk_nvfp4_rep && self.tp.is_none() {
             64
         } else {
             32
@@ -2374,7 +2377,7 @@ impl GlimmerCuda {
     }
 
     fn use_long_m1_graph(&self, pos0: usize) -> bool {
-        self.kernels.sm == Sm::Sm121a
+        self.kernels.is_compact_blackwell()
             && pos0 >= GLIMMER_LONG_M1_POS_MIN
             && !env_flag("LUNATIC_NO_LONG_M1_SK48")
     }
@@ -2493,7 +2496,7 @@ impl GlimmerCuda {
             .first()
             .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
         let need_q8 = !trunk_nvfp4_rep
-            || QscLinear::nvfp4_rep_needs_q8(self.kernels.sm, m);
+            || QscLinear::nvfp4_rep_needs_q8_for(&self.kernels, m);
         let head_m_est = match head {
             GlimmerHeadMode::None => 0,
             GlimmerHeadMode::LastArgmax | GlimmerHeadMode::LastLogits => 1,
@@ -2503,7 +2506,7 @@ impl GlimmerCuda {
         };
         let final_need_q8 = head != GlimmerHeadMode::None
             && (!self.weights.w_output.nvfp4_rep_sm120
-                || QscLinear::nvfp4_rep_needs_q8(self.kernels.sm, head_m_est)
+                || QscLinear::nvfp4_rep_needs_q8_for(&self.kernels, head_m_est)
                 || ((self.weights.w_output.is_q6kp() || self.weights.w_output.is_q8p())
                     && matches!(head, GlimmerHeadMode::LastArgmax | GlimmerHeadMode::VerifyArgmaxAll)));
         let xn_q8_ptr = if need_q8 { self.scratch.d_xn_q8.ptr() } else { 0 };
@@ -2517,9 +2520,8 @@ impl GlimmerCuda {
         const GL_TAP_POSTNORM_BF16_IN: i32 = 1 << 16;
         const GL_ELEM_FLAG_BF16_H: i32 = 1 << 17;
 
-        let w4a4_qkvg_prequant = if self.kernels.sm == Sm::Sm121a
+        let w4a4_qkvg_prequant = if self.kernels.is_compact_blackwell()
             && m >= 128
-            && !has_tp
             && !need_q8
             && !env_flag("LUNATIC_NO_W4A4_ATTN_PREFILL")
             && self.weights.layers.iter().all(|l| {
@@ -2720,7 +2722,7 @@ impl GlimmerCuda {
         let group = nh / nkv;
         let toks_per_cta = (128 / group).max(1);
         let use_mxfp8_fa3 = paged_batch.is_none()
-            && self.kernels.sm == Sm::Sm121a
+            && self.kernels.is_compact_blackwell()
             && !self.glob_kv_q8
             && self.cfg.head_dim == 128
             && m >= 128
@@ -3095,7 +3097,7 @@ impl GlimmerCuda {
                                 &LaunchConfig::new([gx, nkv as u32, 1], [512, 1, 1], &self.stream),
                                 &mut aa,
                             )?;
-                        } else if self.kernels.sm == Sm::Sm121a
+                        } else if self.kernels.is_compact_blackwell()
                             && !lw.is_swa
                             && known_pos0 + m > 114_688
                             && m <= self.scratch.part_rows_cap
@@ -3117,7 +3119,7 @@ impl GlimmerCuda {
                                     )?;
                                 }
                             }
-                        } else if self.kernels.sm == Sm::Sm121a
+                        } else if self.kernels.is_compact_blackwell()
                             && !lw.is_swa
                             && m >= 256
                             && !env_flag("LUNATIC_NO_MXFP8_PER_QHEAD")
@@ -3279,7 +3281,8 @@ impl GlimmerCuda {
                 _ => None,
             };
             if let Some((x_fp4_ptr, x_sf_ptr)) = prequant_gu {
-                let post_attn_flags = (if w4a4_attn_prefill { 2 } else { 0 })
+                // `tp_allreduce_sub` always reduces BF16 partials into F32 `d_sub_out`, so `bf16_in` only holds for TP=1.
+                let post_attn_flags = (if w4a4_attn_prefill && !has_tp { 2 } else { 0 })
                     | (if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 });
                 let mut post_attn_fp4 = GlimmerElemArgs {
                     tokens: 0,
@@ -3342,7 +3345,7 @@ impl GlimmerCuda {
             };
             let bf16_ffn_gu = matches!(&lw.w_ffn_gu, DevGlimmerFfnGu::Fused(w) if w.nvfp4_rep_sm120)
                 && prequant_down.is_some()
-                && self.kernels.sm == Sm::Sm121a
+                && self.kernels.is_compact_blackwell()
                 && (m >= 128 || m <= 32)
                 && !env_flag("LUNATIC_NO_BF16_FFN_GU");
             let fused_gu_swiglu = bf16_ffn_gu
@@ -3536,6 +3539,7 @@ impl GlimmerCuda {
                 self.weights.out_norm.ptr()
             };
             if bf16_ffn_down {
+                let sub_in_bf16_flag = if !has_tp { GL_TAP_POSTNORM_BF16_IN } else { 0 };
                 let next_2term_qkvg = !is_last_layer
                     && two_term_qkvg
                     && (!glob_only_2term || !self.weights.layers[il + 1].is_swa);
@@ -3556,7 +3560,7 @@ impl GlimmerCuda {
                         m: m as i32,
                         dim: h as i32,
                         tap_or_flags: (lw.tap_slot & 0xFFFF)
-                            | GL_TAP_POSTNORM_BF16_IN
+                            | sub_in_bf16_flag
                             | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
                         n_taps,
                         post_eps: self.cfg.post_norm_eps,
@@ -3597,7 +3601,7 @@ impl GlimmerCuda {
                         m: m as i32,
                         dim: h as i32,
                         tap_or_flags: (lw.tap_slot & 0xFFFF)
-                            | GL_TAP_POSTNORM_BF16_IN
+                            | sub_in_bf16_flag
                             | if bf16_h { GL_ELEM_FLAG_BF16_H } else { 0 },
                         n_taps,
                         post_eps: self.cfg.post_norm_eps,

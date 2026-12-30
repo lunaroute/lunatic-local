@@ -319,7 +319,11 @@ pub fn discover_mtp_gguf(model_path: &Path) -> Option<PathBuf> {
             if !low.contains("mtp") {
                 continue;
             }
-            let match_score = usize::from(norm(fnm).contains(&model_base)) * 10
+            let stem_match = norm(fnm).contains(&model_base);
+            if !stem_match {
+                continue;
+            }
+            let match_score = 10
                 + usize::from(low.contains("q8_0")) * 3
                 + usize::from(low.contains("q4_k")) * 2
                 + usize::from(low.contains("q4_0"));
@@ -956,5 +960,21 @@ mod tests {
                 assert_eq!(cfg.n_ff_sh, 3712);
             }
         }
+    }
+
+    #[test]
+    fn discover_mtp_gguf_skips_unrelated_model_stem() {
+        let dir = std::env::temp_dir().join(format!("lunatic_nh_mtp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nano = dir.join("NVIDIA-Nemotron-3-Nano-4B-Q4_K_M.gguf");
+        let light = dir.join("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf");
+        let light_mtp = dir.join("mtp-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf");
+        std::fs::write(&nano, b"").unwrap();
+        std::fs::write(&light, b"").unwrap();
+        std::fs::write(&light_mtp, b"").unwrap();
+        assert_eq!(discover_mtp_gguf(&nano), None);
+        assert_eq!(discover_mtp_gguf(&light), Some(light_mtp));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

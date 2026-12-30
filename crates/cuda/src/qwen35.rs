@@ -1217,7 +1217,13 @@ impl Qwen35Scratch {
             d_ffn_bf16: alloc(max_rows * lff * 2)?,
             d_ffn_q8: alloc(max_rows * lff)?,
             d_ffn_ds: alloc(max_rows * (lff / 16).max(1) * 8)?,
-            d_verify_sk: alloc(8 * 16 * e.max(nh * 2 * hd).max(cd).max(2 * lff) * 4)?,
+            d_verify_sk: {
+                let verify_sk_bytes = 8 * 16 * e.max(nh * 2 * hd).max(cd).max(2 * lff) * 4;
+                let max_k = e.max(nh * hd).max(vd).max(lff);
+                // Ensure room for Blackwell `MXFP8` / `W4A4` activation quantization + `W4A16` Split-K partials.
+                let nvfp4_pf_bytes = ((max_rows + 7) & !7) * max_k * 17 / 16 + 1024;
+                alloc(verify_sk_bytes.max(nvfp4_pf_bytes))?
+            },
             // `batch_rows` rows: batched decode waves run up to `MAX_BATCH_ROWS` independent rows through
             // the head, screened argmax (chunked in 16-row screen chunks) and `ink2_sample_rows_f32`.
             d_logits: alloc(batch_rows * local_vocab * 4)?,
@@ -2012,7 +2018,9 @@ impl Qwen35Cuda {
             let sc_f = read_nvfp4_scalar_scale(g_tgt, lm_name)?;
             let eff_free = q35_effective_free(&self.ctx, self.sm, self.dev);
             if is_tp || eff_free >= (1usize << 30) {
-                Some(QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?)
+                let mut w = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
+                w.enable_nvfp4_rep_sm120(&self.ctx, &self.kernels, &self.stream)?;
+                Some(w)
             } else {
                 self.weights.w_output.codes = DeviceBuffer::alloc(&self.ctx, 16)?;
                 self.weights.w_output.params = None;
@@ -2453,7 +2461,9 @@ impl Qwen35Cuda {
     }
 
     /// Dispatch a dense projection during trunk execution, using deterministic Split-K (`launch_verify_splitk`)
-    /// at `2 <= m <= 16` whenever `rows / 64` under-fills the GPU's SMs (`sm_86` `rows = 512..5120`).
+    /// at `2 <= m <= 16` whenever `rows / 64` under-fills the GPU's SMs (`sm_86` `rows = 512..5120`),
+    /// and passing `d_verify_sk` as scratch for Blackwell `W4A16` Split-K, `MXFP8` (`QMMA.SF.16832`),
+    /// and opt-in `W4A4` (`OMMA.SF.16864`) on repacked `NVFP4` weights.
     #[allow(clippy::too_many_arguments)]
     fn launch_linear_trunk(
         &self,
@@ -2465,7 +2475,24 @@ impl Qwen35Cuda {
         m: usize,
         out_mode: i32,
     ) -> Result<()> {
+        let allow_w4a4 = m >= 128 && self.kernels.sm.has_nvfp4_hw() && env_flag("LUNATIC_Q35_W4A4_ALL");
+        self.launch_linear_trunk_ex(w, x_bf16, x_q8, x_ds, out, m, out_mode, allow_w4a4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_linear_trunk_ex(
+        &self,
+        w: &QscLinear,
+        x_bf16: u64,
+        x_q8: u64,
+        x_ds: u64,
+        out: u64,
+        m: usize,
+        out_mode: i32,
+        allow_w4a4: bool,
+    ) -> Result<()> {
         if (5..=16).contains(&m)
+            && !w.nvfp4_rep_sm120
             && w.rows >= 1024
             && w.cols >= 1024
             && !env_flag("LUNATIC_NO_Q35_VERIFY_SK")
@@ -2494,7 +2521,25 @@ impl Qwen35Cuda {
                 }
             }
         }
-        w.launch_prequant(&self.kernels, &self.stream, x_bf16, x_q8, x_ds, out, m, out_mode, 0.0, 0)
+        let sk = if w.nvfp4_rep_sm120 {
+            Some((self.scratch.d_verify_sk.ptr(), self.scratch.d_verify_sk.len()))
+        } else {
+            None
+        };
+        w.launch_prequant_w4a4(
+            &self.kernels,
+            &self.stream,
+            x_bf16,
+            x_q8,
+            x_ds,
+            out,
+            m,
+            out_mode,
+            0.0,
+            0,
+            allow_w4a4,
+            sk,
+        )
     }
 
     fn launch_trunk_body(&self, m: usize, head: Head, save_last_h: bool) -> Result<()> {
@@ -2763,22 +2808,19 @@ impl Qwen35Cuda {
                         let m0 = m / 2;
                         let m1 = m - m0;
                         let k_dim = w_ssm_out.cols;
-                        w_ssm_out.launch_prequant(&self.kernels, &self.stream, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m0, partial_mode, 0.0, 0)?;
+                        self.launch_linear_trunk(w_ssm_out, self.scratch.d_gdn_bf16.ptr(), self.scratch.d_gdn_q8.ptr(), self.scratch.d_gdn_ds.ptr(), self.scratch.d_sub_out.ptr(), m0, partial_mode)?;
                         self.ev_comm_go.record(&self.stream)?;
                         self.ev_comm_go.wait_on(&self.stream_comm)?;
                         ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il) as i32, self.scratch.d_sub_out.ptr(), 0, 0, self.scratch.d_sub_out.ptr(), 0, 0, 0, m0, e, eps)?;
                         let out1 = self.scratch.d_sub_out.ptr() + (m0 * e * 2) as u64;
-                        w_ssm_out.launch_prequant(
-                            &self.kernels,
-                            &self.stream,
+                        self.launch_linear_trunk(
+                            w_ssm_out,
                             self.scratch.d_gdn_bf16.ptr() + (m0 * k_dim * 2) as u64,
                             self.scratch.d_gdn_q8.ptr() + (m0 * k_dim) as u64,
                             self.scratch.d_gdn_ds.ptr() + (m0 * (k_dim / 16) * 8) as u64,
                             out1,
                             m1,
                             partial_mode,
-                            0.0,
-                            0,
                         )?;
                         self.ev_comm_go2.record(&self.stream)?;
                         self.ev_comm_go2.wait_on(&self.stream_comm)?;
@@ -2865,22 +2907,19 @@ impl Qwen35Cuda {
                         let m0 = m / 2;
                         let m1 = m - m0;
                         let k_dim = w_o.cols;
-                        w_o.launch_prequant(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m0, partial_mode, 0.0, 0)?;
+                        self.launch_linear_trunk(w_o, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_sub_out.ptr(), m0, partial_mode)?;
                         self.ev_comm_go.record(&self.stream)?;
                         self.ev_comm_go.wait_on(&self.stream_comm)?;
                         ep.launch_allreduce_bf16(&self.kernels, &self.stream_comm, (4 * il) as i32, self.scratch.d_sub_out.ptr(), 0, 0, self.scratch.d_sub_out.ptr(), 0, 0, 0, m0, e, eps)?;
                         let out1 = self.scratch.d_sub_out.ptr() + (m0 * e * 2) as u64;
-                        w_o.launch_prequant(
-                            &self.kernels,
-                            &self.stream,
+                        self.launch_linear_trunk(
+                            w_o,
                             self.scratch.d_attn_bf16.ptr() + (m0 * k_dim * 2) as u64,
                             self.scratch.d_attn_q8.ptr() + (m0 * k_dim) as u64,
                             self.scratch.d_attn_ds.ptr() + (m0 * (k_dim / 16) * 8) as u64,
                             out1,
                             m1,
                             partial_mode,
-                            0.0,
-                            0,
                         )?;
                         self.ev_comm_go2.record(&self.stream)?;
                         self.ev_comm_go2.wait_on(&self.stream_comm)?;
@@ -2919,14 +2958,17 @@ impl Qwen35Cuda {
                 let x_q8 = self.scratch.d_xn_q8.ptr() + (row0 * e) as u64;
                 let x_ds = self.scratch.d_xn_ds.ptr() + (row0 * (e / 16) * 8) as u64;
                 let sub_out = down_out + (row0 * e * 2) as u64;
+                let use_ffn_w4a4 = m_sl >= 128
+                    && self.kernels.sm.has_nvfp4_hw()
+                    && !env_flag("LUNATIC_NO_Q35_W4A4");
                 let fused_gu = match &lw.w_gu {
                     DevQ35Gu::Fused(w) => {
-                        self.launch_linear_trunk(w, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1)?;
+                        self.launch_linear_trunk_ex(w, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, use_ffn_w4a4)?;
                         true
                     }
                     DevQ35Gu::Split { w_gate, w_up } => {
-                        self.launch_linear_trunk(w_gate, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1)?;
-                        self.launch_linear_trunk(w_up, x_bf, x_q8, x_ds, self.scratch.d_ffn_up.ptr(), m_sl, 1)?;
+                        self.launch_linear_trunk_ex(w_gate, x_bf, x_q8, x_ds, self.scratch.d_ffn_gate.ptr(), m_sl, 1, use_ffn_w4a4)?;
+                        self.launch_linear_trunk_ex(w_up, x_bf, x_q8, x_ds, self.scratch.d_ffn_up.ptr(), m_sl, 1, use_ffn_w4a4)?;
                         false
                     }
                 };
@@ -2945,7 +2987,7 @@ impl Qwen35Cuda {
                 unsafe {
                     self.kernels.launch("fl_swiglu_q8", &pdl_cfg([sw_gx, m_sl as u32, 1], [256, 1, 1], &self.stream, m_sl <= 4), &mut sw)?;
                 }
-                self.launch_linear_trunk(&lw.w_down, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, down_mode)
+                self.launch_linear_trunk_ex(&lw.w_down, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), sub_out, m_sl, down_mode, use_ffn_w4a4)
             };
 
             if let Some(routed) = &lw.routed {
@@ -3292,7 +3334,9 @@ impl Qwen35Cuda {
 
     fn launch_allreduce_add_norm(&self, sync_idx: i32, norm_w: u64, m: usize, e: usize, eps: f32) -> Result<()> {
         if let Some(ep) = &self.tp_ep {
-            if m == 1 {
+            // Use the exact same fused F32 residual+RMSNorm AllReduce at `m <= 2` so TP=2 MTP (`m = 2`)
+            // stays bit-identical to `m = 1` without BF16 round-trip rounding and skips 2N extra launches.
+            if m <= 2 {
                 return ep.launch_allreduce_bf16(
                     &self.kernels,
                     &self.stream,
@@ -3304,7 +3348,7 @@ impl Qwen35Cuda {
                     self.scratch.d_xn_bf16.ptr(),
                     self.scratch.d_xn_q8.ptr(),
                     self.scratch.d_xn_ds.ptr(),
-                    1,
+                    m,
                     e,
                     -eps,
                 );

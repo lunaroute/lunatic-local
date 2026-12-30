@@ -41,7 +41,7 @@ fn run_cuda(
     };
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
     let mut eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
-    let resolved_df = if no_draft || tp_size > 1 {
+    let resolved_df = if no_draft || tp_size > 2 {
         None
     } else if let Some(p) = dflash_path {
         Some(p.to_path_buf())
@@ -63,23 +63,28 @@ fn run_cuda(
 
     if verify_dflash_parity {
         anyhow::ensure!(eng.has_dflash(), "--verify-dflash-parity requires a loaded DFlash drafter");
-        let mut ref_eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
         let prompts = [
             ("code", "<|user|>Write a clean Rust implementation of a ring buffer with push, pop, and unit tests.<|assistant|><think></think>"),
             ("json", "<|user|>Emit a compact JSON array of 6 GPU server specifications with fields model, vram_gb, tdp_w, and arch.<|assistant|><think></think>"),
             ("prose", "<|user|>Explain in three concise paragraphs how sliding-window attention and Mixture-of-Experts reduce KV and bandwidth costs.<|assistant|><think></think>"),
         ];
+        // Run DFlash passes first, then drop `eng` before opening the plain reference engine so 16 GiB cards don't OOM.
+        let mut df_runs = Vec::with_capacity(prompts.len());
         for (label, ptxt) in prompts {
             let pids = tok.encode(ptxt)?;
-            ref_eng.reset()?;
-            let tw_ref = Instant::now();
-            let (ref_out, st_ref) = ref_eng.generate_stream(&pids, iters, None, &mut |_| true)?;
-            let ref_dec_s = (tw_ref.elapsed().as_secs_f64() - st_ref.prefill_secs).max(1e-9);
-
             eng.reset()?;
             let tw_df = Instant::now();
             let (df_out, st_df) = eng.generate_stream(&pids, iters, None, &mut |_| true)?;
             let df_dec_s = (tw_df.elapsed().as_secs_f64() - st_df.prefill_secs).max(1e-9);
+            df_runs.push((label, pids, df_out, st_df, df_dec_s));
+        }
+        drop(eng);
+        let mut ref_eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
+        for (label, pids, df_out, st_df, df_dec_s) in df_runs {
+            ref_eng.reset()?;
+            let tw_ref = Instant::now();
+            let (ref_out, st_ref) = ref_eng.generate_stream(&pids, iters, None, &mut |_| true)?;
+            let ref_dec_s = (tw_ref.elapsed().as_secs_f64() - st_ref.prefill_secs).max(1e-9);
 
             let matches = ref_out.iter().zip(&df_out).take_while(|(a, b)| a == b).count();
             let dec_n = df_out.len().saturating_sub(1).max(1);
@@ -330,7 +335,10 @@ fn main() -> Result<()> {
     anyhow::ensure!(!verify || has("--dflash"), "--verify-pair/--verify-four require --dflash");
     if has("--dflash") {
         anyhow::ensure!(flag_s("--dflash").is_some_and(|s| !s.starts_with("--")), "--dflash requires a draft GGUF path");
-        anyhow::ensure!(tp_size == 1 && batch_b <= 1, "Flint DFlash2 requires TP=1 single-slot execution");
+        anyhow::ensure!(
+            batch_b <= 1 && (if use_cuda { tp_size <= 2 } else { tp_size == 1 }),
+            "Flint DFlash2 requires single-slot execution (TP=1..2 on CUDA, TP=1 on Vulkan)"
+        );
         if !use_cuda {
             anyhow::ensure!(cfg!(target_os = "linux"), "Flint DFlash2 probe requires single-slot Linux Vulkan");
             anyhow::ensure!(prompt_len == 0 && !do_niah && !do_prefix_test && !do_prefill_parity && ppl_file.is_none()

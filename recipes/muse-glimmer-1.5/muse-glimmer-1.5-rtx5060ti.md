@@ -65,8 +65,8 @@ The first load builds a sibling `.qsc` sidecar (`~1–3 min` for these sizes); k
 |---|---|---:|---:|---:|---|
 | **1× RTX 5060 Ti** | `UD-IQ2_XS` | 1,068.3 (`640.4` @ 93t) | 33.2 | **71.2–71.5** (`6.31 tok/rnd`) | 11.51 (plain) / 13.75 (draft) |
 | **1× RTX 5060 Ti** | `UD-Q3_K_XL` | 1,156.4 | 28.0* | — | 13.82 (plain) |
-| **2× RTX 5060 Ti TP=2** | `INT4-Q4_K` | **1,707.3** (`726.1` @ 40t) | 50.1–52.6 | **302.5–303.5** (`9.29 tok/rnd`) | 7.37 / 7.37 (plain) · 11.74 / 7.37 (draft) |
-| **2× RTX 5060 Ti TP=2** | `NVFP4` | **2,504.6** (`2,037.3` @ 32K) | 45.4 | **204.3** prose/code (`7.20 tok/rnd`) · **760.0** burst | 7.74 / 7.71 (plain) · 10.72 / 7.71 (draft) |
+| **2× RTX 5060 Ti TP=2** | `INT4-Q4_K` | **1,818.9** (`1,707` Gen4) | 50.1–52.6 | **244.4–303.5** (`7.11–9.29 tok/rnd`) | 7.37 / 7.37 (plain) · 11.77 / 7.38 (draft) |
+| **2× RTX 5060 Ti TP=2** | **`NVFP4`** *(W4A4 + MXFP8 FA3)* | **4,627.2** (`4,674` `pp2048`, **`4,707.5`** `pp4096`, **`4,421.8`** @ 32K) | **48.0** | **242.1** LRU-512 (`7.20 tok/rnd`, `39.9 ms` TTFT) · **760.0** burst | 9.60 / 9.39 (plain) · 13.56 / 9.39 (draft; `13.83/9.66` @ 36K NIAH PASS) |
 | **2× RTX 5060 Ti TP=2** | `UD-Q5_K_M` (mixed K-quant) | — | — | 134.4 (`7.88 tok/rnd`) | 12.15 / 9.10 (draft) |
 
 \* 7-token generation sample on the default prompt; use IQ2_XS + DFlash-2 for interactive 1×16 GiB decode.
@@ -97,6 +97,6 @@ Direct benchmark commands:
 ```
 
 Notes:
-- **2× TP=2 (`Q4_K` vs `NVFP4`):** `Q4_K` uses compact 4-byte Q4_K tiles + 102,400-row best-first tree verification for the highest single-stream prose/code decode (`302.5–303.5 tok/s`, `24.52 ms` `verify_block16`, `55.1 ms` 40-token TTFT). `NVFP4` uses Blackwell `W4A4` `OMMA.SF.16864` Tensor Cores on FFN + `W4A16` on Attention + Copy-Engine FP8 DMA prefill for `+46.7%` faster prefill (`2,504.6 tok/s`, `2,037.3 tok/s @ 32K`), `16/16` exact `--gpu-parity`, `204.3 tok/s` 16-node tree decode, and up to `760.0 tok/s` Burst/code continuation.
-- **1× TP=1 (`UD-IQ2_XS`):** 4-CTA/SM `BM=8/16, BN=64` `IMMA32` verify tiles (`_m8_tc`/`_m16_tc`) eliminate 87.5% M-padding on `IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/Q2_K/Q3_K/Q6_K`, lifting DFlash-2 decode from `51.3 -> 71.5 tok/s` (`+39.5%`), while `64×128` short-prefill tiles speed up short chat turns by `+16.1%`.
+- **2× TP=2 (`Q4_K` vs `NVFP4`):** `NVFP4` now enables compact-Blackwell (`sm_120a`, `<= 64` SMs) `W4A4` `OMMA.SF.16864` all-prefill + `BF16` intra-prefill `d_h` + `QMMA.MXFP8` FA3 + slim `Q8_0` DFlash-2 conv & `W4A4` shortlist head, lifting `pp512` to **`4,627.2 tok/s`** (`+84.7%` vs `2,504.6`), `pp4096` to **`4,707.5 tok/s`**, `32K` NIAH prefill to **`4,421.8 tok/s`** (`2.17×` faster, `PASS`), `68`-tok TTFT `51.7 -> 39.9 ms`, and LRU-512 decode to **`242.1 tok/s`** (matching `Q4_K`'s `244.4 tok/s` on the same prompt with **`16/16`, `32/32`, `64/64` exact `--gpu-parity`**).
+- **1× TP=1 (`UD-IQ2_XS` + W8A8 CUDA Vision):** 4-CTA/SM `BM=8/16, BN=64` `IMMA32` verify tiles (`_m8_tc`/`_m16_tc`) deliver `71.5 tok/s` DFlash-2, and a sibling `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` materializes lazily in **`1,966 MiB`** (W8A8 int8 ViT, `521 ms` warm `448×448` image E2E on a single 16 GB card).
 - Low-bit checkpoints can store `token_embd.weight` with trailing singleton GGUF dims (`[H, V, 1, 1]`); `GlimmerCuda` and `GlimmerDFlash2Cuda` accept these.

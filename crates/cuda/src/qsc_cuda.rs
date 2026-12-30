@@ -1048,7 +1048,7 @@ impl QscLinear {
     /// `_m{8,16}` kernels (`qsc_gemm_imma32_smallm_impl`, used by `NVFP4`) use `mode >> 8`.
     /// Both write one FP32 partial plane per `blockIdx.y` at `out + plane * m * n`.
     pub fn verify_splitk_kernel(&self, m: usize) -> Option<(&'static str, u32)> {
-        if m == 0 || m > 16 {
+        if m == 0 || m > 16 || self.nvfp4_rep_sm120 {
             return None;
         }
         let m8 = m <= 8;
@@ -1102,7 +1102,7 @@ impl QscLinear {
         let Some((kname, shift)) = self.verify_splitk_kernel(m) else {
             return Ok(false);
         };
-        if self.rows == 0 || self.q6kp_lo2_off > 0 || self.q4kp_lo2_off > 0 || x_q8 == 0 {
+        if self.rows == 0 || self.q6kp_lo2_off > 0 || self.q4kp_lo2_off > 0 || self.nvfp4_rep_sm120 || x_q8 == 0 {
             return Ok(false);
         }
         let step = if shift == 8 { 64 } else { 128 };
@@ -1831,7 +1831,23 @@ impl QscLinear {
     /// Returns whether `launch_prequant_w4a4` on a repacked `nvfp4_rep_sm120` matrix requires
     /// prequantized `Q8_1_16` activations (`x_q8_ptr` / `x_ds_ptr`) at batch size `m`
     /// (assuming `splitk_scratch >= x_need` is provided when `W4A4` / `MXFP8` are used).
-    /// On `Sm::Sm121a`, `W4A16` / `W4A4` cover `1 <= m <= 64` and `MXFP8` / `128x128` `W4A4` cover `m >= 65`.
+    /// On compact Blackwell (`Sm::Sm121a`, or `Sm::Sm120a` `<= 64` SMs), `W4A16` / `W4A4` cover `1 <= m <= 64`
+    /// and `MXFP8` / `128x128` `W4A4` cover `m >= 65`.
+    pub fn nvfp4_rep_needs_q8_for(kernels: &Kernels, m: usize) -> bool {
+        if !kernels.sm.has_nvfp4_hw()
+            || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
+            || crate::runner::env_flag("LUNATIC_NO_MXFP8_SM120")
+            || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
+        {
+            return true;
+        }
+        if kernels.is_compact_blackwell() {
+            false
+        } else {
+            (33..256).contains(&m)
+        }
+    }
+
     pub fn nvfp4_rep_needs_q8(sm: Sm, m: usize) -> bool {
         if !sm.has_nvfp4_hw()
             || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
@@ -1888,11 +1904,14 @@ impl QscLinear {
         n_ff: usize,
         splitk_scratch: Option<(u64, usize)>,
     ) -> bool {
+        // `mode = 3` (fused gate+up SwiGLU) at `1..=32` is implemented only in `smallm64` (`Sm::Sm121a`);
+        // `m >= 128` runs in `128x128`/`96x128` across all compact Blackwell GPUs (`Sm121a` and `<=64`-SM `Sm120a`).
         let small_ok = (1..=32).contains(&m)
+            && kernels.sm == crate::runtime::Sm::Sm121a
             && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64")
             && !crate::runner::env_flag("LUNATIC_W4A4_SMALLM128");
         self.nvfp4_rep_sm120
-            && kernels.sm == crate::runtime::Sm::Sm121a
+            && kernels.is_compact_blackwell()
             && (m >= 128 || small_ok)
             && self.rows == 2 * n_ff
             && self.rows >= 8192
@@ -1911,7 +1930,7 @@ impl QscLinear {
     ) -> Option<(u64, u64)> {
         if m == 0
             || !self.nvfp4_rep_sm120
-            || kernels.sm != crate::runtime::Sm::Sm121a
+            || !kernels.is_compact_blackwell()
             || (self.cols % 64) != 0
             || crate::runner::env_flag("LUNATIC_NO_W4A4_SM120")
         {
@@ -1943,7 +1962,7 @@ impl QscLinear {
             return Ok(true);
         }
         if !self.nvfp4_rep_sm120
-            || kernels.sm != crate::runtime::Sm::Sm121a
+            || !kernels.is_compact_blackwell()
             || x_bf16_ptr == 0
             || (self.cols % 64) != 0
             || crate::runner::env_flag("LUNATIC_NO_W4A4_SM120")
@@ -2046,7 +2065,7 @@ impl QscLinear {
             || m > 512
             || self.rows == 0
             || !self.nvfp4_rep_sm120
-            || kernels.sm != crate::runtime::Sm::Sm121a
+            || !kernels.is_compact_blackwell()
             || x_bf16_ptr == 0
             || part_vals_ptr == 0
             || out_ids_ptr == 0
@@ -2235,7 +2254,7 @@ impl QscLinear {
             return Ok(false);
         }
         let gn128 = (valid_n as u32).div_ceil(128);
-        let use_m96 = kernels.sm == crate::runtime::Sm::Sm121a
+        let use_m96 = kernels.is_compact_blackwell()
             && (65..=192).contains(&m)
             && !crate::runner::env_flag("LUNATIC_NO_W4A16_M96");
         let use_m64 = !use_m96 && m > 32;
@@ -2391,7 +2410,7 @@ impl QscLinear {
         // Fast warp-coalesced `sm_120a`/`sm_121a` pre-repacked `NVFP4` (`M = 1..=32` zero-barrier `smallm` + `M = 33..=64` single-sweep `m64` on `Sm121a`, opt-in 8-warp SMEM `smallm128`, and `M >= 65`/`256` 2-stage `cp.async.cg` `128x128`)!
         if self.nvfp4_rep_sm120 {
             let use_pdl = false;
-            let is_sm121a = kernels.sm == Sm::Sm121a;
+            let is_sm121a = kernels.is_compact_blackwell();
             let w4a4_small_max_m = if is_sm121a { 64usize } else { 32usize };
             let w4a16_max_m = if is_sm121a
                 && (crate::runner::env_flag("LUNATIC_W4A16_QKVG_VERIFY")
@@ -2516,7 +2535,10 @@ impl QscLinear {
                             }
                             let gn32 = (self.rows as u32).div_ceil(32);
                             let gn64 = (self.rows as u32).div_ceil(64);
-                            let allow_smallm64 = is_sm121a
+                            // Keep `smallm64` strictly on `Sm::Sm121a` (`GB10`): on 16 GiB `Sm::Sm120a` cards
+                            // its larger `M=32` Split-K scratch exceeds `rem_bytes` and drops `sk` from `2->1`,
+                            // causing an `M=1` vs `M=32` parity flip and slower `Tree=16` throughput (`220` vs `242 tok/s`).
+                            let allow_smallm64 = kernels.sm == Sm::Sm121a
                                 && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64");
                             // One `sk` per projection across all `m` so the Split-K reduction tree is identical at M=1 and M=64.
                             let ctas_for_sk = if allow_smallm64 { gn64 } else { gn32 };
@@ -2749,7 +2771,7 @@ impl QscLinear {
             // with lossless W4A8 `IMMA.16816` fallback!
             if m <= w4a16_max_m && kernels.sm.has_nvfp4_hw() && x_bf16_ptr != 0 && !crate::runner::env_flag("LUNATIC_NO_W4A16_SM120") {
                 let gn128 = (self.rows as u32).div_ceil(128);
-                let use_m96 = kernels.sm == crate::runtime::Sm::Sm121a
+                let use_m96 = kernels.is_compact_blackwell()
                     && (65..=192).contains(&m)
                     && !crate::runner::env_flag("LUNATIC_NO_W4A16_M96");
                 let use_m64 = !use_m96 && m > 32;

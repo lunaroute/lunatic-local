@@ -1046,10 +1046,7 @@ impl FlintCuda {
         } else {
             "token_embd.weight"
         };
-        let sc_f = g_tgt
-            .tensor_bytes(&format!("{lm_name}.scale"))
-            .ok()
-            .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        let sc_f = read_weight_scale_scalar(g_tgt, lm_name)?;
         let was_q6kp = self.weights.w_output.is_q6kp();
         if was_q6kp {
             self.weights.w_output = if self.tp_ep.is_some() {
@@ -1067,13 +1064,16 @@ impl FlintCuda {
             } else {
                 QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?
             };
+            self.weights.w_output.enable_nvfp4_rep_sm120(&self.ctx, &self.kernels, &self.stream)?;
             self.graph_m1 = [None, None];
             self.graph_verify = Default::default();
             self.m1_warmed = [false, false];
             self.verify_warmed = [false; 7];
         }
         let dflash_w_out = if self.tp_ep.is_some() {
-            Some(QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?)
+            let mut w = QscLinear::upload_full(&self.ctx, sc_tgt, lm_name, sc_f, false)?;
+            w.enable_nvfp4_rep_sm120(&self.ctx, &self.kernels, &self.stream)?;
+            Some(w)
         } else {
             None
         };
@@ -1134,10 +1134,7 @@ impl FlintCuda {
             } else {
                 "token_embd.weight"
             };
-            let sc_f = g_tgt
-                .tensor_bytes(&format!("{lm_name}.scale"))
-                .ok()
-                .and_then(|b| (b.len() >= 4).then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            let sc_f = read_weight_scale_scalar(g_tgt, lm_name)?;
             self.weights.w_output = QscLinear::upload_submatrix(
                 &self.ctx,
                 sc_tgt,
@@ -1149,6 +1146,7 @@ impl FlintCuda {
                 sc_f,
                 false,
             )?;
+            self.weights.w_output.enable_nvfp4_rep_sm120(&self.ctx, &self.kernels, &self.stream)?;
             self.graph_m1 = [None, None];
             self.graph_verify = Default::default();
             self.m1_warmed = [false, false];
@@ -1340,9 +1338,9 @@ impl FlintCuda {
         let sk = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
         // Shared-expert calls run on `stream_aux`, so they must not touch `d_splitk`.
         let sk_aux = Some((self.scratch.d_splitk_aux.ptr(), self.scratch.d_splitk_aux.len()));
-        // On GB10 (`Sm121a`) `m >= 128` prefill, use `OMMA.SF.16864` `W4A4` on the repacked dense
+        // On Blackwell (`sm_120a` / `sm_121a`) `m >= 128` prefill, use `OMMA.SF.16864` `W4A4` on the repacked dense
         // projections (2x tensor-core throughput and 0.5x activation traffic vs `MXFP8`).
-        let use_w4a4_pf = self.sm == Sm::Sm121a && m >= 128;
+        let use_w4a4_pf = self.sm.has_nvfp4_hw() && m >= 128 && !env_flag("LUNATIC_NO_FLINT_W4A4_PF");
 
         // 1. Token embedding lookup -> d_h [M, e] + Layer 0 attn_norm -> d_xn_{bf16,q8,ds}
         let mut emb = FlintElemArgs {
@@ -1450,7 +1448,7 @@ impl FlintCuda {
             // Output projection `W_o` (+ TP=2 AllReduce #1, fused with F32 residual + ffn_norm at M=1!)
             lw.w_o.launch_prequant_ex(&self.kernels, &self.stream, self.scratch.d_attn_bf16.ptr(), self.scratch.d_attn_q8.ptr(), self.scratch.d_attn_ds.ptr(), self.scratch.d_attn_out.ptr(), m, partial_mode, 0.0, 0, sk)?;
             if let Some(ep) = &self.tp_ep {
-                if m == 1 {
+                if m <= 8 {
                     ep.launch_allreduce_bf16(
                         &self.kernels,
                         &self.stream,
@@ -1462,7 +1460,7 @@ impl FlintCuda {
                         self.scratch.d_xn_bf16.ptr(),
                         self.scratch.d_xn_q8.ptr(),
                         self.scratch.d_xn_ds.ptr(),
-                        1,
+                        m,
                         e,
                         -eps, // negative eps => F32 in-place residual + F32 norm_w fusion!
                     )?;
@@ -1543,7 +1541,7 @@ impl FlintCuda {
                     }
                     w_down.launch_prequant_w4a4(&self.kernels, &self.stream, self.scratch.d_ffn_bf16.ptr(), self.scratch.d_ffn_q8.ptr(), self.scratch.d_ffn_ds.ptr(), self.scratch.d_ffn_down.ptr(), m, partial_mode, 0.0, 0, use_w4a4_pf, sk)?;
                     if let Some(ep) = &self.tp_ep {
-                        if m == 1 {
+                        if m <= 8 {
                             ep.launch_allreduce_bf16(
                                 &self.kernels,
                                 &self.stream,
@@ -1555,7 +1553,7 @@ impl FlintCuda {
                                 self.scratch.d_xn_bf16.ptr(),
                                 self.scratch.d_xn_q8.ptr(),
                                 self.scratch.d_xn_ds.ptr(),
-                                1,
+                                m,
                                 e,
                                 -eps,
                             )?;
@@ -1673,7 +1671,7 @@ impl FlintCuda {
                         self.kernels.launch("fl_moe_shexp_combine", &pdl_cfg([m as u32, 1, 1], [256, 1, 1], &self.stream, use_pdl), &mut ma)?;
                     }
                     if let Some(ep) = &self.tp_ep {
-                        if m == 1 {
+                        if m <= 8 {
                             ep.launch_allreduce_bf16(
                                 &self.kernels,
                                 &self.stream,
@@ -1685,7 +1683,7 @@ impl FlintCuda {
                                 self.scratch.d_xn_bf16.ptr(),
                                 self.scratch.d_xn_q8.ptr(),
                                 self.scratch.d_xn_ds.ptr(),
-                                1,
+                                m,
                                 e,
                                 -eps,
                             )?;

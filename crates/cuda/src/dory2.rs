@@ -1614,7 +1614,7 @@ impl Dory2Cuda {
         if matches!(w.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16) {
             return false;
         }
-        !w.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8(self.kernels.sm, m)
+        !w.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8_for(&self.kernels, m)
     }
 
     fn lin_needs_bf16(&self, w: &QscLinear, m: usize) -> bool {

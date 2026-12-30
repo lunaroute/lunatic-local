@@ -76,3 +76,15 @@ All `llama.cpp` baselines run with `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0` (`-sm lay
 | **2× 5060 Ti** | `27B IQ4_XS` | **`lunatic-local` `TP=2`** / `llama.cpp` `-sm layer` | **1,438.6** / 1,094.2 | 1,533.6 / 1,608.1 | **49.01** / 26.80 | **+82.9% (`1.83×`)** | **8.31 GiB** *(9.91 @ 128K, **114K NIAH PASS**)* |
 | **2× 5060 Ti** | `27B Q4_K_M` | **`lunatic-local` `TP=2`** / `llama.cpp` `-sm layer` | **1,300.6** / 963.5 | 1,382.2 / 1,404.1 | **44.34** / 24.22 | **+83.1% (`1.83×`)** | **9.14 GiB** *(32K)* |
 | **2× 5060 Ti** | `27B Q6_K` | **`lunatic-local` `TP=2`** / `llama.cpp` `-sm layer` | **1,057.4** / 794.4 | 1,122.3 / 1,174.3 | **34.56** / 18.62 | **+85.6% (`1.86×`)** | **11.55 GiB** *(32K)* |
+
+### 3b. Qwen3.5 / 3.6 / 3.8 `NVFP4`, `MTP`, `DFlash-2` & Multi-Slot (`1×` & `2×` RTX 5060 Ti 16GB, PCIe Gen5 x8 `PHB`)
+
+With Blackwell `W4A4` (`OMMA.SF.16864`) FFN prefill + `MXFP8` (`QMMA.SF.16832`) attention prefill + `W4A16` Split-K decode + fixed repacked-`NVFP4` `DFlash-2` verification (`launch_verify_splitk` guard) + fused `m <= 2` `TP=2` AllReduce:
+
+| GPUs | Model / Quant | `pp4096` (t/s) | Plain `M=1` | `MTP-2` (`64/64×3` exact) | `DFlash-2` (Math / Code / JSON) | NIAH / Multi-Slot | VRAM / Card |
+|---:|---|---:|---:|---:|---|---|---:|
+| **1× 5060 Ti** | **`Qwen3.5-4B Q8_0`** + `mtp-Q8_0` | **5,203.9** | **88.7–110.8** | **151.0–155.5** (`1.64×`) | — | — | **5.76 GiB** *(16K)* |
+| **1× 5060 Ti** | **`Qwen3.5-9B-MTP-NVFP4`** *(inline MTP)* | **5,397.6** *(**2.48×** vs W4A8)* | **73.5–90.9** | **115.1–122.4** (`1.53×`) | — | **32K NIAH PASS** (`89.6 t/s` @ 31K) · **`--slots 16`: `628.7 tok/s` agg** (`C=16`) | **5.64 GiB** *(6.01 @ 36K)* |
+| **1× 5060 Ti** | **`Qwen3.6-35B-A3B UD-IQ2_M`** *(inline MTP)* | **3,188.0** | **152.7–180.8** | **215.1–228.5** (`1.43×`) | — | — | **11.67 GiB** *(16K)* |
+| **2× 5060 Ti** | **`Qwen3.6-35B-A3B UD-IQ4_XS`** + `DFlash-2` | **5,788.9** | **189.4–197.3** | **253.8–271.2** (`1.37×`) | **270.2 / 362.9 / 438.2** *(`128/128` code & JSON)* | **32K NIAH PASS** (`201.0 t/s` @ 31K) | **9.00 GiB** *(10.15 DFlash)* |
+| **2× 5060 Ti** | **`Qwen3.8-27B-NVFP4`** + `mtp` / `DFlash-2` | **2,288.9** *(**1.82×** vs W4A8)* | **38.2–38.8** | **63.8–64.6** (`1.65×`) | **180.9 / 112.8 / 193.5** *(`128/128` math & JSON, `5.0×` vs plain!)* | **32K NIAH PASS** (`53.4 t/s` @ 31K) | **10.80 GiB** *(13.62 DFlash)* |

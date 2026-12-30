@@ -3172,17 +3172,20 @@ fn glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity() -> Result<()> 
 
     {
         let eng_def = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
-        if eng_def.sm == Sm::Sm121a {
+        let compact_bw = eng_def.sm == Sm::Sm121a
+            || (eng_def.sm == Sm::Sm120a
+                && cuda::runtime::Device::get(0)?.sm_count().unwrap_or(82) <= 64);
+        if compact_bw {
             assert_eq!(
                 eng_def.draft_conv_canonical(),
                 Some(Canonical::Q8),
-                "expected default Sm121a DFlash-2 conv/selector packing to be Canonical::Q8"
+                "expected compact-Blackwell default DFlash-2 conv/selector packing to be Canonical::Q8"
             );
         } else {
             assert_eq!(
                 eng_def.draft_conv_canonical(),
                 Some(Canonical::Bf16),
-                "expected non-Sm121a default DFlash-2 conv/selector to remain Canonical::Bf16"
+                "expected non-compact-Blackwell default DFlash-2 conv/selector to remain Canonical::Bf16"
             );
         }
     }

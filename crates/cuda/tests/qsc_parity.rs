@@ -3692,7 +3692,7 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                     nb_s += b * b;
                 }
                 let cos = dot / (na.sqrt() * nb_s.sqrt()).max(1e-30);
-                let is_mxfp8 = if sm == Sm::Sm121a { m >= 65 } else { m >= 256 };
+                let is_mxfp8 = if kernels.is_compact_blackwell() { m >= 65 } else { m >= 256 };
                 let min_cos = if allow_w4a4 {
                     0.995
                 } else if is_mxfp8 {

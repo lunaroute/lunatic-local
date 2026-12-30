@@ -696,7 +696,14 @@ OPTIONS:
         {
             let default_ctx = (niah_len + 4096).max(32_768);
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
-            let default_chunk = if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD { 1024 } else { 4096 };
+            let min_vram = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref());
+            let default_chunk = if min_vram > 0 && min_vram <= 18 * (1usize << 30) {
+                if tp_size <= 1 { 512 } else { 1024 }
+            } else if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD {
+                1024
+            } else {
+                4096
+            };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
             let cuda_sample = (temp > 0.0).then_some((
                 cuda::CudaSampleCfg { temp, top_k: 20, top_p: 0.95, min_p: 0.0 },

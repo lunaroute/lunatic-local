@@ -243,8 +243,10 @@ fn upload_small_proj_fast(
     let e = dsc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
     let cols = e.dims[0] as usize;
     let rows = e.rows as usize;
+    let sm_count = ctx.device().sm_count().unwrap_or(82).max(1) as u32;
+    let compact_bw = sm == Sm::Sm121a || (sm == Sm::Sm120a && sm_count <= 64);
     let quant_trunk = !matches!(fc_canon, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
-    let want_q8 = ((sm == Sm::Sm121a && fc_canon == Canonical::Nvfp4)
+    let want_q8 = ((compact_bw && fc_canon == Canonical::Nvfp4)
         || (env_flag("LUNATIC_DF2_Q8_CONV") && quant_trunk))
         && !env_flag("LUNATIC_DF2_BF16_CONV");
     if want_q8 && matches!(e.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32) && (cols & 63) == 0 {
@@ -283,12 +285,12 @@ fn upload_small_proj_fast(
     QscLinear::from_host_streams(ctx, Canonical::Bf16, &bf_bytes, &[], lin.rows, lin.cols, sc_opt)
 }
 
-fn lin_needs_q8_acts(w: &QscLinear, sm: Sm, m: usize) -> bool {
+fn lin_needs_q8_acts(w: &QscLinear, kernels: &Kernels, m: usize) -> bool {
     if matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
         false
     } else if w.nvfp4_rep_sm120 {
-        QscLinear::nvfp4_rep_needs_q8(sm, m)
-    } else if m >= 128 && sm.has_nvfp4_hw() && w.mxfp8_q8_sm120.is_some() && !env_flag("LUNATIC_NO_DF2_MXFP8") {
+        QscLinear::nvfp4_rep_needs_q8_for(kernels, m)
+    } else if m >= 128 && kernels.sm.has_nvfp4_hw() && w.mxfp8_q8_sm120.is_some() && !env_flag("LUNATIC_NO_DF2_MXFP8") {
         false
     } else {
         true
@@ -1232,12 +1234,12 @@ impl GlimmerDFlash2Cuda {
             .map_or(self.w_sel_hidden.canonical, |l| l.w_attn_conv_proj.canonical)
     }
 
-    fn allow_w4a4_head(sm: Sm) -> bool {
-        (sm == Sm::Sm121a || env_flag("LUNATIC_DF2_HEAD_W4A4")) && !env_flag("LUNATIC_DF2_HEAD_W4A16")
+    fn allow_w4a4_head(kernels: &Kernels) -> bool {
+        (kernels.is_compact_blackwell() || env_flag("LUNATIC_DF2_HEAD_W4A4")) && !env_flag("LUNATIC_DF2_HEAD_W4A16")
     }
 
-    fn propose_mode_flags(sm: Sm) -> u8 {
-        u8::from(Self::allow_w4a4_head(sm))
+    fn propose_mode_flags(kernels: &Kernels) -> u8 {
+        u8::from(Self::allow_w4a4_head(kernels))
             | (u8::from(env_flag("LUNATIC_NO_FUSED_NVFP4_QUANT")) << 1)
     }
 
@@ -1548,7 +1550,7 @@ impl GlimmerDFlash2Cuda {
         let use_pdl = false;
 
         let need_q8 = !self.w_fc.nvfp4_rep_sm120
-            || QscLinear::nvfp4_rep_needs_q8(kernels.sm, count);
+            || QscLinear::nvfp4_rep_needs_q8_for(kernels, count);
         if need_q8 {
             let mut qa = QscQuantXArgs {
                 x_bf16: taps_bf16_ptr,
@@ -1723,11 +1725,11 @@ impl GlimmerDFlash2Cuda {
         };
         let need_q8 = !self.w_fc.nvfp4_rep_sm120
             || !lm_is_rep
-            || QscLinear::nvfp4_rep_needs_q8(kernels.sm, block_m);
-        let conv_needs_q8 = lin_needs_q8_acts(&self.w_sel_hidden, kernels.sm, steps)
+            || QscLinear::nvfp4_rep_needs_q8_for(kernels, block_m);
+        let conv_needs_q8 = lin_needs_q8_acts(&self.w_sel_hidden, kernels, steps)
             || self.layers.iter().any(|lw| {
-                lin_needs_q8_acts(&lw.w_attn_conv_proj, kernels.sm, block_m)
-                    || lin_needs_q8_acts(&lw.w_ffn_conv_proj, kernels.sm, block_m)
+                lin_needs_q8_acts(&lw.w_attn_conv_proj, kernels, block_m)
+                    || lin_needs_q8_acts(&lw.w_ffn_conv_proj, kernels, block_m)
             });
         let xn_needs_q8 = need_q8 || conv_needs_q8;
         let xn_q8 = if xn_needs_q8 { self.d_blk_xn_q8.ptr() } else { 0 };
@@ -2192,7 +2194,7 @@ impl GlimmerDFlash2Cuda {
             Some(sl) => (&sl.w_short, sl.d_sl_ids.ptr(), sl.total_len),
             None => (target_w_out, 0u64, target_w_out.rows),
         };
-        let allow_w4a4_head = Self::allow_w4a4_head(kernels.sm);
+        let allow_w4a4_head = Self::allow_w4a4_head(kernels);
         lm_head.launch_prequant_w4a4(
             kernels,
             stream,
@@ -2389,7 +2391,7 @@ impl GlimmerDFlash2Cuda {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.20f32)
             .clamp(0.0, 1.0);
-        let vit_key = (use_viterbi, viterbi_gamma.to_bits(), Self::propose_mode_flags(kernels.sm));
+        let vit_key = (use_viterbi, viterbi_gamma.to_bits(), Self::propose_mode_flags(kernels));
         if self.viterbi_captured_mode != Some(vit_key) {
             self.viterbi_captured_mode = Some(vit_key);
             self.propose8_warmed = false;
@@ -2599,7 +2601,7 @@ impl GlimmerDFlash2Cuda {
             dst_tokens_ptr,
             dst_frame_ptr,
             0u32,
-            Self::propose_mode_flags(kernels.sm),
+            Self::propose_mode_flags(kernels),
         );
         let use_graph = !env_flag("INK_NO_GRAPH");
         if use_graph && tree_nodes == 16 {
@@ -2830,7 +2832,7 @@ impl GlimmerDFlash2Cuda {
                 taps_bf16_ptr + (cur as u64) * tap_row_bytes
             };
 
-            let need_q8 = !self.w_fc.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8(kernels.sm, take);
+            let need_q8 = !self.w_fc.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8_for(kernels, take);
             if need_q8 {
                 let mut qa = QscQuantXArgs {
                     x_bf16: chunk_taps_ptr,
@@ -2884,7 +2886,7 @@ impl GlimmerDFlash2Cuda {
                 )?;
             }
 
-            let allow_w4a4_kv_commit = kernels.sm == Sm::Sm121a
+            let allow_w4a4_kv_commit = kernels.is_compact_blackwell()
                 && take >= 128
                 && !need_q8
                 && !env_flag("LUNATIC_NO_W4A4_DF2_KV_COMMIT");
@@ -3155,11 +3157,11 @@ impl GlimmerDFlash2Cuda {
         };
         let need_q8 = !self.w_fc.nvfp4_rep_sm120
             || !lm_is_rep
-            || QscLinear::nvfp4_rep_needs_q8(kernels.sm, total_m);
-        let conv_needs_q8 = lin_needs_q8_acts(&self.w_sel_hidden, kernels.sm, total_m)
+            || QscLinear::nvfp4_rep_needs_q8_for(kernels, total_m);
+        let conv_needs_q8 = lin_needs_q8_acts(&self.w_sel_hidden, kernels, total_m)
             || self.layers.iter().any(|lw| {
-                lin_needs_q8_acts(&lw.w_attn_conv_proj, kernels.sm, total_m)
-                    || lin_needs_q8_acts(&lw.w_ffn_conv_proj, kernels.sm, total_m)
+                lin_needs_q8_acts(&lw.w_attn_conv_proj, kernels, total_m)
+                    || lin_needs_q8_acts(&lw.w_ffn_conv_proj, kernels, total_m)
             });
         let xn_needs_q8 = need_q8 || conv_needs_q8;
         let xn_q8 = if xn_needs_q8 { self.d_blk_xn_q8.ptr() } else { 0 };
@@ -3200,7 +3202,7 @@ impl GlimmerDFlash2Cuda {
         let conv1_threads: u32 = if h > 4096 && (h % 512 == 0) { 512 } else { 256 };
         let n_layer = self.layers.len();
 
-        let allow_w4a4_df2_attn = kernels.sm == Sm::Sm121a
+        let allow_w4a4_df2_attn = kernels.is_compact_blackwell()
             && total_m >= 128
             && !env_flag("LUNATIC_NO_W4A4_DF2_ATTN");
 
@@ -3792,7 +3794,7 @@ impl GlimmerDFlash2Cuda {
             Some(sl) => (&sl.w_short, sl.d_sl_ids.ptr(), sl.total_len),
             None => (target_w_out, 0u64, target_w_out.rows),
         };
-        let allow_w4a4_head = Self::allow_w4a4_head(kernels.sm);
+        let allow_w4a4_head = Self::allow_w4a4_head(kernels);
         let bf16_head = total_m >= 128
             && allow_w4a4_head
             && lm_is_rep

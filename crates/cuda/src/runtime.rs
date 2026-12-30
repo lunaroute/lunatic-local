@@ -1408,6 +1408,12 @@ impl Kernels {
         self.funcs.contains_key(name)
     }
 
+    /// Compact Blackwell (`sm_121a` GB10 48 SMs, or `sm_120a` `<= 64` SMs such as RTX 5060 / 5060 Ti 36 SMs / 5070 48 SMs).
+    #[inline]
+    pub fn is_compact_blackwell(&self) -> bool {
+        self.sm == Sm::Sm121a || (self.sm == Sm::Sm120a && self.sm_count <= 64)
+    }
+
     pub fn function(&self, name: &str) -> Result<&Function> {
         self.funcs.get(name).ok_or_else(|| anyhow!("missing CUDA kernel {name}"))
     }

@@ -65,7 +65,8 @@ All `llama.cpp` baselines run with `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0` (`-sm lay
 | **1× 5060 Ti** | `UD-IQ2_XXS` | `llama.cpp` `5e2a182` CUDA | 3,172.6 | 3,133.8 | 126.93 | — | ~11.8 GiB |
 | **1× 5060 Ti** | `UD-Q2_K_XL` | **`lunatic-local` CUDA (`sm_120a` PDL + Q2_K MoE M=1/IMMA32)** | **3,598.9** *(**+14.9%**)* | **3,666.4** *(**+18.3%**)* | **170.47** *(**+42.5%**)* | — | **13.04 GiB** *(16K)* |
 | **1× 5060 Ti** | `UD-Q2_K_XL` | `llama.cpp` `5e2a182` CUDA | 3,131.8 | 3,100.2 | 119.60 | — | ~13.1 GiB |
-| **2× 5060 Ti** | **`NVFP4`** | **`lunatic-local` CUDA `TP=2` (`W4A8` IMMA32 dense + `HMMA` MoE + PDL)** | **4,057.5** *(**+41.3%**)* | **5,116.9** *(**+37.1%**)* | **221.74** *(**1.89×**)* | **118K PASS** (`53.7 t/s`, `11.63 GiB`); T2 `99.2%` hit (**`10.6×`** TTFT) | **10.96 GiB** *(11.63 @ 128K)* |
+| **1× 5060 Ti** | `UD-IQ2_XXS` + **`Flint-DFlash2`** | **`lunatic-local` CUDA `TP=1` + `Flint-DFlash2-Q8_0`** | **3,613.2** | — | **198.5** plain · **256.6** *(code)* / **325.2** *(JSON)* | **`128/128 × 3` exact** (`--verify-dflash-parity`) | **12.10 GiB** *(16K)* |
+| **2× 5060 Ti** | **`NVFP4` + `Flint-DFlash2`** | **`lunatic-local` CUDA `TP=2` (`W4A4` pf + fused `m<=8` AR + `DFlash-2`, Gen5 x8 PHB)** | **4,741.3** | **6,170.0** *(**5,985** `pp4096`)* | **235.5** plain · **306.6** *(tg128 JSON)* / **368.2** *(tg256 JSON)* | **`128/128 × 3` exact** · **32K NIAH PASS** (`3,838 t/s` pf, `12.32 GiB`) · **118K PASS** | **11.06 GiB** *(11.61 DFlash · 12.32 @ 128K)* |
 | **2× 5060 Ti** | `NVFP4` | `llama.cpp` `5e2a182` CUDA (`-sm layer`) | 2,871.4 | 3,731.3 | 117.20 | — | ~11.1 GiB |
 
 ## Key RTX 5060 Ti `sm_120a` Highlights

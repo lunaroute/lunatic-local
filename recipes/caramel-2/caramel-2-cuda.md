@@ -62,6 +62,8 @@ Warm server medians (5 runs after 1 warmup; `2.28 GiB` VRAM):
 | Streamed 48 kHz PCM (`steps=7`, incremental chunks) | `4.00 s` | **TTFA `23.4 ms`**, `252.8 ms` (`15.82× RT`) | **TTFA `27.4 ms`**, `277.2 ms` (`14.43× RT`) | — | **~60× lower TTFA** |
 | 48 kHz CUDA vocoder alone (`take0_patches.npy`) | `2.72 s` | **`6.59 ms`** (`413.0× RT`) | — | — | **`8.4×`** (`55.6 ms`) |
 
+- **1× NVIDIA RTX 5060 Ti 16GB (`sm_120a`, 36 SMs, `LUNATIC_CARAMEL_NO_FFMPEG=1`, `2.28 GiB` VRAM):** `steps=7, best_of=1` **`8.22× RT`** (`RTF 0.122`, `16.00 s` in `1.95 s`), `steps=16, best_of=1` **`4.27× RT`** (`RTF 0.234`, `16.64 s` in `3.90 s`), `steps=16, best_of=4` **`3.04× RT`** (`RTF 0.329`, `19.84 s` in `6.53 s`).
+
 ## Parity & ASR Round-Trip Verification
 - **MLX golden fixtures:** prefill `lm_h` `7.41e-3` / `res_h` `5.70e-3` rel-RMS; vocoder **`119.26 dB` SNR** vs `take0_wav.npy`, streaming vs buffered **`0.0` max diff**.
 - **CPU FP32 oracle (`CaramelModel`):** AR step 0 `emb = 1.64e-3`, `nlm_q = 1.27e-7`, `res_h = 7.72e-4`; patches 0–1 `1.24e-3` / `6.34e-3` rel-RMS; batched `B=4` vs `B=1` take 0 `1.49e-3` / `6.00e-3`.
