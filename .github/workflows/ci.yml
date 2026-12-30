@@ -92,7 +92,6 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CUDA_ARCHS: sm_120a,sm_86,sm_121a
-      LUNATIC_CUBIN_CACHE_DIR: ${{ github.workspace }}/.cubin-cache
       SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
       SHADERC_DEB_SHA256: 53a024e2939e13e86caa49930450f38fdfbc528e129d8ecffc142d7e5ff27d5c
     steps:
@@ -128,13 +127,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cubin-cache
-          key: cubin-v1-${{ env.CUDA_ARCHS }}-${{ hashFiles('crates/cuda/cu/**', 'crates/quant/src/ggml_tables.rs', 'crates/cuda/build.rs') }}
+          key: cubin-v1-sm120a-sm86-sm121a-${{ hashFiles('crates/cuda/cu/**', 'crates/quant/src/ggml_tables.rs', 'crates/cuda/build.rs') }}
           restore-keys: |
-            cubin-v1-${{ env.CUDA_ARCHS }}-
+            cubin-v1-sm120a-sm86-sm121a-
 
-      - name: Mark cubin cache timestamp
+      - name: Configure cubin cache & timestamp
         run: |
-          mkdir -p "${LUNATIC_CUBIN_CACHE_DIR}"
+          cache_dir="${GITHUB_WORKSPACE}/.cubin-cache"
+          mkdir -p "${cache_dir}"
+          echo "LUNATIC_CUBIN_CACHE_DIR=${cache_dir}" >> "${GITHUB_ENV}"
           touch /tmp/cubin-start-marker
           sleep 1
 
