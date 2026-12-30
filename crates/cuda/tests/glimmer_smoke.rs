@@ -1195,7 +1195,10 @@ fn glimmer_q4k_mm_tp1_and_tp2_parity() -> Result<()> {
 #[test]
 fn glimmer_q4k_eval_logits_batch_tp1_and_tp2_parity() -> Result<()> {
     use cuda::glimmer_q4k::TpNGlimmer;
-    init()?;
+    if init().is_err() {
+        eprintln!("no CUDA driver; skipping glimmer_q4k_eval_logits_batch_tp1_and_tp2_parity");
+        return Ok(());
+    }
     let n_dev = Device::count().unwrap_or(0);
     if n_dev == 0 {
         eprintln!("no CUDA GPU; skipping glimmer_q4k_eval_logits_batch_tp1_and_tp2_parity");
