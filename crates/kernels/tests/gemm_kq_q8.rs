@@ -28,9 +28,9 @@ fn q8_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
 #[test]
 fn gemm_kq_q8_w8a8_matches_quantized_reference() {
     let Ok(gpu) = Gpu::new() else { return };
-    if !gpu.coop_mat_i8_rdna3 { eprintln!("skipping: no RDNA int8 WMMA"); return; }
+    if !(gpu.coop_mat_i8_rdna3 || gpu.coop_mat_i8_xmx) { eprintln!("skipping: no int8 cooperative matrix (RDNA WMMA / Intel XMX)"); return; }
     let dummy = gpu.alloc(16).unwrap();
-    for &(m, n, k) in &[(128usize, 64usize, 512usize), (4608, 192, 1536)] {
+    for &(m, n, k) in &[(128usize, 64usize, 512usize), (4608, 192, 1536), (6144, 1200, 1536)] {
         let wf: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 3) % 251) as f32 - 125.0) * 0.02).collect();
         let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
         let (codes, params) = q8_0_rows(&wf, m, k);
@@ -117,7 +117,7 @@ fn iq4xs_dequant_row(codes: &[u8], params: &[u8], r: usize, k: usize) -> Vec<f32
 #[test]
 fn gemm_kq_iq4xs_w8a8_matches_quantized_reference() {
     let Ok(gpu) = Gpu::new() else { return };
-    if !gpu.coop_mat_i8_rdna3 { eprintln!("skipping: no RDNA int8 WMMA"); return; }
+    if !(gpu.coop_mat_i8_rdna3 || gpu.coop_mat_i8_xmx) { eprintln!("skipping: no int8 cooperative matrix (RDNA WMMA / Intel XMX)"); return; }
     let dummy = gpu.alloc(16).unwrap();
     for &(m, n, k) in &[(128usize, 64usize, 512usize), (256, 128, 1024)] {
         let (codes, params) = iq4xs_rows(m, k);

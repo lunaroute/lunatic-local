@@ -146,10 +146,10 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
-// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq` (`gemm_kq_wmma.comp`). The K-quants
-// (Q2_K..Q6_K, including mixed K_M files) also run on Intel Xe3 through the dp4a fallback; Q8_0
-// and IQ4_XS need RDNA3/3.5 int8 WMMA (`coop_mat_i8_rdna3`), so they are listed for AMD only.
-// Other IQ*/low-bit formats remain CUDA/Apple-only.
+// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`: K-quants (Q2_K..Q6_K, including mixed
+// K_M files) via dp4a on Xe3 or RDNA WMMA, and Q8_0 / IQ4_XS via int8 cooperative matrices —
+// RDNA3/3.5 WMMA (`coop_mat_i8_rdna3`, `gemm_kq_wmma.comp`) or Intel Xe2/Xe3 XMX 8x16x32 S8
+// (`coop_mat_i8_xmx`, `gemm_kq_xmx.comp`). Other IQ*/low-bit formats remain CUDA/Apple-only.
 const GLIMMER_K_QUANT_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -168,6 +168,7 @@ const GLIMMER_VK_INT8_HW: &[&str] = &[
     "nvidia-ampere",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
+    "intel-arc",
 ];
 
 // Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
@@ -204,7 +205,7 @@ const fn glimmer_int8_profile(name: &'static str, weights_gib: f64) -> QuantEntr
         recommended: false,
         min_tp: 1,
         hardware_ids: GLIMMER_VK_INT8_HW,
-        notes: "AtomicChat GGUF; verified on AMD RDNA 3.5 Vulkan (181–191 tok/s pp512, 11.9–15.4 tok/s DFlash-2 tree); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
+        notes: "AtomicChat GGUF; Vulkan prefill via int8 coopmat (RDNA 3.5 WMMA or Intel Arc XMX 8x16x32, `gemm_kq_xmx`); verified on AMD RDNA 3.5 Vulkan (181–191 tok/s pp512, 11.9–15.4 tok/s DFlash-2 tree); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
     }
 }
 
@@ -2059,7 +2060,7 @@ mod tests {
             let is_k = matches!(q.name, "Q2_K" | "Q3_K_M" | "Q4_K" | "Q4_K_M" | "Q5_K_M" | "Q6_K");
             let is_vk_int8 = matches!(q.name, "Q8_0" | "IQ4_XS");
             assert_eq!(q.hardware_ids.contains(&"amd-rdna-apu"), is_k || is_vk_int8, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
-            assert_eq!(q.hardware_ids.contains(&"intel-arc"), is_k, "muse-glimmer-1.5-30b/{} Intel listing", q.name);
+            assert_eq!(q.hardware_ids.contains(&"intel-arc"), is_k || is_vk_int8, "muse-glimmer-1.5-30b/{} Intel listing", q.name);
         }
         let amd = render_catalog(&CatalogFilter {
             hardware: Some("amd-rdna-apu".into()),

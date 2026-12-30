@@ -13,6 +13,7 @@ pub const GEMM_Q8_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8
 pub const GEMM_Q8_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_wmma.spv"));
 pub const GEMM_KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq.spv"));
 pub const GEMM_KQ_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_wmma.spv"));
+pub const GEMM_KQ_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx.spv"));
 pub const GEMM_NVFP4_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe.spv"));
 pub const GEMM_NVFP4_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe_wmma.spv"));
 pub const GEMM_MISC_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe.spv"));
@@ -328,13 +329,18 @@ pub fn pipe_gemm_kq(
         quant::Canonical::Iq4Xs => (8, 128, 8),
         other => anyhow::bail!("pipe_gemm_kq: unsupported format {other:?}"),
     };
-    // Q8_0 (FORMAT 0) and IQ4_XS (FORMAT 8) only exist in the Wave32 int8 WMMA kernel.
+    // Q8_0 (FORMAT 0) and IQ4_XS (FORMAT 8) exist only in the int8 cooperative-matrix kernels:
+    // Wave32 WMMA (RDNA 3/3.5) or XMX 8x16x32 (Intel Xe2/Xe3).
     anyhow::ensure!(
-        !matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs) || gpu.coop_mat_i8_rdna3,
-        "pipe_gemm_kq: {canon:?} weights require RDNA int8 WMMA"
+        !matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs)
+            || gpu.coop_mat_i8_rdna3
+            || gpu.coop_mat_i8_xmx,
+        "pipe_gemm_kq: {canon:?} weights require RDNA int8 WMMA or Intel XMX int8 coopmat"
     );
     if gpu.coop_mat_i8_rdna3 {
         gpu.new_pipe_sg(GEMM_KQ_WMMA_SPV, &[codes, params, q8, sa, out], 16, 128, &[(0, fmt), (1, cb), (2, pb)], Some(32))
+    } else if gpu.coop_mat_i8_xmx && matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs) {
+        gpu.new_pipe_sg(GEMM_KQ_XMX_SPV, &[codes, params, q8, sa, out], 16, 128, &[(0, fmt), (1, cb), (2, pb)], Some(16))
     } else {
         gpu.new_pipe(GEMM_KQ_SPV, &[codes, params, q8, sa, out], 16, 256, &[(0, fmt), (1, cb), (2, pb)])
     }

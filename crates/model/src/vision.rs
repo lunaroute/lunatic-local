@@ -1290,6 +1290,8 @@ impl VisionEncoder {
         let i_inv_perm = alloc(&mut keep, max_pos * 4)?;
         let i_seg = alloc(&mut keep, max_pos * 2 * 4)?;
         // W8A8 activations: int8 codes + per-32-block scales for one GEMM input at a time (`K = e` only).
+        // W8A8 stays RDNA-only: on the Intel XMX 8x16x32 path it measured slower than W8A16 for the
+        // real Q8_0 mmproj (1120x840 encode 4.04 s vs 3.43 s warm), so Intel keeps Q8_0 weights + F16 acts.
         let use_i8 = vit_weights_mode() == VisionW8::W8a8 && gpu.coop_mat_i8_rdna3 && e % 256 == 0;
         let i_act = alloc(&mut keep, max_pos * e)?;
         let i_asc = alloc(&mut keep, max_pos * (e / 32) * 4)?;

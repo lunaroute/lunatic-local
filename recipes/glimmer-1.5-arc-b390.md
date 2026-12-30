@@ -153,5 +153,11 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   attached (the default) `reusable_prefix_len_with_draft` returns 0 unless the prefix equals
   `df_prefix_len`, so repeated image prompts get no reuse — the engine's documented DFlash rule.
 - Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain.
-- Trunk quants with Vulkan Rust support on Intel Arc are still the K-quants `Q2_K`..`Q6_K`
-  (`Q8_0`/`IQ4_XS` need RDNA int8 WMMA); the INT4-Q4_K file is the right one here.
+- Trunk quants on Intel Arc: K-quants `Q2_K`..`Q6_K` (dp4a prefill) **and now `Q8_0` / `IQ4_XS`**
+  via the XMX int8 coopmat GEMM (`gemm_kq_xmx.comp`, `8×16×32 S8×S8→S32`; kernel parity vs the
+  quantized CPU reference: `max_rel` `7e-6` Q8_0, `1.3e-3` IQ4_XS). No Q8_0/IQ4_XS Glimmer trunk
+  was downloaded to run end-to-end here — the prefill path is the same `pipe_gemm_kq` the parity
+  tests cover.
+- ViT W8A8 (`LUNATIC_VISION_Q8=8`, int8 activations) stays **RDNA-only**: on Intel XMX it measured
+  *slower* than Q8_0-weights/F16-activations for the real mmproj (1120×840 warm encode `4.04 s` vs
+  `3.43 s`), so Intel keeps W8A16.

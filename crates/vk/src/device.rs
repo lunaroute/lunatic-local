@@ -37,6 +37,8 @@ pub struct Gpu {
     pub coop_mat_f16: bool,
     /// True on AMD RDNA 3 / 3.5 GPUs when VK_KHR_cooperative_matrix supports 16x16x16 S8xS8+S32->S32 (Wave32).
     pub coop_mat_i8_rdna3: bool,
+    /// True on Intel Xe2/Xe3 (Arc B390 etc.) when VK_KHR_cooperative_matrix supports 8x16x32 S8xS8+S32->S32 (XMX SIMD16).
+    pub coop_mat_i8_xmx: bool,
     /// True when VK_EXT_shader_atomic_float supports shaderBufferFloat32AtomicAdd.
     pub atomic_f32_add: bool,
     pub max_mem_alloc_size: u64,
@@ -143,6 +145,7 @@ impl Gpu {
                 && cm_avail.cooperative_matrix == vk::TRUE
                 && std::env::var("LUNATIC_WMMA").ok().as_deref() != Some("0");
 
+            static XMX_I8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let (coop_mat_f16, coop_mat_i8_rdna3) = if enable_coop {
                 let cm_inst = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
                 let cprops = cm_inst
@@ -179,8 +182,24 @@ impl Gpu {
                             && p.result_type == vk::ComponentTypeKHR::SINT32
                             && p.scope == vk::ScopeKHR::SUBGROUP
                     });
+                XMX_I8.set(
+                    has_i8
+                        && props.vendor_id == 0x8086
+                        && cprops.iter().any(|p| {
+                            p.m_size == 8
+                                && p.n_size == 16
+                                && p.k_size == 32
+                                && p.a_type == vk::ComponentTypeKHR::SINT8
+                                && p.b_type == vk::ComponentTypeKHR::SINT8
+                                && p.c_type == vk::ComponentTypeKHR::SINT32
+                                && p.result_type == vk::ComponentTypeKHR::SINT32
+                                && p.scope == vk::ScopeKHR::SUBGROUP
+                        }),
+                )
+                .ok();
                 (f16_ok, i8_ok)
             } else {
+                XMX_I8.set(false).ok();
                 (false, false)
             };
 
@@ -346,6 +365,7 @@ impl Gpu {
                 compute_full_subgroups: has_full_sg,
                 coop_mat_f16,
                 coop_mat_i8_rdna3,
+                coop_mat_i8_xmx: XMX_I8.get().copied().unwrap_or(false),
                 atomic_f32_add,
                 max_mem_alloc_size: m3.max_memory_allocation_size,
                 memory_budget,

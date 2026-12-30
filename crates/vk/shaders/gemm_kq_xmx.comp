@@ -1,0 +1,184 @@
+#version 460
+// Intel Xe2/Xe3 XMX (8x16x32 S8 x S8 -> S32 cooperative matrix, SIMD16) dense GEMM for the two
+// `.qsc` formats the Wave32 int8 WMMA kernel uniquely served: Q8_0 (FORMAT 0: int8 codes
+// `[row][k/32][32]` + F16 scale per 32-block) and IQ4_XS (FORMAT 8: 4-bit LUT codes, per 256-block
+// 8 B params = f16 d | u16 scales_h | u32 scales_l, per-32-block scale `d*(sc-32)`).
+// Activations are per-32-block int8 (`q8`/`sa`, the `VIT_OP_QUANT_Q8` layout: 2 uvec4 per token and
+// 32-block, f32 scale per block).
+// Tile: 64 rows x 64 tokens, WG 128 = 8 SIMD16 subgroups (4 along rows x 2 along tokens). One XMX
+// instruction covers a full 32-block (K=32), so the block scale is folded straight into the float
+// accumulators: lane = token column, element e = weight row 0..7 of its 8-row tile.
+// Dispatch: (ceil(n_rows / 64), ceil(n_tok / 64), 1), local_size_x = 128, required_subgroup_size = 16.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint FORMAT = 0u; // 0 = Q8_0, 8 = IQ4_XS
+layout(constant_id = 1) const uint CB = 32u;
+layout(constant_id = 2) const uint PB = 2u;
+
+layout(binding = 0) readonly buffer Cd  { uint  codes[]; } c;
+layout(binding = 0) readonly buffer Cd4 { uvec4 codes4[]; } c4;
+layout(binding = 1) readonly buffer Pr  { uint  params[]; } p;
+layout(binding = 2) readonly buffer A4  { uvec4 a4[]; } act4;
+layout(binding = 3) readonly buffer S   { float s[]; } asc;
+layout(binding = 4) writeonly buffer O  { float outv[]; } o;
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_blocks; // k / 256
+    uint n_tok;    // T
+    uint pad;
+} pc;
+
+shared uint  sh_w[64u * 8u];
+shared uint  sh_a[64u * 8u];
+shared float sh_dw[64u];
+shared float sh_sa[64u];
+shared int   pair_tab[256];
+
+const int IQ4NL[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+int iq4_pack4_nibbles(uint nibs) {
+    uint i01 = (nibs & 0xFu) | (((nibs >> 8u) & 0xFu) << 4u);
+    uint i23 = ((nibs >> 16u) & 0xFu) | (((nibs >> 24u) & 0xFu) << 4u);
+    uint p01 = uint(pair_tab[i01]) & 0xFFFFu;
+    uint p23 = uint(pair_tab[i23]) & 0xFFFFu;
+    return int(p01 | (p23 << 16u));
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;             // 0..7 (SIMD16)
+    uint lane = gl_SubgroupInvocationID; // 0..15
+    uint sm = sg >> 1u;                  // 0..3 -> rows [sm*16, +16)
+    uint sn = sg & 1u;                   // 0..1 -> tokens [sn*32, +32)
+    uint lr = t >> 1u;                   // 0..63 staged row / token
+    uint lh = t & 1u;                    // 0/1 -> uints [0..4) / [4..8) of the 32-int8 row
+
+    uint row0 = gl_WorkGroupID.x * 64u;
+    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint n_rows = pc.n_rows;
+    uint n_tok = pc.n_tok;
+    uint n_q8 = pc.n_blocks * 8u;
+    uint act_stride4 = n_q8 * 2u; // uvec4 per token: 2 per 32-block
+
+    if (FORMAT == 8u) {
+        for (uint i = t; i < 256u; i += 128u) {
+            pair_tab[i] = int((uint(IQ4NL[i & 15u]) & 0xFFu) | ((uint(IQ4NL[i >> 4u]) & 0xFFu) << 8u));
+        }
+        barrier();
+    }
+
+    uint r_load = row0 + lr;
+    uint m_load = tok0 + lr;
+    bool r_ok = r_load < n_rows;
+    bool m_ok = m_load < n_tok;
+
+    uint w_r0 = sm * 16u;
+    uint w_r1 = w_r0 + 8u;
+    uint a_c0 = sn * 32u;
+    uint a_c1 = a_c0 + 16u;
+
+    float a00[8], a01[8], a10[8], a11[8];
+    for (uint e = 0u; e < 8u; ++e) { a00[e] = 0.0; a01[e] = 0.0; a10[e] = 0.0; a11[e] = 0.0; }
+
+    for (uint k32 = 0u; k32 < n_q8; ++k32) {
+        uint b = k32 >> 3u, ib = k32 & 7u;
+        // ---- stage weights ----
+        uvec4 wv = uvec4(0u);
+        float dw = 0.0;
+        if (r_ok) {
+            if (FORMAT == 0u) {
+                wv = c4.codes4[((r_load * pc.n_blocks + b) * 8u + ib) * 2u + lh];
+                if (lh == 0u) {
+                    uint idx = (r_load * pc.n_blocks + b) * 8u + ib;
+                    uint raw = p.params[idx >> 1u];
+                    dw = unpackHalf2x16(((idx & 1u) == 0u) ? (raw & 0xFFFFu) : (raw >> 16u)).x;
+                }
+            } else {
+                uvec4 v = c4.codes4[(r_load * pc.n_blocks + b) * 8u + ib];
+                uint sh = lh * 4u;
+                wv = uvec4(
+                    uint(iq4_pack4_nibbles((v.x >> sh) & 0x0F0F0F0Fu)),
+                    uint(iq4_pack4_nibbles((v.y >> sh) & 0x0F0F0F0Fu)),
+                    uint(iq4_pack4_nibbles((v.z >> sh) & 0x0F0F0F0Fu)),
+                    uint(iq4_pack4_nibbles((v.w >> sh) & 0x0F0F0F0Fu))
+                );
+                if (lh == 0u) {
+                    uint woff = (r_load * pc.n_blocks + b) * 2u;
+                    uint raw0 = p.params[woff];
+                    uint raw1 = p.params[woff + 1u];
+                    float d = unpackHalf2x16(raw0 & 0xFFFFu).x;
+                    uint scales_h = raw0 >> 16u;
+                    uint ls_low = (raw1 >> (8u * (ib >> 1u) + 4u * (ib & 1u))) & 0xFu;
+                    uint ls = ls_low | (((scales_h >> (2u * ib)) & 3u) << 4u);
+                    dw = d * (float(ls) - 32.0);
+                }
+            }
+        }
+        sh_w[lr * 8u + lh * 4u + 0u] = wv.x;
+        sh_w[lr * 8u + lh * 4u + 1u] = wv.y;
+        sh_w[lr * 8u + lh * 4u + 2u] = wv.z;
+        sh_w[lr * 8u + lh * 4u + 3u] = wv.w;
+        if (lh == 0u) { sh_dw[lr] = dw; }
+
+        // ---- stage activations ----
+        uvec4 av = m_ok ? act4.a4[m_load * act_stride4 + k32 * 2u + lh] : uvec4(0u);
+        sh_a[lr * 8u + lh * 4u + 0u] = av.x;
+        sh_a[lr * 8u + lh * 4u + 1u] = av.y;
+        sh_a[lr * 8u + lh * 4u + 2u] = av.z;
+        sh_a[lr * 8u + lh * 4u + 3u] = av.w;
+        if (lh == 0u) { sh_sa[lr] = m_ok ? asc.s[m_load * n_q8 + k32] : 0.0; }
+        barrier();
+
+        // ---- one XMX instruction per (row tile, token tile) ----
+        coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> ma0, ma1;
+        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mb0, mb1;
+        coopMatLoad(ma0, sh_w, w_r0 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ma1, sh_w, w_r1 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb0, sh_a, a_c0 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mb1, sh_a, a_c1 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s00 =
+            coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s01 =
+            coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s10 =
+            coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s11 =
+            coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0);
+        s00 = coopMatMulAdd(ma0, mb0, s00);
+        s01 = coopMatMulAdd(ma0, mb1, s01);
+        s10 = coopMatMulAdd(ma1, mb0, s10);
+        s11 = coopMatMulAdd(ma1, mb1, s11);
+
+        float sa0 = sh_sa[a_c0 + lane];
+        float sa1 = sh_sa[a_c1 + lane];
+        for (uint e = 0u; e < 8u; ++e) {
+            float dw0 = sh_dw[w_r0 + e];
+            float dw1 = sh_dw[w_r1 + e];
+            a00[e] = fma(float(s00[e]), dw0 * sa0, a00[e]);
+            a01[e] = fma(float(s01[e]), dw0 * sa1, a01[e]);
+            a10[e] = fma(float(s10[e]), dw1 * sa0, a10[e]);
+            a11[e] = fma(float(s11[e]), dw1 * sa1, a11[e]);
+        }
+        barrier();
+    }
+
+    // ---- epilogue: out[tok][row] ----
+    {
+        uint tok_a = tok0 + a_c0 + lane;
+        uint tok_b = tok0 + a_c1 + lane;
+        for (uint e = 0u; e < 8u; ++e) {
+            uint row_a = row0 + w_r0 + e;
+            if (tok_a < n_tok && row_a < n_rows) { o.outv[tok_a * n_rows + row_a] = a00[e]; }
+            if (tok_b < n_tok && row_a < n_rows) { o.outv[tok_b * n_rows + row_a] = a01[e]; }
+            uint row_b = row0 + w_r1 + e;
+            if (tok_a < n_tok && row_b < n_rows) { o.outv[tok_a * n_rows + row_b] = a10[e]; }
+            if (tok_b < n_tok && row_b < n_rows) { o.outv[tok_b * n_rows + row_b] = a11[e]; }
+        }
+    }
+}
