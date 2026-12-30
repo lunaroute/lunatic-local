@@ -1637,6 +1637,28 @@ pub const MODELS: &[ModelSpec] = &[
         }],
     },
     ModelSpec {
+        id: "tinyasr",
+        name: "TinyASR (TelegramMessenger)",
+        kind: ModelKind::Asr,
+        arch: "tinyasr",
+        params: "38 INT4 Zipformer/Zapformer packs (75 languages)",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.14,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "75-language INT4 Zipformer2/Zapformer CPU ASR (~30–38 MiB/pack), exact word timestamps (--diarizer), tinylid auto-LID & --lang a,b,c shortlist, dynamic LRU pack loading (LUNATIC_TINYASR_MAX_PACKS)",
+        quants: &[QuantEntry {
+            name: "int4",
+            weights_gib: 0.035,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: ALL_HW_PLUS_CPU,
+            notes: "native CPU engine (Apple Silicon NEON + portable); pass a .tzf/.tzf.gz file or pack directory with silero_vad.onnx[.gz] and optional tinylid.bin[.gz]",
+        }],
+    },
+    ModelSpec {
         id: "qwen3-tts-12hz-0.6b-base",
         name: "Qwen3-TTS-12Hz 0.6B Base",
         kind: ModelKind::Tts,
@@ -2043,15 +2065,16 @@ mod tests {
         let rows = hw["models"]["asr"].as_array().unwrap();
         assert_eq!(
             rows.len(),
-            5,
-            "Cohere Nano/Full, Whisper Large v3 / Turbo and the Voice ID embedder should be advertised on x86-cpu"
+            6,
+            "Cohere Nano/Full, Whisper Large v3 / Turbo, Voice ID embedder and TinyASR should be advertised on x86-cpu"
         );
         assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
         assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
         assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
         assert_eq!(rows[3]["id"], "whisper-large-v3");
         assert_eq!(rows[4]["id"], "speechbrain-ecapa-voxceleb");
-        for row in rows.iter().filter(|r| r["id"] != "speechbrain-ecapa-voxceleb") {
+        assert_eq!(rows[5]["id"], "tinyasr");
+        for row in rows.iter().filter(|r| !matches!(r["id"].as_str(), Some("speechbrain-ecapa-voxceleb" | "tinyasr"))) {
             let qs = row["quantizations"].as_array().unwrap();
             assert_eq!(qs.len(), 7);
             let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
@@ -2183,7 +2206,7 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 8);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -2194,16 +2217,22 @@ mod tests {
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
             if hw.id == "x86-cpu" {
-                assert_eq!(rows.len(), 5, "x86-cpu");
+                assert_eq!(rows.len(), 6, "x86-cpu");
                 assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
                 assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
                 assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
                 assert_eq!(rows[3]["id"], "whisper-large-v3");
                 assert_eq!(rows[4]["id"], "speechbrain-ecapa-voxceleb");
+                assert_eq!(rows[5]["id"], "tinyasr");
                 for row in rows {
                     if row["id"] == "speechbrain-ecapa-voxceleb" {
                         assert_eq!(row["quantizations"].as_array().unwrap().len(), 1);
                         assert_eq!(row["transcribes"], false);
+                        continue;
+                    }
+                    if row["id"] == "tinyasr" {
+                        assert_eq!(row["quantizations"].as_array().unwrap().len(), 1);
+                        assert_eq!(row["transcribes"], true);
                         continue;
                     }
                     assert_eq!(row["quantizations"].as_array().unwrap().len(), 7);
@@ -2217,11 +2246,11 @@ mod tests {
             let has_30b = TRANSCRIBE_30B_HW.contains(&hw.id);
             let expected = if has_30b { 6 } else { 5 }
                 + usize::from(DIAR_HW.contains(&hw.id))
-                + 1;
+                + 2;
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
-                if matches!(id, "nemotron-3-diarization" | "speechbrain-ecapa-voxceleb") {
+                if matches!(id, "nemotron-3-diarization" | "speechbrain-ecapa-voxceleb" | "tinyasr") {
                     continue;
                 }
                 let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
@@ -2399,5 +2428,19 @@ mod tests {
             }).unwrap()).unwrap();
             assert!(other["hardware"][0]["models"]["tts"].as_array().unwrap().is_empty(), "{}", hw.id);
         }
+    }
+
+    #[test]
+    fn catalog_includes_tinyasr_on_apple_silicon() {
+        let json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
+            hardware: Some("apple-silicon".into()),
+            kind: Some(ModelKind::Asr),
+            json: true,
+            ..Default::default()
+        }).unwrap()).unwrap();
+        let rows = json["hardware"][0]["models"]["asr"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["id"] == "tinyasr").expect("tinyasr row present");
+        assert_eq!(row["arch"], "tinyasr");
+        assert_eq!(row["transcribes"], true);
     }
 }

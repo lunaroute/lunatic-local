@@ -615,6 +615,12 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
             path.display()
         );
     }
+    if let Some(info) = lunatic_asr::inspect_model(path)
+        .with_context(|| format!("{field}: inspect ASR checkpoint {}", path.display()))?
+    {
+        ensure!(model.ctx.is_none(), "models.{id}.ctx: ASR models do not accept a context length");
+        return Ok(Facts::Asr(info));
+    }
     let (meta, _tensors, _data_start) = gguf::Gguf::open_header_only(path)
         .with_context(|| format!("{field}: invalid GGUF header"))?;
     let arch = meta
@@ -1655,5 +1661,42 @@ groups:
             base.join("models/cohere-transcribe-2.0-nano");
         let err = Registry::inspect_with_devices(cfg, metal()).unwrap_err().to_string();
         assert!(err.contains("groups.audio.diarizer.path"), "{err}");
+    }
+
+    #[test]
+    fn inspect_model_accepts_tinyasr_dir_and_single_tzf_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("tinyasr");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TZF3");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&7u16.to_le_bytes());
+        buf.extend_from_slice(b"n_langs");
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        for (i, l) in ["en", "de"].iter().enumerate() {
+            let k = format!("lang.{i}");
+            buf.extend_from_slice(&(k.len() as u16).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&(l.len() as u16).to_le_bytes());
+            buf.extend_from_slice(l.as_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let file = pack_dir.join("en-de.tzf");
+        std::fs::write(&file, &buf).unwrap();
+
+        let yaml = format!(
+            "models:\n  tiny_dir:\n    path: {}\n  tiny_file:\n    path: {}\ngroups:\n  audio:\n    models: [tiny_dir, tiny_file]\n",
+            pack_dir.display(),
+            file.display()
+        );
+        let reg = inspect_yaml(dir.path(), &yaml, host(true, &[], None)).unwrap();
+        assert_eq!(reg.entries.len(), 2);
+        for id in ["tiny_dir", "tiny_file"] {
+            let surfaces = reg.entries[id].cold["surfaces"].as_array().unwrap();
+            assert!(surfaces.iter().any(|s| s == "audio/transcriptions"), "{id}: {surfaces:?}");
+        }
     }
 }
