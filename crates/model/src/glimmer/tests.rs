@@ -4640,6 +4640,7 @@ fn glimmer_multislot_30b_prefill_decode_and_dflash_parity() -> Result<()> {
         usize::MAX,
         false,
         3,
+        None,
     )?;
     assert_eq!(model.num_slots(), 3);
     model.enable_auto_history_banks(&gpu);
@@ -5057,4 +5058,19 @@ fn parse_chunk_override_respects_slots_and_ctx() {
     assert_eq!(parse_chunk_override(Some("1024"), 262_144, 4), Some(1024));
     assert_eq!(parse_chunk_override(Some("999"), 262_144, 1), None);
     assert_eq!(parse_chunk_override(None, 262_144, 1), None);
+}
+
+#[test]
+fn resolve_chunk_override_prefers_cli_and_validates() {
+    // CLI --chunk overrides LUNATIC_GLIMMER_CHUNK.
+    assert_eq!(resolve_chunk_override(Some(64), Some("256"), 8192, 1).unwrap(), Some(64));
+    // CLI --chunk is clamped for multi-slot and ctx just like the env var.
+    assert_eq!(resolve_chunk_override(Some(2048), None, 8192, 4).unwrap(), Some(1024));
+    assert_eq!(resolve_chunk_override(Some(512), None, 256, 1).unwrap(), Some(256));
+    // Invalid CLI --chunk fails explicitly instead of silently falling back.
+    let err = resolve_chunk_override(Some(999), Some("128"), 8192, 1).unwrap_err();
+    assert!(err.to_string().contains("--chunk"));
+    // Without CLI --chunk, falls back to LUNATIC_GLIMMER_CHUNK.
+    assert_eq!(resolve_chunk_override(None, Some("128"), 8192, 1).unwrap(), Some(128));
+    assert_eq!(resolve_chunk_override(None, None, 8192, 1).unwrap(), None);
 }

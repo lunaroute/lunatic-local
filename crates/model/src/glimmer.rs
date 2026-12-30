@@ -72,8 +72,7 @@ fn kv_bytes_for(ctx: u32, chunk: u32, kv_q8: bool) -> u64 {
     (13 * u64::from(ctx) + 39 * u64::from(ctx.min(WINDOW + chunk))) * 2 * per_head
 }
 
-fn parse_chunk_override(raw: Option<&str>, ctx: u32, slots: usize) -> Option<u32> {
-    let parsed = raw?.trim().parse::<u32>().ok()?;
+fn clamp_chunk_override(parsed: u32, ctx: u32, slots: usize) -> Option<u32> {
     if !matches!(parsed, 64 | 128 | 256 | 512 | 1024 | 2048) {
         return None;
     }
@@ -87,6 +86,28 @@ fn parse_chunk_override(raw: Option<&str>, ctx: u32, slots: usize) -> Option<u32
     Some(c)
 }
 
+fn parse_chunk_override(raw: Option<&str>, ctx: u32, slots: usize) -> Option<u32> {
+    let parsed = raw?.trim().parse::<u32>().ok()?;
+    clamp_chunk_override(parsed, ctx, slots)
+}
+
+fn resolve_chunk_override(
+    cli_chunk: Option<usize>,
+    env_raw: Option<&str>,
+    ctx: u32,
+    slots: usize,
+) -> Result<Option<u32>> {
+    if let Some(req) = cli_chunk {
+        let Some(c) = u32::try_from(req).ok().and_then(|v| clamp_chunk_override(v, ctx, slots)) else {
+            anyhow::bail!(
+                "Muse Glimmer Metal --chunk must be one of 64, 128, 256, 512, 1024, 2048 (got {req})"
+            );
+        };
+        return Ok(Some(c));
+    }
+    Ok(parse_chunk_override(env_raw, ctx, slots))
+}
+
 fn choose_chunk(
     g: &Gguf,
     gpu: &Gpu,
@@ -96,14 +117,30 @@ fn choose_chunk(
     kv_q8: bool,
     q4ku: bool,
     slots: usize,
-) -> u32 {
+    cli_chunk: Option<usize>,
+) -> Result<u32> {
+    let env_raw = std::env::var("LUNATIC_GLIMMER_CHUNK").ok();
+    let override_chunk = resolve_chunk_override(cli_chunk, env_raw.as_deref(), ctx, slots)?;
     if streaming || !gpu.has_metal4() || ctx <= CHUNK {
-        return CHUNK;
+        if let Some(req) = cli_chunk {
+            if req != CHUNK as usize {
+                eprintln!(
+                    "warning: Muse Glimmer Metal forced chunk={CHUNK} (streaming={streaming}, metal4={}, ctx={ctx}); ignoring --chunk {req}",
+                    gpu.has_metal4()
+                );
+            }
+        }
+        return Ok(CHUNK);
     }
-    if let Some(parsed) =
-        parse_chunk_override(std::env::var("LUNATIC_GLIMMER_CHUNK").ok().as_deref(), ctx, slots)
-    {
-        return parsed;
+    if let Some(parsed) = override_chunk {
+        if let Some(req) = cli_chunk {
+            if req != parsed as usize {
+                eprintln!(
+                    "warning: Muse Glimmer Metal clamped --chunk {req} to {parsed} (ctx={ctx}, slots={slots})"
+                );
+            }
+        }
+        return Ok(parsed);
     }
     let budget = gpu.device_local_heap_bytes();
     let weights = if q4ku {
@@ -131,10 +168,10 @@ fn choose_chunk(
         // Scale scratch estimate with chunk (256 -> ~1.1 GiB, 1024 -> ~1.55 GiB).
         let scratch_est = (1050u64 + u64::from(c) / 2) << 20;
         if weights + kv + scratch_est + (2 << 30) <= budget {
-            return c;
+            return Ok(c);
         }
     }
-    CHUNK
+    Ok(CHUNK)
 }
 
 fn reusable(history: &[u32], ids: &[u32], oldest: usize, head: bool) -> usize {
@@ -1626,7 +1663,7 @@ impl Glimmer {
         self.kv_q8
     }
     pub fn new(g: &Gguf, gpu: &Gpu, ctx: u32) -> Result<Self> {
-        Self::build_with_slots(g, gpu, ctx, None, 1)
+        Self::build_with_slots(g, gpu, ctx, None, 1, None)
     }
     fn build_with_slots(
         g: &Gguf,
@@ -1634,6 +1671,7 @@ impl Glimmer {
         ctx: u32,
         draft: Option<(&Gguf, usize)>,
         slots: usize,
+        cli_chunk: Option<usize>,
     ) -> Result<Self> {
         ensure!(
             (1..=batch::MAX_METAL_SLOTS).contains(&slots),
@@ -1739,7 +1777,17 @@ impl Glimmer {
         let draft_bytes = draft
             .map(|(dg, n)| dg.primary_mapping().0.len() as u64 + ((if n == usize::MAX { 136 } else { 96 }) << 20))
             .unwrap_or(0);
-        let chunk = choose_chunk(g, gpu, ctx, draft_bytes, streaming, kv_q8, target_q4ku_hint, slots);
+        let chunk = choose_chunk(
+            g,
+            gpu,
+            ctx,
+            draft_bytes,
+            streaming,
+            kv_q8,
+            target_q4ku_hint,
+            slots,
+            cli_chunk,
+        )?;
         let batch_ctx = batch::choose_batch_ctx(g, gpu, ctx, chunk, draft_bytes, kv_q8, target_q4ku_hint, slots)?;
         let swa_ring = ctx.min(window + chunk);
         let kv_paged = !kv_q8

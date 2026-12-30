@@ -2442,7 +2442,7 @@ impl Glimmer {
         n: usize,
         auto_discovered: bool,
     ) -> Result<(Gpu, Self)> {
-        Self::open_opts_slots(g, ctx, path, n, auto_discovered, 1)
+        Self::open_opts_slots(g, ctx, path, n, auto_discovered, 1, None)
     }
 
     pub fn open_opts_slots(
@@ -2452,6 +2452,7 @@ impl Glimmer {
         n: usize,
         auto_discovered: bool,
         slots: usize,
+        chunk: Option<usize>,
     ) -> Result<(Gpu, Self)> {
         let extra_slots_bytes = if slots > 1 {
             let extra = (slots - 1) as u64;
@@ -2468,7 +2469,7 @@ impl Glimmer {
                 "Glimmer --n-draft requires --draft <assistant.gguf>"
             );
             let gpu = device_for(g, ctx, extra_slots_bytes)?;
-            let model = Self::build_with_slots(g, &gpu, ctx, None, slots)?;
+            let model = Self::build_with_slots(g, &gpu, ctx, None, slots, chunk)?;
             return Ok((gpu, model));
         };
         let auto = n == usize::MAX;
@@ -2491,7 +2492,7 @@ impl Glimmer {
                 "warning: Glimmer + DFlash exceed Metal working set; paging may make --no-draft faster"
             );
         }
-        let model = Self::build_with_slots(g, &gpu, ctx, Some((&dg, n)), slots)?;
+        let model = Self::build_with_slots(g, &gpu, ctx, Some((&dg, n)), slots, chunk)?;
         let width = if auto {
             "adaptive 7/15".to_owned()
         } else {

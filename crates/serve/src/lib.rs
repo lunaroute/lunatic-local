@@ -2638,18 +2638,20 @@ impl Engine {
                         n_draft,
                         draft_path.is_none(),
                         metal_slots,
+                        chunk,
                     ) {
                         Ok(pair) => pair,
                         Err(err)
                             if draft_path.is_none()
                                 && eff_draft.is_some()
-                                && !err.to_string().contains("multi-slot") =>
+                                && !err.to_string().contains("multi-slot")
+                                && !err.to_string().contains("--chunk") =>
                         {
                             eprintln!(
                                 "lunatic-local: skipping auto-discovered Glimmer DFlash-2 {}: {err:#}",
                                 eff_draft.unwrap().display()
                             );
-                            model::glimmer::Glimmer::open_opts_slots(&g, ctx, None, 0, false, metal_slots)?
+                            model::glimmer::Glimmer::open_opts_slots(&g, ctx, None, 0, false, metal_slots, chunk)?
                         }
                         Err(err) => return Err(err),
                     };
