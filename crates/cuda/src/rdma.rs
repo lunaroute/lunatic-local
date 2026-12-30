@@ -1782,4 +1782,141 @@ mod tests {
         assert_eq!(ibv_mtu_to_bytes(IBV_MTU_1024), 1024);
         assert_eq!(ibv_mtu_to_bytes(IBV_MTU_4096), 4096);
     }
+
+    #[test]
+    fn discover_roce_rails_synthetic_sysfs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ib_root = tmp.path().join("infiniband");
+        let net_root = tmp.path().join("net");
+
+        let add_port = |dev: &str,
+                        state: &str,
+                        link: &str,
+                        gids: &[(u8, &str, &str, &str)],
+                        mtu: Option<(&str, u32)>|
+         -> Result<()> {
+            let pdir = ib_root.join(dev).join("ports").join("1");
+            std::fs::create_dir_all(pdir.join("gids"))?;
+            std::fs::create_dir_all(pdir.join("gid_attrs/types"))?;
+            std::fs::create_dir_all(pdir.join("gid_attrs/ndevs"))?;
+            std::fs::write(pdir.join("state"), state)?;
+            std::fs::write(pdir.join("link_layer"), link)?;
+            for &(idx, gid, gtype, ndev) in gids {
+                std::fs::write(pdir.join("gids").join(idx.to_string()), gid)?;
+                std::fs::write(pdir.join("gid_attrs/types").join(idx.to_string()), gtype)?;
+                std::fs::write(pdir.join("gid_attrs/ndevs").join(idx.to_string()), ndev)?;
+            }
+            if let Some((ndev, m)) = mtu {
+                let ndir = net_root.join(ndev);
+                std::fs::create_dir_all(&ndir)?;
+                std::fs::write(ndir.join("mtu"), format!("{m}\n"))?;
+            }
+            Ok(())
+        };
+
+        // Inactive ports (must be filtered out)
+        add_port(
+            "rocep1s0f0",
+            "1: DOWN\n",
+            "Ethernet\n",
+            &[(3, "0000:0000:0000:0000:0000:ffff:c0a8:6401\n", "RoCE v2\n", "enp1s0f0np0\n")],
+            Some(("enp1s0f0np0", 1500)),
+        )?;
+        add_port(
+            "roceP2p1s0f0",
+            "1: DOWN\n",
+            "Ethernet\n",
+            &[(1, "fe80:0000:0000:0000:4ebb:47ff:fe29:7d3f\n", "RoCE v2\n", "enP2p1s0f0np0\n")],
+            Some(("enP2p1s0f0np0", 1500)),
+        )?;
+        // Non-Ethernet active InfiniBand port (must be filtered out)
+        add_port(
+            "mlx5_ib_only",
+            "4: ACTIVE\n",
+            "InfiniBand\n",
+            &[(0, "0000:0000:0000:0000:0000:ffff:c0a8:630a\n", "RoCE v2\n", "ib0\n")],
+            Some(("ib0", 4096)),
+        )?;
+        // Active RoCEv2 rails (note ASCII 'P' < 'p', so stable IPv4 sort puts rocep1s0f1 first)
+        add_port(
+            "roceP2p1s0f1",
+            "4: ACTIVE\n",
+            "Ethernet\n",
+            &[
+                (0, "fe80:0000:0000:0000:4ebb:47ff:fe29:7d40\n", "IB/RoCE v1\n", "enP2p1s0f1np1\n"),
+                (1, "fe80:0000:0000:0000:4ebb:47ff:fe29:7d40\n", "RoCE v2\n", "enP2p1s0f1np1\n"),
+                (2, "0000:0000:0000:0000:0000:ffff:c0a8:650a\n", "IB/RoCE v1\n", "enP2p1s0f1np1\n"),
+                (3, "0000:0000:0000:0000:0000:ffff:c0a8:650a\n", "RoCE v2\n", "enP2p1s0f1np1\n"),
+            ],
+            Some(("enP2p1s0f1np1", 1500)),
+        )?;
+        add_port(
+            "rocep1s0f1",
+            "4: ACTIVE\n",
+            "Ethernet\n",
+            &[
+                (0, "fe80:0000:0000:0000:4ebb:47ff:fe29:7d3c\n", "IB/RoCE v1\n", "enp1s0f1np1\n"),
+                (1, "fe80:0000:0000:0000:4ebb:47ff:fe29:7d3c\n", "RoCE v2\n", "enp1s0f1np1\n"),
+                (2, "0000:0000:0000:0000:0000:ffff:c0a8:640a\n", "IB/RoCE v1\n", "enp1s0f1np1\n"),
+                (3, "0000:0000:0000:0000:0000:ffff:c0a8:640a\n", "RoCE v2\n", "enp1s0f1np1\n"),
+            ],
+            Some(("enp1s0f1np1", 4200)),
+        )?;
+
+        // 1) Default discovery filters inactive & InfiniBand ports and orders deterministically
+        let rails = discover_roce_rails_in(&ib_root, &net_root, None, None, None)?;
+        assert_eq!(rails.len(), 2);
+        assert_eq!(rails[0].dev_name, "rocep1s0f1");
+        assert_eq!(rails[0].gid_index, 3);
+        assert_eq!(rails[0].ipv4, Some(Ipv4Addr::new(192, 168, 100, 10)));
+        assert_eq!(rails[0].active_mtu, 4096);
+        assert_eq!(rails[0].netdev, "enp1s0f1np1");
+        assert_eq!(rails[1].dev_name, "roceP2p1s0f1");
+        assert_eq!(rails[1].gid_index, 3);
+        assert_eq!(rails[1].ipv4, Some(Ipv4Addr::new(192, 168, 101, 10)));
+        assert_eq!(rails[1].active_mtu, 1024);
+
+        // 2) peer_ip /24 subnet preference
+        let r101 = discover_roce_rails_in(
+            &ib_root,
+            &net_root,
+            Some(Ipv4Addr::new(192, 168, 101, 11)),
+            None,
+            None,
+        )?;
+        assert_eq!(r101[0].dev_name, "roceP2p1s0f1");
+        assert_eq!(r101[1].dev_name, "rocep1s0f1");
+
+        let r100 = discover_roce_rails_in(
+            &ib_root,
+            &net_root,
+            Some(Ipv4Addr::new(192, 168, 100, 11)),
+            None,
+            None,
+        )?;
+        assert_eq!(r100[0].dev_name, "rocep1s0f1");
+        assert_eq!(r100[1].dev_name, "roceP2p1s0f1");
+
+        // 3) LUNATIC_RDMA_DEVS override preserves requested order and rejects inactive devices
+        let r_rev = discover_roce_rails_in(
+            &ib_root,
+            &net_root,
+            None,
+            Some("roceP2p1s0f1, rocep1s0f1"),
+            None,
+        )?;
+        assert_eq!(r_rev.len(), 2);
+        assert_eq!(r_rev[0].dev_name, "roceP2p1s0f1");
+        assert_eq!(r_rev[1].dev_name, "rocep1s0f1");
+
+        let r_bad = discover_roce_rails_in(&ib_root, &net_root, None, Some("rocep1s0f0"), None);
+        assert!(r_bad.is_err(), "inactive device in LUNATIC_RDMA_DEVS must error");
+
+        // 4) LUNATIC_RDMA_GID_IDX override selects explicit GID index
+        let r_gid1 = discover_roce_rails_in(&ib_root, &net_root, None, None, Some(1))?;
+        assert_eq!(r_gid1.len(), 2);
+        assert!(r_gid1.iter().all(|r| r.gid_index == 1 && r.ipv4.is_none() && r.gid != [0u8; 16]));
+
+        Ok(())
+    }
 }
