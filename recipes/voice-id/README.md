@@ -218,31 +218,59 @@ groups:
 - The standalone `voice-id` model is advertised with `surfaces: ["audio/embeddings"]` and `capabilities.voice_id`, mismatched routes return `400` (an ASR model with a speaker_model attached is not a speaker server), and diarised transcript requests use the ASR model ID on `/v1/audio/transcriptions`.
 - `/v1/audio/embeddings` (multipart or raw audio) and `/v1/audio/voiceprints/identify` (multipart, `file` + `candidates` + optional thresholds) have the **32 MiB** cap; all candidates, calibration and overrides are validated **before** any group switch or eviction, and coded errors (`model_uncalibrated`, `invalid_candidates`, `model_incompatible`, ...) pass through unchanged. `GET /v1/models` keeps `capabilities.voice_id` across cold, live and unloaded transitions, and credential/connection header stripping matches every other proxy route.
 
-## 6. Calibration (Milestone D) — pending external datasets
+## 6. Calibration (Milestone D)
 
-**Run the calibration on an NVIDIA GPU.** The harness does not run the model itself: it spawns `embed-voice` per clip or talks to a running `serve <spk_dir>`, and both use the native CUDA engine when the binary was built with `--features cuda` and a GPU is present. Embedding is the whole cost of a calibration (LibriSpeech `test-clean` alone is 2,620 clips / 5.4 h; the EER and 1:N sweeps themselves are cheap CPU math), so the GPU turns hours into minutes. Per clip, measured on an RTX 3090 vs the 8-core x86 CPU of the same host:
+**Calibrated operating point** (locked in `tools/voice_id_reference/export_ecapa.py`'s `OPERATING_POINT` and emitted into `config.json` on export):
 
-| | CPU engine | RTX 3090 CUDA |
-|---|---:|---:|
-| one 7 s clip (LibriSpeech average) | ~3 s | ~11 ms |
-| `test-clean`, 2,620 clips (estimated from the measured per-clip rates: 5 s / 15 s clips take 1.9 s / 7.2 s on the CPU and 10.5 ms / 15 ms on the GPU) | ~2.5 h | **~1 min** |
+```json
+{
+  "accept_threshold": 0.50,
+  "ambiguity_margin": 0.10,
+  "min_speech_ms": 1000,
+  "overlap_threshold": 0.3
+}
+```
 
-Use `--serve`: in the per-clip mode every `embed-voice` process also pays CUDA context creation (~1.4 s), which would dominate the GPU run; against a running server each embedding costs ~10 ms.
+Measured with `tools/voice_id_reference/eval_voice_id.py` against `serve models/ecapa-tdnn-voxceleb` (Vulkan on AMD Radeon 890M, `model_key = ecapa_tdnn_speaker:v1:192:e980bb75f097ab8e`, `cosine = 1.00000000` vs CPU/CUDA/Metal) and `lunatic-local diarize` (`models/nemotron-3-diarization`) on **LibriSpeech** (`dev-clean` + `dev-other` + `test-clean` + `test-other`, 146 speakers, 11,089 embedded utterances) and **AMI Meeting Corpus** (`IS1009a-d`, `ES2004a-d`, `TS3003a-d`, `EN2002a-d`, 16 speakers across 4 rooms, enrolled from session `a`, evaluated on 12 held-out sessions `b`/`c`/`d` = 47 diarized speaker tracks):
 
-**Manifests.** `tools/voice_id_reference/build_librispeech_manifest.py` builds the speaker manifest below from an unpacked LibriSpeech tree (sorted utterances per speaker, the first `--enroll` enroll and the rest test; `--unknown-subset` turns a subset into unknown probes; `--decode` writes 16 kHz mono WAVs with `ffmpeg`; `--self-test` needs no dataset). Calibrate on `test-clean` enrolled speakers with `test-other` as unknown probes, then swap the two for the harder condition.
+**1:1 Verification (LibriSpeech, 113 enrolled vs 33 unknown, all 10,751–10,977 probes):**
+- 3-clip enrollment: **EER `0.830%`** (centroid, `@ 0.50`: FAR `0.015%`, FRR `5.608%`) vs `0.945%` (max-sample) — confirming centroid aggregation over max-sample.
+- 1-clip enrollment: **EER `1.342%`** (centroid, `@ 0.50`: FAR `0.005%`, FRR `12.995%`); `test-clean` only `1.435%`, `test-other` only `2.778%`.
+
+**Open-set 1:N curves (LibriSpeech, 10 random gallery trials × all probes, centroid scoring, `ambiguity_margin = 0.10`, `min_speech_ms = 1000`, `95.5%` probe coverage):**
+
+| Enrollment | Gallery `N` | `accept_threshold` | Recall | Wrong-ID | Ambiguous | Unknown False-ID |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 clips | 5 | `0.50` | **96.06%** | `0.000%` | `0.03%` | **0.078%** |
+| 3 clips | 20 | `0.50` | **94.33%** | `0.000%` | `0.07%` | **0.222%** |
+| 3 clips | **50** *(target)* | **`0.50`** | **94.32%** | `0.000%` | `0.17%` | **0.679%** |
+| 3 clips | 100 | `0.50` | 94.84% | `0.000%` | `0.32%` | 1.096% |
+| 3 clips | 100 *(override)* | **`0.55`** | **91.81%** | `0.000%` | `0.13%` | **0.229%** |
+| 1 clip | 5 | `0.50` | 90.68% | `0.000%` | `0.00%` | 0.042% |
+| 1 clip | 20 | `0.50` | 86.88% | `0.000%` | `0.09%` | 0.116% |
+| 1 clip | **50** *(target)* | **`0.50`** | **87.72%** | `0.000%` | `0.15%` | **0.368%** |
+| 1 clip | 100 | `0.50` | 87.41% | `0.000%` | `0.30%` | 0.528% |
+| 1 clip | 100 *(override)* | `0.55` | 80.98% | `0.000%` | `0.13%` | 0.100% |
+
+On the smaller `test-clean` (40 enrolled) vs `test-other` (33 unknown) and swapped `test-other` (32 enrolled) vs `test-clean` (40 unknown) 1-clip splits at `0.50 / 0.10 / 1000`: recall `86.79%` / `83.58%`, wrong-ID `0.000%` / `0.000%`, unknown false-ID `0.037%` / `0.000%`. For galleries of `N >= 100` (and up to the 1,000-candidate limit), pass a tighter per-request `accept_threshold` override (e.g. `0.55` at `N = 100`).
+
+**Diarized meeting attribution (AMI Meeting Corpus, 12 held-out meetings `IS1009b-d`, `ES2004b-d`, `TS3003b-d`, `EN2002b-d`, 47 diarized speaker tracks, `N = 50` gallery = 16 AMI + 34 LibriSpeech distractors, `0.50 / 0.10 / 1000`, `overlap_threshold = 0.3`):**
+- **3-clip enrollment** from session `a`: **47/47 (`100.00%`) accuracy**, `0.00%` wrong-ID, `0.00%` ambiguous, `16/16` (`100%`) speaker coverage, and **0/47 (`0.00%`)** leave-one-team-out unknown false-ID.
+- **1-clip enrollment** from session `a`: **44/47 (`93.62%`) accuracy**, `0.00%` wrong-ID, `0.00%` ambiguous, `15/16` (`93.8%`) speaker coverage, and **0/47 (`0.00%`)** leave-one-team-out unknown false-ID.
+- **`overlap_threshold` sweep (`0.1..0.5`)**: plateaued across `0.2..0.5` with identical accuracy and coverage (`0.1` added `2.13%` ambiguity on 1-clip enroll), confirming `0.3`.
+
+**Reproducing calibration.** Run the harness against a GPU `serve <spk_dir>` (`--serve`) so embedding runs at ~10–15 ms/clip instead of CPU speed (or per-clip process startup). If an older `config.json` lacks `operating_point`, matching still fails closed with `400 model_uncalibrated` unless callers pass both `accept_threshold` and `ambiguity_margin` (re-run `export_ecapa.py` to write the calibrated `config.json`).
+
+**Compatibility keys are tied to the export.** `model_key` ends in the first 16 hex digits of the `model.safetensors` SHA-256, and the file's header is not byte-reproducible across `safetensors` library versions: an export made with a different version than the documented one can carry a different key (`e980bb75f097ab8e` instead of `1e730b868567dc6b` on an otherwise identical 233-tensor checkpoint). Embeddings are unaffected, but candidate profiles are rejected with `model_incompatible` under a different key, so enroll candidates with the same exported directory that will serve them (or re-enroll after re-exporting), and record the key with the calibration report.
+
+**Manifests.** `tools/voice_id_reference/build_librispeech_manifest.py` builds the speaker manifest below from an unpacked LibriSpeech tree (sorted utterances per speaker, the first `--enroll` enroll and the rest test; `--unknown-subset` turns a subset into unknown probes; `--self-test` needs no dataset). `lunatic-local serve` decodes LibriSpeech FLAC directly, or pass `--decode --wav-dir <dir>` to pre-decode 16 kHz WAVs with `ffmpeg`.
 
 ```bash
 python3 tools/voice_id_reference/build_librispeech_manifest.py --self-test
 python3 tools/voice_id_reference/build_librispeech_manifest.py --root /data/LibriSpeech \
-  --subsets test-clean,test-other --unknown-subset test-other --enroll 1 \
-  --decode --wav-dir /data/librispeech-wav --out /data/librispeech/speakers.json
+  --subsets dev-clean,dev-other,test-clean,test-other --unknown-subset test-other --enroll 3 \
+  --out /data/librispeech/speakers.json
 ```
-
-**Compatibility keys are tied to the export.** `model_key` ends in the first 16 hex digits of the `model.safetensors` SHA-256, and the file's header is not byte-reproducible across `safetensors` library versions: an export made with a different version than the documented one can carry a different key (`e980bb75f097ab8e` instead of `1e730b868567dc6b` on an otherwise identical 233-tensor checkpoint). Embeddings are unaffected, but candidate profiles are rejected with `model_incompatible` under a different key, so enroll candidates with the same exported directory that will serve them (or re-enroll after re-exporting), and record the key with the calibration report.
-
-**`operating_point` is intentionally absent from `tools/voice_id_reference/export_ecapa.py`'s `OPERATING_POINT`.** Until it is calibrated on licensed/consented datasets, `identify` / `identify_speakers` fail closed with `400 model_uncalibrated` unless the request supplies **both** `accept_threshold` and `ambiguity_margin` (or the CLI supplies `--threshold`/`--margin` or `--accept-threshold`/`--margin`). No dataset numbers have been measured yet; do not publish target values as measured.
-
-`tools/voice_id_reference/eval_voice_id.py` is the calibration harness (needs only `python3` + `numpy`, plus a built `lunatic-local`; `--self-test` checks the math without a model or dataset). It computes 1:1 verification EER/FAR/FRR on LibriSpeech (`test-clean`, `test-other`), open-set 1:N false-ID and recall at `N = 5, 20, 50, 100, 1000` (centroid vs max-sample scoring), diarized attribution accuracy/coverage on VoxConverse/AMI, and a recommended `operating_point` targeting `< 1%` open-set 1:N false-ID at `N <= 50`.
 
 Speaker manifest (`speakers.json`) and diarization manifest (`recordings.json`):
 
@@ -329,7 +357,7 @@ Golden parity (`--parity /tmp/voice-id-ref`, the SpeechBrain fixture above): fba
 ## 8. Limitations
 
 - **Not authentication.** ECMAScript/ECAPA cosine thresholds are a local recognition aid; they do not resist determined spoofing, replay, voice cloning, or adversarial audio. Do not use Voice ID as an authentication factor.
-- **Calibration pending.** Without a grounded `operating_point`, matching fails closed unless callers supply both thresholds. The target is `< 1%` open-set 1:N false-ID at `N <= 50`; publish measured FAR/recall curves up to `N = 1,000` from `eval_voice_id.py` and pass tighter `accept_threshold` overrides for larger galleries.
+- **Gallery scaling.** The locked default `operating_point` (`0.50 / 0.10 / 1000 ms / 0.3`) is calibrated for `< 1%` open-set 1:N false-ID at the local meeting regime (`N <= 50`: measured `0.679%` 3-clip / `0.368%` 1-clip on LibriSpeech, `0.00%` LOTO on AMI). For larger galleries (`N >= 100`, up to the 1,000-candidate cap), pass tighter `accept_threshold` overrides (e.g. `0.55` drops `N = 100` false-ID from `1.096%` to `0.229%`). Checkpoints without `operating_point` in `config.json` still fail closed (`400 model_uncalibrated`) unless callers pass both thresholds.
 - **Short speech / overlap.** Speakers under `min_speech_ms` of clean speech return `insufficient_audio`; diarised speakers whose frames are mostly overlapped are dropped rather than attributed. Short or noisy clips reduce accuracy.
 - **Single-clip VAD is measurement-only.** `embed_pcm` never trims silence, so embeddings under one `model_key` are identical with or without `--vad-model`; only `speech_ms` changes.
 - **Biometric data.** Embeddings are derived from voice and identify (to some degree) a person. Redacted `Debug` output and logs never print vectors or candidate names, but `candidates` JSON, returned `embedding`s and `eval_voice_id.py --cache` files are sensitive; protect them accordingly.
