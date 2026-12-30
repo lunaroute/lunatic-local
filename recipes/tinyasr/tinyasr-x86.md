@@ -73,19 +73,34 @@ Hardware: AMD Ryzen AI 9 HX 370 (12C / 24T, AVX-512 VNNI + Radeon 890M RADV Vulk
 | **Zapformer** (`ko`, `--lang ko`) | `avx2+vnni` | 129.8 ms | **84.8× RT** | 6.9 ms | 84.5 ms | 36.8 ms |
 | **Zapformer** (`ko`, `--lang ko`) | **`avx512+vnni`** | **114.4 ms** | **96.1× RT** | 6.5 ms | 73.3 ms | 32.8 ms |
 
-### Thread Scaling & Multi-Pack Auto-LID (`avx512+vnni`, 11.00 s clip)
+### Multi-Pack Auto-LID (`tinylid`) & Dynamic LRU Flip-Flop (`LUNATIC_TINYASR_MAX_PACKS=2`)
 
-| Mode | Threads | Elapsed | RTFx | Notes |
-|---|---:|---:|---:|---|
-| Zipformer2 warm (`--lang en`) | 1 | 169.2 ms | 65.0× RT | single Zen 5 core |
-| Zipformer2 warm (`--lang en`) | 2 | 127.3 ms | 86.4× RT | |
-| Zipformer2 warm (`--lang en`) | 4 *(default)* | **98.7 ms** | **111.5× RT** | leaves 8 cores free |
-| Zipformer2 warm (`--lang en`) | 6 | 91.0 ms | 120.8× RT | |
-| Zipformer2 warm (`--lang en`) | 8 | 88.3 ms | 124.6× RT | |
-| Zipformer2 warm (`--lang en`) | 12 | **86.6 ms** | **127.1× RT** | |
-| Multi-pack warm LRU hit + `tinylid` auto-LID | 4 | **92.7 ms** | **118.7× RT** | `tinyasr_live` steady-state |
-| Multi-pack cold `.tzf.gz` switch + `tinylid` | 4 | 253.4 ms | 43.4× RT | includes 131.5 ms gunzip + pack load |
-| HTTP `verbose_json` + Vulkan Nemotron-3-Diarization (cold) | 4 | 234.8 ms | 46.9× RT | `diar_ms = 23.0 ms` on Radeon 890M |
+Measured via `tinyasr_live` on three real human speech clips (`PolyAI/minds14` EN `10.84 s`, DE `5.85 s`, KO `5.21 s`, resampled to 16 kHz mono) across `en-ru-uk.tzf.gz`, `fr-de.tzf.gz`, and `ko.tzf.gz` (`avx512+vnni`, 4 threads, `beam = 4`), omitting `--lang` on every call so `tinylid` runs each time:
+
+| Step | LRU Event (`MAX_PACKS=2`) | Detected Lang / Arch | Audio | Elapsed | RTFx | Transcript |
+|---:|---|---|---:|---:|---:|---|
+| 0 | Cold load `en-ru-uk.tzf.gz` | `en` (Zipformer2) | 10.84 s | 199.7 ms | 54.3× RT | *"I would like to set up a joint account with my partner. How do I proceed with doing that?"* |
+| 1 | Cold load `fr-de.tzf.gz` | `de` (Zipformer2) | 5.85 s | 156.1 ms | 37.5× RT | *"Ich möchte gerne Geld auf mein Konto einzahlen."* |
+| 2 | **Warm LRU hit** | `en` (Zipformer2) | 10.84 s | **66.8 ms** | **162.2× RT** | *(exact match)* |
+| 3 | **Warm LRU hit** | `de` (Zipformer2) | 5.85 s | **27.9 ms** | **209.8× RT** | *(exact match)* |
+| 4 | Cold load `ko.tzf.gz` *(evicts `en`)* | `ko` (Zapformer) | 5.21 s | 190.8 ms | 27.3× RT | *"ATM의 돈을 인출하고 싶은데 최대 금액이 얼마인지요."* |
+| 5 | **Warm LRU hit** | `de` (Zipformer2) | 5.85 s | **28.9 ms** | **202.2× RT** | *(exact match)* |
+| 6 | **Warm LRU hit** | `ko` (Zapformer) | 5.21 s | **44.5 ms** | **117.1× RT** | *(exact match)* |
+| 7 | Cold reload `en-ru-uk.tzf.gz` *(evicts `de`)* | `en` (Zipformer2) | 10.84 s | 206.8 ms | 52.4× RT | *(exact match)* |
+
+### Thread Scaling & Live HTTP + Vulkan Diarization (`avx512+vnni`)
+
+| Mode | Threads | Audio | Elapsed | RTFx | Notes |
+|---|---:|---:|---:|---:|---|
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 1 | 11.00 s | 169.2 ms | 65.0× RT | single Zen 5 core |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 2 | 11.00 s | 127.3 ms | 86.4× RT | |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 4 *(default)* | 11.00 s | **98.7 ms** | **111.5× RT** | leaves 8 cores free |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 6 | 11.00 s | 91.0 ms | 120.8× RT | |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 8 | 11.00 s | 88.3 ms | 124.6× RT | |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 12 | 11.00 s | **86.6 ms** | **127.1× RT** | |
+| HTTP `/v1/audio/transcriptions` warm auto-LID (DE) | 4 | 5.85 s | **29.9 ms** | **195.4× RT** | `verbose_json` |
+| HTTP `/v1/audio/transcriptions` warm auto-LID (KO) | 4 | 5.21 s | **49.9 ms** | **104.3× RT** | Zapformer `verbose_json` |
+| HTTP 2-speaker EN dialogue + auto-LID + **Vulkan Nemotron-3-Diarization** (warm) | 4 | 22.84 s | **181.1 ms** | **126.1× RT** | `speakers = 2`, `asr_enc = 80.2 ms`, `asr_dec = 43.3 ms`, `vulkan_diar = 28.4 ms` on Radeon 890M |
 
 ---
 
