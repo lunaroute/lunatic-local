@@ -163,7 +163,7 @@ Depending on the model and backend, MTP, DFlash, or DSpark propose several token
 
 | Platform | Backend | Examples and limits |
 | :--- | :--- | :--- |
-| Apple Silicon | Metal 3 / 4 | M-series Macs, unified memory, GPU speech synthesis |
+| Apple Silicon | Metal 3 / 4 | M-series Macs, unified memory, GPU speech synthesis; single slot (`--slots 2..4` Qwen4 lanes on M5+), no `--tp`/`--pp`, GGUF only except NemoChonk consolidated and Neutrino-2 directories, F16 `mmproj` vision — see [macOS limitations](AGENTS.md#macos-apple-silicon-limitations) |
 | NVIDIA | CUDA | Ampere and Blackwell (RTX 30 series, RTX 50 series, DGX Spark GB10 & N1X/N1 UMA); multi-GPU on selected models; RTX 3090 (`sm_86`) support matrix and known gaps: [`docs/RTX3090.md`](docs/RTX3090.md) |
 | AMD Radeon | Vulkan | RDNA 3, 3.5, and 4, including Strix Point and Strix Halo |
 | Intel Arc | Vulkan | Xe2 and Xe3, including Panther Lake |
