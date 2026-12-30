@@ -146,10 +146,11 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
-// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`: K-quants (Q2_K..Q6_K, including mixed
-// K_M files) via dp4a on Xe3 or RDNA WMMA, and Q8_0 / IQ4_XS via int8 cooperative matrices —
-// RDNA3/3.5 WMMA (`coop_mat_i8_rdna3`, `gemm_kq_wmma.comp`) or Intel Xe2/Xe3 XMX 8x16x32 S8
-// (`coop_mat_i8_xmx`, `gemm_kq_xmx.comp`). Other IQ*/low-bit formats remain CUDA/Apple-only.
+// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`: Q8_0, IQ4_XS, Q4_K and Q5_K via
+// int8 cooperative matrices — RDNA3/3.5 WMMA (`coop_mat_i8_rdna3`, `gemm_kq_wmma.comp`) or Intel
+// Xe2/Xe3 XMX 8x16x32 S8 (`coop_mat_i8_xmx`, `gemm_kq_xmx.comp`, affine per 32-block); the
+// per-16-block-scale K-quants (Q2_K, Q3_K, Q6_K, mixed K_M files) stay on the dp4a `gemm_kq.comp`.
+// Other IQ*/low-bit formats remain CUDA/Apple-only.
 const GLIMMER_K_QUANT_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -205,7 +206,7 @@ const fn glimmer_int8_profile(name: &'static str, weights_gib: f64) -> QuantEntr
         recommended: false,
         min_tp: 1,
         hardware_ids: GLIMMER_VK_INT8_HW,
-        notes: "AtomicChat GGUF; Vulkan prefill via int8 coopmat (RDNA 3.5 WMMA or Intel Arc XMX 8x16x32, `gemm_kq_xmx`); verified on AMD RDNA 3.5 Vulkan (181–191 tok/s pp512, 11.9–15.4 tok/s DFlash-2 tree); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
+        notes: "AtomicChat GGUF; Vulkan prefill via int8 coopmat (RDNA 3.5 WMMA or Intel Arc XMX 8x16x32, `gemm_kq_xmx` for Q8_0/IQ4_XS/Q4_K/Q5_K, dp4a for Q2_K/Q3_K/Q6_K); verified on Intel Arc B390 (INT4-Q4_K XMX prefill ~123 tok/s, 1.36× the dp4a path, `IQ4_XS` 98 tok/s); verified on AMD RDNA 3.5 Vulkan (181–191 tok/s pp512, 11.9–15.4 tok/s DFlash-2 tree); CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
     }
 }
 

@@ -330,7 +330,8 @@ pub fn pipe_gemm_kq(
         other => anyhow::bail!("pipe_gemm_kq: unsupported format {other:?}"),
     };
     // Q8_0 (FORMAT 0) and IQ4_XS (FORMAT 8) exist only in the int8 cooperative-matrix kernels:
-    // Wave32 WMMA (RDNA 3/3.5) or XMX 8x16x32 (Intel Xe2/Xe3).
+    // Wave32 WMMA (RDNA 3/3.5) or XMX 8x16x32 (Intel Xe2/Xe3). Q4_K / Q5_K also run on Intel XMX
+    // (affine per 32-block); Q2_K/Q3_K/Q6_K have per-16-block scales and stay on the dp4a kernel.
     anyhow::ensure!(
         !matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs)
             || gpu.coop_mat_i8_rdna3
@@ -339,7 +340,12 @@ pub fn pipe_gemm_kq(
     );
     if gpu.coop_mat_i8_rdna3 {
         gpu.new_pipe_sg(GEMM_KQ_WMMA_SPV, &[codes, params, q8, sa, out], 16, 128, &[(0, fmt), (1, cb), (2, pb)], Some(32))
-    } else if gpu.coop_mat_i8_xmx && matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs) {
+    } else if gpu.coop_mat_i8_xmx
+        && matches!(
+            canon,
+            quant::Canonical::Q8 | quant::Canonical::Iq4Xs | quant::Canonical::Q4K | quant::Canonical::Q5K
+        )
+    {
         gpu.new_pipe_sg(GEMM_KQ_XMX_SPV, &[codes, params, q8, sa, out], 16, 128, &[(0, fmt), (1, cb), (2, pb)], Some(16))
     } else {
         gpu.new_pipe(GEMM_KQ_SPV, &[codes, params, q8, sa, out], 16, 256, &[(0, fmt), (1, cb), (2, pb)])
