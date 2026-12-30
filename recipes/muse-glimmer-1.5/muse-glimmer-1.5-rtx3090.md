@@ -107,12 +107,12 @@ LUNATIC_CUDA_DEVICE=0 LUNATIC_PROFILE_VISION=1 \
 LUNATIC_VISION_Q8=0 target/release/lunatic-local serve models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ctx 4096 --no-draft --port 8080
 ```
 
-| ViT encode | F16 (`LUNATIC_VISION_Q8=0`) | **Q8 (default)** | Speedup |
+| ViT encode (GPU) | F16 (`LUNATIC_VISION_Q8=0`) | **Q8 (default)** | Speedup |
 |---|---:|---:|---:|
-| `224×224` (`64` tokens) | `17.9 ms` | **`12.1 ms`** | 1.48× |
-| `448×448` (`256`) | `60.3 ms` | **`45.5 ms`** | 1.32× |
-| `784×560` (`560`) | `125.8 ms` | **`88.7 ms`** | 1.42× |
-| `1120×840` (`1200`) | `270.3 ms` | **`191.5 ms`** | 1.41× |
+| `224×224` (`64` tokens) | `17.9 ms` | **`11.4 ms`** | 1.57× |
+| `448×448` (`256`) | `60.3 ms` | **`39.1 ms`** | 1.54× |
+| `784×560` (`560`) | `125.8 ms` | **`73.9 ms`** | 1.70× |
+| `1120×840` (`1200`) | `270.3 ms` | **`162.6 ms`** (`best 161.8`) | 1.66× |
 | ViT VRAM | `3,783 MiB` | **`1,966 MiB`** | −1.8 GiB |
 
 Accuracy on the real `Q4_K` trunk (15-request F16-vs-Q8 A/B over 8 images: dot counting, 3×3 grid read-out, OCR plate/text, house scene, left/right, cross diagram, color bars, shapes): 9 answers bit-identical, 15/15 the same facts, the rest differing only in wording/formatting (toy-model embedding cosine `0.9998` small / `0.9952` on a 1224-patch image). Cold materialization is `~2.5 s` slower than the F16 path (host f16→int8 pass). See [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#8b-muse-glimmer-50l-vit-w8a8-imma16832-on-rtx-3090-default-lunatic_vision_q80-disables).

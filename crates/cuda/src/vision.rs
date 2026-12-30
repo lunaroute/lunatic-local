@@ -1739,6 +1739,7 @@ impl VisionEncoderCuda {
                 n_tok,
                 k,
                 act,
+                false,
             );
         }
         let mut args = AsrOpArgs {
@@ -1856,6 +1857,7 @@ impl VisionEncoderCuda {
         n_tok: usize,
         k: usize,
         act: u32,
+        prequant: bool,
     ) -> Result<()> {
         let (Some(xq), Some(xs)) = (self.i_x_q8, self.i_x_s) else {
             bail!("vision Q8 activation scratch not allocated");
@@ -1867,20 +1869,22 @@ impl VisionEncoderCuda {
             self.alloc_pos,
             self.q8_k_max
         );
-        let mut qargs = AsrOpArgs {
-            b0: self.keep[x_idx].ptr(),
-            b1: self.keep[xq].ptr(),
-            b2: self.keep[xs].ptr(),
-            a0: k as u32,
-            a1: n_tok as u32,
-            ..Default::default()
-        };
-        unsafe {
-            self.kernels.launch(
-                "vit_quant_rows_q8",
-                &LaunchConfig::new([n_tok as u32, 1, 1], [256, 1, 1], &self.stream),
-                &mut qargs,
-            )?;
+        if !prequant {
+            let mut qargs = AsrOpArgs {
+                b0: self.keep[x_idx].ptr(),
+                b1: self.keep[xq].ptr(),
+                b2: self.keep[xs].ptr(),
+                a0: k as u32,
+                a1: n_tok as u32,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch(
+                    "vit_quant_rows_q8",
+                    &LaunchConfig::new([n_tok as u32, 1, 1], [256, 1, 1], &self.stream),
+                    &mut qargs,
+                )?;
+            }
         }
 
         // Split-K: same rule as the F16 path (`sm_86`, `!out_f16` only).
@@ -2107,7 +2111,18 @@ impl VisionEncoderCuda {
             let VitQkvCuda::Fused { w, b } = lyr.qkv else {
                 bail!("MuseGlimmer expects fused QKV");
             };
-            self.launch_gemm(true, w, self.i_xn_f16, self.i_big_f16, Some(b), 3 * e, n_pos, e, 0)?;
+            let qkv_prequant = il > 0
+                && e <= 4096
+                && e % 4 == 0
+                && self.i_x_q8.is_some()
+                && self.i_x_s.is_some()
+                && self.q8_w_scales.contains_key(&w);
+            if qkv_prequant {
+                let ws = self.q8_w_scales[&w];
+                self.launch_gemm_q8(true, w, ws, self.i_xn_f16, self.i_big_f16, Some(b), 3 * e, n_pos, e, 0, true)?;
+            } else {
+                self.launch_gemm(true, w, self.i_xn_f16, self.i_big_f16, Some(b), 3 * e, n_pos, e, 0)?;
+            }
 
             let mut rp = AsrOpArgs {
                 b0: self.keep[self.i_big_f16].ptr(),
@@ -2155,52 +2170,125 @@ impl VisionEncoderCuda {
             }
 
             self.launch_gemm(false, lyr.wo, self.i_mid_f16, self.i_sub_f32, Some(lyr.wo_b), e, n_pos, e, 0)?;
-            let mut pa = AsrOpArgs {
-                b0: self.keep[self.i_h].ptr(),
-                b1: self.keep[self.i_sub_f32].ptr(),
-                b3: lyr.ls1.map_or(0, |i| self.keep[i].ptr()),
-                b4: self.keep[lyr.ln2_w].ptr(),
-                b5: self.keep[lyr.ln2_b].ptr(),
-                b6: self.keep[self.i_xn_f16].ptr(),
-                a0: e32,
-                a1: 1,
-                f0: eps,
-                ..Default::default()
-            };
-            unsafe {
-                self.kernels.launch(
-                    "vit_bias_ls_res_ln_f16",
-                    &LaunchConfig::new([n32, 1, 1], [256, 1, 1], &self.stream),
-                    &mut pa,
+            let fuse_up_q8 = e <= 4096
+                && e % 4 == 0
+                && self.i_x_q8.is_some()
+                && self.i_x_s.is_some()
+                && self.q8_w_scales.contains_key(&lyr.up_w);
+            if fuse_up_q8 {
+                let mut pa = AsrOpArgs {
+                    b0: self.keep[self.i_h].ptr(),
+                    b1: self.keep[self.i_sub_f32].ptr(),
+                    b2: self.keep[self.i_x_s.unwrap()].ptr(),
+                    b3: lyr.ls1.map_or(0, |i| self.keep[i].ptr()),
+                    b4: self.keep[lyr.ln2_w].ptr(),
+                    b5: self.keep[lyr.ln2_b].ptr(),
+                    b6: self.keep[self.i_x_q8.unwrap()].ptr(),
+                    a0: e32,
+                    a1: 1,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "vit_bias_ls_res_ln_q8",
+                        &LaunchConfig::new([n32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut pa,
+                    )?;
+                }
+                let ws = self.q8_w_scales[&lyr.up_w];
+                self.launch_gemm_q8(
+                    true,
+                    lyr.up_w,
+                    ws,
+                    self.i_xn_f16,
+                    self.i_mid_f16,
+                    Some(lyr.up_b),
+                    ff_pad,
+                    n_pos,
+                    e,
+                    2,
+                    true,
                 )?;
+            } else {
+                let mut pa = AsrOpArgs {
+                    b0: self.keep[self.i_h].ptr(),
+                    b1: self.keep[self.i_sub_f32].ptr(),
+                    b3: lyr.ls1.map_or(0, |i| self.keep[i].ptr()),
+                    b4: self.keep[lyr.ln2_w].ptr(),
+                    b5: self.keep[lyr.ln2_b].ptr(),
+                    b6: self.keep[self.i_xn_f16].ptr(),
+                    a0: e32,
+                    a1: 1,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "vit_bias_ls_res_ln_f16",
+                        &LaunchConfig::new([n32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut pa,
+                    )?;
+                }
+                self.launch_gemm(true, lyr.up_w, self.i_xn_f16, self.i_mid_f16, Some(lyr.up_b), ff_pad, n_pos, e, 2)?;
             }
-
-            self.launch_gemm(true, lyr.up_w, self.i_xn_f16, self.i_mid_f16, Some(lyr.up_b), ff_pad, n_pos, e, 2)?;
             self.launch_gemm(false, lyr.dn_w, self.i_mid_f16, self.i_sub_f32, Some(lyr.dn_b), e, n_pos, ff_pad, 0)?;
 
-            let (next_w, next_b, dst_buf) = if il + 1 < self.layers.len() {
-                (self.layers[il + 1].ln1_w, self.layers[il + 1].ln1_b, self.i_xn_f16)
+            let fuse_next_qkv_q8 = il + 1 < self.layers.len()
+                && e <= 4096
+                && e % 4 == 0
+                && self.i_x_q8.is_some()
+                && self.i_x_s.is_some()
+                && matches!(
+                    self.layers[il + 1].qkv,
+                    VitQkvCuda::Fused { w, .. } if self.q8_w_scales.contains_key(&w)
+                );
+            if fuse_next_qkv_q8 {
+                let mut pf = AsrOpArgs {
+                    b0: self.keep[self.i_h].ptr(),
+                    b1: self.keep[self.i_sub_f32].ptr(),
+                    b2: self.keep[self.i_x_s.unwrap()].ptr(),
+                    b3: lyr.ls2.map_or(0, |i| self.keep[i].ptr()),
+                    b4: self.keep[self.layers[il + 1].ln1_w].ptr(),
+                    b5: self.keep[self.layers[il + 1].ln1_b].ptr(),
+                    b6: self.keep[self.i_x_q8.unwrap()].ptr(),
+                    a0: e32,
+                    a1: 1,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "vit_bias_ls_res_ln_q8",
+                        &LaunchConfig::new([n32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut pf,
+                    )?;
+                }
             } else {
-                (post_w, post_b, self.i_mid_f16)
-            };
-            let mut pf = AsrOpArgs {
-                b0: self.keep[self.i_h].ptr(),
-                b1: self.keep[self.i_sub_f32].ptr(),
-                b3: lyr.ls2.map_or(0, |i| self.keep[i].ptr()),
-                b4: self.keep[next_w].ptr(),
-                b5: self.keep[next_b].ptr(),
-                b6: self.keep[dst_buf].ptr(),
-                a0: e32,
-                a1: 1,
-                f0: eps,
-                ..Default::default()
-            };
-            unsafe {
-                self.kernels.launch(
-                    "vit_bias_ls_res_ln_f16",
-                    &LaunchConfig::new([n32, 1, 1], [256, 1, 1], &self.stream),
-                    &mut pf,
-                )?;
+                let (next_w, next_b, dst_buf) = if il + 1 < self.layers.len() {
+                    (self.layers[il + 1].ln1_w, self.layers[il + 1].ln1_b, self.i_xn_f16)
+                } else {
+                    (post_w, post_b, self.i_mid_f16)
+                };
+                let mut pf = AsrOpArgs {
+                    b0: self.keep[self.i_h].ptr(),
+                    b1: self.keep[self.i_sub_f32].ptr(),
+                    b3: lyr.ls2.map_or(0, |i| self.keep[i].ptr()),
+                    b4: self.keep[next_w].ptr(),
+                    b5: self.keep[next_b].ptr(),
+                    b6: self.keep[dst_buf].ptr(),
+                    a0: e32,
+                    a1: 1,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "vit_bias_ls_res_ln_f16",
+                        &LaunchConfig::new([n32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut pf,
+                    )?;
+                }
             }
         }
 

@@ -1118,3 +1118,37 @@ fn bench_real_mmproj_cuda() {
         assert!(finite && l2 > 1.0);
     }
 }
+
+#[test]
+#[ignore]
+fn bench_glimmer_mmproj_cuda() {
+    let path = std::env::var("GLIMMER_MMPROJ")
+        .unwrap_or_else(|_| "/home/eran/work/models/glimmer/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf".into());
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        eprintln!("skipping: {path} not found");
+        return;
+    }
+    let dev = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let mut enc = cuda::VisionEncoderCuda::open(p, Some(dev)).unwrap();
+    for &(w, h) in &[(224u32, 224u32), (448, 448), (784, 560), (1120, 840)] {
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([((x * 3 + y) & 255) as u8, ((y * 5) & 255) as u8, ((x ^ y) & 255) as u8]);
+        }
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+        let warm = enc.encode_image_bytes(&png_bytes).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            times.push(enc.encode_image_bytes(&png_bytes).unwrap().encode_ms);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let med = times[times.len() / 2];
+        let l2: f64 = warm.embds.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        eprintln!(
+            "Glimmer ViT {w:>4}x{h:<3} ({:>4}t): median={med:6.2}ms best={:6.2}ms l2={l2:.4}",
+            warm.n_tokens, times[0]
+        );
+    }
+}
