@@ -66,8 +66,12 @@ Because TinyASR splits its 75 languages across 38 separate packs, loading all pa
   - Indexes all `*.tzf` / `*.tzf.gz` packs via header-only parsing (`PackEntry { path, is_gz, langs }`).
   - If there is only 1 pack, loads it eagerly so corrupt files fail fast at startup. For multi-pack directories, packs load lazily on first request.
 - **Per-request language selection:**
-  1. If `options.language` is `Some(lang)`: match against local packs (case-insensitive, `_`/`-` normalized, base-language prefix match like `"uz"` -> `"uz-Latn"`). Error clearly if no local pack covers `lang`, listing the languages available locally.
-  2. If `options.language` is `None`:
+  1. If `options.language` is `Some(raw)` (trimmed, ignoring `"auto"`):
+     - Split on `,` to support both a single language (`--lang de`) and a candidate shortlist (`--lang en,de,ru`).
+     - Normalize each code (case-insensitive, `_`/`-` normalized, base-language prefix match like `"uz"` -> `"uz-Latn"`), deduplicate, and verify every candidate is covered by at least one local pack (else error clearly listing available local languages).
+     - If 1 candidate: use it directly (skips `tinylid`).
+     - If 2+ candidates: run `lid.detect(samples, &candidates)` using `tinylid` (requires `tinylid.bin[.gz]`; if missing, return a clear error). If `None` (silence / no speech), return an empty transcript without loading a pack.
+  2. If `options.language` is `None` or `"auto"`:
      - If exactly 1 language is available across local packs, use it.
      - Else if `tinylid` is loaded, run `lid.detect(samples, &available_langs)`. If `None` (silence / no speech detected by VAD), return an empty transcript immediately without loading any pack.
      - Else return an error asking the caller to pass `--lang` / `language` or place `tinylid.bin[.gz]` in the model directory.
