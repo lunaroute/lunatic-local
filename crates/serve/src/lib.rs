@@ -851,9 +851,95 @@ fn split_prompt_with_images_tokens(
     Ok(out)
 }
 
+/// Bounded cache of `EncodedImage`s keyed by the raw image bytes of a loaded vision encoder, so a
+/// repeated image (chat, `/v1/decisions`, `/v1/systemone`) skips the ViT encode (~1.3 s on the Arc
+/// B390 for 640×488). Keys are `(FNV-1a 64 of the bytes, byte length)`; FIFO eviction, capped at
+/// `MAX_ENTRIES` entries and `MAX_BYTES` of embeddings.
+#[cfg(feature = "vulkan")]
+pub struct VisionEmbCache {
+    entries: Vec<(u64, u64, model::vision::EncodedImage)>,
+}
+
+#[cfg(feature = "vulkan")]
+impl VisionEmbCache {
+    pub const MAX_ENTRIES: usize = 8;
+    pub const MAX_BYTES: u64 = 96 << 20;
+
+    pub fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn key(bytes: &[u8]) -> (u64, u64) {
+        let mut h = 0xcbf29ce484222325u64;
+        for b in bytes {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+        }
+        (h, bytes.len() as u64)
+    }
+
+    /// Cached image for identical bytes (`encode_ms = 0.0`, nothing was encoded).
+    pub fn get(&mut self, bytes: &[u8]) -> Option<model::vision::EncodedImage> {
+        let key = Self::key(bytes);
+        let i = self.entries.iter().position(|(h, l, _)| (*h, *l) == key)?;
+        let (h, l, mut img) = self.entries.remove(i);
+        img.encode_ms = 0.0;
+        let hit = img.clone();
+        self.entries.push((h, l, img));
+        Some(hit)
+    }
+
+    pub fn insert(&mut self, bytes: &[u8], img: model::vision::EncodedImage) {
+        let (h, l) = Self::key(bytes);
+        self.entries.retain(|(eh, el, _)| (*eh, *el) != (h, l));
+        self.entries.push((h, l, img));
+        let mut total: u64 = self
+            .entries
+            .iter()
+            .map(|(_, _, e)| (e.embds.len() * 4) as u64)
+            .sum();
+        while self.entries.len() > Self::MAX_ENTRIES || total > Self::MAX_BYTES {
+            let (_, _, e) = self.entries.remove(0);
+            total -= (e.embds.len() * 4) as u64;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(feature = "vulkan")]
+impl Default for VisionEmbCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "vulkan")]
+pub struct LoadedVision {
+    enc: model::vision::VisionEncoder,
+    cache: VisionEmbCache,
+}
+
+#[cfg(feature = "vulkan")]
+impl LoadedVision {
+    pub fn new(enc: model::vision::VisionEncoder) -> Self {
+        Self { enc, cache: VisionEmbCache::new() }
+    }
+
+    pub fn encode_image_bytes(&mut self, gpu: &vk::Gpu, bytes: &[u8]) -> Result<model::vision::EncodedImage> {
+        if let Some(img) = self.cache.get(bytes) {
+            return Ok(img);
+        }
+        let img = self.enc.encode_image_bytes(gpu, bytes)?;
+        self.cache.insert(bytes, img.clone());
+        Ok(img)
+    }
+}
+
 #[cfg(feature = "vulkan")]
 pub enum VisionSlot {
-    Loaded(model::vision::VisionEncoder),
+    Loaded(LoadedVision),
     Lazy(std::path::PathBuf),
     /// Materializing the encoder evicted the loaded model from the Metal 4 residency set.
     Failed(String),
@@ -3168,7 +3254,7 @@ impl Engine {
                                 v.cfg.n_layer,
                                 v.cfg.proj_dim
                             );
-                            Some(Mutex::new(VisionSlot::Loaded(v)))
+                            Some(Mutex::new(VisionSlot::Loaded(LoadedVision::new(v))))
                         }
                         Ok(v) => {
                             if mmproj_path.is_some() {
@@ -3763,9 +3849,9 @@ impl Engine {
                     "lunatic-local: materialized lazy vision encoder {} on first image request",
                     path.display()
                 );
-                *guard = VisionSlot::Loaded(enc);
+                *guard = VisionSlot::Loaded(LoadedVision::new(enc));
             }
-            if let VisionSlot::Loaded(v) = &*guard {
+            if let VisionSlot::Loaded(v) = &mut *guard {
                 return v.encode_image_bytes(gpu, bytes);
             }
         }
@@ -7987,5 +8073,41 @@ mod queue_order_tests {
         let (mut q, _rxs) = queue(&[("eval", true, false), ("img", false, true), ("chat", false, false)]);
         assert_eq!(pop_admit(&mut q, |r| r.mm.is_some()).map(|r| r.agent).as_deref(), Some("eval"));
         assert!(pop_admit(&mut q, |r| r.mm.is_some()).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod vision_cache_tests {
+    use super::VisionEmbCache;
+    use model::vision::EncodedImage;
+
+    fn img(n: usize, v: f32) -> EncodedImage {
+        EncodedImage { embds: vec![v; n], nx: 1, ny: 1, n_tokens: 1, is_mrope: false, encode_ms: 12.5 }
+    }
+
+    #[test]
+    fn hits_only_identical_bytes_and_bounds_entries_and_bytes() {
+        let mut c = VisionEmbCache::new();
+        assert!(c.get(b"a").is_none());
+        c.insert(b"a", img(4, 1.0));
+        let hit = c.get(b"a").unwrap();
+        assert_eq!(hit.embds, vec![1.0; 4]);
+        assert_eq!(hit.encode_ms, 0.0);
+        assert!(c.get(b"b").is_none());
+        assert!(c.get(b"a").is_some());
+        // Entry cap: distinct images evict the oldest.
+        for i in 0..VisionEmbCache::MAX_ENTRIES + 2 {
+            c.insert(format!("k{i}").as_bytes(), img(4, i as f32));
+        }
+        assert!(c.len() <= VisionEmbCache::MAX_ENTRIES);
+        assert!(c.get(b"a").is_none());
+        // Byte cap: an oversized image evicts the others and is itself not retained.
+        let big = (VisionEmbCache::MAX_BYTES as usize / 4) + 4;
+        c.insert(b"big", img(big, 2.0));
+        assert_eq!(c.len(), 0);
+        assert!(c.get(b"big").is_none());
+        // The cache is still usable afterwards.
+        c.insert(b"a", img(4, 3.0));
+        assert_eq!(c.get(b"a").unwrap().embds, vec![3.0; 4]);
     }
 }

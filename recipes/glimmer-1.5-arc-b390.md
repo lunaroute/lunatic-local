@@ -142,13 +142,21 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   windows; `cos 0.999968`) and the real 50-layer model answers upscaled copies of the NYT front page
   exactly — `784×560` (4 windows, 561 image tokens) and `1120×840` (6 windows, 1200 image tokens),
   cold first token `8.9` / `17.4 s` incl. the lazy projector load and prefill.
-- **ViT is re-encoded on every image request** (`mm_rows` / `generate_stream_mm` take fresh
-  embeddings): ~**1.3 s** per 640×488 image on the Arc after the XMX attention change (was ~3.5 s;
-  GEMMs now dominate — `up_mm` 19 ms/layer at 1200 tokens); expect ~5.8 s for the first image
-  request after startup (the projector materialises lazily, ~1.6 GiB Q8_0). Synthetic 4-layer
-  real-shape bench (`glimmer_vision_vk_bench_real_dims`): 224×224 `27`, 448×448 `111`,
-  784×560 `246`, 1120×840 `503` ms (was `23 / 187 / 512 / 1512`). Warm image request first token
-  `1.46 s` (was `3.56 s`) with `cached_tokens 444/445`.
+- **ViT embeddings are cached per image in the server** (`VisionEmbCache` in `serve`, keyed by
+  `(FNV-1a 64 of the raw image bytes, byte length)`, FIFO, 8 entries / 96 MiB of embeddings, shared
+  by chat, `/v1/decisions` and `/v1/systemone`; `encode_ms = 0.0` on a hit). A single encode is
+  ~**1.3 s** per 640×488 image on the Arc after the XMX attention change (was ~3.5 s; GEMMs now
+  dominate — `up_mm` 19 ms/layer at 1200 tokens); expect ~5.8 s for the first image request after
+  startup (the projector materialises lazily, ~1.6 GiB Q8_0). Measured (`--ctx 8192 --no-draft`,
+  NYT 640×488, chat headline prompt, 444 prompt tokens): first image request 5.1–6.2 s; **repeated
+  identical image `first_ms` 358–366 ms**, total `1.32 s` for 6 output tokens, identical answer
+  (`MEN WALK ON MOON`); a different image (vertically flipped copy) is a **miss** (`first_ms 3,984 ms`,
+  6.40 s, and its own repeat drops back to `358 ms`). `/v1/systemone` (`noul` + `choice`) 4.89 s
+  cold → **0.82 s** repeat (same `has_text 0.999958`), `/v1/decisions` (`predicate` + `choice`)
+  4.05 s → **0.82 s** repeat (same `0.999837`). Synthetic 4-layer real-shape bench
+  (`glimmer_vision_vk_bench_real_dims`): 224×224 `27`, 448×448 `111`, 784×560 `246`, 1120×840
+  `503` ms (was `23 / 187 / 512 / 1512`). Warm image request first token was `1.46 s` (was `3.56 s`)
+  with `cached_tokens 444/445` before the embedding cache.
 - With `--no-draft` (no DFlash-2 attached) identical image prompts reuse the prefix. With DFlash-2
   attached (the default) `reusable_prefix_len_with_draft` returns 0 unless the prefix equals
   `df_prefix_len`, so repeated image prompts get no reuse — the engine's documented DFlash rule.
