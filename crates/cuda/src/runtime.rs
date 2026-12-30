@@ -907,13 +907,17 @@ fn read_linux_mem_available_bytes() -> usize {
 }
 
 /// Headroom under the process's cgroup memory limit (`memory.max` on v2, `memory.limit_in_bytes`
-/// on v1) net of current charge; `0` when the cgroup sets no limit (v2 `max`, v1 unlimited) or
-/// neither file exists. The mount-namespaced root is the container's own cgroup.
+/// on v1) net of non-reclaimable charge; `0` when the cgroup sets no limit (v2 `max`, v1 unlimited)
+/// or neither file exists. Subtracts reclaimable page cache (`file` on v2 `memory.stat`,
+/// `total_inactive_file` / `cache` on v1 `memory.stat`) so reading large GGUFs does not falsely
+/// report `0` host-KV headroom inside containers.
 fn read_cgroup_mem_headroom_bytes() -> usize {
     const V2_MAX: &str = "/sys/fs/cgroup/memory.max";
     const V2_CURRENT: &str = "/sys/fs/cgroup/memory.current";
+    const V2_STAT: &str = "/sys/fs/cgroup/memory.stat";
     const V1_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
     const V1_USAGE: &str = "/sys/fs/cgroup/memory/memory.usage_in_bytes";
+    const V1_STAT: &str = "/sys/fs/cgroup/memory/memory.stat";
     fn read_num(path: &str) -> Option<usize> {
         let text = std::fs::read_to_string(path).ok()?;
         let t = text.trim();
@@ -922,15 +926,42 @@ fn read_cgroup_mem_headroom_bytes() -> usize {
         }
         t.parse::<usize>().ok()
     }
-    let Some(limit) = read_num(V2_MAX).or_else(|| read_num(V1_LIMIT)) else {
+    fn read_stat_key(path: &str, key: &str) -> Option<usize> {
+        let text = std::fs::read_to_string(path).ok()?;
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() == Some(key) {
+                return it.next()?.parse::<usize>().ok();
+            }
+        }
+        None
+    }
+    let (limit, usage, reclaimable) = if let Some(lim) = read_num(V2_MAX) {
+        let cur = read_num(V2_CURRENT).unwrap_or(0);
+        let rec = read_stat_key(V2_STAT, "inactive_file")
+            .or_else(|| read_stat_key(V2_STAT, "file"))
+            .unwrap_or(0);
+        (lim, cur, rec)
+    } else if let Some(lim) = read_num(V1_LIMIT) {
+        let cur = read_num(V1_USAGE).unwrap_or(0);
+        let rec = read_stat_key(V1_STAT, "total_inactive_file")
+            .or_else(|| read_stat_key(V1_STAT, "cache"))
+            .unwrap_or(0);
+        (lim, cur, rec)
+    } else {
         return 0;
     };
     // cgroup v1 spells "unlimited" as a page-rounded `long` max (~2^63).
-    if limit >= (1usize << 62) {
+    cgroup_headroom_from_stats(limit, usage, reclaimable)
+}
+
+#[inline]
+pub(crate) fn cgroup_headroom_from_stats(limit: usize, usage: usize, reclaimable: usize) -> usize {
+    if limit == 0 || limit >= (1usize << 62) {
         return 0;
     }
-    let usage = read_num(V2_CURRENT).or_else(|| read_num(V1_USAGE)).unwrap_or(0);
-    limit.saturating_sub(usage)
+    let effective_usage = usage.saturating_sub(reclaimable);
+    limit.saturating_sub(effective_usage)
 }
 
 /// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
@@ -1408,10 +1439,11 @@ impl Kernels {
         self.funcs.contains_key(name)
     }
 
-    /// Compact Blackwell (`sm_121a` GB10 48 SMs, or `sm_120a` `<= 64` SMs such as RTX 5060 / 5060 Ti 36 SMs / 5070 48 SMs).
+    /// Compact/mid-range Blackwell (`sm_121a` GB10 48 SMs, or `sm_120a` `<= 84` SMs: RTX 5060 30 SMs,
+    /// RTX 5060 Ti 36 SMs, RTX 5070 48 SMs, RTX 5070 Ti 70 SMs, RTX 5080 84 SMs; excludes 170/188-SM 5090/PRO 6000).
     #[inline]
     pub fn is_compact_blackwell(&self) -> bool {
-        self.sm == Sm::Sm121a || (self.sm == Sm::Sm120a && self.sm_count <= 64)
+        self.sm == Sm::Sm121a || (self.sm == Sm::Sm120a && self.sm_count <= 84)
     }
 
     pub fn function(&self, name: &str) -> Result<&Function> {
@@ -1626,6 +1658,17 @@ mod tests {
             compute_host_kv_budget_from_envelope(Some(128 * GIB), Some(0), 1, 0),
             0
         );
+    }
+
+    #[test]
+    fn cgroup_headroom_subtracts_reclaimable_file_cache() {
+        const GIB: usize = 1usize << 30;
+        // 85 GiB cgroup filled with 80 GiB of reclaimable file cache + 4 GiB anon => 81 GiB headroom.
+        assert_eq!(cgroup_headroom_from_stats(85 * GIB, 84 * GIB, 80 * GIB), 81 * GIB);
+        // Unlimited cgroup v1 sentinel (>= 2^62) reports 0 (no limit).
+        assert_eq!(cgroup_headroom_from_stats(1usize << 62, 10 * GIB, 5 * GIB), 0);
+        // Reclaimable > usage saturates cleanly at full limit.
+        assert_eq!(cgroup_headroom_from_stats(64 * GIB, 4 * GIB, 8 * GIB), 64 * GIB);
     }
 }
 

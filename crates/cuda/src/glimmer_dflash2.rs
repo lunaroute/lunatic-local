@@ -10,7 +10,7 @@
 use crate::params::{GlimmerDf2Args, GlimmerElemArgs, QscQuantXArgs};
 use crate::qsc_cuda::{pdl_cfg, stream_bytes_per_block, QscLinear};
 use crate::runner::{env_flag, try_capture_graph};
-use crate::runtime::{copy_dtod_async, Context, DeviceBuffer, GraphExec, Kernels, MemBuffer, Sm, Stream};
+use crate::runtime::{copy_dtod_async, copy_uva_async, Context, DeviceBuffer, GraphExec, Kernels, MemBuffer, Sm, Stream};
 use crate::weights::upload_f32s;
 use anyhow::{ensure, Context as _, Result};
 use gguf::Gguf;
@@ -244,7 +244,7 @@ fn upload_small_proj_fast(
     let cols = e.dims[0] as usize;
     let rows = e.rows as usize;
     let sm_count = ctx.device().sm_count().unwrap_or(82).max(1) as u32;
-    let compact_bw = sm == Sm::Sm121a || (sm == Sm::Sm120a && sm_count <= 64);
+    let compact_bw = sm == Sm::Sm121a || (sm == Sm::Sm120a && sm_count <= 84);
     let quant_trunk = !matches!(fc_canon, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
     let want_q8 = ((compact_bw && fc_canon == Canonical::Nvfp4)
         || (env_flag("LUNATIC_DF2_Q8_CONV") && quant_trunk))
@@ -1235,7 +1235,9 @@ impl GlimmerDFlash2Cuda {
     }
 
     fn allow_w4a4_head(kernels: &Kernels) -> bool {
-        (kernels.is_compact_blackwell() || env_flag("LUNATIC_DF2_HEAD_W4A4")) && !env_flag("LUNATIC_DF2_HEAD_W4A16")
+        // Keep `W4A4` shortlist head on `Sm121a` (LPDDR5x); discrete `Sm120a` GDDR7 sees only 0.02 ms
+        // difference vs `W4A16` while `W4A16` preserves higher draft acceptance (+14.6% on 2x RTX 5070 Ti).
+        (kernels.sm == Sm::Sm121a || env_flag("LUNATIC_DF2_HEAD_W4A4")) && !env_flag("LUNATIC_DF2_HEAD_W4A16")
     }
 
     fn propose_mode_flags(kernels: &Kernels) -> u8 {
@@ -2403,10 +2405,9 @@ impl GlimmerDFlash2Cuda {
         if !self.mask_embed_ready {
             let row_bytes = self.cfg.h * 2;
             let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            copy_uva_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
             self.mask_embed_ready = true;
         }
-
         let frame = [pos as u32, anchor, pos as u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         self.d_frame.write_async(0, bytemuck::cast_slice(&frame), stream)?;
 
@@ -2568,7 +2569,7 @@ impl GlimmerDFlash2Cuda {
         if !self.mask_embed_ready {
             let row_bytes = self.cfg.h * 2;
             let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            copy_uva_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
             self.mask_embed_ready = true;
         }
         let default_tree_temp = if self.cfg.logit_scale < 0.5 {
@@ -3112,7 +3113,7 @@ impl GlimmerDFlash2Cuda {
         if !self.mask_embed_ready {
             let row_bytes = self.cfg.h * 2;
             let src = target_embed.ptr() + (self.cfg.mask_token_id as usize * self.cfg.h * 2) as u64;
-            copy_dtod_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
+            copy_uva_async(self.d_mask_embed.ptr(), src, row_bytes, stream)?;
             self.mask_embed_ready = true;
         }
 

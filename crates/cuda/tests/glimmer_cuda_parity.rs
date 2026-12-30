@@ -3174,7 +3174,7 @@ fn glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity() -> Result<()> 
         let eng_def = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
         let compact_bw = eng_def.sm == Sm::Sm121a
             || (eng_def.sm == Sm::Sm120a
-                && cuda::runtime::Device::get(0)?.sm_count().unwrap_or(82) <= 64);
+                && cuda::runtime::Device::get(0)?.sm_count().unwrap_or(82) <= 84);
         if compact_bw {
             assert_eq!(
                 eng_def.draft_conv_canonical(),
@@ -4737,8 +4737,12 @@ fn glimmer_w4a4_bf16_prefill_text_mm_and_dflash2_taps_parity() -> Result<()> {
     // (`LUNATIC_SUFFIX=0` so every acceptance comes strictly from the `DFlash-2` tree!)
     // and match plain `M = 1` greedy continuation after the `300`-token `W4A4 + BF16` prefill:
     let (spec_ids, spec_st, plain_ids) = {
-        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        unsafe {
+            std::env::set_var("LUNATIC_SUFFIX", "0");
+            std::env::set_var("LUNATIC_DF2_HEAD_W4A4", "1");
+        }
         let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        let _g_h4 = EnvVarGuard("LUNATIC_DF2_HEAD_W4A4");
         eng_w4a4.reset()?;
         let (s_ids, s_st) =
             eng_w4a4.chat_stream_with_prediction(&prompt_300, 32, None, None, &[], &mut |_| true)?;
@@ -5615,8 +5619,12 @@ fn glimmer_bf16_prefill_h_and_q256_fa3_text_mm_parity() -> Result<()> {
     // 32/32 `DFlash-2` tree greedy parity vs `--no-draft` after `300`-token `BF16` `d_h` prefill:
     let mut plain_eng = GlimmerCuda::open_default(&g, &sc, 512, 160, false, None, 0, Some(0))?;
     {
-        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        unsafe {
+            std::env::set_var("LUNATIC_SUFFIX", "0");
+            std::env::set_var("LUNATIC_DF2_HEAD_W4A4", "1");
+        }
         let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        let _g_h4 = EnvVarGuard("LUNATIC_DF2_HEAD_W4A4");
         eng.reset()?;
         let (spec_ids, spec_st) =
             eng.chat_stream_with_prediction(&prompt_300, 32, None, None, &[], &mut |_| true)?;
@@ -5986,8 +5994,9 @@ fn nvfp4_w4a16_greedy_argmax_single_launch_m256_matches_m1_row_by_row() -> Resul
     let stream = Stream::new(&ctx, 0)?;
     let kernels = Kernels::load_auto(&ctx, sm)?;
 
-    let vocab = 25088u32;
-    let unpadded_n = 25013usize;
+    // Ensure `gn128 = ceil(unpadded_n / 128) >= 4 * sm_count` so `want_sk == 1` holds across 36..84-SM Blackwell GPUs (incl. 70-SM RTX 5070 Ti).
+    let vocab = 25088u32.max((dev.sm_count()? as u32).saturating_mul(4) * 128);
+    let unpadded_n = (vocab as usize) - 75;
     let cols = 512usize;
     let max_m = 256usize;
     let tmp = tempfile::tempdir()?;

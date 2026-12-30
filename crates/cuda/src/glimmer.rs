@@ -1215,7 +1215,11 @@ impl GlimmerCuda {
         let syncs_per_step = (2 * cfg.n_layer as i32) + 4;
         let ctxs = [Context::primary(&dev0)?, Context::primary(&dev1)?];
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
-        let eff_chunk = chunk.clamp(16, 4096).min(ctx_aligned).max(16);
+        // On <=14 GiB cards (e.g. 12 GB RTX 5070), cap prefill chunk at 512 so TP=2 NVFP4 + DFlash-2
+        // fits comfortably (~10.5 GiB) without exhausting VRAM on 4096-row scratch.
+        let min_vram = dev0.total_mem().unwrap_or(0).min(dev1.total_mem().unwrap_or(0));
+        let vram_chunk_cap = if min_vram > 0 && min_vram <= 14 * (1usize << 30) { 512 } else { 4096 };
+        let eff_chunk = chunk.clamp(16, vram_chunk_cap).min(ctx_aligned).max(16);
         let small_slot = GLIMMER_MAX_VERIFY_M.saturating_mul(h).max(128);
         let bulk_slot = eff_chunk.max(GLIMMER_MAX_BURST_M).saturating_mul(h).max(small_slot);
         let mut comm = GlimmerTpComm::open(&ctxs, small_slot, bulk_slot, syncs_per_step)?;

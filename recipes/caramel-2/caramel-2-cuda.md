@@ -63,6 +63,7 @@ Warm server medians (5 runs after 1 warmup; `2.28 GiB` VRAM):
 | 48 kHz CUDA vocoder alone (`take0_patches.npy`) | `2.72 s` | **`6.59 ms`** (`413.0× RT`) | — | — | **`8.4×`** (`55.6 ms`) |
 
 - **1× NVIDIA RTX 5060 Ti 16GB (`sm_120a`, 36 SMs, `LUNATIC_CARAMEL_NO_FFMPEG=1`, `2.28 GiB` VRAM):** `steps=7, best_of=1` **`8.22× RT`** (`RTF 0.122`, `16.00 s` in `1.95 s`), `steps=16, best_of=1` **`4.27× RT`** (`RTF 0.234`, `16.64 s` in `3.90 s`), `steps=16, best_of=4` **`3.04× RT`** (`RTF 0.329`, `19.84 s` in `6.53 s`).
+- **1× NVIDIA RTX 5070 12GB (`sm_120a`, 48 SMs) / 1× RTX 5070 Ti 16GB (`70 SMs`):** `steps=7, b=1` **`12.79×` / `14.01× RT`**, `steps=16, b=1` **`6.94×` / `7.73× RT`**, `steps=16, b=4` **`4.11×` / `5.32× RT`**.
 
 ## Parity & ASR Round-Trip Verification
 - **MLX golden fixtures:** prefill `lm_h` `7.41e-3` / `res_h` `5.70e-3` rel-RMS; vocoder **`119.26 dB` SNR** vs `take0_wav.npy`, streaming vs buffered **`0.0` max diff**.

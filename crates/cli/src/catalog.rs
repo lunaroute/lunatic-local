@@ -400,7 +400,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
     },
     HardwareTarget {
         id: "nvidia-blackwell",
-        name: "NVIDIA Blackwell dGPU (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti · sm_120a)",
+        name: "NVIDIA Blackwell dGPU (RTX PRO 6000 / RTX 5090 / RTX 5070 Ti / RTX 5070 / RTX 5060 Ti · sm_120a)",
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
