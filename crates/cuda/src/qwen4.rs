@@ -11766,16 +11766,15 @@ impl Qwen4Cuda {
         let m = tree.len();
         ensure!((2..=16).contains(&m), "tree verify needs 2..=16 nodes (got {m})");
         self.stage_trunk_inputs_ex(&tree.tokens, pos0, false, true)?;
-        if let Some(_ple) = self.ple.as_ref() {
+        if let Some(ref ple) = self.ple {
             let prev_need = self.full_cfg.ple_ngram_size.saturating_sub(1) as usize;
             let full_heads = self.full_cfg.ple_n_heads as usize;
             self.scratch.tmp_ple_rows.resize(m * full_heads, 0);
             let mut ring = [0u32; 16];
-            let mut rlen = (self.hist().len()).min(prev_need);
+            let rlen = self.hist().len().min(prev_need);
             let hist = self.hist();
             ring[..rlen].copy_from_slice(&hist[hist.len() - rlen..]);
             for mi in 0..m {
-                // Ancestors of node `mi` (nearest first) up to `prev_need`, then the prompt tail.
                 // Chronological (oldest first): prompt tail, then the node's ancestors nearest-last.
                 let mut anc: Vec<u32> = Vec::with_capacity(prev_need);
                 let mut cur = tree.parent[mi];
@@ -11794,7 +11793,44 @@ impl Qwen4Cuda {
                     &mut self.scratch.tmp_ple_rows[mi * full_heads..(mi + 1) * full_heads],
                 );
             }
-            self.scratch.d_ple_rows.write(0, bytemuck::cast_slice(&self.scratch.tmp_ple_rows))?;
+            let all_rows = &self.scratch.tmp_ple_rows[..m * full_heads];
+            match ple {
+                CudaPleStore::VramSharded { head_start, local_heads, .. } => {
+                    let n_loc = m * *local_heads;
+                    let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_ple_rows.as_mut_slice()[..n_loc * 4]);
+                    for mi in 0..m {
+                        let base = mi * full_heads + *head_start;
+                        for h_i in 0..*local_heads {
+                            dst[mi * *local_heads + h_i] = all_rows[base + h_i] as i32;
+                        }
+                    }
+                    unsafe {
+                        self.scratch.d_ple_rows.write_from_ptr_async(0, self.scratch.h_ple_rows.as_ptr(), n_loc * 4, &self.stream)?;
+                    }
+                }
+                CudaPleStore::HostMmap { table } => {
+                    let t_io = std::time::Instant::now();
+                    let pe_dim = self.full_cfg.ple_emb_dim() as usize;
+                    let n_bytes = m * pe_dim * 2;
+                    let dst = bytemuck::cast_slice_mut::<u8, u16>(&mut self.scratch.h_ple_bf16.as_mut_slice()[..n_bytes]);
+                    table.gather_into_bf16(all_rows, dst)?;
+                    self.ple_io_secs += t_io.elapsed().as_secs_f64();
+                    unsafe {
+                        self.scratch.d_ple_emb_bf16.write_from_ptr_async(0, self.scratch.h_ple_bf16.as_ptr(), n_bytes, &self.stream)?;
+                    }
+                }
+                CudaPleStore::HostPread { table } => {
+                    let t_io = std::time::Instant::now();
+                    let pe_dim = self.full_cfg.ple_emb_dim() as usize;
+                    let n_bytes = m * pe_dim * 2;
+                    let dst = bytemuck::cast_slice_mut::<u8, u16>(&mut self.scratch.h_ple_bf16.as_mut_slice()[..n_bytes]);
+                    table.lock().unwrap().gather_into_bf16(all_rows, dst)?;
+                    self.ple_io_secs += t_io.elapsed().as_secs_f64();
+                    unsafe {
+                        self.scratch.d_ple_emb_bf16.write_from_ptr_async(0, self.scratch.h_ple_bf16.as_ptr(), n_bytes, &self.stream)?;
+                    }
+                }
+            }
         }
         let mut fr = [0u32; 56];
         fr[0] = pos0 as u32;

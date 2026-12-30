@@ -2105,18 +2105,20 @@ LF_KERNEL(q4_qsc_ple_conv_add, Q4QscPleArgs) {
 // history slot `9 - k + d` of `conv_state[frame[1]]`. Writes `res_hc[node] += gated[node] + silu(acc)`
 // for every node; never writes `conv_state`.
 LF_KERNEL(q4_qsc_ple_conv_add_tree, Q4QscPleArgs) {
+    if (a.m <= 0 || a.m > 16) return;
+    __shared__ int s_parent[17];
+    for (int i = (int)threadIdx.x; i < a.m; i += (int)blockDim.x) s_parent[i] = (int)a.frame[4 + i];
+    __syncthreads();
+
     int c = (int)blockIdx.x * 256 + (int)threadIdx.x;
     int ch = a.hc * a.n_embd;
-    if (c >= ch || a.m <= 0) return;
+    if (c >= ch) return;
 
     uint32_t src_slot = a.frame[1];
     int64_t snap_stride = (int64_t)ch * 9;
     int64_t sso = (int64_t)src_slot * snap_stride + (int64_t)c * 9;
     const float* cw = a.conv_w + (int64_t)c * 4;
     float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
-    __shared__ int s_parent[17];
-    for (int i = threadIdx.x; i < a.m; i += blockDim.x) s_parent[i] = (int)a.frame[4 + i];
-    __syncthreads();
 
     for (int m = 0; m < a.m; ++m) {
         // Ancestors up to 9 hops: `anc[k]` = node k hops up (-1 past the root).
