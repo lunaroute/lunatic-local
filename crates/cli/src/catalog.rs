@@ -349,8 +349,11 @@ const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
     "intel-arc",
 ];
 
-// MoE Qwen3.6 NVFP4 GGUF: CUDA plus Linux AMD RDNA 3/3.5 Vulkan (verified Qwen3.6-35B-A3B-NVFP4.gguf
-// with per-expert & shared-expert `.scale` companions on Radeon 890M; HF NVFP4 dirs stay CUDA-only).
+// MoE Qwen3.6 NVFP4 GGUF: CUDA plus Linux Vulkan — AMD RDNA 3/3.5 (verified Qwen3.6-35B-A3B-NVFP4.gguf
+// with per-expert & shared-expert `.scale` companions on Radeon 890M) and Intel Arc XMX (verified on
+// Arc B390 with the `.scale`-free 18.35 GiB `FreedomAISVR` NVFP4 GGUF; the 20.95 GiB `.scale` file
+// needs ~21.9 GiB resident and NVMe MoE streaming refuses per-expert `.scale` without pinned params,
+// so it does not fit a 23 GiB heap). HF NVFP4 dirs stay CUDA-only.
 const QWEN35_MOE_NVFP4_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -358,6 +361,7 @@ const QWEN35_MOE_NVFP4_HW: &[&str] = &[
     "nvidia-ampere",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
+    "intel-arc",
 ];
 
 const BLACKWELL_HW: &[&str] = &[
@@ -752,7 +756,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: QWEN35_MOE_NVFP4_HW,
-                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M) & Blackwell/GB10",
+                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M), Intel Arc B390 XMX (`.scale`-free 18.35 GiB FreedomAISVR file: 77 tok/s decode, 1,063 tok/s prefill) & Blackwell/GB10",
             },
             QuantEntry {
                 name: "UD-IQ2_M",
@@ -2293,6 +2297,9 @@ mod tests {
                 assert!(q.hardware_ids.contains(&hw), "{id}/NVFP4 must list {hw}");
             }
         }
+        let m36 = MODELS.iter().find(|m| m.id == "qwen36-35b-a3b").unwrap();
+        let q36 = m36.quants.iter().find(|q| q.name == "NVFP4").unwrap();
+        assert!(q36.hardware_ids.contains(&"intel-arc"), "qwen36-35b-a3b/NVFP4 must list intel-arc (MoE NVFP4 verified on Arc B390)");
         let m122 = MODELS.iter().find(|m| m.id == "qwen35-122b-a10b").unwrap();
         let q122 = m122.quants.iter().find(|q| q.name == "NVFP4").unwrap();
         assert!(!q122.hardware_ids.contains(&"amd-rdna-apu"), "qwen35-122b-a10b/NVFP4 is not verified on AMD");

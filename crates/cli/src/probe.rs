@@ -1848,6 +1848,10 @@ mod tests {
         assert!(e.status.runnable(), "qwen35-9b/NVFP4 on Intel Arc: {:?}", e.status);
         let e = row("qwen35-27b", "NVFP4");
         assert!(e.status.runnable(), "qwen35-27b/NVFP4 on Intel Arc: {:?}", e.status);
+        // MoE NVFP4 (Qwen3.6-35B-A3B) carries per-expert `.scale` hardware ids including intel-arc: the
+        // `.scale`-free 18.35 GiB FreedomAISVR GGUF runs resident on a 23 GiB heap (verified on Arc B390).
+        let e = row("qwen36-35b-a3b", "NVFP4");
+        assert!(e.status != FitStatus::TooLarge, "qwen36-35b-a3b/NVFP4 on Intel Arc: {:?}", e.status);
     }
 
     #[test]

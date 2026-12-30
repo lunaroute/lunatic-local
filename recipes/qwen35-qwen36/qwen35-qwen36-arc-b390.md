@@ -276,3 +276,37 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 - **UMA Stability:** Auto-enables `Q8_0` KV cache (`ctx > 8192`, MoE, or `n_embd >= 4096`) and caps
   27B dense prefill chunks to `128` tokens so every Vulkan submit stays safely below Linux `xe` DRM
   job timeouts.
+
+## MoE NVFP4 on Arc B390 (verified 2026-12-29)
+
+`Qwen3.5/3.6` MoE and `Qwen4` NVFP4 GGUF support (#295) runs on Intel Arc XMX too: the NVFP4 expert
+prefill uses `qwen4_moe_mm`'s XMX `8×16×16` branch and decode the int8 `gemv_nvfp4_id` kernel, with
+`qwen4_pf_ops` feeding BF16 SwiGLU intermediates.
+
+```bash
+hf download FreedomAISVR/Qwen3.6-35B-A3B-NVFP4-GGUF qwen3.6-35b-a3b-nvfp4.gguf \
+  --local-dir models/qwen36-35b-a3b-nvfp4-fai
+./target/release/lunatic-local serve models/qwen36-35b-a3b-nvfp4-fai/qwen3.6-35b-a3b-nvfp4.gguf \
+  --host 127.0.0.1 --port 18080 --ctx 4096
+```
+
+Measured on the 31 GiB laptop (`--ctx 4096`, warm, greedy; `--no-draft` unless noted):
+
+| Model (weights, layout) | Plan | 623-tok prefill | decode (32 tok, warm) |
+|---|---:|---:|---:|
+| `FreedomAISVR` `qwen3.6-35b-a3b-nvfp4.gguf` (18.35 GiB; 431 NVFP4 + 1 Q6_K + F32, **no `.scale` companions**) | resident (`non-pool 19,890 MiB` vs `safe budget 20,275 MiB`) | **1,063 tok/s** (`first_ms 586`) | **76.9 tok/s** (`13.0 ms/tok`; inline MTP default 77.4) |
+| `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (17.12 GiB, baseline) | resident | 984 tok/s (`first_ms 633`) | 34.4 tok/s (`29.1 ms/tok`) |
+
+So MoE NVFP4 is ~2.2× the decode speed and ~8 % the prefill of the `UD-IQ4_XS` MoE baseline on the
+Arc; answers are coherent ("the capital of France … Paris", "the fox").
+
+**Blocked on this 23 GiB heap — the `.scale`-companion NVFP4 GGUF (`knoopx/Qwen3.6-35B-A3B-NVFP4-GGUF`,
+20.95 GiB file, 280 NVFP4 tensors each with a `.scale`):**
+- with `--moe-stream off`: `MoE needs 23506489088 bytes, 20518640026 available (short by 2987849062)`
+  — the experts alone need ~21.9 GiB, more than the heap leaves after the rest of the model;
+- with the default `--moe-stream auto`: streaming is selected and refused by
+  `ExpsW::from_stream` — *"NVMe MoE streaming with per-expert NVFP4 .scale tensors requires pinned
+  expert params"* (the packed stream id word only carries the logical expert id when params are
+  pinned, which NVFP4's param size ratio does not trigger). That path was never exercised on the
+  60 GiB Radeon 890M (resident); enabling NVMe streaming for per-expert `.scale` NVFP4 is a
+  follow-up.
