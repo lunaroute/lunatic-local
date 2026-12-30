@@ -1896,7 +1896,9 @@ TTFT **`41,133 ms` → `587 ms` (`70.1×`)**, Turn-3 (`C = 1` solo) TTFT **`20,8
 (`39.7×`)**, all 3 turn answers byte-identical vs `LUNATIC_NO_BATCH_PREFIX=1`. Engine parity
 (`crates/model/tests/inkling_gpu.rs`, `inkling_gpu_batched_slot_prefix_reuse_and_hint`): **8/8 exact**
 on both slots after 270 decode steps wrapping the 256-entry SWA ring, plus pre-`<|message_model|>`
-split, `reset_state`, and `LUNATIC_NO_BATCH_PREFIX=1` checks.
+split, `reset_state`, and `LUNATIC_NO_BATCH_PREFIX=1` checks. Full Strix Point Inkling recipe
+(plain vs `dspark` Q8_0, `BurstEdit`, `mmproj` vision & `box`, 15K/30K NIAH, `--slots 4` scaling,
+and `--kv-snapshot`): [`recipes/inkling-2-mini/inkling-2-mini-rdna35.md`](../recipes/inkling-2-mini/inkling-2-mini-rdna35.md).
 
 ### Vulkan Environment Tuning Knobs
 
