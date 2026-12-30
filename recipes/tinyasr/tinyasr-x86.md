@@ -23,6 +23,7 @@ On x86_64, `lunatic-local` probes CPUID once and automatically selects the faste
 - `LUNATIC_TINYASR_MAX_PACKS=<N>` (default `2`, ~200 MiB RAM)
 - `LUNATIC_TINYASR_BEAM=<N>` (default `4`; `1` = greedy)
 - `LUNATIC_TINYASR_TIMING=1` (prints per-stage `vad`, `lid`, `load`, `mel`, `embed`, `stacks`, `dec` breakdown to stderr)
+- `LUNATIC_TINYASR_PARA=0` (disables `tinypar` paragraph / line-break formatting; on by default when `tinypar.tpar[.gz]` sits next to the packs)
 - `LUNATIC_TINYASR_CACHE=0` (disables the decompressed-file cache) / `LUNATIC_TINYASR_CACHE_DIR=<dir>` (override its directory): a `.gz` payload is gunzipped once and written atomically next to itself as `<name>.cache` (`en-ru-uk.tzf.gz` → `en-ru-uk.tzf.cache`, `silero_vad.onnx.gz` → `silero_vad.onnx.cache`, `tinylid.bin.gz` → `tinylid.bin.cache`); the cache is reused while it is at least as new as the `.gz` (a newer `.gz` invalidates it, a corrupt pack cache is rebuilt) and is never picked up as a pack (`*.tzf`/`*.tzf.gz` only) or a companion
 
 ---
@@ -32,7 +33,7 @@ On x86_64, `lunatic-local` probes CPUID once and automatically selects the faste
 ```bash
 # Download packs + companions (~105 MiB for 3 packs)
 mkdir -p models/tinyasr
-for f in silero_vad.onnx.gz tinylid.bin.gz en-ru-uk.tzf.gz fr-de.tzf.gz ko.tzf.gz; do
+for f in silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz en-ru-uk.tzf.gz fr-de.tzf.gz ko.tzf.gz; do
   curl -fsSL "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/$f" \
     -o "models/tinyasr/$f"
 done
@@ -150,6 +151,12 @@ First run after cache creation still decompresses (and writes the `.cache` files
 ### Live HTTP + Vulkan Nemotron-3-Diarization on the Arc B390
 
 `serve models/tinyasr --diarizer models/nemotron-3-diarization` (diariser on the iGPU, TinyASR on the CPU), `verbose_json + diarize=true` on `jfk.wav`: HTTP wall `0.17–0.20 s` warm (`elapsed_ms` 151–220, **49.9–73.1× RT**; `diar_ms` 18–43 ms on the Arc B390), 22 exact-timestamped words, `speakers = ["A"]`. The diariser loaded in 0.45 s (`189.7 MiB` f16).
+
+### Paragraphs (`tinypar`, TPAR4)
+
+`tinypar.tpar[.gz]` (790 KB) is a 4-layer int4 transformer over character-bag / lexicon / pause features that decides space vs `\n` vs `\n\n` at sentence boundaries of transcripts ≥ 300 characters (`crates/model/src/tinyasr/tinypar.rs`, ported from upstream `src/tinypar.rs` onto our `kernels::Packed` / `gemm_into`, full-file `format_all` mode). It is loaded from the pack directory by `TinyAsrEngine::load` (missing file = off; unreadable/foreign TPAR version = one warning and ignored). The `\n` / `\n\n` breaks are `join: true` pseudo-words: `text` gains paragraphs, the word list and timestamps are unchanged.
+
+Verified against the upstream crate on the real model (`TINYASR_DIR=$PWD/models/tinyasr cargo test -p model --lib tinyasr` → `tpar4_matches_upstream_reference_on_real_model`): the 5-sentence `tpar4_load_and_predict` probabilities match upstream (`p2 0.3300` on the Fortnite sentence etc.) and the 9-sentence `format_all` reference text is byte-identical (one `\n\n` after *“…took over half of all playtime.”*). End to end on a 67.7 s concatenated EN clip (jfk + two FLEURS + jfk + FLEURS, 8 pieces, 122 words, default 8 threads): `774 ms` (`87.4× RT`), one `\n\n` after *“…perspectives on particular issues.”*; `LUNATIC_TINYASR_PARA=0` gives the same text without newlines; HTTP `verbose_json` shows the paragraph with `words = 122` (breaks excluded). `jfk.wav` (145 chars < 300) is unchanged.
 
 ---
 

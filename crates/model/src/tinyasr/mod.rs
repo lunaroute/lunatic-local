@@ -8,6 +8,7 @@ pub mod lid;
 pub mod onnx;
 pub mod par;
 pub mod text;
+mod tinypar;
 pub mod tzf;
 pub mod vad;
 #[cfg(target_arch = "x86_64")]
@@ -366,6 +367,8 @@ pub struct TinyAsrEngine {
     available_langs: Vec<String>,
     vad: Vad,
     lid: Option<LidModel>,
+    /// Optional `tinypar.tpar[.gz]` paragraph / line-break model (transcripts >= 300 chars only).
+    para: Option<tinypar::TinyPar>,
     lru: PackLru<PackModel>,
     threads: usize,
     beam: usize,
@@ -411,6 +414,27 @@ impl TinyAsrEngine {
             None
         };
 
+        // Optional `tinypar` paragraph / line-break model (TPAR4, ~790 KB): a missing file just leaves
+        // paragraphs off; an unreadable/incompatible one warns and is ignored. `LUNATIC_TINYASR_PARA=0`
+        // disables it.
+        let para = match (&layout.para_path, std::env::var("LUNATIC_TINYASR_PARA").ok().as_deref()) {
+            (Some(pp), Some("0")) => None,
+            (Some(pp), _) => match read_maybe_gz_cached(pp) {
+                Ok(bytes) => match tinypar::TinyPar::from_bytes(&bytes) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("lunatic-local: tinypar {} ignored: {e}", pp.display());
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("lunatic-local: tinypar {} unreadable: {e:#}", pp.display());
+                    None
+                }
+            },
+            (None, _) => None,
+        };
+
         let mut available_langs: Vec<String> = Vec::new();
         for p in &layout.packs {
             for l in &p.langs {
@@ -446,6 +470,7 @@ impl TinyAsrEngine {
             available_langs,
             vad,
             lid,
+            para,
             lru: PackLru::new(max_packs),
             threads,
             beam,
@@ -575,9 +600,16 @@ impl TinyAsrEngine {
                 shared_vad_probs.as_deref(),
             )
         });
+        // Paragraph / line-break formatting (`tinypar`) for long finished recordings: inserts `\n` /
+        // `\n\n` pseudo-words at sentence boundaries; word text and timestamps are unchanged.
+        let words = match &self.para {
+            Some(para) => para.format_all(vec![words], &resolved_lang),
+            None => words,
+        };
         let full_text = text::assemble_text(&words);
         let word_ts: Vec<WordTimestamp> = words
             .iter()
+            .filter(|w| w.text != "\n" && w.text != "\n\n")
             .map(|w| WordTimestamp {
                 word: w.text.clone(),
                 start: w.start as f64,

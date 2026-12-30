@@ -1657,7 +1657,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "75-language INT4 Zipformer2/Zapformer CPU ASR (~30–38 MiB/pack), exact word timestamps (--diarizer), tinylid auto-LID & --lang a,b,c shortlist, dynamic LRU pack loading (LUNATIC_TINYASR_MAX_PACKS)",
+        features: "75-language INT4 Zipformer2/Zapformer CPU ASR (~30–38 MiB/pack), exact word timestamps (--diarizer), tinylid auto-LID & --lang a,b,c shortlist, tinypar paragraph/line-break formatting (≥ 300 chars), dynamic LRU pack loading (LUNATIC_TINYASR_MAX_PACKS)",
         quants: &[QuantEntry {
             name: "int4",
             weights_gib: 0.035,
