@@ -11963,7 +11963,7 @@ fn dense_verify_projections_match_cpu() -> Result<()> {
         let desc: Vec<u32> = [1, 0, m].into_iter().chain(0..m).collect();
         i_dense_dedup[m as usize] = upload(&mut keep, bytemuck::cast_slice(&desc))?;
     }
-    let i_ones_ws = upload_f32(&mut keep, gpu, &[1.0f32; 8]).unwrap();
+    let i_ones_ws = upload(&mut keep, bytemuck::cast_slice(&[1.0f32; 8]))?;
     let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_ones_ws, i_dense_dedup, exact: false, nax_rows: 8 };
     let base = keep.len();
     let half = |v: f32| half::f16::from_f32(v).to_le_bytes();
@@ -12041,7 +12041,7 @@ fn dense_verify_projections_match_cpu() -> Result<()> {
                 .map(|i| w[i % rows * k..][..k].iter().zip(&x[i / rows * k..][..k]).map(|(a, b)| a * b).sum())
                 .collect();
             let rms = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32).sqrt();
-            let dense = DenseW { ci, pi, canon, k: k as u32, rows: rows as u32, wht128: false };
+            let dense = DenseW { ci, pi, canon, k: k as u32, rows: rows as u32, wht128: false, ws: None };
             for m in [1u32, 2, 4, 8] {
                 // NaN-filled, so a row the grid misses fails.
                 let out = upload(&mut keep, bytemuck::cast_slice(&vec![f32::NAN; m as usize * rows]))?;
