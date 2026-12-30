@@ -2887,7 +2887,7 @@ impl GlimmerDFlash2Cuda {
                 )?;
             }
 
-            let allow_w4a4_kv_commit = kernels.is_compact_blackwell()
+            let allow_w4a4_kv_commit = kernels.sm.has_nvfp4_hw()
                 && take >= 128
                 && !need_q8
                 && !env_flag("LUNATIC_NO_W4A4_DF2_KV_COMMIT");
@@ -3203,7 +3203,7 @@ impl GlimmerDFlash2Cuda {
         let conv1_threads: u32 = if h > 4096 && (h % 512 == 0) { 512 } else { 256 };
         let n_layer = self.layers.len();
 
-        let allow_w4a4_df2_attn = kernels.is_compact_blackwell()
+        let allow_w4a4_df2_attn = kernels.sm.has_nvfp4_hw()
             && total_m >= 128
             && !env_flag("LUNATIC_NO_W4A4_DF2_ATTN");
 

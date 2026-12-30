@@ -1829,38 +1829,22 @@ impl QscLinear {
     }
 
     /// Returns whether `launch_prequant_w4a4` on a repacked `nvfp4_rep_sm120` matrix requires
-    /// prequantized `Q8_1_16` activations (`x_q8_ptr` / `x_ds_ptr`) at batch size `m`
+    /// Whether a repacked Blackwell `NVFP4` linear needs Q8 activation quantization at batch `m`
     /// (assuming `splitk_scratch >= x_need` is provided when `W4A4` / `MXFP8` are used).
-    /// On compact Blackwell (`Sm::Sm121a`, or `Sm::Sm120a` `<= 64` SMs), `W4A16` / `W4A4` cover `1 <= m <= 64`
-    /// and `MXFP8` / `128x128` `W4A4` cover `m >= 65`.
-    pub fn nvfp4_rep_needs_q8_for(kernels: &Kernels, m: usize) -> bool {
-        if !kernels.sm.has_nvfp4_hw()
+    /// On all Blackwell GPUs (`has_nvfp4_hw()`), `W4A16` covers `m <= 64` and `MXFP8` / `128x128`
+    /// `W4A4` cover `m >= 65`, so Q8 activation quantization is never needed unless opted out.
+    pub fn nvfp4_rep_needs_q8_for(kernels: &Kernels, _m: usize) -> bool {
+        !kernels.sm.has_nvfp4_hw()
             || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
             || crate::runner::env_flag("LUNATIC_NO_MXFP8_SM120")
             || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
-        {
-            return true;
-        }
-        if kernels.is_compact_blackwell() {
-            false
-        } else {
-            (33..256).contains(&m)
-        }
     }
 
-    pub fn nvfp4_rep_needs_q8(sm: Sm, m: usize) -> bool {
-        if !sm.has_nvfp4_hw()
+    pub fn nvfp4_rep_needs_q8(sm: Sm, _m: usize) -> bool {
+        !sm.has_nvfp4_hw()
             || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
             || crate::runner::env_flag("LUNATIC_NO_MXFP8_SM120")
             || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
-        {
-            return true;
-        }
-        if sm == Sm::Sm121a {
-            false
-        } else {
-            (33..256).contains(&m)
-        }
     }
 
     /// Returns `Some((x_fp4_ptr, x_sf_ptr))` inside `splitk_scratch` when `launch_prequant_w4a4(..., allow_w4a4_sm120 = true)`
@@ -1911,8 +1895,8 @@ impl QscLinear {
             && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64")
             && !crate::runner::env_flag("LUNATIC_W4A4_SMALLM128");
         self.nvfp4_rep_sm120
-            && kernels.is_compact_blackwell()
-            && (m >= 128 || small_ok)
+            && kernels.sm.has_nvfp4_hw()
+            && (m >= 128 || (kernels.is_compact_blackwell() && small_ok))
             && self.rows == 2 * n_ff
             && self.rows >= 8192
             && self.rows.is_multiple_of(128)
@@ -1930,7 +1914,8 @@ impl QscLinear {
     ) -> Option<(u64, u64)> {
         if m == 0
             || !self.nvfp4_rep_sm120
-            || !kernels.is_compact_blackwell()
+            || !kernels.sm.has_nvfp4_hw()
+            || (!kernels.is_compact_blackwell() && m < 128)
             || (self.cols % 64) != 0
             || crate::runner::env_flag("LUNATIC_NO_W4A4_SM120")
         {
@@ -1962,7 +1947,8 @@ impl QscLinear {
             return Ok(true);
         }
         if !self.nvfp4_rep_sm120
-            || !kernels.is_compact_blackwell()
+            || !kernels.sm.has_nvfp4_hw()
+            || (!kernels.is_compact_blackwell() && m < 128)
             || x_bf16_ptr == 0
             || (self.cols % 64) != 0
             || crate::runner::env_flag("LUNATIC_NO_W4A4_SM120")
@@ -2065,7 +2051,7 @@ impl QscLinear {
             || m > 512
             || self.rows == 0
             || !self.nvfp4_rep_sm120
-            || !kernels.is_compact_blackwell()
+            || !kernels.sm.has_nvfp4_hw()
             || x_bf16_ptr == 0
             || part_vals_ptr == 0
             || out_ids_ptr == 0
@@ -2268,7 +2254,7 @@ impl QscLinear {
         let tiles = gn128.saturating_mul(gm);
         let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
         let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
-        let want_sk = if m > 64 && tiles >= kernels.sm_count.saturating_mul(2) {
+        let want_sk = if tiles >= kernels.sm_count.saturating_mul(2) {
             1u32
         } else if kernels.sm_count >= 128 {
             sk_raw.max(2.min(max_sk))
@@ -2419,12 +2405,10 @@ impl QscLinear {
                 192usize
             } else if is_sm121a && crate::runner::env_flag("LUNATIC_W4A4_M32_TILED") {
                 16usize
-            } else if is_sm121a {
-                64usize
             } else {
-                32usize
+                64usize
             };
-            let mxfp8_min_m = if is_sm121a { 65usize } else { 256usize };
+            let mxfp8_min_m = 65usize;
             let already_nvfp4 = x_bf16_ptr == u64::MAX;
             let want_w4a4 = allow_w4a4_sm120
                 && kernels.sm.has_nvfp4_hw()

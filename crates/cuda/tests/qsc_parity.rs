@@ -3397,10 +3397,12 @@ fn qwen4_vocab_shape_q8p_screen_matches_unscreened_argmax() -> Result<()> {
 #[test]
 fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
     assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm121a, 68));
-    assert!(QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 68));
+    assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 68));
+    assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 64));
     assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 32));
     assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 256));
     assert!(QscLinear::nvfp4_rep_needs_q8(Sm::Sm86, 16));
+    assert!(QscLinear::nvfp4_rep_needs_q8(Sm::Sm89, 16));
 
     for &(arch, tbl) in cuda::CUBIN_TABLES {
         if arch == "sm_120a" || arch == "sm_121a" {
@@ -3692,7 +3694,7 @@ fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
                     nb_s += b * b;
                 }
                 let cos = dot / (na.sqrt() * nb_s.sqrt()).max(1e-30);
-                let is_mxfp8 = if kernels.is_compact_blackwell() { m >= 65 } else { m >= 256 };
+                let is_mxfp8 = m >= 65;
                 let min_cos = if allow_w4a4 {
                     0.995
                 } else if is_mxfp8 {

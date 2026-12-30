@@ -1592,7 +1592,7 @@ impl GlimmerCuda {
             .max(16);
         let shadow_total_bytes = swa_shadow_bytes.saturating_add(glob_shadow_bytes);
         let shadow_margin = if is_uma_sm121a { 2 * GIB } else { GIB };
-        let (mxfp8_kv_shadow, mxfp8_alloc_bytes) = if kernels.is_compact_blackwell()
+        let (mxfp8_kv_shadow, mxfp8_alloc_bytes) = if kernels.sm.has_nvfp4_hw()
             && !glob_kv_q8
             && cfg.head_dim == 128
             && free_after_prefix >= shadow_total_bytes.saturating_add(shadow_margin)
@@ -1804,7 +1804,7 @@ impl GlimmerCuda {
             .layers
             .first()
             .is_some_and(|l| l.w_o.nvfp4_rep_sm120);
-        if self.kernels.is_compact_blackwell() && trunk_nvfp4_rep && self.tp.is_none() {
+        if self.kernels.sm.has_nvfp4_hw() && trunk_nvfp4_rep && self.tp.is_none() {
             64
         } else {
             32
@@ -2524,7 +2524,7 @@ impl GlimmerCuda {
         const GL_TAP_POSTNORM_BF16_IN: i32 = 1 << 16;
         const GL_ELEM_FLAG_BF16_H: i32 = 1 << 17;
 
-        let w4a4_qkvg_prequant = if self.kernels.is_compact_blackwell()
+        let w4a4_qkvg_prequant = if self.kernels.sm.has_nvfp4_hw()
             && m >= 128
             && !need_q8
             && !env_flag("LUNATIC_NO_W4A4_ATTN_PREFILL")
@@ -2726,7 +2726,7 @@ impl GlimmerCuda {
         let group = nh / nkv;
         let toks_per_cta = (128 / group).max(1);
         let use_mxfp8_fa3 = paged_batch.is_none()
-            && self.kernels.is_compact_blackwell()
+            && self.kernels.sm.has_nvfp4_hw()
             && !self.glob_kv_q8
             && self.cfg.head_dim == 128
             && m >= 128
@@ -3349,7 +3349,7 @@ impl GlimmerCuda {
             };
             let bf16_ffn_gu = matches!(&lw.w_ffn_gu, DevGlimmerFfnGu::Fused(w) if w.nvfp4_rep_sm120)
                 && prequant_down.is_some()
-                && self.kernels.is_compact_blackwell()
+                && self.kernels.sm.has_nvfp4_hw()
                 && (m >= 128 || m <= 32)
                 && !env_flag("LUNATIC_NO_BF16_FFN_GU");
             let fused_gu_swiglu = bf16_ffn_gu
