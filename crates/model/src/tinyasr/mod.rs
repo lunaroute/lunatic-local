@@ -274,6 +274,93 @@ impl<T> PackLru<T> {
     }
 }
 
+/// Where a pack's TZF bytes come from: a plain `.tzf` (or a fresh decompressed cache) read via
+/// seeks, or freshly gunzipped bytes.
+enum PackSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// Decompressed-file cache path for a `.gz` file: `<name>.gz` -> `<name>.cache`
+/// (sibling, or in `LUNATIC_TINYASR_CACHE_DIR`). `None` when `LUNATIC_TINYASR_CACHE=0`.
+fn decompressed_cache_path(gz: &Path) -> Option<PathBuf> {
+    if std::env::var("LUNATIC_TINYASR_CACHE").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let fname = gz.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".gz").unwrap_or(fname);
+    if let Some(dir) = std::env::var_os("LUNATIC_TINYASR_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join(format!("{stem}.cache")));
+    }
+    Some(gz.with_file_name(format!("{stem}.cache")))
+}
+
+/// A cache file is reusable when it exists, is non-empty, and is at least as new as the `.gz`.
+fn cache_fresh(cache: &Path, gz: &Path) -> bool {
+    let (Ok(c), Ok(g)) = (std::fs::metadata(cache), std::fs::metadata(gz)) else {
+        return false;
+    };
+    if c.len() == 0 {
+        return false;
+    }
+    match (c.modified(), g.modified()) {
+        (Ok(cm), Ok(gm)) => cm >= gm,
+        _ => false,
+    }
+}
+
+fn write_decompressed_cache(cache: &Path, raw: &[u8]) {
+    if let Some(dir) = cache.parent() {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
+    let tmp = cache.with_extension(format!("cache.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, cache).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// `read_maybe_gz` with the same decompressed-file cache (used for the Silero VAD ONNX and tinylid).
+fn read_maybe_gz_cached(path: &Path) -> Result<Vec<u8>> {
+    let is_gz = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.ends_with(".gz"));
+    if !is_gz {
+        return read_maybe_gz(path);
+    }
+    let Some(cache) = decompressed_cache_path(path) else {
+        return read_maybe_gz(path);
+    };
+    if cache_fresh(&cache, path) {
+        if let Ok(b) = std::fs::read(&cache) {
+            return Ok(b);
+        }
+    }
+    let raw = read_maybe_gz(path)?;
+    write_decompressed_cache(&cache, &raw);
+    Ok(raw)
+}
+
+/// Source of a pack's TZF bytes. Decompresses a `.tzf.gz` once, writes the raw TZF to the cache
+/// file (`~150 ms` inflate per CLI run otherwise), and reuses it while it is newer than the `.gz`.
+/// A failed cache write just falls back to the in-memory bytes.
+fn pack_source(entry: &PackEntry) -> Result<PackSource> {
+    if !entry.is_gz {
+        return Ok(PackSource::File(entry.path.clone()));
+    }
+    let Some(cache) = decompressed_cache_path(&entry.path) else {
+        return Ok(PackSource::Bytes(read_maybe_gz(&entry.path)?));
+    };
+    if cache_fresh(&cache, &entry.path) {
+        return Ok(PackSource::File(cache));
+    }
+    let raw = read_maybe_gz(&entry.path)?;
+    write_decompressed_cache(&cache, &raw);
+    Ok(PackSource::Bytes(raw))
+}
+
 pub struct TinyAsrEngine {
     layout: TinyAsrLayout,
     available_langs: Vec<String>,
@@ -310,12 +397,12 @@ impl TinyAsrEngine {
                     layout.root.display()
                 )
             })?;
-        let vad_bytes = read_maybe_gz(&vad_path)?;
+        let vad_bytes = read_maybe_gz_cached(&vad_path)?;
         let vad = Vad::from_onnx(&vad_bytes)
             .with_context(|| format!("load Silero VAD {}", vad_path.display()))?;
 
         let lid = if let Some(ref lp) = layout.lid_path {
-            let bytes = read_maybe_gz(lp)?;
+            let bytes = read_maybe_gz_cached(lp)?;
             let mut m = LidModel::from_bytes(&bytes)
                 .with_context(|| format!("load tinylid {}", lp.display()))?;
             m.set_vad(&vad_bytes)?;
@@ -380,13 +467,21 @@ impl TinyAsrEngine {
     fn ensure_pack_loaded(&mut self, pack_idx: usize) -> Result<&PackModel> {
         if !self.lru.touch(pack_idx) {
             let entry = &self.layout.packs[pack_idx];
-            let model = if entry.is_gz {
-                let raw = read_maybe_gz(&entry.path)?;
-                PackModel::from_bytes(&raw)
-                    .with_context(|| format!("load TinyASR pack {}", entry.path.display()))?
-            } else {
-                PackModel::from_file(&entry.path)
-                    .with_context(|| format!("load TinyASR pack {}", entry.path.display()))?
+            let ctx = || format!("load TinyASR pack {}", entry.path.display());
+            let model = match pack_source(entry)? {
+                PackSource::File(p) if !entry.is_gz => {
+                    PackModel::from_file(&p).with_context(ctx)?
+                }
+                PackSource::File(p) => match PackModel::from_file(&p) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        // Corrupt/stale cache: re-decompress and rewrite it.
+                        let raw = read_maybe_gz(&entry.path)?;
+                        write_decompressed_cache(&p, &raw);
+                        PackModel::from_bytes(&raw).with_context(ctx)?
+                    }
+                },
+                PackSource::Bytes(raw) => PackModel::from_bytes(&raw).with_context(ctx)?,
             };
             self.lru.insert(pack_idx, model);
         }
@@ -547,6 +642,62 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf
+    }
+
+    #[test]
+    fn pack_source_caches_the_decompressed_tzf_and_revalidates_on_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_bytes = build_synthetic_tzf_header(b"TZF3", &["en", "ru", "uk"]);
+        let gz_path = dir.path().join("en-ru-uk.tzf.gz");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&plain_bytes).unwrap();
+        std::fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        let entry = PackEntry { path: gz_path.clone(), is_gz: true, langs: vec!["en".into()] };
+        // First call decompresses and writes the cache.
+        match pack_source(&entry).unwrap() {
+            PackSource::Bytes(b) => assert_eq!(b, plain_bytes),
+            PackSource::File(_) => panic!("expected freshly decompressed bytes on first load"),
+        }
+        let cache = decompressed_cache_path(&gz_path).unwrap();
+        assert_eq!(cache.file_name().unwrap().to_str(), Some("en-ru-uk.tzf.cache"));
+        assert_eq!(std::fs::read(&cache).unwrap(), plain_bytes);
+        // Second call reuses the cache file (no inflate).
+        match pack_source(&entry).unwrap() {
+            PackSource::File(p) => assert_eq!(p, cache),
+            PackSource::Bytes(_) => panic!("expected the cache file on the second load"),
+        }
+        // A newer .gz (mtime after the cache) invalidates it.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&gz_path).unwrap().set_modified(later).unwrap();
+        assert!(!cache_fresh(&cache, &gz_path));
+        match pack_source(&entry).unwrap() {
+            PackSource::Bytes(_) => {}
+            PackSource::File(_) => panic!("expected re-decompression after the .gz changed"),
+        }
+        // Empty cache is never fresh.
+        std::fs::write(&cache, b"").unwrap();
+        assert!(!cache_fresh(&cache, &gz_path));
+        // `read_maybe_gz_cached` reuses the same cache naming for the VAD / tinylid files.
+        let vad_gz = dir.path().join("silero_vad.onnx.gz");
+        let vad_raw = b"onnx-bytes".repeat(64);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&vad_raw).unwrap();
+        std::fs::write(&vad_gz, enc.finish().unwrap()).unwrap();
+        assert_eq!(read_maybe_gz_cached(&vad_gz).unwrap(), vad_raw);
+        let vad_cache = decompressed_cache_path(&vad_gz).unwrap();
+        assert_eq!(vad_cache.file_name().unwrap().to_str(), Some("silero_vad.onnx.cache"));
+        assert_eq!(std::fs::read(&vad_cache).unwrap(), vad_raw);
+        // A newer .gz invalidates the cache here too.
+        std::fs::File::options().write(true).open(&vad_gz).unwrap().set_modified(later).unwrap();
+        assert_eq!(read_maybe_gz_cached(&vad_gz).unwrap(), vad_raw);
+        // A plain pack is always read directly.
+        let plain = dir.path().join("fr-de.tzf");
+        std::fs::write(&plain, &plain_bytes).unwrap();
+        let pe = PackEntry { path: plain.clone(), is_gz: false, langs: vec!["fr".into()] };
+        match pack_source(&pe).unwrap() {
+            PackSource::File(p) => assert_eq!(p, plain),
+            PackSource::Bytes(_) => panic!("plain packs never decompress"),
+        }
     }
 
     #[test]

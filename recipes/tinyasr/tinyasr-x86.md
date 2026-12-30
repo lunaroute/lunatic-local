@@ -23,6 +23,7 @@ On x86_64, `lunatic-local` probes CPUID once and automatically selects the faste
 - `LUNATIC_TINYASR_MAX_PACKS=<N>` (default `2`, ~200 MiB RAM)
 - `LUNATIC_TINYASR_BEAM=<N>` (default `4`; `1` = greedy)
 - `LUNATIC_TINYASR_TIMING=1` (prints per-stage `vad`, `lid`, `load`, `mel`, `embed`, `stacks`, `dec` breakdown to stderr)
+- `LUNATIC_TINYASR_CACHE=0` (disables the decompressed-file cache) / `LUNATIC_TINYASR_CACHE_DIR=<dir>` (override its directory): a `.gz` payload is gunzipped once and written atomically next to itself as `<name>.cache` (`en-ru-uk.tzf.gz` → `en-ru-uk.tzf.cache`, `silero_vad.onnx.gz` → `silero_vad.onnx.cache`, `tinylid.bin.gz` → `tinylid.bin.cache`); the cache is reused while it is at least as new as the `.gz` (a newer `.gz` invalidates it, a corrupt pack cache is rebuilt) and is never picked up as a pack (`*.tzf`/`*.tzf.gz` only) or a companion
 
 ---
 
@@ -101,6 +102,54 @@ Measured via `tinyasr_live` on three real human speech clips (`PolyAI/minds14` E
 | HTTP `/v1/audio/transcriptions` warm auto-LID (DE) | 4 | 5.85 s | **29.9 ms** | **195.4× RT** | `verbose_json` |
 | HTTP `/v1/audio/transcriptions` warm auto-LID (KO) | 4 | 5.21 s | **49.9 ms** | **104.3× RT** | Zapformer `verbose_json` |
 | HTTP 2-speaker EN dialogue + auto-LID + **Vulkan Nemotron-3-Diarization** (warm) | 4 | 22.84 s | **181.1 ms** | **126.1× RT** | `speakers = 2`, `asr_enc = 80.2 ms`, `asr_dec = 43.3 ms`, `vulkan_diar = 28.4 ms` on Radeon 890M |
+
+---
+
+## 3b. Measured Performance — Intel Core Ultra X7 358H (Panther Lake, AVX2 + AVX-VNNI)
+
+Hardware: Intel Core Ultra X7 358H (16 cores / 16 threads, no SMT; **AVX2 + FMA + AVX-VNNI, no AVX-512**), 23 GiB Vulkan heap (Arc B390), `--release`, `beam = 4`. CPUID selects tier 3 **`avx2+vnni`** (256-bit `vpdpbusd`). Suffixes of the warm `[tinyasr]` line: `vad/mel/embed/stacks/dec`; `load` is the pack load inside `transcribe` (the CLI process itself also parses the VAD/tinylid companions and discovers packs).
+
+### SIMD tiers (`jfk.wav`, 11.00 s, `--lang en`, 4 threads, pack load excluded)
+
+| Tier | `total` incl. `load=152 ms` | Compute | `embed` | `stacks` | `dec` | Transcript |
+|---|---:|---:|---:|---:|---:|---|
+| `avx2+vnni` (default) | 289–292 ms | **137 ms** | 24 ms | 71 ms | 32 ms | identical |
+| `avx2` (`LUNATIC_ASR_VNNI=0`) | 314–318 ms | 163 ms | 28 ms | 90 ms | 36 ms | identical |
+| `scalar` (`LUNATIC_ASR_SIMD=scalar`) | 1,409–1,419 ms | 1,260 ms | 129 ms | 892 ms | 221 ms | identical |
+
+All three tiers produce the same transcript (*"And so my fellow Americans. Ask not what your country can do for you. Ask what you can do for your country."*); AVX-VNNI is **1.19×** over plain AVX2 on the encoder.
+
+### Threads (`jfk.wav`, warm pack, compute = `total − load`)
+
+| Threads | 1 | 2 | 4 *(default)* | 6 | 8 | 12 | 16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Compute | 218 ms | 160 ms | 139 ms | 127 ms | **114 ms** | 113 ms | 130 ms |
+| `dec` | 53 ms | 40 ms | 32 ms | 31 ms | 29 ms | 30 ms | 45–58 ms |
+
+`LUNATIC_ASR_THREADS=8` is **1.21×** the default 4; past 8 the decoder regresses (8–16 threads is all 16 physical cores here, no SMT to hide the beam-search barriers). 16 threads is slower than 4.
+
+### Decompressed-file cache (`LUNATIC_TINYASR_CACHE`)
+
+Without the cache, every CLI invocation (and every cold pack switch on a multi-pack directory) pays a ~150 ms gunzip of the 33–38 MiB `.tzf.gz` (plus the VAD/tinylid companions at startup). Measured on `jfk.wav`:
+
+| | `load` | `transcribe total` | CLI wall (process) |
+|---|---:|---:|---:|
+| `LUNATIC_TINYASR_CACHE=0` | 152 ms | 291 ms (37.7× RT) | 365 ms |
+| after cache (all files) | 42 ms | **180 ms (61.1× RT)** | **223 ms** (1.64×) |
+
+First run after cache creation still decompresses (and writes the `.cache` files): `en-ru-uk` 171 ms, `fr-de` 145 ms, `ko` 163 ms; after that `load` is 31–42 ms.
+
+### Multi-pack auto-LID (`tinylid`) on FLEURS clips (warm cache, no `--lang`)
+
+| Clip | Lang / Arch | Audio | `total` | RTFx | `lid` | `load` | Transcript |
+|---|---|---:|---:|---:|---:|---:|---|
+| `en_us-1671__row_000110.wav` | en / Zipformer2 | 10.02 s | 161 ms | 62.4× | 32 ms | 35 ms | *"Congress began funding the Obsinity Initiative in Fiscal 2005 …"* |
+| `de_de-1756__row_000453.wav` | de / Zipformer2 | 10.02 s | 166 ms | 60.4× | 37 ms | 31 ms | *"Am späten Sonntag kündigte der Präsident …"* |
+| `ko_kr-1670__row_000138.wav` | ko / Zapformer | 25.80 s | 562 ms | 45.9× | 73 ms | 38 ms | *"미국 지질조사국 천문지질학팀 …"* |
+
+### Live HTTP + Vulkan Nemotron-3-Diarization on the Arc B390
+
+`serve models/tinyasr --diarizer models/nemotron-3-diarization` (diariser on the iGPU, TinyASR on the CPU), `verbose_json + diarize=true` on `jfk.wav`: HTTP wall `0.17–0.20 s` warm (`elapsed_ms` 151–220, **49.9–73.1× RT**; `diar_ms` 18–43 ms on the Arc B390), 22 exact-timestamped words, `speakers = ["A"]`. The diariser loaded in 0.45 s (`189.7 MiB` f16).
 
 ---
 
