@@ -3327,6 +3327,17 @@ impl Qwen4DFlash2Gpu {
         }
     }
 
+    pub fn write_kv_snapshot(&self, gpu: &Gpu, bytes: &[u8]) -> Result<()> {
+        let rb = self.ring_bytes() as usize;
+        anyhow::ensure!(bytes.len() == self.kv_snapshot_bytes() as usize, "DFlash-2 kv snapshot size mismatch");
+        for i in 0..self.cfg.n_layer {
+            let off = i * 2 * rb;
+            gpu.write_buf(&self.keep[self.k_ring_idxs[i]], &bytes[off..off + rb])?;
+            gpu.write_buf(&self.keep[self.v_ring_idxs[i]], &bytes[off + rb..off + 2 * rb])?;
+        }
+        Ok(())
+    }
+
     pub fn reset_state(&self, gpu: &Gpu) -> Result<()> {
         let zeros = vec![0u8; self.ring_bytes() as usize];
         for i in 0..self.cfg.n_layer {

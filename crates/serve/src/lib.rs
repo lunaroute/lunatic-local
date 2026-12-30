@@ -2888,6 +2888,9 @@ impl Engine {
                 } else {
                     None
                 };
+                if let Err(e) = ig.restore_kv_snapshot(&gpu, dspark.is_some()) {
+                    eprintln!("Inkling: kv snapshot restore failed: {e:#}");
+                }
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|end_message|>") {
                     if v.len() == 1 {
@@ -3095,8 +3098,8 @@ impl Engine {
                 #[cfg(not(target_os = "macos"))]
                 {
                     let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(&g)?;
-                    let gl = model::glimmer_gpu::GlimmerGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
-                    let df2 = if n_draft > 0 {
+                    let mut gl = model::glimmer_gpu::GlimmerGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                    let mut df2 = if n_draft > 0 {
                         if let Some(df_path) = model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, draft_path) {
                             match model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu::open(&df_path, &g, &sc, &gpu, 256) {
                                 Ok(d) => {
@@ -3114,6 +3117,9 @@ impl Engine {
                     } else {
                         None
                     };
+                    if let Err(e) = gl.restore_kv_snapshot(&gpu, &sc, df2.as_mut()) {
+                        eprintln!("Glimmer: kv snapshot restore failed: {e:#}");
+                    }
                     let stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
                     (ModelGraph::GlimmerVk(Box::new(gl), df2), stops)
                 }
@@ -3554,6 +3560,9 @@ impl Engine {
             Backend::Vulkan { graph, gpu, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.save_kv_snapshot(gpu),
                 ModelGraph::Qwen35(q35, _) => q35.save_kv_snapshot(gpu),
+                ModelGraph::Inkling(ig, ds) => ig.save_kv_snapshot(gpu, ds.is_some()),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, df2) => gl.save_kv_snapshot(gpu, df2.as_ref()),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]

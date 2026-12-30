@@ -13,8 +13,8 @@
 #         with `kv_cache: true` so switching out saves its GPU KV bank to tmpfs
 #         (`/dev/shm/lunatic-kv/qwen4.kv`) and restores it on return.
 #       * `qwen36`  (lazy): Qwen3.6-35B-A3B UD-IQ4_XS, ctx 32768, `--slots 4`, `kv_cache: true` (20.63 GiB)
-#       * `glimmer` (lazy): Muse Glimmer 1.5 30B INT4-Q4_K + DFlash-2, ctx 16384 (~17.7 GiB)
-#       * `inkling` (lazy): Inkling-2-Mini UD-IQ4_XS + dspark, ctx 16384 (~15.8 GiB)
+#       * `glimmer` (lazy): Muse Glimmer 1.5 30B INT4-Q4_K + DFlash-2, ctx 16384, `kv_cache: true` (~17.7 GiB)
+#       * `inkling` (lazy): Inkling-2-Mini UD-IQ4_XS + dspark, ctx 16384, `kv_cache: true` (~15.8 GiB)
 #       * `dory2`   (lazy): Dory 2.0 4B (`--quant q4_1`), ctx 16384 (3.89 GiB)
 #   - Paths resolve from this file's directory (`../../models` -> repo-root `models/`).
 #
@@ -48,10 +48,12 @@ models:
     name: Muse Glimmer 1.5 30B
     path: ../../models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
     ctx: 16384
+    kv_cache: true
   inkling:
     name: Inkling-2-Mini
     path: ../../models/Inkling-2-Mini-UD-IQ4_XS.gguf
     ctx: 16384
+    kv_cache: true
     args:
       - "--draft"
       - "../../models/dspark-Inkling-2-Mini-Q8_0.gguf"

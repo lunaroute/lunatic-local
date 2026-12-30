@@ -15,7 +15,7 @@ use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::flint::dequant_gguf_row;
 use crate::glimmer_vk::GlimmerConfig;
 use crate::sample::{argmax, sample as sample_logits, sample_penalized, PresencePenalty, Rng, SampleCfg};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::flint::{pipe_flint_attn, PcFlintAttn};
 use kernels::glimmer::*;
@@ -23,11 +23,24 @@ use kernels::inkling::{pipe_gemm_kq, PcGemm};
 use kernels::qwen4::q4_op_push;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 const PF_CHUNK: usize = 256;
 const VERIFY_B: usize = 16;
 const DEC_SK: u32 = 8;
+
+fn gl_kv_snapshot_ident(path: &Path) -> [u64; 3] {
+    let md = std::fs::metadata(path).ok();
+    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
+}
 
 struct GlStep(usize, Vec<u8>, u32, u32, bool);
 
@@ -354,6 +367,8 @@ pub struct GlimmerGpu {
     i_pf_logits: usize,
     i_tap_f16: usize,
     i_dec_tap_f16: usize,
+    i_kv_swa: usize,
+    i_kv_glob: usize,
 
     pub i_lm_codes: usize,
     pub i_lm_params: usize,
@@ -386,6 +401,7 @@ pub struct GlimmerGpu {
     /// when it ends exactly here.
     df_prefix_len: usize,
     last_report: prefix_cache::PrefixReport,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 impl GlimmerGpu {
@@ -963,6 +979,8 @@ impl GlimmerGpu {
             i_pf_logits,
             i_tap_f16,
             i_dec_tap_f16,
+            i_kv_swa,
+            i_kv_glob,
             i_lm_codes,
             i_lm_params,
             lm_canon,
@@ -987,7 +1005,217 @@ impl GlimmerGpu {
             hist: Vec::new(),
             df_prefix_len: 0,
             last_report: prefix_cache::PrefixReport::default(),
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), gl_kv_snapshot_ident(&g.path))),
         })
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, gl_kv_snapshot_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3], df2_bytes: u64) -> Vec<u8> {
+        const MAGIC: u32 = u32::from_le_bytes(*b"GLKS");
+        const VERSION: u32 = 1;
+        let mut w = Vec::with_capacity(8 * 12);
+        let mut put = |v: u64| w.extend_from_slice(&v.to_le_bytes());
+        put(MAGIC as u64 | ((VERSION as u64) << 32));
+        for v in ident.into_iter().chain([
+            self.ctx as u64,
+            self.swa_ring_len as u64,
+            self.kv_q8 as u64,
+            self.cfg.n_swa_layers() as u64,
+            self.cfg.n_global_layers() as u64,
+            self.slot_stride_u32 as u64,
+            df2_bytes,
+        ]) {
+            put(v);
+        }
+        w
+    }
+
+    /// Dump live SWA + Global KV (and optional DFlash-2 KV ring) to `<path>.tmp`, then atomically
+    /// rename onto `<path>` so the next `serve` / proxy reload resumes without re-prefilling.
+    pub fn save_kv_snapshot(
+        &self,
+        gpu: &Gpu,
+        df2: Option<&crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
+    ) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let len = self.hist.len().min(self.pos as usize);
+        if len < prefix_cache::MIN_ANCHOR_LEN {
+            eprintln!("Glimmer: kv snapshot skipped: live history holds only {len} tokens");
+            return Ok(false);
+        }
+        let n_swa = self.cfg.n_swa_layers() as u64;
+        let n_glob = self.cfg.n_global_layers() as u64;
+        let row_bytes = self.slot_stride_u32 as u64 * 4;
+        let swa_rows = (len as u64).min(self.swa_ring_len as u64);
+        let swa_layer_bytes = swa_rows * row_bytes;
+        let glob_layer_bytes = len as u64 * row_bytes;
+        let df2_snap_bytes = df2.map_or(0, |d| d.kv_snapshot_bytes());
+        let has_df2_kv = df2.is_some() && self.df_prefix_len > 0 && self.df_prefix_len <= len;
+        let stage_bytes = swa_layer_bytes
+            .max(glob_layer_bytes)
+            .max(if has_df2_kv { df2_snap_bytes } else { 0 })
+            .max(16);
+        let stage = gpu.alloc_readback(stage_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&self.kv_snapshot_header(ident, df2_snap_bytes))?;
+        let mut hdr = Vec::with_capacity(32);
+        let df_len_saved = if has_df2_kv { self.df_prefix_len as u64 } else { 0 };
+        for v in [len as u64, swa_rows, df_len_saved, has_df2_kv as u64] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        out.write_all(&hdr)?;
+        out.write_all(bytemuck::cast_slice(&self.hist[..len]))?;
+
+        let swa_stride = self.swa_ring_len as u64 * row_bytes;
+        for l in 0..n_swa {
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_swa], l * swa_stride, &stage, 0, swa_layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..swa_layer_bytes as usize])?;
+            out.write_all(&buf[..swa_layer_bytes as usize])?;
+        }
+        let glob_stride = self.ctx as u64 * row_bytes;
+        for l in 0..n_glob {
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_glob], l * glob_stride, &stage, 0, glob_layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..glob_layer_bytes as usize])?;
+            out.write_all(&buf[..glob_layer_bytes as usize])?;
+        }
+        if has_df2_kv {
+            let df = df2.unwrap();
+            let mut items = Vec::with_capacity(df.cfg.n_layer * 2);
+            df.append_save_kv_items(&stage, &mut items);
+            gpu.run_items(&items, 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..df2_snap_bytes as usize])?;
+            out.write_all(&buf[..df2_snap_bytes as usize])?;
+        }
+        out.flush()?;
+        drop(out);
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        drop(stage);
+        drop(buf);
+        gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "Glimmer: wrote kv snapshot {} ({len} tokens, df2={}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            has_df2_kv,
+            size as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a live KV snapshot saved by the previous process (including optional DFlash-2 ring).
+    pub fn restore_kv_snapshot(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Sidecar,
+        mut df2: Option<&mut crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
+    ) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        let df2_snap_bytes = df2.as_deref().map_or(0, |d| d.kv_snapshot_bytes());
+        let header = self.kv_snapshot_header(ident, df2_snap_bytes);
+        let res = (|| -> Result<(Vec<u32>, usize, bool)> {
+            let mut pos = 0usize;
+            let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+                let s = bytes.get(*pos..pos.saturating_add(n)).context("truncated snapshot")?;
+                *pos += n;
+                Ok(s)
+            };
+            ensure!(take(&mut pos, header.len())? == header.as_slice(), "written for a different model, context, drafter or KV geometry");
+            let read_u64 = |pos: &mut usize| -> Result<u64> {
+                Ok(u64::from_le_bytes(take(pos, 8)?.try_into()?))
+            };
+            let len = read_u64(&mut pos)? as usize;
+            let swa_rows = read_u64(&mut pos)? as usize;
+            let df_len_saved = read_u64(&mut pos)? as usize;
+            let has_df2_kv = read_u64(&mut pos)? != 0;
+            let exp_swa_rows = len.min(self.swa_ring_len as usize);
+            ensure!(
+                len >= prefix_cache::MIN_ANCHOR_LEN
+                    && len <= self.ctx as usize
+                    && swa_rows == exp_swa_rows
+                    && df_len_saved <= len
+                    && (!has_df2_kv || df2.is_some()),
+                "invalid snapshot bounds len={len} swa={swa_rows} df={df_len_saved}"
+            );
+            let tokens: Vec<u32> = take(&mut pos, len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let n_swa = self.cfg.n_swa_layers();
+            let n_glob = self.cfg.n_global_layers();
+            let row_bytes = self.slot_stride_u32 as usize * 4;
+            let swa_layer_bytes = swa_rows * row_bytes;
+            let glob_layer_bytes = len * row_bytes;
+            let mut swa_slices = Vec::with_capacity(n_swa);
+            for _ in 0..n_swa {
+                swa_slices.push(take(&mut pos, swa_layer_bytes)?);
+            }
+            let mut glob_slices = Vec::with_capacity(n_glob);
+            for _ in 0..n_glob {
+                glob_slices.push(take(&mut pos, glob_layer_bytes)?);
+            }
+            let df_slice = if has_df2_kv {
+                Some(take(&mut pos, df2_snap_bytes as usize)?)
+            } else {
+                None
+            };
+            ensure!(pos == bytes.len(), "{} trailing bytes", bytes.len() - pos);
+
+            let swa_stride = self.swa_ring_len as u64 * row_bytes as u64;
+            for (l, data) in swa_slices.iter().enumerate() {
+                gpu.write_buf_at(&self.keep[self.i_kv_swa], l as u64 * swa_stride, data)?;
+            }
+            let glob_stride = self.ctx as u64 * row_bytes as u64;
+            for (l, data) in glob_slices.iter().enumerate() {
+                gpu.write_buf_at(&self.keep[self.i_kv_glob], l as u64 * glob_stride, data)?;
+            }
+            if let (Some(df), Some(df_bytes)) = (df2.as_deref_mut(), df_slice) {
+                df.write_kv_snapshot(gpu, df_bytes)?;
+                df.observe_tokens(gpu, sc, &tokens)?;
+            }
+            Ok((tokens, if has_df2_kv { df_len_saved } else { 0 }, has_df2_kv))
+        })();
+        match res {
+            Ok((tokens, df_len, has_df2)) => {
+                let n = tokens.len();
+                self.pos = n as u32;
+                self.hist = tokens;
+                self.df_prefix_len = df_len;
+                eprintln!(
+                    "Glimmer: restored kv snapshot {} ({n} tokens, df2={has_df2}, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / (1u64 << 20) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Glimmer: kv snapshot {} ignored: {e:#}", path.display());
+                Ok(false)
+            }
+        }
     }
 
     pub fn reset(&mut self) {
