@@ -83,6 +83,8 @@ pub mod qwen4_runner;
 #[cfg(feature = "cuda")]
 pub mod qwen4_weights;
 #[cfg(feature = "cuda")]
+pub mod rdma;
+#[cfg(feature = "cuda")]
 pub mod runner;
 #[cfg(feature = "cuda")]
 pub mod runtime;
