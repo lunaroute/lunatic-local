@@ -668,6 +668,7 @@ dependencies = [
  "bytemuck",
  "cancel",
  "crc32fast",
+ "flate2",
  "gguf",
  "half",
  "image",
