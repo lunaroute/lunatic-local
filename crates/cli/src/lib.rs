@@ -392,8 +392,8 @@ USAGE:
 
 DESCRIPTION:
   Synthesizes 24 kHz mono PCM16 WAV speech using Qwen3-TTS-12Hz (0.6B/1.7B Base X-vector
-  voice cloning or CustomVoice preset speakers). Accelerated on Apple Silicon Metal (macOS)
-  and NVIDIA CUDA (Linux), with a pure-Rust CPU FP32 reference oracle (`--cpu`).
+  voice cloning or CustomVoice preset speakers). Accelerated on Apple Silicon Metal (macOS),
+  Linux Vulkan (AMD RDNA / Intel Arc) and NVIDIA CUDA, with a pure-Rust CPU FP32 reference oracle (`--cpu`).
 
 OPTIONS:
   --out <FILE>                    Output WAV file path [default: out.wav]

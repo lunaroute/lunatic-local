@@ -8,7 +8,7 @@ const OWNED: &[&str] = &[
     "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
     "nemotron_decision_ops", "nemotron_decision_attn",
     "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk", "pee_mm_generic",
-    "voice_id_ops", "voice_id_fbank",
+    "voice_id_ops", "voice_id_fbank", "caramel_vk",
 ];
 
 // Shaders with a native `.metal` port: the `LUNATIC_*_NATIVE=0` fallback blob

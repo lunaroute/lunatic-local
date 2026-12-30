@@ -248,6 +248,21 @@ Measured on **Apple M4 Max (Metal 4 & Metal 3)**, `Q8_0` Talker/CP + `F16` Vocod
 | **`lunatic-local` `0.6B-CustomVoice` (`ryan`, Metal 4)** | **`66.6 ms`** | **`0.9 ms`** | `16.1 ms` | **`0.199`** | **`62.7 fps` (`5.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `76.0 ms` TTFA, `0.228` RTF (`54.8 fps`) |
 | **`lunatic-local` `1.7B-Base` (Metal 4)** | **`101.9 ms`** | **`1.1 ms`** | `38.7 ms` | **`0.249`** | **`50.2 fps` (`4.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `107.7 ms` TTFA, `0.264` RTF (`47.4 fps`) |
 
+### Caramel-2 Text-to-Speech (`1.1B`, 48 kHz) on Intel Arc Xe3 Vulkan (Arc B390)
+
+The Linux `gpu` build runs Caramel-2 through the Vulkan engine `model::caramel_vk` (`crates/model/src/caramel_vk/`, one GLSL module `crates/vk/shaders/caramel_vk.comp` with `OP` + workgroup-size specialization constants; 6 fixed bindings: f32 arena + 3 typeless views + vec4 views; the 2.20 GB `model.safetensors` uploaded once with 64-byte-aligned tensor subviews; FP32 activations, BF16 weights widened in-kernel, FP32 accumulation; no packed-half/MPP paths). No sidecar, no extra dependencies. Verified with `naklecha/caramel-2` on **Intel Core Ultra X7 358H / Arc B390 (ANV, 23.16 GiB heap)**, `lunatic-local speak models/caramel-2 "Hey there, this is Caramel speaking on the Intel Arc." --voice caramel-2-female --tone happy` (default 8-thread CPU):
+
+| Config | Audio | Engine time | RTF (RTFx) | Breakdown (prep / LM / flow / vocoder) |
+|---|---:|---:|---:|---|
+| `steps=7, best_of=1` | 4.16 s (104 frames) | **3.46 s** | **0.83 (1.20×)** | 63 ms / 659 ms / 2,248 ms / 282 ms |
+| `steps=16, best_of=1` | 3.68 s (92 frames) | 5.79 s | 1.57 (0.64×) | 60 ms / 568 ms / 4,766 ms / 250 ms |
+| `steps=16, best_of=4` | 3.84 s (96 frames) | 14.10 s | 3.67 (0.27×) | 61 ms / 1,251 ms / 11,408 ms / 1,121 ms |
+
+- **CPU FP32 oracle on the same host:** 2.56 s audio in 18.2 s (RTF 7.1, 0.14× RT) → Vulkan is **5.3× faster at `steps=7, best_of=1`**, 4.1× at `steps=16`.
+- **Parity:** prefill `lm_h` / `res_h` rel-rms `6.7e-3` / `5.5e-3` vs the MLX BF16 fixture; first two generated patches `9.2e-7` / `1.4e-5` vs the CPU oracle (same injected noise); batched-vs-single take0 `<= 5e-6`; flow velocity `<= 9.3e-7`; vocoder **116.9 dB SNR** vs the MLX fixture and stream == buffered `0.0`; greedy deterministic across calls; exact Cohere Transcribe round-trip ("Hey there, this is Caramel speaking on the Intel Arc.").
+- **HTTP** `serve models/caramel-2`: `/v1/audio/speech` WAV 200 and streamed PCM 200 (`X-Sample-Rate: 48000`), ASR round-trip of the HTTP WAV correct.
+- **Shape:** the flow decoder (12 estimator layers × 2 branches × 11 tokens × steps) dominates (65 % at `steps=7`, 82 % at `steps=16`); the F32 tiled GEMM reaches 460–970 GF/s on wide output rows (`m=22..88`) but the `N=1024, K=4096` down projection is parallelism-limited (~210 GF/s), so an XMX F16 cooperative-matrix GEMM (or a smaller-token-tile/split-K variant) is the next speed lever (M4 Metal: RTF 0.39 at `steps=7, best_of=1`). Tests: `caramel2_vk_kernels` (7 kernel parity tests vs CPU loops; linear `m = 1, 4, 11, 22, 44, 88`), `caramel2_vk` (8 engine tests incl. streaming).
+
 ### Caramel-2 Text-to-Speech (`1.1B`, 48 kHz) on Apple Silicon
 
 Native Apple Silicon Metal flow-matching TTS engine for `naklecha/caramel-2` (`crates/model/src/caramel/`, `crates/model/src/caramel_gpu/`, `crates/model/src/caramel.metal`, exposed through `lunatic-local speak`, `lunatic-local serve <caramel_dir>`, and `lunatic-tts`). Loads BF16 safetensors zero-copy via `mmap` (no sidecar), keeps an FP32 residual stream with packed FP16 activations for `M > 4` into zero-staging Metal 4 `mpp::tensor_ops::matmul2d` (`device bfloat × device half -> float`, fused `QkvProj`, fused `GateUpSwiglu` `BM=32`, single-template `o_f16`/`down_f16` `BM=32`, active on Apple9 M4 and Apple10+ M5 NAX; `LUNATIC_ENABLE_NAX=0` selects the Metal 3 `simdgroup_matrix` fallback), single-submit-per-patch flow recording, GPU-batched `best_of` candidate scoring + −16 LUFS mastering (with optional `ffmpeg` Opus round-trip), and a native Metal streaming vocoder (125.2 dB SNR vs MLX, bit-exact stream vs buffered). Recipe: [`recipes/caramel-2/caramel-2-apple-silicon.md`](../recipes/caramel-2/caramel-2-apple-silicon.md).

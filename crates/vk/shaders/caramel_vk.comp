@@ -1,0 +1,503 @@
+#version 460
+// Caramel-2 Vulkan compute kernels (FP32 activations + BF16 weights widened in-kernel, FP32
+// accumulation), a direct port of the Metal engine's op table (`crates/model/src/caramel.metal`).
+// One shader module for every op: `OP` (specialization constant 0) selects the op, constant 1 is
+// the workgroup size. Fixed bindings, every op passes the same 4 buffers:
+//   0: A  — the FP32 activation arena (`float[]`),
+//   1..3: B1/B2/B3 — typeless `uint[]` views of the op's weights / f32 tables / u32 aux buffers
+//         (f32 values via `uintBitsToFloat`, BF16 weights as `uint16` pairs in `B1`).
+// Ops (ids match `COps` in `crates/model/src/caramel_vk/mod.rs`):
+//   0 Linear (F32 x . BF16 W^T, m=1 8-row GEMV or 64x32 tiled GEMM), 1 RMSNorm (F32 out),
+//   2 RoPE (rotate-half, q/k), 3 KV write, 4 causal attention over the KV cache (one head per
+//   workgroup, 128 threads), 5 SwiGLU, 6 Add, 7 SiLU, 8 FSQ, 9 flow update, 10 SeqBuild,
+//   11 Concat2, 12 Embed, 13 BuildRows, 14 Concat2Rows, 15 CopyStrided,
+//   16 VocSnake, 17 VocDwConv (k=7 dilated), 18 VocPwConv (1x1), 19 VocConvT (k=2*stride),
+//   20 VocOutConv (k=7 + tanh).
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint OP = 0u;
+layout(constant_id = 1) const uint WG = 256u;
+
+layout(binding = 0) buffer A0 { float A[]; };
+layout(binding = 1) buffer A1 { uint B1[]; };
+layout(binding = 2) buffer A2 { uint B2[]; };
+layout(binding = 3) buffer A3 { uint B3[]; };
+layout(binding = 4) buffer A4 { vec4 W4[]; }; // vec4 view of the f32 weight buffer (vocoder ops)
+layout(binding = 5) buffer A5 { vec4 X4[]; }; // vec4 view of the f32 arena (vocoder ops)
+
+layout(push_constant) uniform PC {
+    uint n0;
+    uint n1;
+    uint n2;
+    uint n3;
+    uint n4;
+    uint n5;
+    uint o0;
+    uint o1;
+    uint o2;
+    uint o3;
+    uint o4;
+    float f0;
+    float f1;
+} p;
+
+shared vec4 shw4[16u * 9u]; // [kk][row group of 4] (32 output rows), stride 9 avoids bank conflicts
+shared vec2 shx2[16u * 17u]; // [kk][token pair] (32 tokens)
+shared float shred[512u];
+shared float shatt[128u];
+
+const float NEG_INF = -3.4028235e38;
+
+float bfw(uint i) {
+    uint w = B1[i >> 1u];
+    return uintBitsToFloat(((i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u)) << 16u);
+}
+float ld1(uint i) { return uintBitsToFloat(B1[i]); }
+float ld2(uint i) { return uintBitsToFloat(B2[i]); }
+void st1(uint i, float v) { B1[i] = floatBitsToUint(v); }
+void st2(uint i, float v) { B2[i] = floatBitsToUint(v); }
+float silu_f(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    if (OP == 0u) {
+        // ---- Linear: out[M][N] = x[M][K] . W[N][K]^T (+ bias at A[o2], accumulate on n3 bit 1) ----
+        uint K = p.n0, N = p.n1, M = p.n2;
+        bool has_bias = (p.n3 & 1u) != 0u;
+        bool accum = (p.n3 & 2u) != 0u;
+        if (M == 1u) {
+            // 8 output rows per 128-thread workgroup, 16 threads per row.
+            uint lr = t >> 4u;
+            uint lane = t & 15u;
+            uint r0 = gl_WorkGroupID.x * 8u + lr;
+            uint k4 = K & ~3u;
+            float acc = 0.0;
+            if (r0 < N) {
+                for (uint c = lane * 4u; c < k4; c += 64u) {
+                    uint wi = r0 * K + c;
+                    acc += bfw(wi) * A[p.o0 + c] + bfw(wi + 1u) * A[p.o0 + c + 1u]
+                         + bfw(wi + 2u) * A[p.o0 + c + 2u] + bfw(wi + 3u) * A[p.o0 + c + 3u];
+                }
+                for (uint c = k4 + lane; c < K; c += 16u) {
+                    acc += bfw(r0 * K + c) * A[p.o0 + c];
+                }
+            }
+            shred[lr * 16u + lane] = acc;
+            barrier();
+            if (lane == 0u && r0 < N) {
+                float s = 0.0;
+                for (uint j = 0u; j < 16u; ++j) s += shred[lr * 16u + j];
+                float v = s + (has_bias ? A[p.o2 + r0] : 0.0);
+                uint oi = p.o1 + r0;
+                A[oi] = accum ? A[oi] + v : v;
+            }
+            barrier();
+            return;
+        }
+        // Tiled GEMM (WG 128): 32 output rows x 32 tokens, BK = 16, vec4 weight / vec2 token
+        // shared reads: 4 rows x 2 tokens = 8 accumulators per thread.
+        uint r_base = gl_WorkGroupID.x * 32u;
+        uint n_base = gl_WorkGroupID.y * 32u;
+        uint rg = t >> 4u;  // 0..7 -> rows rg*4 .. +3
+        uint tg = t & 15u;  // 0..15 -> tokens tg*2, tg*2+1
+        vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+        for (uint k0 = 0u; k0 < K; k0 += 16u) {
+            // Weights: 32 rows x 16 k -> 8 threads per row, 2 k each.
+            uint wr = t >> 3u;       // 0..15 -> two rows wr and wr+16
+            uint wk = (t & 7u) * 2u; // 0,2,...,14
+            uint wrow0 = r_base + wr;
+            uint wrow1 = r_base + wr + 16u;
+            for (uint j = 0u; j < 2u; ++j) {
+                uint kk = wk + j;
+                uint gk = k0 + kk;
+                float v0 = (gk < K && wrow0 < N) ? bfw(wrow0 * K + gk) : 0.0;
+                float v1 = (gk < K && wrow1 < N) ? bfw(wrow1 * K + gk) : 0.0;
+                shw4[kk * 9u + (wr >> 2u)][wr & 3u] = v0;
+                shw4[kk * 9u + ((wr + 16u) >> 2u)][(wr + 16u) & 3u] = v1;
+            }
+            // Activations: 32 tokens x 16 k.
+            uint xrow0 = n_base + wr;
+            uint xrow1 = n_base + wr + 16u;
+            for (uint j = 0u; j < 2u; ++j) {
+                uint kk = wk + j;
+                uint gk = k0 + kk;
+                float v0 = (gk < K && xrow0 < M) ? A[p.o0 + xrow0 * p.n4 + gk] : 0.0;
+                float v1 = (gk < K && xrow1 < M) ? A[p.o0 + xrow1 * p.n4 + gk] : 0.0;
+                shx2[kk * 17u + (wr >> 1u)][wr & 1u] = v0;
+                shx2[kk * 17u + ((wr + 16u) >> 1u)][(wr + 16u) & 1u] = v1;
+            }
+            barrier();
+            for (uint kk = 0u; kk < 16u; ++kk) {
+                vec4 w = shw4[kk * 9u + rg];
+                vec2 x = shx2[kk * 17u + tg];
+                a0 += w.x * x;
+                a1 += w.y * x;
+                a2 += w.z * x;
+                a3 += w.w * x;
+            }
+            barrier();
+        }
+        float accv[8];
+        accv[0] = a0.x; accv[1] = a0.y;
+        accv[2] = a1.x; accv[3] = a1.y;
+        accv[4] = a2.x; accv[5] = a2.y;
+        accv[6] = a3.x; accv[7] = a3.y;
+        for (uint q = 0u; q < 4u; ++q) {
+            uint row = r_base + rg * 4u + q;
+            if (row >= N) continue;
+            float bv = has_bias ? A[p.o2 + row] : 0.0;
+            for (uint j = 0u; j < 2u; ++j) {
+                uint tok = n_base + tg * 2u + j;
+                if (tok >= M) continue;
+                float v = accv[q * 2u + j] + bv;
+                uint oi = p.o1 + tok * p.n5 + row;
+                A[oi] = accum ? A[oi] + v : v;
+            }
+        }
+        return;
+    }
+    if (OP == 1u) {
+        // ---- RMSNorm (F32 out; n3 bit 0: out at o1 instead of in place) ----
+        uint H = p.n0;
+        uint g = gl_WorkGroupID.x;
+        if (g >= p.n2 || t >= 256u) return;
+        uint base = p.o0 + g * H;
+        float ss = 0.0;
+        for (uint i = t; i < H; i += 256u) ss += A[base + i] * A[base + i];
+        shred[t] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s) shred[t] += shred[t + s];
+            barrier();
+        }
+        float inv = inversesqrt(shred[0] / float(H) + p.f0);
+        uint dst_off = ((p.n3 & 1u) != 0u) ? p.o1 : p.o0;
+        uint dbase = dst_off + g * H;
+        for (uint i = t; i < H; i += 256u) A[dbase + i] = A[base + i] * inv * bfw(i);
+        return;
+    }
+    if (OP == 2u) {
+        // ---- RoPE (rotate-half): q [M][2048] at o0, k [M][256] at o1, positions U (B3) ----
+        uint g = gl_WorkGroupID.x;
+        uint m = g / 18u;
+        uint h = g % 18u;
+        if (t >= 64u) return;
+        uint row = B3[p.o2 + m];
+        uint vbase = (h < 16u) ? (p.o0 + m * 2048u + h * 128u) : (p.o1 + m * 256u + (h - 16u) * 128u);
+        float a = A[vbase + t];
+        float b = A[vbase + t + 64u];
+        float cs = ld1(row * 128u + t);
+        float sn = ld2(row * 128u + t);
+        A[vbase + t] = a * cs - b * sn;
+        A[vbase + t + 64u] = b * cs + a * sn;
+        return;
+    }
+    if (OP == 3u) {
+        // ---- KV write: rows [M][256] (A at o0/o1) -> B1[o2], B2[o3] at slot U (B3)[o4] ----
+        uint g = gl_WorkGroupID.x;
+        uint n2 = max(p.n2, 1u);
+        uint blk = (g / n2) * p.n1;
+        uint slot = B3[p.o4 + g];
+        for (uint s = t; s < 256u; s += WG) {
+            st1(p.o2 + blk + slot * 256u + s, A[p.o0 + g * 256u + s]);
+            st2(p.o3 + blk + slot * 256u + s, A[p.o1 + g * 256u + s]);
+        }
+        return;
+    }
+    if (OP == 4u) {
+        // ---- Causal attention over the cache: one workgroup (128 threads) per (row, head) ----
+        uint g = gl_WorkGroupID.x;
+        uint m = g / 16u;
+        uint h = g % 16u;
+        uint kh = h / 8u;
+        uint n2 = max(p.n2, 1u);
+        uint blk = (m / n2) * p.n1;
+        uint qbase = p.o0 + m * 2048u + h * 128u;
+        uint kc = p.o1 + blk;
+        uint vc = p.o3 + blk;
+        uint n = B3[p.o4 + m] + 1u;
+        float scale = 0.08838834764831845;
+        if (t >= 128u) return;
+        float mx = NEG_INF;
+        for (uint j0 = 0u; j0 < n; j0 += 128u) {
+            uint j = j0 + t;
+            float sc = NEG_INF;
+            if (j < n) {
+                uint kb = kc + j * 256u + kh * 128u;
+                float d = 0.0;
+                for (uint i = 0u; i < 128u; ++i) d += A[qbase + i] * ld1(kb + i);
+                sc = d * scale;
+            }
+            shatt[t] = sc;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (t < s) shatt[t] = max(shatt[t], shatt[t + s]);
+                barrier();
+            }
+            mx = max(mx, shatt[0]);
+            barrier();
+        }
+        float acc = 0.0;
+        float total = 0.0;
+        for (uint j0 = 0u; j0 < n; j0 += 128u) {
+            uint j = j0 + t;
+            float e = 0.0;
+            if (j < n) {
+                uint kb = kc + j * 256u + kh * 128u;
+                float d = 0.0;
+                for (uint i = 0u; i < 128u; ++i) d += A[qbase + i] * ld1(kb + i);
+                e = exp(d * scale - mx);
+            }
+            shred[t] = e;
+            shatt[t] = e;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (t < s) shatt[t] += shatt[t + s];
+                barrier();
+            }
+            total += shatt[0];
+            for (uint jj = 0u; jj < 128u; ++jj) {
+                uint jg = j0 + jj;
+                if (jg < n) acc += shred[jj] * ld2(vc + jg * 256u + kh * 128u + t);
+            }
+            barrier();
+        }
+        A[p.o2 + m * 2048u + h * 128u + t] = acc / total;
+        return;
+    }
+    if (OP == 5u) {
+        // ---- SwiGLU: A[o2] = silu(A[o0]) * A[o1] ----
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0 * p.n1) A[p.o2 + i] = silu_f(A[p.o0 + i]) * A[p.o1 + i];
+        return;
+    }
+    if (OP == 6u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0 * p.n1) A[p.o0 + i] += A[p.o1 + i];
+        return;
+    }
+    if (OP == 7u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0) A[p.o0 + i] = silu_f(A[p.o0 + i]);
+        return;
+    }
+    if (OP == 8u) {
+        // ---- FSQ: bf16(round(tanh(x) * s) / s), round half away from zero like Rust f32::round ----
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0) {
+            float s = p.f0;
+            float z = tanh(A[p.o0 + i]) * s;
+            float r = sign(z) * floor(abs(z) + 0.5);
+            float v = clamp(r / s, -1.0, 1.0);
+            uint u = floatBitsToUint(v);
+            A[p.o0 + i] = uintBitsToFloat((u + 0x7FFFu + ((u >> 16u) & 1u)) & 0xFFFF0000u);
+        }
+        return;
+    }
+    if (OP == 9u) {
+        // ---- Flow update per take: x -= dt * (neg*st + w * (pos - neg*st)) ----
+        uint g = gl_WorkGroupID.x;
+        if (t >= 256u) return;
+        uint xr = p.o0 + g * 256u;
+        uint pr = p.o1 + g * p.n1 + p.n5;
+        uint nr = p.o1 + (p.n0 + g) * p.n1 + p.n5;
+        float pn = A[pr + t] * A[nr + t];
+        float nn = A[nr + t] * A[nr + t];
+        shred[t] = pn;
+        shred[t + 256u] = nn;
+        barrier();
+        if (t == 0u) {
+            float a = 0.0;
+            float b = 0.0;
+            for (uint i = 0u; i < 256u; ++i) {
+                a += shred[i];
+                b += shred[i + 256u];
+            }
+            shred[0] = a / (b + 1e-8);
+        }
+        barrier();
+        uint j = (p.n3 >= 0x80000000u) ? (p.n3 - 0x80000000u) : B1[p.n3];
+        float st = shred[0];
+        float w = A[p.n4 + 2u * j];
+        float dt = A[p.n4 + 2u * j + 1u];
+        float base = A[nr + t] * st;
+        A[xr + t] -= dt * (base + w * (A[pr + t] - base));
+        return;
+    }
+    if (OP == 10u) {
+        // ---- SeqBuild: flow input rows [B][11][H] from mu/t_emb/cond/xp ----
+        uint g = gl_WorkGroupID.x;
+        uint H = p.n1;
+        uint r = g / 11u;
+        uint tok = g % 11u;
+        uint b = (r < p.n0) ? r : r - p.n0;
+        uint d = p.o0 + g * H;
+        for (uint i = t; i < H; i += WG) {
+            float v = 0.0;
+            if (tok < 2u) {
+                if (r < p.n0) v = A[p.o1 + (b * 2u + tok) * H + i];
+            } else if (tok == 2u) {
+                uint j = (p.n3 >= 0x80000000u) ? (p.n3 - 0x80000000u) : B1[p.n3];
+                v = A[p.o2 + j * H + i];
+            } else if (tok < 7u) {
+                v = A[p.o3 + (b * 4u + tok - 3u) * H + i];
+            } else {
+                v = A[p.o4 + (b * 4u + tok - 7u) * H + i];
+            }
+            A[d + i] = v;
+        }
+        return;
+    }
+    if (OP == 11u) {
+        // ---- Concat2: dst [n0+n1][n2] = a (o0) | b (o1) ----
+        uint g = gl_WorkGroupID.x;
+        uint src = (g < p.n0) ? (p.o0 + g * p.n2) : (p.o1 + (g - p.n0) * p.n2);
+        uint d = p.o2 + g * p.n2;
+        for (uint i = t; i < p.n2; i += WG) A[d + i] = A[src + i];
+        return;
+    }
+    if (OP == 12u) {
+        // ---- Embed: A[o0][g][n0] = row U(B2)[o1 + g] of the BF16 table B1 ----
+        uint g = gl_WorkGroupID.x;
+        uint row = B2[p.o1 + g];
+        uint o = p.o0 + g * p.n0;
+        for (uint i = t; i < p.n0; i += WG) A[o + i] = bfw(row * p.n0 + i);
+        return;
+    }
+    if (OP == 13u) {
+        // ---- BuildRows: per-take row build [B][n1][H] ----
+        uint g = gl_WorkGroupID.x;
+        uint b = g / p.n1;
+        uint tok = g % p.n1;
+        uint H = p.n3;
+        uint src = (tok < p.n0) ? (p.o2 + tok * H)
+                                : (p.o3 + (b * (p.n1 - p.n0) + (tok - p.n0)) * H);
+        uint d = p.o0 + g * H;
+        for (uint i = t; i < H; i += WG) A[d + i] = A[src + i];
+        return;
+    }
+    if (OP == 14u) {
+        // ---- Concat2Rows: dst[row][2H] = [a[row] | c[row]] ----
+        uint idx = gl_GlobalInvocationID.x;
+        uint per_row = (p.n1 + 255u) / 256u;
+        uint row = idx / (2u * per_row);
+        if (row >= p.n0) return;
+        uint part = (idx / per_row) % 2u;
+        uint k = (idx % per_row) * 256u;
+        uint src = (part == 0u) ? (p.o0 + row * p.n1) : (p.o1 + row * p.n1);
+        uint d = p.o2 + row * p.n1 * 2u + part * p.n1;
+        for (uint i = k; i < min(k + 256u, p.n1); ++i) A[d + i] = A[src + i];
+        return;
+    }
+    if (OP == 15u) {
+        // ---- CopyStrided: per-take strided copy (n3 bit 31 selects src/dst aux row) ----
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx < p.n0 * p.n1) {
+            uint b = idx / p.n1;
+            uint i = idx % p.n1;
+            uint sel_src = 0u;
+            uint sel_dst = 0u;
+            if (p.n3 < 0x80000000u) sel_src = B1[p.n3];
+            else if (p.n3 < 0xFFFFFFFFu) sel_dst = B1[p.n3 - 0x80000000u];
+            A[p.o0 + (b * p.o2 + sel_dst) * p.n1 + i] = A[p.o1 + (b * p.o3 + sel_src) * p.n1 + i];
+        }
+        return;
+    }
+    if (OP == 16u) {
+        // ---- Vocoder Snake: x + sin(a*x)^2 / a, optional sr_scale (bit 0) ----
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0) {
+            uint c = i % p.n1;
+            float v = A[p.o0 + i];
+            if ((p.n3 & 1u) != 0u) v = v * ld1(p.o3 + c) + ld1(p.o4 + c);
+            float a = ld1(p.o2 + c);
+            float s = sin(a * v);
+            A[p.o1 + i] = v + (s * s) / (a + 1e-9);
+        }
+        return;
+    }
+    if (OP == 17u) {
+        // ---- Vocoder causal depthwise conv k=7, dilation n2, history [pad, C] at A[o2] ----
+        uint i = gl_GlobalInvocationID.x;
+        uint L = p.n0;
+        uint C = p.n1;
+        if (i < L * C) {
+            uint tt = i / C;
+            uint c = i % C;
+            uint dil = p.n2;
+            uint pad = p.n3;
+            float acc = ld1(p.o4 + c);
+            for (uint j = 0u; j < 7u; ++j) {
+                uint back = (6u - j) * dil;
+                float xv = (tt >= back) ? A[p.o0 + (tt - back) * C + c]
+                                        : A[p.o2 + (pad + tt - back) * C + c];
+                acc += ld1(p.o3 + c * 7u + j) * xv;
+            }
+            A[p.o1 + i] = acc;
+        }
+        return;
+    }
+    if (OP == 18u) {
+        // ---- Vocoder 1x1 conv: out[M][N] = x[M][K] . W[N][K]^T + bias (bit 1: accumulate) ----
+        uint K = p.n0, N = p.n1, M = p.n2;
+        uint r_base = gl_WorkGroupID.x * 32u;
+        uint n_base = gl_WorkGroupID.y * 64u;
+        uint r = r_base + (t & 31u);
+        uint m_grp = t >> 5u;
+        if (r_base >= N || n_base >= M || r >= N) return;
+        float b = ((p.n3 & 1u) != 0u) ? ld1(p.o3 + r) : 0.0;
+        uint k4 = K >> 2u;
+        uint w4 = (p.o2 + r * K) >> 2u;
+        for (uint dm = 0u; dm < 8u; ++dm) {
+            uint tok = n_base + m_grp * 8u + dm;
+            if (tok >= M) break;
+            uint x4 = (p.o0 + tok * K) >> 2u;
+            vec4 acc = vec4(0.0);
+            for (uint k = 0u; k < k4; ++k) acc += W4[w4 + k] * X4[x4 + k];
+            float v = acc.x + acc.y + acc.z + acc.w + b;
+            uint oi = p.o1 + tok * N + r;
+            A[oi] = ((p.n3 & 2u) != 0u) ? A[oi] + v : v;
+        }
+        return;
+    }
+    if (OP == 19u) {
+        // ---- Vocoder transposed conv (K = 2*stride): phase n4, x_pad[L+1, K] at A[o0] ----
+        uint K = p.n0, N = p.n1, M = p.n2, stride = p.n3, phase = p.n4;
+        uint r_base = gl_WorkGroupID.x * 32u;
+        uint n_base = gl_WorkGroupID.y * 64u;
+        uint r = r_base + (t & 31u);
+        uint m_grp = t >> 5u;
+        if (r_base >= N || n_base >= M || r >= N) return;
+        uint k4 = K >> 2u;
+        uint w_row = (2u * stride) * K;
+        uint wc = (p.o2 + r * w_row + phase * K) >> 2u;
+        uint wp = wc + stride * k4;
+        float b = ld1(p.o3 + r);
+        for (uint dm = 0u; dm < 8u; ++dm) {
+            uint l = n_base + m_grp * 8u + dm;
+            if (l >= M) break;
+            uint xp = (p.o0 + l * K) >> 2u;
+            uint xc = (p.o0 + (l + 1u) * K) >> 2u;
+            vec4 acc = vec4(0.0);
+            for (uint k = 0u; k < k4; ++k) acc += W4[wc + k] * X4[xc + k] + W4[wp + k] * X4[xp + k];
+            float v = acc.x + acc.y + acc.z + acc.w + b;
+            A[p.o1 + (l * stride + phase) * N + r] = v;
+        }
+        return;
+    }
+    if (OP == 20u) {
+        // ---- Vocoder final conv (k=7 over 32 channels, history at A[o2]) + tanh ----
+        uint t1 = gl_GlobalInvocationID.x;
+        if (t1 < p.n0) {
+            vec4 acc = vec4(0.0);
+            for (uint j = 0u; j < 7u; ++j) {
+                uint back = 6u - j;
+                uint xb = (t1 >= back) ? (p.o0 + (t1 - back) * 32u)
+                                       : (p.o2 + (6u + t1 - back) * 32u);
+                uint wb = p.o3 + j * 32u;
+                for (uint k = 0u; k < 8u; ++k) acc += W4[(wb >> 2u) + k] * X4[(xb >> 2u) + k];
+            }
+            A[p.o1 + t1] = tanh(acc.x + acc.y + acc.z + acc.w + ld1(p.o4));
+        }
+        return;
+    }
+}

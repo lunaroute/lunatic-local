@@ -2018,10 +2018,12 @@ mod tests {
             );
             assert_eq!(
                 rows.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
-                8,
-                "{} must list the four Qwen3-TTS presets x 2 quants",
+                9,
+                "{} must list the four Qwen3-TTS presets x 2 quants plus Caramel-2 (Vulkan)",
                 target
             );
+            let c = rows.iter().find(|e| e.model.id == "caramel-2").expect("caramel-2 on Vulkan");
+            assert!(c.status.runnable(), "caramel-2 on {target}: {:?}", c.status);
         }
     }
 

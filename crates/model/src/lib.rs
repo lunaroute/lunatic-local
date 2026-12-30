@@ -6,6 +6,8 @@ pub mod burst_draft;
 pub mod caramel;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub mod caramel_gpu;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+pub mod caramel_vk;
 pub mod cohere_asr;
 pub mod cohere_asr_cpu;
 #[cfg(feature = "vulkan")]
