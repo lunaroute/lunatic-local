@@ -22,7 +22,7 @@ use crate::cohere_asr::resolve_asr_device;
 use crate::glimmer_q4k::GlimmerTpEndpoints;
 use crate::params::{AsrOpArgs, FlintElemArgs, Q4ArgmaxArgs, QscMoeArgs};
 use crate::qsc_cuda::QscLinear;
-use crate::runner::{env_flag, sample_host_logits, CudaSampleCfg, CudaSpecStats};
+use crate::runner::{env_flag, sample_host_logits_with_presence, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Graph, GraphExec, Kernels, LaunchConfig,
     MemBuffer, Sm, Stream,
@@ -2400,10 +2400,14 @@ impl NemotronHCuda {
             return Ok((out, stats));
         }
 
-        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
+        let sampling = sample.filter(|(c, _)| !c.is_greedy());
         let greedy = sampling.is_none();
         let use_mtp = greedy && use_spec && self.has_mtp && !env_flag("NH_NO_MTP");
         let use_burst = greedy && use_spec && !env_flag("LUNATIC_NO_BURST") && model::suffix::suffix_enabled();
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size as usize,
+        );
 
         let t0 = Instant::now();
         let hit = self.restore_prefix_or_reset(prompt, false, use_mtp)?;
@@ -2413,8 +2417,9 @@ impl NemotronHCuda {
         let mut logits = Vec::new();
         if let Some((cfg, _)) = sampling {
             logits = self.read_logits()?;
-            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            next_tok = sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
         }
+        pp.record(next_tok);
         let _ = self.save_prefix_ckpt();
         stats.cached_tokens = hit;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -2611,10 +2616,11 @@ impl NemotronHCuda {
             if let Some((cfg, _)) = sampling {
                 self.advance_m1(next_tok, pos, HeadMode::LastLogits, false)?;
                 self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+                next_tok = sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
             }
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;

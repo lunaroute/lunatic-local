@@ -16,7 +16,7 @@ use crate::kv_snapshot::{self, Reader, Writer};
 use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::qwen35::{read_nvfp4_expert_scales, read_nvfp4_scalar_scale, scales_match};
-use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
+use crate::runner::{align256, env_flag, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event,
     GraphExec, HostKvMode, HostMappedBuffer, Kernels, KvBuf, LaunchConfig, MemBuffer, Sm, Stream,
@@ -2023,6 +2023,7 @@ pub fn can_gpu_row_sample(tp_is_single: bool, pp_stages: usize, cfg: &CudaSample
     tp_is_single
         && pp_stages == 1
         && cfg.temp > 0.0
+        && !cfg.has_presence_penalty()
         && std::env::var("LUNATIC_GPU_ROW_SAMPLE").ok().as_deref() != Some("0")
 }
 
@@ -9741,6 +9742,7 @@ impl Qwen4Cuda {
         // arbitrary 64/128-candidate subset). Everything else falls back to host sampling.
         std::env::var("LUNATIC_GPU_TP_SAMPLE").ok().as_deref() != Some("0")
             && cfg.temp > 0.0
+            && !cfg.has_presence_penalty()
             && cfg.temp <= 1.5
             && (1..=4).contains(&cfg.top_k)
     }
@@ -11162,7 +11164,7 @@ impl Qwen4Cuda {
                 ev_t0.record(&self.stream)?;
                 self.launch_trunk_body_batched(b, !any_sampled, Some(&mut prof))?;
                 if any_sampled {
-                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 }, 0))).collect();
                     self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)?;
                 }
                 let ev_t1 = Event::new_timed(&self.ctx)?;
@@ -11193,7 +11195,7 @@ impl Qwen4Cuda {
                     } else if let Some(ge) = try_capture_graph(&self.stream, || self.launch_trunk_body_batched(b, false, None))? {
                         self.batch_graphs_trunk.insert(b, ge);
                     }
-                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 }, 0))).collect();
                     self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)?;
                 } else if let Some(ge) = self.batch_graphs_greedy.get(&b) {
                     ge.launch(&self.stream)?;
@@ -11206,7 +11208,7 @@ impl Qwen4Cuda {
             } else {
                 self.launch_trunk_body_batched(b, !any_sampled, None)?;
                 if any_sampled {
-                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 }, 0))).collect();
                     self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)?;
                 }
             }
@@ -11413,7 +11415,7 @@ impl Qwen4Cuda {
                         t0
                     } else {
                         // Lead was sampled (`d_logits` row 0 has exact full logits), duplicate is greedy.
-                        let greedy_cfg = CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+                        let greedy_cfg = CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
                         self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[(greedy_cfg, 0)], self.scratch.d_argmax.ptr())?;
                         let mut id_bytes = [0u8; 4];
                         self.scratch.d_argmax.read(0, &mut id_bytes)?;
@@ -12051,16 +12053,21 @@ impl Qwen4Cuda {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         let mut stats = CudaSpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+        let mut pp = model::sample::PresencePenalty::new(
+            sample.map_or(0.0, |(sc, _)| sc.presence_penalty),
+            self.weights.local_vocab,
+        );
 
         let t0 = std::time::Instant::now();
         let (mut next_tok, _total) = self.prefill_mm(segs)?;
         let mut logits = Vec::new();
         if !greedy {
             logits = self.read_local_logits()?;
-            next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+            next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp);
         }
+        pp.record(next_tok);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.tok_hist.len();
@@ -12074,8 +12081,9 @@ impl Qwen4Cuda {
             } else {
                 self.advance_sampled(next_tok, pos, None)?;
                 self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+                crate::runner::sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp)
             };
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -12265,7 +12273,7 @@ impl Qwen4Cuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let mut stats = CudaSpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         if let Some((sc, seed)) = sample {
             if !greedy && can_gpu_row_sample(self.tp_ep.is_none(), self.pp.pp_stages, sc) {
                 let t0 = std::time::Instant::now();
@@ -12296,6 +12304,10 @@ impl Qwen4Cuda {
             }
         }
         let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+        let mut pp = model::sample::PresencePenalty::new(
+            sample.map_or(0.0, |(sc, _)| sc.presence_penalty),
+            self.weights.local_vocab,
+        );
 
         let t0 = std::time::Instant::now();
         let with_mtp = self.has_mtp && self.mtp_is_synced();
@@ -12303,8 +12315,9 @@ impl Qwen4Cuda {
         let mut logits = Vec::new();
         if !greedy {
             logits = self.read_local_logits()?;
-            next_tok = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+            next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp);
         }
+        pp.record(next_tok);
         let prompt_end_len = self.tok_hist.len();
         let _ = self.save_prefix_ckpt_kind(with_mtp, prefix_cache::AnchorKind::PromptEnd, true);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -12320,8 +12333,9 @@ impl Qwen4Cuda {
             } else {
                 self.advance_sampled(next_tok, pos, None)?;
                 self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+                crate::runner::sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp)
             };
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -13908,9 +13922,9 @@ mod tests {
 
     #[test]
     fn qwen4_gpu_row_sample_accepts_default_qwen4_and_openai_sampling_on_tp1() {
-        let qwen_def = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
-        let oai_def = CudaSampleCfg { temp: 0.7, top_k: 0, top_p: 0.95, min_p: 0.0 };
-        let greedy = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let qwen_def = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        let oai_def = CudaSampleCfg { temp: 0.7, top_k: 0, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        let greedy = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
         assert!(super::can_gpu_row_sample(true, 1, &qwen_def));
         assert!(super::can_gpu_row_sample(true, 1, &oai_def));
         assert!(!super::can_gpu_row_sample(true, 1, &greedy));

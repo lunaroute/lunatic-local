@@ -615,6 +615,7 @@ fn glimmer_multislot_paged_decode_matches_single_slot_and_is_slot_order_invarian
                 top_k: 20,
                 top_p: 0.95,
                 min_p: 0.0,
+                presence_penalty: 0.0,
             };
             let samp_a = [
                 Some((samp_cfg, 0x1111_2222_3333_4444)),
@@ -1357,6 +1358,7 @@ fn glimmer_multislot_batched_dflash2_greedy_and_sampled_parity() -> Result<()> {
         top_k: 64,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let samps = [
         Some((samp_cfg, 0x1111_2222_3333_4444)),
@@ -1867,6 +1869,7 @@ fn glimmer_multislot_batched_tree_sampled_and_mixed_parity() -> Result<()> {
         top_k: 8,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let samps_mix = [None, Some((samp_cfg, 42u64))];
     let samps_pure = [Some((samp_cfg, 42u64)), Some((samp_cfg, 99u64))];

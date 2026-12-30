@@ -1739,6 +1739,7 @@ fn glimmer_mm_prefill_and_dflash2_tree_parity() {
         top_k: 32,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let (sampled_ids, sampled_stats) =
         tree_eng.chat_stream_mm(&segs, 16, Some((&scfg, 42u64)), &mut |_| true).unwrap();

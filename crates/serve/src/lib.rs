@@ -28,6 +28,7 @@ fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
         top_k: cfg.top_k as usize,
         top_p: cfg.top_p,
         min_p: cfg.min_p,
+        presence_penalty: cfg.presence_penalty,
     };
     (params, seed)
 }
@@ -35,7 +36,7 @@ fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
 #[cfg(all(test, feature = "cuda"))]
 #[test]
 fn cuda_request_keeps_sampling_parameters_and_seed() {
-    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
+    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 1.5 };
     for seed in [0, 37, u64::MAX] {
         let (params, first) = cuda_sample(&cfg, seed);
         assert_eq!(first, seed);
@@ -43,6 +44,7 @@ fn cuda_request_keeps_sampling_parameters_and_seed() {
         assert_eq!(params.top_k, cfg.top_k as usize);
         assert_eq!(params.top_p, cfg.top_p);
         assert_eq!(params.min_p, cfg.min_p);
+        assert_eq!(params.presence_penalty, cfg.presence_penalty);
     }
 }
 
@@ -3598,7 +3600,6 @@ impl Engine {
     }
 
     /// Whether this engine applies OpenAI-style `presence_penalty` (`-2.0..=2.0`) during generation.
-    /// Supported on all Vulkan and Metal text models; CUDA on-GPU samplers fail closed until wired.
     pub fn supports_presence_penalty(&self) -> bool {
         if self.is_decision_only() {
             return false;
@@ -3606,6 +3607,15 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { .. } => true,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph, .. } => matches!(
+                graph,
+                CudaGraph::Engine(_)
+                    | CudaGraph::Glimmer(_)
+                    | CudaGraph::NemotronH { .. }
+                    | CudaGraph::Hunyuan(_)
+                    | CudaGraph::Dory2(_)
+            ),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -4772,7 +4782,7 @@ impl Engine {
                 Backend::Cuda { graph: runner, .. } => {
                     let cuda_sc = sample.map(|(cfg, seed)| cuda_sample(cfg, seed));
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                    let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                    let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
                     let mut auto_views: Vec<Vec<u32>> = Vec::new();
                     let skip_auto_views = runner.is_glimmer() && runner.has_draft();
                     let eff_views: &[Vec<u32>] = if greedy && model::suffix::suffix_enabled() {
@@ -7224,6 +7234,7 @@ pub fn drain_generation_queue(
                                             top_k: c.top_k as usize,
                                             top_p: c.top_p,
                                             min_p: c.min_p,
+                                            presence_penalty: c.presence_penalty,
                                         },
                                         *seed,
                                     )

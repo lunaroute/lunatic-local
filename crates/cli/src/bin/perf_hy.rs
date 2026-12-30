@@ -251,7 +251,7 @@ fn main() -> Result<()> {
             tok.encode(&prompt_text)?
         };
         let cuda_sample = if sample_temp > 0.0 {
-            Some(cuda::CudaSampleCfg { temp: sample_temp, top_k: 0, top_p: 0.95, min_p: 0.0 })
+            Some(cuda::CudaSampleCfg { temp: sample_temp, top_k: 0, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 })
         } else {
             None
         };

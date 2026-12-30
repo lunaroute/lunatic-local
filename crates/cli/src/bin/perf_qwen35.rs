@@ -47,7 +47,7 @@ fn main() -> Result<()> {
         let max_ppl = flag_u("--max-tokens", 256);
         let do_sampled = has("--sampled");
         let verify_mtp = has("--verify-mtp-parity");
-        let sample_cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let sample_cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
         let sample = do_sampled.then_some((&sample_cfg, 42u64));
 
         let t0 = Instant::now();

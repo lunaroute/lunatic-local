@@ -108,7 +108,7 @@ fn dspark_clamps_cleanly_near_ctx_limit_and_sink_early_stop() -> Result<()> {
 
     // 3. Non-greedy SampleCfg sampling works deterministically for a fixed seed
     tight.reset()?;
-    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05, presence_penalty: 0.0 };
     let (s1, _) = tight.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
     tight.reset()?;
     let (s2, _) = tight.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
@@ -125,7 +125,7 @@ fn sampled_generate_stream_rejects_ctx_overflow_cleanly_and_skips_mtp_taps() -> 
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let mut gpu = InklingCuda::open(dir.path(), 16, 16, true)?;
-    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+    let scfg = CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05, presence_penalty: 0.0 };
 
     // 17-token prompt on ctx=16 with temp=0.7 must fail BEFORE mutating slot.pos!
     let too_long: Vec<u32> = (0..17u32).collect();
@@ -148,7 +148,7 @@ fn dspark_and_m1_sampled_gpu_are_bit_identical_across_rejections() -> Result<()>
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
     let prompt: Vec<u32> = vec![3, 14, 15, 92, 65, 35, 89, 79, 32, 38];
-    let scfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.02 };
+    let scfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
 
     let mut spec = InklingCuda::open_with_cuda_opts(dir.path(), 256, 32, cuda::CudaOpts::fast(true))?;
     let mut plain = InklingCuda::open_with_cuda_opts(dir.path(), 256, 32, cuda::CudaOpts::fast(false))?;
@@ -532,7 +532,7 @@ fn multi_slot_ragged_prefill_and_batched_decode_match_single_slot_oracle() -> Re
     for sl in 0..4 {
         fast_multi.reset_seq_slot(sl)?;
     }
-    let scfg = cuda::CudaSampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.0 };
+    let scfg = cuda::CudaSampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let s_reqs: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = (0..4)
         .map(|sl| (sl, prompts[0].as_slice(), Some((scfg, 1000 + sl as u64 * 7919))))
         .collect();

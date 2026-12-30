@@ -86,6 +86,7 @@ mod tests {
             top_k: 20,
             top_p: 0.95,
             min_p: 0.0,
+            presence_penalty: 0.0,
         };
         verify_host_rejection_marginal(&cfg)
     }
@@ -399,7 +400,7 @@ fn run_cuda(
         let mut spec_outs = Vec::with_capacity(prompts.len());
         let sample_ref = if verify_sampled {
             Some((
-                cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 },
+                cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
                 42u64,
             ))
         } else {
@@ -706,7 +707,7 @@ OPTIONS:
             };
             let chunk = flag_u32("--chunk", default_chunk as u32) as usize;
             let cuda_sample = (temp > 0.0).then_some((
-                cuda::CudaSampleCfg { temp, top_k: 20, top_p: 0.95, min_p: 0.0 },
+                cuda::CudaSampleCfg { temp, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
                 seed,
             ));
             return run_cuda(

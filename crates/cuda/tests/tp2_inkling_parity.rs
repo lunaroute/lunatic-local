@@ -350,7 +350,7 @@ fn tp2_inkling_sampled_spec_and_m1_fallback_stay_rank_locked_and_deterministic()
     }
     let dir = tempfile::tempdir()?;
     cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
-    let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 16, top_p: 0.95, min_p: 0.02 };
+    let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 16, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
     let prompt: Vec<u32> = (0..24).map(|i| ((i * 7 + 5) % 180 + 2) as u32).collect();
 
     for with_spec in [true, false] {

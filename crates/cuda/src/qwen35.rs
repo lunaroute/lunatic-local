@@ -10,7 +10,7 @@
 use crate::draft_tree::{build_q35_best_first_tree, build_q35_tree_from_selector_parents, q35_tree_max_branches, DraftTree};
 use crate::params::{FlintElemArgs, FlintMoeArgs, Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4QsaArgs};
 use crate::qsc_cuda::{pdl_cfg, QscLinear, QscMoeExperts, QscMoeScratch};
-use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
+use crate::runner::{align256, env_flag, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, memset_zero_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig,
     MemBuffer, Sm, Stream,
@@ -4891,12 +4891,17 @@ impl Qwen35Cuda {
         let t0 = std::time::Instant::now();
         let (mut next_tok, _total) = self.prefill_mm(segs)?;
         let mut rng = sample.map(|(_, s)| s).unwrap_or(1);
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let sampling = sample.filter(|(cfg, _)| !cfg.is_greedy());
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.weights.local_vocab,
+        );
         let mut logits = Vec::new();
         if let Some((cfg, _)) = sampling {
             logits = self.read_local_logits()?;
-            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
         }
+        pp.record(next_tok);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         if max_new == 0 || !sink(next_tok) {
@@ -4909,10 +4914,11 @@ impl Qwen35Cuda {
             if let Some((cfg, _)) = sampling {
                 self.advance_m1(next_tok, pos, Head::LastLogits)?;
                 self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+                next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
             }
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -5141,8 +5147,13 @@ impl Qwen35Cuda {
     ) -> Result<CudaSpecStats> {
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
-        let use_gpu_sample = sampling.is_some() && self.tp_ep.is_none();
+        let has_pp = sample.is_some_and(|(cfg, _)| cfg.has_presence_penalty());
+        let sampling = sample.filter(|(cfg, _)| !cfg.is_greedy());
+        let use_gpu_sample = sampling.is_some() && !has_pp && self.tp_ep.is_none();
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.weights.local_vocab,
+        );
         let mut next_tok = if let Some((cfg, seed)) = sampling {
             if use_gpu_sample {
                 self.prefill_row_sampled(prompt, false, cfg, seed)?
@@ -5156,8 +5167,9 @@ impl Qwen35Cuda {
         let mut logits = Vec::new();
         if let Some((cfg, _)) = sampling.filter(|_| !use_gpu_sample) {
             logits = self.read_local_logits()?;
-            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
         }
+        pp.record(next_tok);
         let _ = self.save_generation_prefix();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -5574,11 +5586,12 @@ impl Qwen35Cuda {
                     )?[0];
                 } else {
                     self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-                    next_tok = sample_host_logits(&logits, cfg, &mut rng);
+                    next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
                 }
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
             }
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;

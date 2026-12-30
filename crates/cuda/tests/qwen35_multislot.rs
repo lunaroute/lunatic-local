@@ -306,7 +306,7 @@ fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
     // 3 tokens takes the `m <= 4` decode-attention path, which reads the slot from `frame[1]` too.
     let prompt_c: Vec<u32> = vec![7, 100, 33];
     let prompt_d: Vec<u32> = (0..12).map(|i| (23 + i * 3) % 512).collect();
-    let sample = CudaSampleCfg { temp: 0.8, top_k: 40, top_p: 0.9, min_p: 0.0 };
+    let sample = CudaSampleCfg { temp: 0.8, top_k: 40, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
     let seed = 12_345u64;
 
     // c=1 reference first token for each prompt (chunk 32 splits prompt_b into 32 + 8).
@@ -616,7 +616,7 @@ fn mixed_greedy_and_sampled_rows() -> Result<()> {
     let path = tmp.path().join("toy.gguf");
     build_dense_qwen35_toy(&path, 512, 0)?;
     build_sidecar(&path)?;
-    let sampled = CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let sampled = CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let a = mixed_wave(&path, sampled)?;
     let b = mixed_wave(&path, sampled)?;
     assert_eq!(a, b, "same seeds must reproduce the same mixed greedy/sampled wave");
@@ -759,7 +759,7 @@ fn screened_q8p_and_q6kp_batched_head_matches_m1() -> Result<()> {
 
         // All-sampled 8-row wave (`temp: 0.0` draws the argmax): exercises `Head::AllLogits` on the
         // repacked head, which chunks `w_output` GEMMs by 4 rows.
-        let cfg = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let cfg = CudaSampleCfg { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
         for s in 0..8 {
             eng.reset_seq_slot(s)?;
         }
@@ -839,7 +839,7 @@ fn batched_wave_uses_graph_bucket() -> Result<()> {
     build_sidecar(&path)?;
     let prompts = t3_prompts();
     let pair = [prompts[0].as_slice(), prompts[1].as_slice()];
-    let sample = CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let sample = CudaSampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let seed = 12_345u64;
 
     // c=1 greedy reference: 7 tokens (prefill token + 6 decode steps) per prompt.

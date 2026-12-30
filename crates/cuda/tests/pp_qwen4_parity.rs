@@ -751,7 +751,7 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
         assert_eq!(t2_toks, ref_t2_toks, "{label}: turn-2 multi-turn decode mismatch");
 
         // 5. Stochastic GPU-sampled MTP decode parity vs M=1 + mid-block early-stop contract
-        let scfg = CudaSampleCfg { temp: 0.7, top_p: 0.9, min_p: 0.05, top_k: 32 };
+        let scfg = CudaSampleCfg { temp: 0.7, top_p: 0.9, min_p: 0.05, top_k: 32, presence_penalty: 0.0 };
         eng.reset()?;
         let (s1, st_s1) = eng.generate_stream(&prompt, 8, Some((&scfg, 12345)), &mut |_| true)?;
         eng.reset()?;

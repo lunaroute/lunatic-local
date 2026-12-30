@@ -2692,7 +2692,7 @@ fn qwen35_dflash_retains_q6kp_and_nvfp4_with_exact_greedy_and_sampled_parity() -
     let _e3 = EnvGuard::unset("LUNATIC_NO_BURST");
     let _e4 = EnvGuard::unset("LUNATIC_GPU_ROW_SAMPLE");
     let _e5 = EnvGuard::unset("LUNATIC_NO_NVFP4_REP");
-    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let seed = 42u64;
     let tmp = tempfile::tempdir()?;
     for (out_ty, vocab, is_q6k, label) in
@@ -2777,7 +2777,7 @@ fn qwen35_external_mtp_discovery_and_moe_mtp_parity() -> Result<()> {
     if !t3_gpu_ready(req) {
         return Ok(());
     }
-    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let seed = 42u64;
     let n = 24usize;
     let prompt: Vec<u32> = vec![5, 37, 91, 12, 44, 7, 88, 101];

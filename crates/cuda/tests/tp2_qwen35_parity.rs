@@ -384,7 +384,7 @@ fn check_qwen35(head: Head) -> Result<Vec<f32>> {
 
     let chunk = eng_tp1_plain.chunk();
     let history: Vec<u32> = prompt.iter().copied().cycle().take(2 * chunk + 3).collect();
-    let sample = cuda::CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.95, min_p: 0.0 };
+    let sample = cuda::CudaSampleCfg { temp: 0.7, top_k: 8, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let mut changed = history.clone();
     changed[2 * chunk] += 1;
     changed.extend_from_slice(&turn2);

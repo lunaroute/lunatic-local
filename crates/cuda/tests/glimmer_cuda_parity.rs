@@ -515,7 +515,7 @@ fn glimmer_dflash2_cubins_and_point_mass_rejection_sampling_edge_cases() -> Resu
 
     // 1. Edge case: p_target(d_k) == 1.0 (top_k = 1 on token 2) -> 100% accept, zero NaN/div-by-zero
     let logits = [0.2f32, 1.1, 3.5, 2.0, -0.5, 0.8];
-    let cfg_top1 = CudaSampleCfg { temp: 0.8, top_k: 1, top_p: 1.0, min_p: 0.0 };
+    let cfg_top1 = CudaSampleCfg { temp: 0.8, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
     let mut rng = 12345u64;
     for _ in 0..64 {
         let (acc, tok) = sample_point_mass_spec_step(&logits, 2, &cfg_top1, &mut rng);
@@ -523,14 +523,14 @@ fn glimmer_dflash2_cubins_and_point_mass_rejection_sampling_edge_cases() -> Resu
     }
 
     // 2. Edge case: p_target(d_k) == 0.0 (top_k = 2 -> only tokens {2, 3} survive; propose token 4)
-    let cfg_top2 = CudaSampleCfg { temp: 0.8, top_k: 2, top_p: 1.0, min_p: 0.0 };
+    let cfg_top2 = CudaSampleCfg { temp: 0.8, top_k: 2, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
     for _ in 0..64 {
         let (acc, tok) = sample_point_mass_spec_step(&logits, 4, &cfg_top2, &mut rng);
         assert!(!acc && (tok == 2 || tok == 3), "excluded proposal must reject and sample inside top-2");
     }
 
     // 3. Exact marginal distribution match across distinct proposals d_k
-    let cfg_mix = CudaSampleCfg { temp: 0.9, top_k: 5, top_p: 0.92, min_p: 0.03 };
+    let cfg_mix = CudaSampleCfg { temp: 0.9, top_k: 5, top_p: 0.92, min_p: 0.03, presence_penalty: 0.0 };
     let n_draws = 6000usize;
     let mut direct_counts = [0usize; 6];
     let mut r_dir = 0xCAFE_BABE_1234_5678u64;
@@ -1092,6 +1092,7 @@ fn glimmer_eval_logits_batch_invariance_and_ephemeral_slot_preservation() -> Res
         top_k: 32,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     for (mode_name, sample_opt) in [("greedy-tree", None), ("sampled-t06", Some((&scfg, 77u64)))] {
         spec_eng.reset()?;
@@ -1840,6 +1841,7 @@ fn glimmer_sampled_t06_on_gpu_dflash2_and_burst_exact_seeded_parity() -> Result<
         top_k: 20,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let seed = 424_242u64;
 
@@ -2456,6 +2458,7 @@ fn glimmer_hf_nvfp4_target_and_dflash2_assistant_match_gguf_oracle() -> Result<(
         top_k: 20,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
 
     for tree_env in ["0", "16"] {
@@ -3281,6 +3284,7 @@ fn glimmer_dflash2_slim_q8_conv_and_fused_dyn_conv_nvfp4_parity() -> Result<()> 
         top_k: 20,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let seed = 606_060u64;
     let plain_sampled = {
@@ -4134,6 +4138,7 @@ fn glimmer_cp_async_fp16_decode_tree_verify_and_16k_long_splitk_parity() -> Resu
             top_k: 1,
             top_p: 1.0,
             min_p: 0.0,
+            presence_penalty: 0.0,
         };
         let ref_samp = {
             unsafe {
@@ -6611,6 +6616,7 @@ fn glimmer_tree16_tree32_tree64_sampled_and_beta_parity() -> Result<()> {
         top_k: 20,
         top_p: 0.95,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let seed = 42_042u64;
     let prompt: Vec<u32> = (0..36u32).map(|i| (i * 5 + 3) % 200).collect(); // len 36 > n_swa=32

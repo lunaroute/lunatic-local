@@ -825,7 +825,7 @@ pub fn format_models_list_with_surfaces(
         is_qwen4: !decision_only,
         supports_vision,
         supports_tools: !decision_only,
-        supports_presence_penalty: !decision_only && cfg!(feature = "vulkan"),
+        supports_presence_penalty: !decision_only && cfg!(any(feature = "vulkan", feature = "cuda")),
         decision_only,
     })
 }

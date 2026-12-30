@@ -787,7 +787,7 @@ fn greedy_matches_eval_logits_and_seeded_sampling_repeats() -> Result<()> {
     // Sampled (temp 0.6, top_k 20, top_p 0.95): the same seed on a fresh lane
     // repeats, and a different seed draws different tokens.
     let t2 = toy_with(None);
-    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let run = |seed: u64| -> Result<Vec<u32>> {
         let mut s = engine(ord, &t2, opts(CTX, 2, 4, 32))?;
         let mut emitted = Vec::new();

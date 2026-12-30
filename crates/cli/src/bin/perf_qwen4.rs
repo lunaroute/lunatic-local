@@ -299,7 +299,7 @@ fn run_cuda(
                 }
             }
             if do_sampled {
-                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
                 let sarg = Some((&scfg, 7_632_647_173_703_958_409u64));
                 if do_parity {
                     let s_ids = tok.encode("The capital of France is")?;
@@ -385,7 +385,7 @@ fn run_cuda(
                 eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
             );
             if do_sampled {
-                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
                 let sarg = Some((&scfg, 7_632_647_173_703_958_409u64));
                 eng.reset()?;
                 let tp = Instant::now();

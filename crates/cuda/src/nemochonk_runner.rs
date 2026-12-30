@@ -3451,7 +3451,7 @@ impl NemoChonkCuda {
                     self.mxfp8_main_scratch(),
                 )?;
                 for r in 0..m {
-                    self.write_tp_sample_cfg(&CudaSampleCfg { temp: 1.0, top_p: 1.0, min_p: 0.0, top_k: 1 }, 1, r)?;
+                    self.write_tp_sample_cfg(&CudaSampleCfg { temp: 1.0, top_p: 1.0, min_p: 0.0, top_k: 1, presence_penalty: 0.0 }, 1, r)?;
                     ep.launch_vocab_sample(
                         &self.kernels,
                         &self.stream_main,

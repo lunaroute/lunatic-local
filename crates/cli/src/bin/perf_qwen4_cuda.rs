@@ -145,7 +145,7 @@ fn main() -> Result<()> {
             Ok(ids)
         };
 
-        let cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
         let sampled = (&cfg, 7632647173703958409u64);
         if verify_parity {
             let sample = verify_sampled.then_some(sampled);

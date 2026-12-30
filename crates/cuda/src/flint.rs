@@ -2305,16 +2305,22 @@ impl FlintCuda {
     ) -> Result<CudaSpecStats> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let mut stats = CudaSpecStats::default();
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let has_pp = sample.is_some_and(|(cfg, _)| cfg.has_presence_penalty());
+        let sampling = sample.filter(|(cfg, _)| !cfg.is_greedy());
         let mut rng = sample.map(|(_, seed)| seed).unwrap_or(1);
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.weights.local_vocab,
+        );
 
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt)?;
         let mut logits = Vec::new();
         if let Some((cfg, _)) = sampling {
             logits = self.read_local_logits()?;
-            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
         }
+        pp.record(next_tok);
         let _ = self.save_prefix_ckpt();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -2325,7 +2331,7 @@ impl FlintCuda {
         let mut pos = self.tok_hist.len();
 
         // External block-8 `Flint-DFlash2` speculative decoding (`T = 0` greedy & `T > 0` exact point-mass rejection sampling)!
-        if self.dflash.is_some() && self.tp_ep.is_none() && !env_flag("LUNATIC_NO_DFLASH") {
+        if !has_pp && self.dflash.is_some() && self.tp_ep.is_none() && !env_flag("LUNATIC_NO_DFLASH") {
             let e = self.full_cfg.n_embd as usize;
             let lv = self.weights.local_vocab;
             let cfg_bs = self.dflash.as_ref().unwrap().dflash.cfg.block_size;
@@ -2544,10 +2550,11 @@ impl FlintCuda {
             next_tok = if let Some((cfg, _)) = sampling {
                 self.advance_m1(next_tok, pos, FlintHead::LastLogits)?;
                 self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
-                sample_host_logits(&logits, cfg, &mut rng)
+                crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
             } else {
                 self.step_m1(next_tok, pos)?
             };
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;

@@ -137,6 +137,7 @@ fn nemochonk_cuda_seeded_temperature_sampling_is_reproducible() -> Result<()> {
         top_p: 0.9,
         top_k: 16,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let seed = 777_777u64;
 
@@ -551,7 +552,7 @@ fn nemochonk_cuda_tp_sampled_decode_is_reproducible_and_finite() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let _cfg = cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(dir.path())?;
         let prompt = [1u32, 1003, 1009, 1012, 1005];
-        let sample = CudaSampleCfg { temp: 0.7, top_p: 0.9, top_k: 16, min_p: 0.0 };
+        let sample = CudaSampleCfg { temp: 0.7, top_p: 0.9, top_k: 16, min_p: 0.0, presence_penalty: 0.0 };
         let seed = 424_242u64;
         let spec = tp_devices_spec(tp);
         let mut runner = cuda::NemoChonkEngine::open(dir.path(), 256, 32, CudaOpts::fast(true), tp, Some(spec.as_str()))?;

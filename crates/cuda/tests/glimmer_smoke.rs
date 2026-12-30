@@ -449,7 +449,7 @@ fn glimmer_dflash_reset_parity() -> Result<()> {
     assert_eq!(generate(&mut engine)?, first);
 
     // Depth-seeded T=0.7 DFlash-2 Tree-16 verification on TP=1 must draft, accept, and replay identically.
-    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 40, top_p: 0.9, min_p: 0.0 };
+    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 40, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
     let run_sampled = |eng: &mut GlimmerQ4kCuda| -> Result<(Vec<u32>, usize)> {
         eng.reset()?;
         let mut ids = Vec::new();

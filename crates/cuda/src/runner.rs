@@ -125,6 +125,33 @@ pub struct CudaSampleCfg {
     pub top_k: usize,
     pub top_p: f32,
     pub min_p: f32,
+    /// OpenAI-style presence penalty (`-2.0..=2.0`, default `0.0`): subtracted once from the
+    /// logit of every distinct token ID already emitted in the current completion.
+    pub presence_penalty: f32,
+}
+
+impl Default for CudaSampleCfg {
+    fn default() -> Self {
+        Self {
+            temp: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+        }
+    }
+}
+
+impl CudaSampleCfg {
+    #[inline]
+    pub fn has_presence_penalty(&self) -> bool {
+        self.presence_penalty != 0.0 && self.presence_penalty.is_finite()
+    }
+
+    #[inline]
+    pub fn is_greedy(&self) -> bool {
+        !(self.temp > 0.0 && self.temp.is_finite()) && !self.has_presence_penalty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3988,21 +4015,27 @@ impl InklingCuda {
         if max_new == 0 {
             return Ok((Vec::new(), stats));
         }
-        let sampling = sample.filter(|(sc, _)| sc.temp > 0.0);
+        let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+        let sampling = sample.filter(|(sc, _)| !sc.is_greedy());
         let greedy = sampling.is_none();
-        let gpu_sample = sampling.is_some() && self.tp_ep.is_none();
+        let gpu_sample = sampling.is_some() && !has_pp && self.tp_ep.is_none();
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.text.unpadded_vocab_size,
+        );
 
         let t_pre = std::time::Instant::now();
         let mut anchor = if greedy {
             self.prefill_mm(segs, false)?.0
         } else {
-            let (logits, _) = self.eval_logits_mm(segs)?;
+            let (mut logits, _) = self.eval_logits_mm(segs)?;
             if let Some((sc, _)) = sampling.filter(|_| gpu_sample) {
                 self.write_slot_sample_cfg(sc)?;
             }
-            sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+            sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp)
         };
+        pp.record(anchor);
         stats.prefill_secs = t_pre.elapsed().as_secs_f64();
 
         let mut out = Vec::with_capacity(max_new);
@@ -4019,9 +4052,10 @@ impl InklingCuda {
             } else if let Some((_, base_seed)) = sampling.filter(|_| gpu_sample) {
                 self.step_m1_sampled_gpu(anchor, pos, crate::host::inkling_sample_seed(base_seed, out.len()))?
             } else {
-                let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
-                sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+                let (_, mut logits) = self.step_logits_inner(anchor, pos, false)?;
+                sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp)
             };
+            pp.record(tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             out.push(tok);
@@ -4534,11 +4568,17 @@ impl InklingCuda {
         if self.slot.pos + ids.len() > self.slot.ctx_cap {
             bail!("prompt pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
         }
-        let sampling = sample.filter(|(sc, _)| sc.temp > 0.0);
+        let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+        let sampling = sample.filter(|(sc, _)| !sc.is_greedy());
         let greedy = sampling.is_none();
-        let gpu_sample = sampling.is_some() && self.tp_ep.is_none();
+        let gpu_sample = sampling.is_some() && !has_pp && self.tp_ep.is_none();
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.text.unpadded_vocab_size,
+        );
         let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
-        let use_spec = self.mtp.is_some()
+        let use_spec = !has_pp
+            && self.mtp.is_some()
             && self.slot.mtp_len == self.slot.pos
             && (greedy
                 || (sampling.is_some()
@@ -4571,11 +4611,11 @@ impl InklingCuda {
                 let unpad = self.cfg.text.unpadded_vocab_size;
                 let mut raw = vec![0u8; unpad * 4];
                 self.scratch.read_logits(&mut raw)?;
-                let logits: Vec<f32> = raw
+                let mut logits: Vec<f32> = raw
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
-                let a = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+                let a = sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp);
                 if let Some((sync, true)) = draft_sync {
                     sync.publish_verdict(verdict_round, 1, &[a]);
                 }
@@ -4583,6 +4623,7 @@ impl InklingCuda {
             };
             (a, cached)
         };
+        pp.record(anchor);
         stats.cached_tokens = cached_tokens;
         stats.prefill_secs = t_pre.elapsed().as_secs_f64();
         // If prefix restore took a gracefully degraded trunk-only hit, disable spec for this turn.
@@ -5072,7 +5113,7 @@ impl InklingCuda {
                     self.step_m1_sampled_gpu(anchor, pos, crate::host::inkling_sample_seed(base_seed, out.len()))?
                 } else {
                     verdict_round += 1;
-                    let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
+                    let (_, mut logits) = self.step_logits_inner(anchor, pos, false)?;
                     if is_follower {
                         let (sync, _) = draft_sync.unwrap();
                         let mut vt = [0u32; MAX_SPEC_WIDTH];
@@ -5081,13 +5122,14 @@ impl InklingCuda {
                         };
                         vt[0]
                     } else {
-                        let t = sample_host_logits(&logits, sample.unwrap().0, &mut rng);
+                        let t = sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng, &pp);
                         if let Some((sync, true)) = draft_sync {
                             sync.publish_verdict(verdict_round, 1, &[t]);
                         }
                         t
                     }
                 };
+                pp.record(tok);
                 stats.verify_secs += t_v.elapsed().as_secs_f64();
                 out.push(tok);
                 if !sink(tok) {
@@ -7318,6 +7360,17 @@ pub fn accept_or_resample_host(
     (false, last_valid)
 }
 
+/// Apply OpenAI-style `presence_penalty` in place to `logits` and sample (or take argmax when `temp <= 0`).
+pub fn sample_host_logits_with_presence(
+    logits: &mut [f32],
+    cfg: &CudaSampleCfg,
+    rng: &mut u64,
+    pp: &model::sample::PresencePenalty,
+) -> u32 {
+    pp.apply_f32(logits);
+    sample_host_logits(logits, cfg, rng)
+}
+
 pub fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
     if cfg.temp <= 0.0 {
         return logits
@@ -8134,6 +8187,7 @@ mod host_unit_tests {
             top_k: 8,
             top_p: 0.92,
             min_p: 0.03,
+            presence_penalty: 0.0,
         };
         let trials = 40_000usize;
         let mut base_counts = [0usize; 12];

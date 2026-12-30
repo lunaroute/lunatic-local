@@ -8,7 +8,9 @@ use crate::glimmer_q4k::{GlimmerQ4kCuda, TpNGlimmer};
 use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, Qwen4PpBundle, TpDraftSync};
 use crate::qwen4_runner::Qwen4Cuda as Qwen4HfCuda;
-use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda, TpInklingDraftSync};
+use crate::runner::{
+    sample_host_logits_with_presence, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda, TpInklingDraftSync,
+};
 use crate::runtime::{Device, Sm};
 use crate::tp::{resolve_pp_tp_devices, resolve_tp_devices, PpLink, PpPleComm, Tp2Comm, Tp4Comm, TpTransportMode};
 use anyhow::{bail, ensure, Context as _, Result};
@@ -852,8 +854,10 @@ impl Tp2Qwen4 {
         let r0 = self.rank0.prefill(prompt, false);
         self.wait_ok()?;
         let _ = r0?;
-        let logits0 = self.read_full_logits()?;
-        let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
+        let mut logits0 = self.read_full_logits()?;
+        let mut pp = model::sample::PresencePenalty::new(cfg.presence_penalty, logits0.len());
+        let mut next_tok = sample_host_logits_with_presence(&mut logits0, cfg, &mut rng, &pp);
+        pp.record(next_tok);
         let prompt_end_len = self.rank0.pos();
         self.send_peers(Q4Rank1Cmd::SavePrefixCkpt {
             with_mtp: false,
@@ -874,7 +878,8 @@ impl Tp2Qwen4 {
             self.extend_peer_logits(&mut l0)?;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
-            next_tok = sample_host_logits(&l0, cfg, &mut rng);
+            next_tok = sample_host_logits_with_presence(&mut l0, cfg, &mut rng, &pp);
+            pp.record(next_tok);
             pos += 1;
         }
         if self.rank0.pos() > prompt_end_len {
@@ -1079,8 +1084,10 @@ impl Tp2Flint {
         let r0 = self.rank0.prefill(prompt);
         self.wait_ok()?;
         let _ = r0?;
-        let logits0 = self.read_full_logits()?;
-        let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
+        let mut logits0 = self.read_full_logits()?;
+        let mut pp = model::sample::PresencePenalty::new(cfg.presence_penalty, logits0.len());
+        let mut next_tok = sample_host_logits_with_presence(&mut logits0, cfg, &mut rng, &pp);
+        pp.record(next_tok);
         self.cmd_tx.send(FlRank1Cmd::SavePrefixCkpt)?;
         let _ = self.rank0.save_prefix_ckpt();
         let _ = self.wait_ok();
@@ -1100,7 +1107,8 @@ impl Tp2Flint {
             l0.extend_from_slice(&l1);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
-            next_tok = sample_host_logits(&l0, cfg, &mut rng);
+            next_tok = sample_host_logits_with_presence(&mut l0, cfg, &mut rng, &pp);
+            pp.record(next_tok);
             pos += 1;
         }
         self.cmd_tx.send(FlRank1Cmd::SavePrefixCkpt)?;
@@ -1323,8 +1331,10 @@ impl Tp2Qwen35 {
         let r0 = self.rank0.prefill(prompt, false);
         self.wait_ok()?;
         let _ = r0?;
-        let logits0 = self.read_full_logits()?;
-        let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
+        let mut logits0 = self.read_full_logits()?;
+        let mut pp = model::sample::PresencePenalty::new(cfg.presence_penalty, logits0.len());
+        let mut next_tok = sample_host_logits_with_presence(&mut logits0, cfg, &mut rng, &pp);
+        pp.record(next_tok);
         self.cmd_tx.send(Q35Rank1Cmd::SavePrefixCkpt)?;
         let _ = self.rank0.save_generation_prefix();
         let _ = self.wait_ok();
@@ -1344,7 +1354,8 @@ impl Tp2Qwen35 {
             l0.extend_from_slice(&l1);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
-            next_tok = sample_host_logits(&l0, cfg, &mut rng);
+            next_tok = sample_host_logits_with_presence(&mut l0, cfg, &mut rng, &pp);
+            pp.record(next_tok);
             pos += 1;
         }
         self.cmd_tx.send(Q35Rank1Cmd::SavePrefixCkpt)?;
@@ -1672,8 +1683,12 @@ impl PpTpQwen4 {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         let mut stats = CudaSpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let gpu_sample = !greedy && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_gpu_sample(sc));
+        let mut pp = model::sample::PresencePenalty::new(
+            sample.map_or(0.0, |(sc, _)| sc.presence_penalty),
+            self.lead.full_cfg.vocab_size as usize,
+        );
         let mut rng = sample.map(|(_, s)| s).unwrap_or(0);
         let next_seed = |r: &mut u64| -> u64 {
             *r = r.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1699,9 +1714,10 @@ impl PpTpQwen4 {
             let r0 = self.lead.prefill(prompt, false);
             self.wait_all_ok()?;
             let _ = r0?;
-            let logits = self.read_full_logits()?;
-            sample_host_logits(&logits, cfg, &mut rng)
+            let mut logits = self.read_full_logits()?;
+            sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
         };
+        pp.record(next_tok);
         let prompt_end_len = self.lead.pos();
         self.save_prefix_ckpt_all(false, prefix_cache::AnchorKind::PromptEnd)?;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -1731,8 +1747,9 @@ impl PpTpQwen4 {
                 let l1 = self.wait_all_and_peer_logits();
                 let (_, mut l0) = r0?;
                 l0.extend_from_slice(&l1?);
-                sample_host_logits(&l0, cfg, &mut rng)
+                sample_host_logits_with_presence(&mut l0, cfg, &mut rng, &pp)
             };
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -1751,7 +1768,7 @@ impl PpTpQwen4 {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         let mut stats = CudaSpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, s)| s).unwrap_or(0);
         let next_seed = |r: &mut u64| -> u64 {
             *r = r.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -3929,7 +3946,7 @@ impl CudaEngine {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         match self {
             Self::InklingTp1(r) => r.generate_stream_mm(segs, max_new, sample, sink),
             Self::InklingTpN(tp) => {
@@ -3995,8 +4012,10 @@ impl CudaEngine {
                     tp.send_peers(Q4Rank1Cmd::PrefillMm { segs: owned })?;
                     let _ = tp.rank0.prefill_mm(segs)?;
                     tp.wait_ok()?;
-                    let logits = tp.read_full_logits()?;
-                    let mut next = crate::runner::sample_host_logits(&logits, sc, &mut rng);
+                    let mut logits = tp.read_full_logits()?;
+                    let mut pp = model::sample::PresencePenalty::new(sc.presence_penalty, logits.len());
+                    let mut next = sample_host_logits_with_presence(&mut logits, sc, &mut rng, &pp);
+                    pp.record(next);
                     stats.prefill_secs = t0.elapsed().as_secs_f64();
                     let mut pos = tp.rank0.pos();
                     for i in 0..max_new {
@@ -4008,7 +4027,8 @@ impl CudaEngine {
                         tp.send_peers(Q4Rank1Cmd::StepLogits { tok: next, pos })?;
                         let (_, mut l0) = tp.rank0.step_logits(next, pos)?;
                         tp.extend_peer_logits(&mut l0)?;
-                        next = crate::runner::sample_host_logits(&l0, sc, &mut rng);
+                        next = sample_host_logits_with_presence(&mut l0, sc, &mut rng, &pp);
+                        pp.record(next);
                         stats.verify_secs += tv.elapsed().as_secs_f64();
                         stats.rounds += 1;
                         pos += 1;
@@ -4025,13 +4045,18 @@ impl CudaEngine {
                 pp.send_all(|_, _| Q4PpCmd::PrefillMm { segs: owned.clone() })?;
                 let (mut next, _) = pp.lead.prefill_mm(segs)?;
                 pp.wait_all_ok()?;
+                let mut pp_pen = model::sample::PresencePenalty::new(
+                    sample.map_or(0.0, |(sc, _)| sc.presence_penalty),
+                    pp.lead.full_cfg.vocab_size as usize,
+                );
                 if !greedy {
                     let sc = sample.unwrap().0;
                     pp.send_all(|_, _| Q4PpCmd::ReadLocalLogits)?;
                     let mut l0 = pp.lead.read_local_logits()?;
                     l0.extend_from_slice(&pp.wait_all_and_peer_logits()?);
-                    next = crate::runner::sample_host_logits(&l0, sc, &mut rng);
+                    next = sample_host_logits_with_presence(&mut l0, sc, &mut rng, &pp_pen);
                 }
+                pp_pen.record(next);
                 stats.prefill_secs = t0.elapsed().as_secs_f64();
                 let mut pos = pp.lead.pos();
                 for i in 0..max_new {
@@ -4049,8 +4074,9 @@ impl CudaEngine {
                         pp.send_all(|_, _| Q4PpCmd::StepLogits { tok: next, pos })?;
                         let (_, mut l0) = pp.lead.step_logits(next, pos)?;
                         l0.extend_from_slice(&pp.wait_all_and_peer_logits()?);
-                        next = crate::runner::sample_host_logits(&l0, sc, &mut rng);
+                        next = sample_host_logits_with_presence(&mut l0, sc, &mut rng, &pp_pen);
                     }
+                    pp_pen.record(next);
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     pos += 1;
@@ -4100,7 +4126,9 @@ impl CudaEngine {
                     tp.cmd_tx.send(Q35Rank1Cmd::ReadLocalLogits)?;
                     let mut logits = tp.rank0.read_local_logits()?;
                     logits.extend_from_slice(&tp.wait_logits()?);
-                    let mut next = crate::runner::sample_host_logits(&logits, sc, &mut rng);
+                    let mut pp = model::sample::PresencePenalty::new(sc.presence_penalty, logits.len());
+                    let mut next = sample_host_logits_with_presence(&mut logits, sc, &mut rng, &pp);
+                    pp.record(next);
                     stats.prefill_secs = t0.elapsed().as_secs_f64();
                     let mut pos = tp.rank0.pos();
                     for i in 0..max_new {
@@ -4112,7 +4140,8 @@ impl CudaEngine {
                         tp.cmd_tx.send(Q35Rank1Cmd::StepLogits { tok: next, pos })?;
                         let (_, mut l0) = tp.rank0.step_logits(next, pos)?;
                         l0.extend_from_slice(&tp.wait_logits()?);
-                        next = crate::runner::sample_host_logits(&l0, sc, &mut rng);
+                        next = sample_host_logits_with_presence(&mut l0, sc, &mut rng, &pp);
+                        pp.record(next);
                         stats.verify_secs += tv.elapsed().as_secs_f64();
                         stats.rounds += 1;
                         pos += 1;
@@ -4240,7 +4269,7 @@ impl CudaEngine {
                 self.generate_stream(ids, max_new, sample, sink)
             }
             _ => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let is_q4_tp1 = matches!(self, Self::Qwen4Tp1 { .. });
                 let use_mtp = self.has_mtp()
                     && (greedy
@@ -4424,13 +4453,14 @@ impl CudaEngine {
                 r0
             }
             Self::Qwen4Tp1 { runner, n_draft } => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let mut wrapped = |t: u32| -> bool {
                     out.push(t);
                     sink(t)
                 };
-                let stats = if runner.has_dflash() && runner.dflash_is_synced() {
+                let stats = if !has_pp && runner.has_dflash() && runner.dflash_is_synced() {
                     if greedy {
                         runner.generate_stream_dflash(ids, max_new, &mut wrapped)?
                     } else {
@@ -4439,7 +4469,8 @@ impl CudaEngine {
                 } else if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
                 } else if let Some((sc, seed)) = sample {
-                    if !greedy
+                    if !has_pp
+                        && !greedy
                         && runner.has_mtp
                         && *n_draft > 0
                         && (crate::qwen4::can_gpu_row_sample(true, 1, sc) || Qwen4Cuda::can_stochastic_mtp(sc))
@@ -4454,7 +4485,7 @@ impl CudaEngine {
                 Ok((out, stats))
             }
             Self::Qwen4Tp2(tp) => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 if !greedy {
                     let (cfg, seed) = sample.unwrap();
@@ -4552,8 +4583,10 @@ impl CudaEngine {
                 }
             }
             Self::Qwen4Pp(pp) => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                let use_mtp = pp.lead.has_mtp
+                let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
+                let use_mtp = !has_pp
+                    && pp.lead.has_mtp
                     && pp.n_draft > 0
                     && pp.lead.mtp_is_synced()
                     && (greedy || sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc)));
@@ -4578,7 +4611,7 @@ impl CudaEngine {
                 Ok((out, stats))
             }
             Self::FlintTp2(tp) => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 if !greedy {
                     let (cfg, seed) = sample.unwrap();
@@ -4631,7 +4664,8 @@ impl CudaEngine {
                 Ok((out, r0?))
             }
             Self::Qwen35Tp1 { runner, n_draft } => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let mut wrapped = |t: u32| -> bool {
                     out.push(t);
@@ -4639,7 +4673,7 @@ impl CudaEngine {
                 };
                 let stats = if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
-                } else if !greedy && runner.has_mtp && *n_draft > 0 && !runner.has_dflash() {
+                } else if !has_pp && !greedy && runner.has_mtp && *n_draft > 0 && !runner.has_dflash() {
                     runner.generate_stream_mtp_sampled(ids, max_new, *n_draft, sample, &mut wrapped)?
                 } else {
                     runner.generate_stream(ids, max_new, sample, &mut wrapped)?
@@ -4647,7 +4681,7 @@ impl CudaEngine {
                 Ok((out, stats))
             }
             Self::Qwen35Tp2(tp) => {
-                let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 if !greedy {
                     let (cfg, seed) = sample.unwrap();

@@ -19,7 +19,9 @@
 
 use crate::params::{Dory2AttnArgs, Dory2ElemArgs, Dory2GdpArgs};
 use crate::qsc_cuda::QscLinear;
-use crate::runner::{env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
+use crate::runner::{
+    env_flag, sample_host_logits_with_presence, try_capture_graph, CudaSampleCfg, CudaSpecStats,
+};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
 };
@@ -2630,13 +2632,18 @@ impl Dory2Cuda {
         let (mut logits, hit) = self.eval_logits(ids)?;
         stats.cached_tokens = hit;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
+        let sampling = sample.filter(|(cfg, _)| !cfg.is_greedy());
         let mut rng = sample.map(|(_, seed)| seed.max(1)).unwrap_or(1);
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            logits.len(),
+        );
         let fast_greedy = sampling.is_none() && self.weights.output.is_q8p();
         let mut tok = match sampling {
-            Some((cfg, _)) => sample_host_logits(&logits, cfg, &mut rng),
+            Some((cfg, _)) => sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp),
             None => argmax(&logits),
         };
+        pp.record(tok);
         out.push(tok);
         if !sink(tok)
             || self.cfg.eos_ids.contains(&tok)
@@ -2742,10 +2749,11 @@ impl Dory2Cuda {
             } else {
                 logits = self.step(tok)?;
                 match sampling {
-                    Some((cfg, _)) => sample_host_logits(&logits, cfg, &mut rng),
+                    Some((cfg, _)) => sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp),
                     None => argmax(&logits),
                 }
             };
+            pp.record(tok);
             stats.rounds += 1;
             stats.verify_secs += tv.elapsed().as_secs_f64();
             out.push(tok);

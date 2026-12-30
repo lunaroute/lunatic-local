@@ -3587,17 +3587,29 @@ impl GlimmerQ4kCuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
-        if self.dflash.is_some() {
+        let has_pp = sample.is_some_and(|(cfg, _)| cfg.has_presence_penalty());
+        let sampling = sample.filter(|(cfg, _)| !cfg.is_greedy());
+        if !has_pp && self.dflash.is_some() {
             return self.generate_stream_dflash_opt(prompt, max_new, sampling, sink);
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size as usize,
+        );
         let mut next_tok = if let Some((cfg, seed)) = sampling {
-            self.prefill_sampled(prompt, false, cfg, seed, 0)?
+            if has_pp {
+                let mut logits = self.prefill_logits(prompt, false)?;
+                let mut rng = inkling_sample_seed(seed, 0);
+                crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
+            } else {
+                self.prefill_sampled(prompt, false, cfg, seed, 0)?
+            }
         } else {
             self.prefill(prompt, false)?
         };
+        pp.record(next_tok);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
@@ -3607,10 +3619,20 @@ impl GlimmerQ4kCuda {
         while emitted < max_new && pos < self.rank.ctx_cap {
             let tv = std::time::Instant::now();
             next_tok = if let Some((cfg, seed)) = sampling {
-                self.step_m1_sampled(next_tok, pos, cfg, seed, emitted)?
+                if has_pp {
+                    self.rank.step_m1(next_tok, pos, GlimmerHead::LastLogits)?;
+                    self.record_text_tok(pos, next_tok);
+                    let raw = self.rank.read_local_logits(1)?;
+                    let mut logits = self.full_logits_from_local(raw, 1);
+                    let mut rng = inkling_sample_seed(seed, emitted);
+                    crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
+                } else {
+                    self.step_m1_sampled(next_tok, pos, cfg, seed, emitted)?
+                }
             } else {
                 self.step_m1(next_tok, pos)?
             };
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -3841,8 +3863,13 @@ impl GlimmerQ4kCuda {
         let (flat_ids, mm_digests, img_spans) = flatten_mm_segments(segs, h)?;
         let n_tok = flat_ids.len();
         ensure!(n_tok <= self.rank.ctx_cap, "multimodal prompt ({n_tok}) exceeds ctx {}", self.rank.ctx_cap);
-        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
-        let use_df = self.dflash.is_some() && !crate::runner::env_flag("LUNATIC_NO_DFLASH");
+        let has_pp = sample.is_some_and(|(c, _)| c.has_presence_penalty());
+        let sampling = sample.filter(|(c, _)| !c.is_greedy());
+        let use_df = !has_pp && self.dflash.is_some() && !crate::runner::env_flag("LUNATIC_NO_DFLASH");
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size as usize,
+        );
         let hit = self.restore_live_prefix(&flat_ids, &mm_digests, use_df)?;
         let t0 = std::time::Instant::now();
         let mut off = hit;
@@ -3884,13 +3911,21 @@ impl GlimmerQ4kCuda {
             self.mm_hist.extend_from_slice(&mm_digests[off..off + take]);
             if is_last {
                 first_tok = if let Some((cfg, seed)) = sampling {
-                    self.rank.sample_logits_rows_gpu(1, cfg, seed, 0, None)?[0]
+                    if has_pp {
+                        let raw = self.rank.read_local_logits(1)?;
+                        let mut logits = self.full_logits_from_local(raw, 1);
+                        let mut rng = inkling_sample_seed(seed, 0);
+                        crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
+                    } else {
+                        self.rank.sample_logits_rows_gpu(1, cfg, seed, 0, None)?[0]
+                    }
                 } else {
                     self.rank.read_argmax(1)?[0]
                 };
             }
             off += take;
         }
+        pp.record(first_tok);
         let prefill_secs = t0.elapsed().as_secs_f64();
         let mut out = Vec::with_capacity(max_new.min(256));
         let mut wrapped = |t: u32| -> bool {
@@ -3908,10 +3943,20 @@ impl GlimmerQ4kCuda {
                 while emitted < max_new && pos < self.rank.ctx_cap {
                     let tv = std::time::Instant::now();
                     next = if let Some((cfg, seed)) = sampling {
-                        self.step_m1_sampled(next, pos, cfg, seed, emitted)?
+                        if has_pp {
+                            self.rank.step_m1(next, pos, GlimmerHead::LastLogits)?;
+                            self.record_text_tok(pos, next);
+                            let raw = self.rank.read_local_logits(1)?;
+                            let mut logits = self.full_logits_from_local(raw, 1);
+                            let mut rng = inkling_sample_seed(seed, emitted);
+                            crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
+                        } else {
+                            self.step_m1_sampled(next, pos, cfg, seed, emitted)?
+                        }
                     } else {
                         self.step_m1(next, pos)?
                     };
+                    pp.record(next);
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     pos += 1;
@@ -4928,20 +4973,26 @@ impl TpNGlimmer {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
-        if self.dflash.is_some() {
+        let has_pp = sample.is_some_and(|(cfg, _)| cfg.has_presence_penalty());
+        let sampling = sample.filter(|(cfg, _)| !cfg.is_greedy());
+        if !has_pp && self.dflash.is_some() {
             return self.generate_stream_dflash_opt(prompt, max_new, sampling, sink);
         }
         let mut stats = CudaSpecStats::default();
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size as usize,
+        );
         let t0 = std::time::Instant::now();
         let mut next_tok;
         if let Some((cfg, seed)) = sampling {
-            let logits = self.prefill_logits(prompt, false)?;
+            let mut logits = self.prefill_logits(prompt, false)?;
             let mut rng = inkling_sample_seed(seed, 0);
-            next_tok = sample_host_logits(&logits, cfg, &mut rng);
+            next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
         } else {
             next_tok = self.prefill(prompt, false)?;
         }
+        pp.record(next_tok);
         stats.prefill_secs = t0.elapsed().as_secs_f64();
         if max_new == 0 || !sink(next_tok) {
             return Ok(stats);
@@ -4951,12 +5002,13 @@ impl TpNGlimmer {
         while emitted < max_new && pos < self.rank0.ctx_cap {
             let tv = std::time::Instant::now();
             if let Some((cfg, seed)) = sampling {
-                let (_, logits) = self.step_logits(next_tok, pos)?;
+                let (_, mut logits) = self.step_logits(next_tok, pos)?;
                 let mut rng = inkling_sample_seed(seed, emitted);
-                next_tok = sample_host_logits(&logits, cfg, &mut rng);
+                next_tok = crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp);
             } else {
                 next_tok = self.step_m1(next_tok, pos)?;
             }
+            pp.record(next_tok);
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             pos += 1;
@@ -5173,8 +5225,13 @@ impl TpNGlimmer {
         let (flat_ids, mm_digests, img_spans) = flatten_mm_segments(segs, h)?;
         let n_tok = flat_ids.len();
         ensure!(n_tok <= self.rank0.ctx_cap, "multimodal prompt ({n_tok}) exceeds ctx {}", self.rank0.ctx_cap);
-        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
-        let use_df = self.dflash.is_some() && !crate::runner::env_flag("LUNATIC_NO_DFLASH");
+        let has_pp = sample.is_some_and(|(c, _)| c.has_presence_penalty());
+        let sampling = sample.filter(|(c, _)| !c.is_greedy());
+        let use_df = !has_pp && self.dflash.is_some() && !crate::runner::env_flag("LUNATIC_NO_DFLASH");
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size as usize,
+        );
         let hit = self.restore_live_prefix(&flat_ids, &mm_digests, use_df)?;
         let t0 = std::time::Instant::now();
         let mut off = hit;
@@ -5211,15 +5268,16 @@ impl TpNGlimmer {
             if is_last {
                 first_tok = if let Some((cfg, seed)) = sampling {
                     let l0 = self.rank0.read_local_logits(1)?;
-                    let logits = self.combine_logits(l0, &acks, 1);
+                    let mut logits = self.combine_logits(l0, &acks, 1);
                     let mut rng = inkling_sample_seed(seed, 0);
-                    sample_host_logits(&logits, cfg, &mut rng)
+                    crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
                 } else {
                     self.rank0.read_argmax(1)?[0]
                 };
             }
             off += take;
         }
+        pp.record(first_tok);
         let prefill_secs = t0.elapsed().as_secs_f64();
         let mut out = Vec::with_capacity(max_new.min(256));
         let mut wrapped = |t: u32| -> bool {
@@ -5237,12 +5295,13 @@ impl TpNGlimmer {
                 while emitted < max_new && pos < self.rank0.ctx_cap {
                     let tv = std::time::Instant::now();
                     next = if let Some((cfg, seed)) = sampling {
-                        let (_, logits) = self.step_logits(next, pos)?;
+                        let (_, mut logits) = self.step_logits(next, pos)?;
                         let mut rng = inkling_sample_seed(seed, emitted);
-                        sample_host_logits(&logits, cfg, &mut rng)
+                        crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
                     } else {
                         self.step_m1(next, pos)?
                     };
+                    pp.record(next);
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     pos += 1;

@@ -109,6 +109,7 @@ pub fn run() -> Result<()> {
         top_k,
         top_p,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let sample_opt = (temp > 0.0).then_some((&sample_cfg, sample_seed));
 

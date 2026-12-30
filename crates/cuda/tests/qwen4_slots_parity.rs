@@ -230,7 +230,8 @@ fn step_batched_slots_position_at_ctx_cap_errs() -> Result<()> {
 
 
 fn cfg(temp: f32) -> cuda::runner::CudaSampleCfg {
-    cuda::runner::CudaSampleCfg { temp, top_p: 0.95, min_p: 0.0, top_k: 20 }
+    cuda::runner::CudaSampleCfg { temp, top_p: 0.95, min_p: 0.0, top_k: 20,
+    presence_penalty: 0.0, }
 }
 
 #[test]
@@ -416,7 +417,7 @@ fn qwen4_tp2_batched_slots_parity() -> Result<()> {
     assert_eq!(t_reuse, vec![t_cold], "TP=2 batched prefix snapshot reuse mismatch vs cold TP=2");
 
     // Mixed greedy + sampled batch on TP=2
-    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 20, top_p: 0.9, min_p: 0.0 };
+    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 20, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
     let t_samp = tp2.prefill_ragged_slots(&[(3, &b, Some((scfg, 42)))])?;
     assert_eq!(t_samp.len(), 1);
     let step_mixed = tp2.step_batched_slots(&[0, 3], &[t_reuse[0], t_samp[0]], &[a_ext.len(), b.len()], &[None, Some((scfg, 43))])?;
@@ -597,7 +598,7 @@ fn batched_cuda_graphs_match_ungraphed_across_buckets_dense_sparse_and_sampled()
     // Mix dense (`< 16` for toy `top_blk = 4`) and sparse (`>= 16`) slots across warmup, capture, and replay,
     // switching batch sizes `B = 3 -> B = 2 -> B = 3` and greedy -> sampled waves.
     let prompts = [prompt(14, 1), prompt(22, 5), prompt(19, 9)];
-    let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0 };
+    let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
 
     let run_seq = |no_graph: bool| -> Result<Vec<Vec<u32>>> {
         let saved = std::env::var_os("QWEN4_NO_GRAPH");
@@ -675,7 +676,7 @@ fn prefill_ragged_slots_deduplicates_identical_prompts_greedy_and_sampled() -> R
     // Length 25 crosses the toy indexer pool boundary (top_blk=4 => 16) AND leaves a 1-token `idx_raw` tail (`25 & 3 == 1`).
     let p_a = prompt(25, 3);
     let p_b = prompt(21, 11);
-    let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0 };
+    let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
 
     let mut dedup = open(&g, &sc, &shard2, 1024, 4)?;
     let first_dedup = dedup.prefill_ragged_slots(&[
@@ -810,6 +811,61 @@ fn qwen4_eval_logits_batch_parity() -> Result<()> {
     let sparse_prefix = prompt(20, 7);
     let (sparse_bat, _) = eng.eval_logits_batch(&sparse_prefix, &[&s0[..], &s1[..]])?;
     assert_eq!(sparse_bat.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn qwen4_cuda_presence_penalty_matches_step_oracle() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4_cuda_presence_penalty_matches_step_oracle: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let p = prompt(12, 5);
+    let max_new = 10usize;
+    let pp_cfg = cuda::CudaSampleCfg {
+        temp: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        presence_penalty: 2.0,
+    };
+
+    // 1. Engine generate_stream with temp=0.0, presence_penalty=2.0
+    let mut eng = open(&g, &sc, &shard2, 256, 1)?;
+    let mut got = Vec::new();
+    eng.generate_stream(&p, max_new, Some((&pp_cfg, 1)), &mut |t| {
+        got.push(t);
+        true
+    })?;
+    assert_eq!(got.len(), max_new);
+
+    // 2. Step-by-step oracle applying PresencePenalty::apply_f32 + argmax
+    eng.reset()?;
+    let mut expected = Vec::new();
+    let mut full = p.clone();
+    let (mut lg, _) = eng.eval_local_logits(&full)?;
+    let mut pp = model::sample::PresencePenalty::new(2.0, lg.len());
+    let mut rng = 1u64;
+    let first = cuda::runner::sample_host_logits_with_presence(&mut lg, &pp_cfg, &mut rng, &pp);
+    pp.record(first);
+    expected.push(first);
+    full.push(first);
+    for _ in 1..max_new {
+        let (mut lg, _) = eng.eval_local_logits(&full)?;
+        let tok = cuda::runner::sample_host_logits_with_presence(&mut lg, &pp_cfg, &mut rng, &pp);
+        pp.record(tok);
+        expected.push(tok);
+        full.push(tok);
+    }
+    assert_eq!(got, expected, "Qwen4Cuda presence_penalty=2.0 diverged from step oracle");
+    eprintln!("Qwen4Cuda presence_penalty=2.0 exact oracle match ({max_new}/{max_new} tokens): {got:?}");
     Ok(())
 }
 

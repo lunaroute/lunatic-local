@@ -2208,7 +2208,7 @@ fn qwen4_device_ple_gather_matches_cpu_across_shards_and_eos() -> Result<()> {
 
 #[test]
 fn ink2_sample_rows_f32_multi_row_matches_single_row_position_seeds() -> Result<()> {
-    let qwen_def = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let qwen_def = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     assert!(cuda::qwen4::can_gpu_row_sample(true, 1, &qwen_def));
     assert!(!cuda::qwen4::can_gpu_row_sample(false, 1, &qwen_def));
 

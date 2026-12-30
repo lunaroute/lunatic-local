@@ -5151,15 +5151,20 @@ impl GlimmerCuda {
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
         let (flat_ids, mm_digests, img_spans, text_only_ids) = self.flatten_mm_segments(segs)?;
         let hit = self.restore_prefix_inner_mm(&flat_ids, Some(&mm_digests), false)?;
-        let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
-        let rng_state = sample.map(|(_, seed)| if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }).unwrap_or(1);
+        let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+        let greedy = sample.is_none_or(|(sc, _)| sc.is_greedy());
+        let mut rng_state = sample.map(|(_, seed)| if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }).unwrap_or(1);
         let (anchor, deferred_tail) = if greedy {
             self.prefill_mm_ex(&flat_ids, &mm_digests, &img_spans, hit, false, true)?
-        } else {
+        } else if !has_pp {
             let (_, dt) = self.prefill_mm_ex(&flat_ids, &mm_digests, &img_spans, hit, true, true)?;
             let (scfg, base_seed) = sample.unwrap();
             self.enqueue_sample_logits_rows_gpu(1, scfg, base_seed, 0)?;
             (self.read_sampled_ids_gpu(1)?[0], dt)
+        } else {
+            let (_, dt) = self.prefill_mm_ex(&flat_ids, &mm_digests, &img_spans, hit, true, true)?;
+            let logits = self.read_logits_rows(1)?;
+            (sample_host_logits(&logits, sample.unwrap().0, &mut rng_state), dt)
         };
         let obs_text: Vec<u32> = flat_ids[hit..]
             .iter()
@@ -5204,12 +5209,13 @@ impl GlimmerCuda {
         ensure!(!prompt.is_empty(), "empty prompt");
         let hit = self.restore_prefix_or_reset(prompt)?;
         let suffix = &prompt[hit..];
-        let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
+        let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+        let greedy = sample.is_none_or(|(sc, _)| sc.is_greedy());
         let mut rng_state = sample.map(|(_, seed)| if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }).unwrap_or(1);
 
         let (anchor, deferred_tail) = if greedy {
             self.prefill_inner_ex(suffix, false, true)?
-        } else if self.tp.is_none() {
+        } else if self.tp.is_none() && !has_pp {
             let (_, dt) = self.prefill_inner_ex(suffix, true, true)?;
             let (scfg, base_seed) = sample.unwrap();
             self.enqueue_sample_logits_rows_gpu(1, scfg, base_seed, 0)?;
@@ -5277,7 +5283,14 @@ impl GlimmerCuda {
             return Ok((emitted, stats));
         }
 
-        let use_suffix = suffix_enabled()
+        let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+        let mut pp = model::sample::PresencePenalty::new(
+            sample.map_or(0.0, |(sc, _)| sc.presence_penalty),
+            self.cfg.vocab_size as usize,
+        );
+        pp.record(anchor);
+        let use_suffix = !has_pp
+            && suffix_enabled()
             && (prediction_tokens.is_some_and(|p| p.len() >= 4)
                 || !shadow_views.is_empty()
                 || prompt.len() >= 16);
@@ -5335,7 +5348,7 @@ impl GlimmerCuda {
             let mut df2_pipelined_tree: Option<usize> = None;
             let mut tree_round = false;
             let mut tree_parents = [0u32; 64];
-            if !have_block && self.has_draft() && max_step >= 2 && rem_ctx >= 2 {
+            if !has_pp && !have_block && self.has_draft() && max_step >= 2 && rem_ctx >= 2 {
                 let want_nd = self.n_draft.min(rem_ctx - 1);
                 if want_nd >= 1 {
                     let want_tree = self.tree_decode_nodes();
@@ -5449,13 +5462,14 @@ impl GlimmerCuda {
                 }
                 anchor = if greedy {
                     self.step_m1(anchor, cur_pos)?
-                } else if self.tp.is_none() {
+                } else if self.tp.is_none() && !has_pp {
                     let (scfg, base_seed) = sample.unwrap();
                     self.step_sampled_gpu(anchor, cur_pos, scfg, base_seed, emitted.len())?
                 } else {
-                    let (_, logits) = self.step_logits(anchor, cur_pos)?;
-                    sample_host_logits(&logits, sample.unwrap().0, &mut rng_state)
+                    let (_, mut logits) = self.step_logits(anchor, cur_pos)?;
+                    crate::runner::sample_host_logits_with_presence(&mut logits, sample.unwrap().0, &mut rng_state, &pp)
                 };
+                pp.record(anchor);
                 if let Some(ref mut df2) = self.dflash2 {
                     df2.observe_tokens(&self.kernels, &self.stream, self.weights.df2_target_w_out(), &[anchor])?;
                 }

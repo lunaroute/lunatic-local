@@ -270,6 +270,7 @@ fn tp1_and_tp4_qwen4_vramsharded_mtp_prefix_cache_and_sampling_match() -> Result
         top_p: 0.9,
         top_k: 8,
         min_p: 0.05,
+        presence_penalty: 0.0,
     };
     let (sampled4, _) = eng_tp4.chat_stream(&prompt, 6, Some((&samp, 42)), &mut |_| true)?;
     assert_eq!(sampled4.len(), 6);
