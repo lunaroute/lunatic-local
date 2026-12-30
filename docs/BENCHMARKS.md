@@ -1848,6 +1848,26 @@ snapshot parity, `batched_slot_hint`, and opt-out checks. `info --slots N` budge
 region and per-slot snapshot state. Recipe:
 [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md).
 
+### Inkling-2-Mini concurrent decode slots (`--slots N`, Linux Vulkan)
+
+`InklingGpu` (`--slots N`, N > 1) keeps each slot's full-KV and SWA-KV pools in place and adds a
+GPU-resident per-slot frozen post-prefill snapshot (`i_conv_state` plane + `i_k_swa`/`i_v_swa` SWA
+ring, ~15.5 MiB/slot; `LUNATIC_NO_BATCH_PREFIX=1` opts out). When a chat prompt ends with
+`<|message_model|>` in its last 16 tokens, `prefill_ragged_slots` snapshots right before the
+generation scaffold (Phase 1 `[pos0..snap_end)` → snapshot → Phase 2 `[snap_end..len)`) so Turn N+1
+strictly extends the cached prefix after history strips the effort-0 thinking scaffold, and `serve`
+routes returning turns to their matching free slot via `batched_slot_hint` (including solo `--no-draft`
+turns).
+
+Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M** (RADV), `Inkling-2-Mini-UD-IQ4_XS.gguf`,
+`serve --no-draft --ctx 8192 --slots 4` (`info`: `18.05 GiB`), two interleaved ~4.5K-token
+conversations (`reasoning_effort: "none"`, Turn-2 submission order reversed B/A): Turn-2 (`C = 2`)
+TTFT **`41,133 ms` → `587 ms` (`70.1×`)**, Turn-3 (`C = 1` solo) TTFT **`20,844 ms` → `525 ms`
+(`39.7×`)**, all 3 turn answers byte-identical vs `LUNATIC_NO_BATCH_PREFIX=1`. Engine parity
+(`crates/model/tests/inkling_gpu.rs`, `inkling_gpu_batched_slot_prefix_reuse_and_hint`): **8/8 exact**
+on both slots after 270 decode steps wrapping the 256-entry SWA ring, plus pre-`<|message_model|>`
+split, `reset_state`, and `LUNATIC_NO_BATCH_PREFIX=1` checks.
+
 ### Vulkan Environment Tuning Knobs
 
 | Variable | Default | Description |
@@ -1855,7 +1875,7 @@ region and per-slot snapshot state. Recipe:
 | `LUNATIC_WMMA` | `1` *(when supported)* | Set `0` to force portable `dp4a` / scalar prefill shaders instead of `VK_KHR_cooperative_matrix`. |
 | `LUNATIC_PLD` | `1` | Prompt Lookup Decoding (`>=10`-tok suffix match + `M<=64` WMMA burst verify; `0` disables). |
 | `LUNATIC_ADAPTIVE_DRAFT` | `1` | Confidence-gated DSpark early-stopping (`0` forces fixed `n_draft` depth). |
-| `LUNATIC_SLOTS` | `1` *(or `--slots N`)* | Number of concurrent sequence KV/conv slots (`1..64`, auto-capped to `maxStorageBufferRange`). |
+| `LUNATIC_SLOTS` | `1` *(or `--slots N`)* | Number of concurrent sequence KV/conv slots (`1..64`, auto-capped to `maxStorageBufferRange`; `LUNATIC_NO_BATCH_PREFIX=1` disables per-slot batched prefix snapshots on Qwen4, Qwen3.5/3.6 and Inkling). |
 | `LUNATIC_ATOMIC_F32` | `0` *(opt-in `1`)* | Set `1` to enable hardware GL2 `atomicAdd` MoE down-projection accumulation in prefill. |
 | `LUNATIC_VK_GFX_QUEUE` | `0` | Set `1` to use the Graphics+Compute queue instead of the dedicated Async Compute (`ACE`) queue. |
 | `LUNATIC_PREFILL_CHUNK` | `auto` (`2048` on ≥24G WMMA) | Override maximum prefill token chunk size. |

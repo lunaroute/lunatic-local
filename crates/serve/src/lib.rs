@@ -6387,6 +6387,12 @@ pub fn drain_generation_queue(
                                         || (eng.reusable_prefix_len(&r.ids) == 0
                                             && q35.batched_slot_hint(&r.ids, &all).is_some())
                                 }
+                                Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } if ig.n_seq_slots > 1 => {
+                                    let all: Vec<usize> = (0..ig.n_seq_slots).collect();
+                                    !eng.has_draft()
+                                        || (eng.reusable_prefix_len(&r.ids) == 0
+                                            && ig.batched_slot_hint(&r.ids, &all).is_some())
+                                }
                                 _ => false,
                             }
                         })
@@ -6993,7 +6999,9 @@ pub fn drain_generation_queue(
         if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
             let ctx_cap = ig.ctx;
             drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
-                BatchedSlotCall::Hint(_, _) => Ok(Vec::new()),
+                BatchedSlotCall::Hint(ids, cands) => {
+                    Ok(ig.batched_slot_hint(ids, cands).map(|s| vec![s as u32]).unwrap_or_default())
+                }
                 BatchedSlotCall::Reset(s) => ig.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                 BatchedSlotCall::Prefill(pairs) => ig.prefill_ragged_slots(gpu, pairs).map(|(v, _)| v),
                 BatchedSlotCall::Step(slots, toks, pos) => {

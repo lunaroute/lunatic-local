@@ -763,7 +763,13 @@ pub fn report_gguf_tp_backend_with_family(
     let conv_bytes = (cfg.n_slots() as f64) * (kv_dim_local * 2.0 + (cfg.n_embd * 2) as f64) * 3.0 * 5.0 * 4.0;
     let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64) / GIB;
     let kv_gib = kv_bytes * slots as f64 / GIB;
-    let state_gib = conv_bytes * slots as f64 / GIB;
+    // Vulkan `--slots > 1` keeps one frozen SWA-ring snapshot copy per concurrent slot (`LUNATIC_NO_BATCH_PREFIX=1` disables).
+    let swa_snap_bytes = if !is_cuda && slots > 1 {
+        n_swa_slots * swa_ring * kv_bytes_per_pos
+    } else {
+        0.0
+    };
+    let state_gib = (conv_bytes + swa_snap_bytes) * slots as f64 / GIB;
     let fixed_gib = DRIVER_GIB;
     let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
     Ok(Budget {

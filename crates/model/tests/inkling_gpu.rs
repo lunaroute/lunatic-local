@@ -268,3 +268,111 @@ fn inkling_gpu_prefill_matches_sequential_exact() {
     let tol = if std::env::var("LUNATIC_ATOMIC_F32").ok().as_deref() == Some("1") { 10.0 } else { 0.0 };
     assert!(chunk_diff <= tol, "chunked prefill diverged across chunk boundaries: {chunk_diff:.3e} > {tol:.3e}");
 }
+
+#[test]
+#[ignore = "needs Inkling-2-Mini GGUF, sidecar, and Vulkan GPU"]
+fn inkling_gpu_batched_slot_prefix_reuse_and_hint() {
+    let model = Path::new("../../models/Inkling-2-Mini-UD-IQ4_XS.gguf");
+    let g = Gguf::open(model).unwrap();
+    let cfg = InklingConfig::from_gguf(&g).unwrap();
+    let sc = sidecar::Sidecar::open(&model.with_extension("qsc")).unwrap();
+    let gpu = vk::Gpu::new().unwrap();
+
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(include_str!("fixtures/inkling_llama_parity.json")).unwrap();
+    // Build two distinct prompts (~280 tok each, no trailing `<|message_model|>`) + extensions.
+    let mut conv_a1: Vec<u32> = Vec::new();
+    while conv_a1.len() < 280 {
+        conv_a1.extend_from_slice(&fixtures[0].prompt_tokens);
+        conv_a1.extend_from_slice(&fixtures[0].generated);
+    }
+    conv_a1.truncate(280);
+    let mut conv_b1: Vec<u32> = Vec::new();
+    while conv_b1.len() < 280 {
+        conv_b1.extend_from_slice(&fixtures[1].prompt_tokens);
+        conv_b1.extend_from_slice(&fixtures[1].generated);
+    }
+    conv_b1.truncate(280);
+    let mut conv_a2 = conv_a1.clone();
+    conv_a2.extend_from_slice(&conv_b1[..12]);
+    let mut conv_b2 = conv_b1.clone();
+    conv_b2.extend_from_slice(&conv_a1[..12]);
+
+    // 1. Cold baseline with LUNATIC_NO_BATCH_PREFIX=1
+    unsafe { std::env::set_var("LUNATIC_NO_BATCH_PREFIX", "1") };
+    let eng_off = InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, 1024, 8, 2).unwrap();
+    let _ = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a1)]).unwrap();
+    assert_eq!(eng_off.batched_slot_hint(&conv_a2, &[0, 1]), None);
+    eng_off.reset_seq_slot(&gpu, 0).unwrap();
+    eng_off.reset_seq_slot(&gpu, 1).unwrap();
+    let (t0_cold, _) = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a2), (1, &conv_b2)]).unwrap();
+    assert_eq!(eng_off.last_batch_prefix_hit(), 0);
+    let mut ref_a2 = vec![t0_cold[0]];
+    let mut ref_b2 = vec![t0_cold[1]];
+    let mut cur = t0_cold;
+    for s in 0..7 {
+        let (nxt, _) = eng_off
+            .step_decode_slots(&gpu, &[(0, cur[0], (conv_a2.len() + s) as u32), (1, cur[1], (conv_b2.len() + s) as u32)])
+            .unwrap();
+        ref_a2.push(nxt[0]);
+        ref_b2.push(nxt[1]);
+        cur = nxt;
+    }
+    drop(eng_off);
+
+    // 2. Warm per-slot snapshots (default): decode 270 steps after Turn 1 to WRAP the SWA ring!
+    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
+    let eng = InklingGpu::new_with_slots(&g, &cfg, &sc, &gpu, 1024, 8, 2).unwrap();
+    let (mut cur, _) = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a1), (1, &conv_b1)]).unwrap();
+    assert_eq!(eng.last_batch_prefix_hit(), 0);
+    for s in 0..270 {
+        let (nxt, _) = eng
+            .step_decode_slots(&gpu, &[(0, cur[0], (conv_a1.len() + s) as u32), (1, cur[1], (conv_b1.len() + s) as u32)])
+            .unwrap();
+        cur = nxt;
+    }
+
+    // Hint routing & busy-slot filtering & exact-retry miss.
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[0, 1]), Some(0));
+    assert_eq!(eng.batched_slot_hint(&conv_b2, &[0, 1]), Some(1));
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[1]), None);
+    assert_eq!(eng.batched_slot_hint(&conv_a1, &[0, 1]), None);
+
+    // Turn 2 after SWA wrap + reset_seq_slot: restores frozen conv + SWA ring and matches cold 8/8!
+    eng.reset_seq_slot(&gpu, 0).unwrap();
+    eng.reset_seq_slot(&gpu, 1).unwrap();
+    let (t0_warm, _) = eng.prefill_ragged_slots(&gpu, &[(1, &conv_b2), (0, &conv_a2)]).unwrap();
+    assert_eq!(eng.last_batch_prefix_hit(), conv_a1.len());
+    let mut got_b2 = vec![t0_warm[0]];
+    let mut got_a2 = vec![t0_warm[1]];
+    let mut pair = vec![t0_warm[1], t0_warm[0]];
+    for s in 0..7 {
+        let (nxt, _) = eng
+            .step_decode_slots(&gpu, &[(0, pair[0], (conv_a2.len() + s) as u32), (1, pair[1], (conv_b2.len() + s) as u32)])
+            .unwrap();
+        got_a2.push(nxt[0]);
+        got_b2.push(nxt[1]);
+        pair = nxt;
+    }
+    assert_eq!(got_a2, ref_a2, "slot 0 Turn-2 diverged after SWA wrap");
+    assert_eq!(got_b2, ref_b2, "slot 1 Turn-2 diverged after SWA wrap");
+
+    // Pre-`<|message_model|>` snapshot split check (chat generation scaffold stripped on next turn).
+    if let Some(mm_id) = g.vocab.tokens.iter().position(|t| t == "<|message_model|>").map(|i| i as u32) {
+        let mut chat1 = conv_a1[..120].to_vec();
+        chat1.extend([mm_id, 10, 20, 30, mm_id, 40]);
+        let mut chat2 = conv_a1[..120].to_vec();
+        chat2.extend([mm_id, 40, 50, 60, 70, mm_id, 10, 20, 30, mm_id, 40]);
+        eng.reset_seq_slot(&gpu, 0).unwrap();
+        let _ = eng.prefill_ragged_slots(&gpu, &[(0, &chat1)]).unwrap();
+        assert_eq!(eng.batched_slot_hint(&chat2, &[0, 1]), Some(0));
+        eng.reset_seq_slot(&gpu, 0).unwrap();
+        let _ = eng.prefill_ragged_slots(&gpu, &[(0, &chat2)]).unwrap();
+        assert_eq!(eng.last_batch_prefix_hit(), 120);
+    }
+
+    // Full reset_state wipes snapshots.
+    eng.reset_state(&gpu).unwrap();
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[0, 1]), None);
+    println!("inkling_gpu batched slot prefix reuse PASS (post-SWA-wrap 270 steps, 8/8 exact per slot, pre-<|message_model|> split)");
+}
