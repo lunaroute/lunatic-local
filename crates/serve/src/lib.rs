@@ -3629,14 +3629,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { .. } => true,
             #[cfg(feature = "cuda")]
-            Backend::Cuda { graph, .. } => matches!(
-                graph,
-                CudaGraph::Engine(_)
-                    | CudaGraph::Glimmer(_)
-                    | CudaGraph::NemotronH { .. }
-                    | CudaGraph::Hunyuan(_)
-                    | CudaGraph::Dory2(_)
-            ),
+            Backend::Cuda { .. } => true,
             #[allow(unreachable_patterns)]
             _ => false,
         }

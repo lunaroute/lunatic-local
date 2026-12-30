@@ -3141,6 +3141,108 @@ impl Qwen4Cuda {
         Ok(())
     }
 
+    fn sample_logits_gpu_with_presence(
+        &self,
+        x_ptr: u64,
+        sc: &CudaSampleCfg,
+        sd: u64,
+        pp: &model::sample::PresencePenalty,
+        d_pp_seen: &mut Option<DeviceBuffer>,
+    ) -> Result<u32> {
+        self.weights.lm_head.as_ref().gemm_f32(
+            &self.kernels,
+            &self.stream,
+            x_ptr,
+            self.scratch.logits_f32.ptr(),
+            1,
+            self.weights.local_vocab,
+            self.full_cfg.hidden_size,
+        )?;
+        if pp.is_active() {
+            let seen = pp.seen_ids();
+            let need = (seen.len() * 4).max(16);
+            if d_pp_seen.as_ref().is_none_or(|b| b.len() < need) {
+                *d_pp_seen = Some(DeviceBuffer::alloc(&self.ctx, need.next_power_of_two())?);
+            }
+            let buf = d_pp_seen.as_ref().unwrap();
+            buf.write(0, bytemuck::cast_slice(seen))?;
+            let mut pa = crate::params::QscPresencePenaltyArgs {
+                logits: self.scratch.logits_f32.ptr(),
+                seen_ids: buf.ptr(),
+                n_seen: seen.len() as i32,
+                vocab_offset: self.weights.vocab_off as i32,
+                local_vocab: self.weights.local_vocab as i32,
+                penalty: pp.penalty(),
+            };
+            unsafe {
+                self.kernels.launch(
+                    "qsc_apply_presence_penalty_f32",
+                    &LaunchConfig::new([(seen.len() as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                    &mut pa,
+                )?;
+            }
+        }
+        if let Some(ep) = &self.tp_ep {
+            let mut buf = [0u8; 24];
+            if sc.temp > 0.0 {
+                buf[0..4].copy_from_slice(&(1.0f32 / sc.temp.max(1e-6)).to_le_bytes());
+                buf[4..8].copy_from_slice(&sc.top_p.to_le_bytes());
+                buf[8..12].copy_from_slice(&sc.min_p.to_le_bytes());
+                buf[12..16].copy_from_slice(&(sc.top_k as i32).to_le_bytes());
+                buf[16..24].copy_from_slice(&sd.to_le_bytes());
+            } else {
+                buf[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+                buf[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+                buf[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+                buf[12..16].copy_from_slice(&1i32.to_le_bytes());
+                buf[16..24].copy_from_slice(&1u64.to_le_bytes());
+            }
+            self.scratch.sample_temps.write_async(0, &buf, &self.stream)?;
+            ep.launch_vocab_sample(
+                &self.kernels,
+                &self.stream,
+                (2 * self.weights.layers.len()) as i32,
+                self.scratch.logits_f32.ptr(),
+                self.scratch.argmax_scratch.ptr(),
+                self.scratch.sample_temps.ptr(),
+                self.scratch.out_toks.ptr(),
+                self.weights.local_vocab,
+                self.weights.vocab_off,
+                self.full_cfg.vocab_size,
+            )?;
+        } else {
+            let param = if sc.temp > 0.0 {
+                sampling_row(sc)
+            } else {
+                [0.0f32, 1.0, 0.0, 1.0]
+            };
+            let seed_arr = [sd];
+            self.scratch.sample_temps.write_async(0, bytemuck::cast_slice(&param), &self.stream)?;
+            self.scratch.sample_seeds.write_async(0, bytemuck::cast_slice(&seed_arr), &self.stream)?;
+            let mut sa = Ink2VocabRedArgs {
+                logits: self.scratch.logits_f32.ptr(),
+                draft_logits: 0,
+                anchor_tok: 0,
+                part_vals: 0,
+                part_idxs: 0,
+                out_tok: self.scratch.out_toks.ptr(),
+                temp_ptr: self.scratch.sample_temps.ptr(),
+                rng_ptr: self.scratch.sample_seeds.ptr(),
+                rows: 1,
+                vocab_size: self.weights.local_vocab as i32,
+                unpadded_vocab: self.weights.local_vocab as i32,
+                num_parts: 0,
+            };
+            unsafe {
+                self.kernels.launch("ink2_sample_rows_f32", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut sa)?;
+            }
+        }
+        self.stream.synchronize()?;
+        let mut raw = [0i32; 1];
+        self.scratch.out_toks.read(0, bytemuck::cast_slice_mut(&mut raw))?;
+        Ok(raw[0] as u32)
+    }
+
     fn sample_logits_gpu(&self, x_ptr: u64, m: usize, cfgs: &[Option<(CudaSampleCfg, u64)>]) -> Result<Vec<u32>> {
         let mut params = [[0.0f32; 4]; MAX_BATCH_SLOTS];
         let mut seeds = [0u64; MAX_BATCH_SLOTS];
@@ -3642,17 +3744,24 @@ impl Qwen4Cuda {
         if max_new == 0 {
             return Ok(stats);
         }
-        let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
+        let has_pp = sample.is_some_and(|(c, _)| c.has_presence_penalty());
+        let greedy = sample.is_none_or(|(c, _)| c.is_greedy());
         let single_gpu_df2_sample = matches!(self.sm, Sm::Sm120a | Sm::Sm121a)
             && self.n_slots == 1
             && self.tp_ep.is_none()
             && !env_flag("Q4_NO_DF2_SAMPLE");
         let dyn_shortlist = self.n_slots == 1 && !env_flag("Q4_NO_DYN_SHORTLIST");
         let is_df2_worker = matches!(draft_sync, Some((_, false))) && self.has_peer_df2;
-        let use_df2 = (self.dflash2.is_some() || is_df2_worker) && (greedy || single_gpu_df2_sample);
+        let use_df2 = !has_pp && (self.dflash2.is_some() || is_df2_worker) && (greedy || single_gpu_df2_sample);
+        let mut pp = model::sample::PresencePenalty::new(
+            sample.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.full_cfg.vocab_size,
+        );
+        let mut d_pp_seen: Option<DeviceBuffer> = None;
 
         let t_pf = std::time::Instant::now();
         let tok0 = self.prefill_first(0, prompt, sample, use_df2, cache)?;
+        pp.record(tok0);
         if cache {
             stats.cached_tokens = self.prefix.keys.hit;
         }
@@ -3841,6 +3950,18 @@ impl Qwen4Cuda {
                 let mut raw = [0i32; 1];
                 self.scratch.out_toks.read(0, bytemuck::cast_slice_mut(&mut raw))?;
                 raw[0] as u32
+            } else if has_pp {
+                self.forward_body(0, self.scratch.verify_toks_host.ptr(), 1, self.slots[0].pos, 0, false, false, false, short_ctx)?;
+                let (sc, seed) = sample.unwrap();
+                let tok = self.sample_logits_gpu_with_presence(
+                    self.scratch.mixed_bf16.ptr(),
+                    sc,
+                    sample_seed(seed, emitted),
+                    &pp,
+                    &mut d_pp_seen,
+                )?;
+                pp.record(tok);
+                tok
             } else {
                 self.forward_body(0, self.scratch.verify_toks_host.ptr(), 1, self.slots[0].pos, 0, false, false, false, short_ctx)?;
                 let sc = sample.map(|(c, seed)| (*c, sample_seed(seed, emitted)));

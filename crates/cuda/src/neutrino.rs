@@ -2495,7 +2495,8 @@ impl NeutrinoCuda {
             prefill_secs: t0.elapsed().as_secs_f64(),
             ..Default::default()
         };
-        if self.has_draft() && !sample.is_some_and(|(c, _)| c.temp > 0.0) {
+        let sampling = sample.filter(|(c, _)| !c.is_greedy());
+        if self.has_draft() && sampling.is_none() {
             let res = self.speculate(max_new, sink, &mut stats);
             if res.is_err() {
                 self.processed.clear();
@@ -2506,18 +2507,23 @@ impl NeutrinoCuda {
             return Ok(stats);
         }
         let mut rng = sample.map_or(1u64, |(_, seed)| seed);
+        let mut pp = model::sample::PresencePenalty::new(
+            sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+            VOCAB,
+        );
         let mut winners = vec![[0u32; 2]; WINNERS];
         for n in 0..max_new {
-            let tok = match sample {
-                Some((cfg, _)) if cfg.temp > 0.0 => {
-                    let logits = self.scores()?;
-                    crate::runner::sample_host_logits(&logits, cfg, &mut rng)
+            let tok = match sampling {
+                Some((cfg, _)) => {
+                    let mut logits = self.scores()?;
+                    crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
                 }
-                _ => {
+                None => {
                     self.sync_read("candidates", 0, &mut winners)?;
                     best_winners(&winners)
                 }
             };
+            pp.record(tok);
             let go_on = sink(tok);
             if !go_on || self.pos == self.ctx_len || n + 1 == max_new {
                 break;

@@ -3887,6 +3887,134 @@ impl NemoChonkCuda {
     // M = 1 CUDA-Graphed Decode Step & Depth-3 MTP M = 4 Speculative Step
     // ========================================================================
 
+    fn step_m1_with_presence(
+        &mut self,
+        cur_tok: u32,
+        sample: (&CudaSampleCfg, u64),
+        step_idx: usize,
+        pp: &model::sample::PresencePenalty,
+        d_pp_seen: &mut Option<DeviceBuffer>,
+    ) -> Result<u32> {
+        ensure!(self.pos < self.max_ctx, "context capacity {} reached", self.max_ctx);
+        let seq_bucket = graph_seq_bucket(self.pos + 1, self.max_ctx);
+        let tok_arr = [cur_tok as i32];
+        let pos_arr = [self.pos as i32];
+        self.ws
+            .tok_ids
+            .write_async(0, bytemuck::cast_slice(&tok_arr), &self.stream_main)?;
+        self.ws
+            .d_pos
+            .write_async(0, bytemuck::cast_slice(&pos_arr), &self.stream_main)?;
+        self.enqueue_trunk_forward(1, 0, false, seq_bucket, false)?;
+
+        let (local_off, local_len) = self.tp_shard.lm_head_rows(&self.cfg);
+        self.launch_lm_head_f32(
+            &self.weights.lm_head,
+            self.ws.normed_out.ptr(),
+            self.ws.logits_f32.ptr(),
+            1,
+            local_len,
+            self.cfg.dim,
+        )?;
+        if pp.is_active() {
+            let seen = pp.seen_ids();
+            let need = (seen.len() * 4).max(16);
+            if d_pp_seen.as_ref().is_none_or(|b| b.len() < need) {
+                *d_pp_seen = Some(DeviceBuffer::alloc(&self.ctx, need.next_power_of_two())?);
+            }
+            let buf = d_pp_seen.as_ref().unwrap();
+            buf.write(0, bytemuck::cast_slice(seen))?;
+            let mut pa = crate::params::QscPresencePenaltyArgs {
+                logits: self.ws.logits_f32.ptr(),
+                seen_ids: buf.ptr(),
+                n_seen: seen.len() as i32,
+                vocab_offset: local_off as i32,
+                local_vocab: local_len as i32,
+                penalty: pp.penalty(),
+            };
+            unsafe {
+                self.kernels.launch(
+                    "qsc_apply_presence_penalty_f32",
+                    &LaunchConfig::new([(seen.len() as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream_main),
+                    &mut pa,
+                )?;
+            }
+        }
+        let (sc, seed) = sample;
+        if let Some(ep) = &self.tp_ep {
+            const VOCAB_SYNC_BASE: i32 = 200;
+            if sc.temp > 0.0 {
+                self.write_tp_sample_cfg(sc, inkling_sample_seed(seed, step_idx), 0)?;
+                ep.launch_vocab_sample(
+                    &self.kernels,
+                    &self.stream_main,
+                    VOCAB_SYNC_BASE,
+                    self.ws.logits_f32.ptr(),
+                    self.tp_packed(0),
+                    self.tp_cfg(0),
+                    self.ws.out_toks.ptr(),
+                    local_len,
+                    local_off,
+                    self.cfg.vocab_size,
+                )?;
+            } else {
+                ep.launch_vocab_argmax_ex(
+                    &self.kernels,
+                    &self.stream_main,
+                    VOCAB_SYNC_BASE,
+                    self.ws.logits_f32.ptr(),
+                    0,
+                    self.ws.out_toks.ptr(),
+                    1,
+                    local_len,
+                    local_off,
+                    self.cfg.vocab_size,
+                    0.0,
+                    0,
+                )?;
+            }
+        } else {
+            let param = if sc.temp > 0.0 {
+                [sc.temp, sc.top_p, sc.min_p, crate::host::clamp_gpu_sample_top_k_f32(sc.top_k)]
+            } else {
+                [0.0f32, 1.0, 0.0, 1.0]
+            };
+            let seed_arr = [inkling_sample_seed(seed, step_idx)];
+            self.ws
+                .sample_params
+                .write_async(0, bytemuck::cast_slice(&param), &self.stream_main)?;
+            self.ws
+                .sample_seeds
+                .write_async(0, bytemuck::cast_slice(&seed_arr), &self.stream_main)?;
+            let mut sa = Ink2VocabRedArgs {
+                logits: self.ws.logits_f32.ptr(),
+                draft_logits: 0,
+                anchor_tok: 0,
+                part_vals: 0,
+                part_idxs: 0,
+                out_tok: self.ws.out_toks.ptr(),
+                temp_ptr: self.ws.sample_params.ptr(),
+                rng_ptr: self.ws.sample_seeds.ptr(),
+                rows: 1,
+                vocab_size: local_len as i32,
+                unpadded_vocab: self.cfg.vocab_size as i32,
+                num_parts: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "ink2_sample_rows_f32",
+                    &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream_main),
+                    &mut sa,
+                )?;
+            }
+        }
+        self.stream_main.synchronize()?;
+        let mut out_i32 = [0i32; 1];
+        self.ws.out_toks.read(0, bytemuck::cast_slice_mut(&mut out_i32))?;
+        self.pos += 1;
+        Ok(out_i32[0] as u32)
+    }
+
     fn step_m1(&mut self, cur_tok: u32, sample: Option<(&CudaSampleCfg, u64)>) -> Result<u32> {
         ensure!(self.pos < self.max_ctx, "context capacity {} reached", self.max_ctx);
         let greedy = sample.is_none_or(|(s, _)| s.temp <= 0.0);
@@ -4238,12 +4366,20 @@ impl NemoChonkCuda {
             return Ok(stats);
         }
 
+        let has_pp = sample.is_some_and(|(c, _)| c.has_presence_penalty());
+        let mut pp = model::sample::PresencePenalty::new(
+            sample.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size,
+        );
+        let mut d_pp_seen: Option<DeviceBuffer> = None;
+        pp.record(tok0);
+
         let mut emitted = 1usize;
         let mut cur_tok = tok0;
         let mut pending_mtp_refresh: Vec<u32> = Vec::new();
-        let use_mtp = self.weights.mtp.is_some();
-        let has_pred = prediction_tokens.is_some_and(|p| !p.is_empty());
-        let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
+        let use_mtp = !has_pp && self.weights.mtp.is_some();
+        let has_pred = !has_pp && prediction_tokens.is_some_and(|p| !p.is_empty());
+        let greedy = sample.is_none_or(|(c, _)| c.is_greedy());
         // Only enable automatic 5-gram context bursting when explicitly requested via `LUNATIC_CTX_BURST=1`
         // (or when `prediction_tokens` is provided via `has_pred`), so GPU MTP keeps its full 1.55-1.80 tok/verify
         // acceptance rate without 0-accept n-gram interruptions and `--no-draft` stays pure `M = 1`!
@@ -4357,7 +4493,13 @@ impl NemoChonkCuda {
             let start_pos = self.pos;
             self.prefix_ring.will_overwrite_from(start_pos, &[cur_tok]);
             let t_v = std::time::Instant::now();
-            let next = self.step_m1(cur_tok, sample)?;
+            let next = if has_pp {
+                let tok = self.step_m1_with_presence(cur_tok, sample.unwrap(), emitted, &pp, &mut d_pp_seen)?;
+                pp.record(tok);
+                tok
+            } else {
+                self.step_m1(cur_tok, sample)?
+            };
             stats.verify_secs += t_v.elapsed().as_secs_f64();
             self.active_tokens.push(cur_tok);
             if cur_tok == 35 {

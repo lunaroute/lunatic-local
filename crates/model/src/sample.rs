@@ -98,6 +98,11 @@ impl PresencePenalty {
     }
 
     #[inline]
+    pub fn seen_ids(&self) -> &[u32] {
+        &self.seen_ids
+    }
+
+    #[inline]
     pub fn contains(&self, id: u32) -> bool {
         let idx = (id >> 6) as usize;
         idx < self.bits.len() && ((self.bits[idx] >> (id & 63)) & 1) != 0

@@ -6086,3 +6086,23 @@ LF_KERNEL(qsc_split_raw_slots, QscSplitRawArgs) {
     }
     lf_pdl_launch();
 }
+
+struct QscPresencePenaltyArgs {
+    float* logits;
+    const uint32_t* seen_ids;
+    int n_seen;
+    int vocab_offset;
+    int local_vocab;
+    float penalty;
+};
+static_assert(sizeof(QscPresencePenaltyArgs) == 32, "QscPresencePenaltyArgs size mismatch");
+
+// Subtract `penalty` once per distinct emitted token ID in `[vocab_offset, vocab_offset + local_vocab)`.
+LF_KERNEL(qsc_apply_presence_penalty_f32, QscPresencePenaltyArgs) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= a.n_seen) return;
+    int lid = (int)a.seen_ids[i] - a.vocab_offset;
+    if (lid >= 0 && lid < a.local_vocab) {
+        a.logits[lid] -= a.penalty;
+    }
+}
