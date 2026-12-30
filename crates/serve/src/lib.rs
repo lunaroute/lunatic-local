@@ -241,6 +241,12 @@ impl CudaGraph {
             _ => None,
         }
     }
+    pub fn last_batch_prefix_hits(&self) -> &[usize] {
+        match self {
+            Self::Engine(r) => r.last_batch_prefix_hits(),
+            _ => &[],
+        }
+    }
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::Engine(r) => r.kv_fp8(),
@@ -5572,15 +5578,27 @@ fn publish_prefix_report(
 #[cfg(feature = "cuda")]
 const BATCH_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// A batched request never consults the prefix cache (its KV lives in the multi-slot pool, not the
-/// single-slot arena the cache anchors into), so `cached_tokens = 0` is truthful and the outcome
-/// is attributed as `disabled` at admit time, before the handler can read the report.
-fn publish_batched_disabled_prefix(tok: &Tokenizer, req: &QueuedGenReq) {
-    publish_prefix_report(
-        tok,
-        prefix_cache::PrefixReport::disabled(req.ids.len()),
-        &req.prefix_report_out,
-    );
+/// Publish a batched request's per-slot prefix reuse outcome (`hit == 0` stays `disabled`;
+/// `hit > 0` reports `prefix-hit`/`exact-hit` and stores `cached_tokens` before token 0 is sent).
+fn publish_batched_prefix(tok: &Tokenizer, req: &QueuedGenReq, hit: usize) {
+    let hit = hit.min(req.ids.len());
+    publish_cached_out(req.cached_out.as_deref(), hit);
+    let rep = if hit > 0 {
+        prefix_cache::PrefixReport {
+            prompt_tokens: req.ids.len(),
+            restored_tokens: hit,
+            best_lcp_tokens: hit,
+            reason: if hit >= req.ids.len() {
+                prefix_cache::MissReason::ExactHit
+            } else {
+                prefix_cache::MissReason::PrefixHit
+            },
+            ..Default::default()
+        }
+    } else {
+        prefix_cache::PrefixReport::disabled(req.ids.len())
+    };
+    publish_prefix_report(tok, rep, &req.prefix_report_out);
 }
 
 /// Index of the request to run next: the least uncached work, ties to the earliest queued.
@@ -5939,6 +5957,7 @@ enum BatchedSlotCall<'a> {
     Hint(&'a [u32], &'a [usize]),
     Reset(usize),
     Prefill(&'a [(usize, &'a [u32])]),
+    LastHits,
     Step(&'a [usize], &'a [u32], &'a [usize]),
 }
 
@@ -6005,7 +6024,6 @@ fn drive_batched_slots(
                     );
                     continue;
                 }
-                publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
                 let hint = call(BatchedSlotCall::Hint(req.ids.as_slice(), &free_slots))
                     .ok()
                     .and_then(|v| v.first().map(|&s| s as usize));
@@ -6021,6 +6039,7 @@ fn drive_batched_slots(
                     let msg = format!("{e:#}");
                     eprintln!("reset_seq_slot failed: {msg}");
                     for (_, req) in &to_admit {
+                        publish_batched_prefix(eng_tok.as_ref(), req, 0);
                         set_gen_error(&req.error_out, &msg);
                     }
                     ok = false;
@@ -6038,11 +6057,15 @@ fn drive_batched_slots(
                                 to_admit.len()
                             );
                             for (sl, req) in &to_admit {
+                                publish_batched_prefix(eng_tok.as_ref(), req, 0);
                                 set_gen_error(&req.error_out, &msg);
                                 free_slots.push(*sl);
                             }
                         } else {
-                            for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
+                            let hits = call(BatchedSlotCall::LastHits).unwrap_or_default();
+                            for (idx, ((sl, req), tok0)) in to_admit.into_iter().zip(first_toks).enumerate() {
+                                let hit = hits.get(idx).copied().unwrap_or(0) as usize;
+                                publish_batched_prefix(eng_tok.as_ref(), &req, hit);
                                 if req.stops.contains(&tok0) || !req.tx.send(tok0).is_ok() || req.max_new <= 1 {
                                     free_slots.push(sl);
                                 } else {
@@ -6067,6 +6090,7 @@ fn drive_batched_slots(
                         let msg = format!("{e:#}");
                         eprintln!("prefill_ragged_slots failed: {msg}");
                         for (_, req) in &to_admit {
+                            publish_batched_prefix(eng_tok.as_ref(), req, 0);
                             set_gen_error(&req.error_out, &msg);
                         }
                         for (sl, _) in &to_admit {
@@ -6810,21 +6834,7 @@ pub fn drain_generation_queue(
                                             .zip(first_toks.into_iter().zip(cached_hits))
                                             .zip(admit_rngs)
                                         {
-                                            if let Some(ref c_out) = req.cached_out {
-                                                c_out.store(hit, std::sync::atomic::Ordering::Release);
-                                            }
-                                            let rep = if hit > 0 {
-                                                prefix_cache::PrefixReport {
-                                                    prompt_tokens: req.ids.len(),
-                                                    restored_tokens: hit,
-                                                    best_lcp_tokens: hit,
-                                                    reason: prefix_cache::MissReason::PrefixHit,
-                                                    ..Default::default()
-                                                }
-                                            } else {
-                                                prefix_cache::PrefixReport::disabled(req.ids.len())
-                                            };
-                                            publish_prefix_report(eng_tok.as_ref(), rep, &req.prefix_report_out);
+                                            publish_batched_prefix(eng_tok.as_ref(), &req, hit);
                                             if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
                                                 let _ = gl.reset_seq_slot(sl);
                                                 free_slots.push(sl);
@@ -7004,6 +7014,7 @@ pub fn drain_generation_queue(
                 }
                 BatchedSlotCall::Reset(s) => ig.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                 BatchedSlotCall::Prefill(pairs) => ig.prefill_ragged_slots(gpu, pairs).map(|(v, _)| v),
+                BatchedSlotCall::LastHits => Ok(ig.last_batch_prefix_hits().into_iter().map(|h| h as u32).collect()),
                 BatchedSlotCall::Step(slots, toks, pos) => {
                     let active: Vec<(usize, u32, u32)> = slots
                         .iter()
@@ -7026,6 +7037,7 @@ pub fn drain_generation_queue(
                     }
                     BatchedSlotCall::Reset(s) => q4.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                     BatchedSlotCall::Prefill(pairs) => q4.prefill_ragged_slots(gpu, pairs),
+                    BatchedSlotCall::LastHits => Ok(q4.last_batch_prefix_hits().iter().map(|&h| h as u32).collect()),
                     BatchedSlotCall::Step(slots, toks, pos) => q4.step_decode_slots(gpu, slots, toks, pos),
                 });
                 continue;
@@ -7041,6 +7053,7 @@ pub fn drain_generation_queue(
                     }
                     BatchedSlotCall::Reset(s) => q35.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                     BatchedSlotCall::Prefill(pairs) => q35.prefill_ragged_slots(gpu, pairs),
+                    BatchedSlotCall::LastHits => Ok(q35.last_batch_prefix_hits().iter().map(|&h| h as u32).collect()),
                     BatchedSlotCall::Step(slots, toks, pos) => q35.step_decode_slots(gpu, slots, toks, pos),
                 });
                 continue;
@@ -7091,7 +7104,6 @@ pub fn drain_generation_queue(
                             );
                             continue;
                         }
-                        publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
                         let hint = runner.batched_slot_hint(req.ids.as_slice(), &free_slots);
                         let sl = pick_batched_slot(&mut free_slots, hint);
                         to_admit.push((sl, req));
@@ -7105,6 +7117,7 @@ pub fn drain_generation_queue(
                             let msg = format!("{e:#}");
                             eprintln!("cuda reset_seq_slot({sl}) failed: {msg}");
                             for (_, req) in &to_admit {
+                                publish_batched_prefix(eng_tok.as_ref(), req, 0);
                                 set_gen_error(&req.error_out, &msg);
                             }
                             ok = false;
@@ -7148,13 +7161,17 @@ pub fn drain_generation_queue(
                                         to_admit.len()
                                     );
                                     for (sl, req) in &to_admit {
+                                        publish_batched_prefix(eng_tok.as_ref(), req, 0);
                                         set_gen_error(&req.error_out, &msg);
                                         free_slots.push(*sl);
                                     }
                                 } else {
-                                    for (((sl, req), tok0), cs) in
-                                        to_admit.into_iter().zip(first_toks).zip(admit_samples)
+                                    let hits = runner.last_batch_prefix_hits().to_vec();
+                                    for (idx, (((sl, req), tok0), cs)) in
+                                        to_admit.into_iter().zip(first_toks).zip(admit_samples).enumerate()
                                     {
+                                        let hit = hits.get(idx).copied().unwrap_or(0);
+                                        publish_batched_prefix(eng_tok.as_ref(), &req, hit);
                                         if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
                                             let _ = runner.reset_seq_slot(sl);
                                             free_slots.push(sl);
@@ -7181,6 +7198,7 @@ pub fn drain_generation_queue(
                                 let msg = format!("{e:#}");
                                 eprintln!("cuda prefill_ragged_slots failed: {msg}");
                                 for (_, req) in &to_admit {
+                                    publish_batched_prefix(eng_tok.as_ref(), req, 0);
                                     set_gen_error(&req.error_out, &msg);
                                 }
                                 for (sl, _) in &to_admit {
@@ -7987,5 +8005,73 @@ mod queue_order_tests {
         let (mut q, _rxs) = queue(&[("eval", true, false), ("img", false, true), ("chat", false, false)]);
         assert_eq!(pop_admit(&mut q, |r| r.mm.is_some()).map(|r| r.agent).as_deref(), Some("eval"));
         assert!(pop_admit(&mut q, |r| r.mm.is_some()).is_none());
+    }
+
+    #[test]
+    fn drive_batched_slots_publishes_per_slot_prefix_hits() {
+        use std::sync::Mutex;
+        use super::{drive_batched_slots, BatchedSlotCall};
+        let tok = Arc::new(qwen35_protocol_special_false_tokenizer());
+        let make_tracked = |agent: &str, len: usize| {
+            let (mut r, rx) = req(agent, len);
+            let cached = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let rep = Arc::new(Mutex::new(None));
+            let err = Arc::new(Mutex::new(None));
+            r.cached_out = Some(cached.clone());
+            r.prefix_report_out = Some(rep.clone());
+            r.error_out = Some(err.clone());
+            r.max_new = 1;
+            (r, rx, cached, rep, err)
+        };
+
+        // 1. Two concurrent requests in one ragged batch: slot A misses (0), slot B hits 42/60.
+        let (r0, mut rx0, c0, rep0, err0) = make_tracked("cold", 50);
+        let (r1, mut rx1, c1, rep1, err1) = make_tracked("warm", 60);
+        let q = Mutex::new(std::collections::VecDeque::from([r0, r1]));
+        let mut last_hits: Vec<u32> = Vec::new();
+        drive_batched_slots(256, 2, &q, &tok, &mut |call| match call {
+            BatchedSlotCall::Hint(_, _) => Ok(Vec::new()),
+            BatchedSlotCall::Reset(_) => Ok(Vec::new()),
+            BatchedSlotCall::Prefill(pairs) => {
+                assert_eq!(pairs.len(), 2);
+                last_hits = vec![0, 42];
+                Ok(vec![11, 22])
+            }
+            BatchedSlotCall::LastHits => Ok(last_hits.clone()),
+            BatchedSlotCall::Step(_, _, _) => unreachable!("max_new == 1 finishes after prefill"),
+        });
+        assert_eq!(rx0.try_recv().unwrap(), 11);
+        assert_eq!(rx1.try_recv().unwrap(), 22);
+        assert_eq!(c0.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(c1.load(std::sync::atomic::Ordering::Acquire), 42);
+        let p0 = rep0.lock().unwrap().clone().unwrap();
+        let p1 = rep1.lock().unwrap().clone().unwrap();
+        assert_eq!((p0.prompt_tokens, p0.restored_tokens, p0.reason), (50, 0, prefix_cache::MissReason::Disabled));
+        assert_eq!((p1.prompt_tokens, p1.restored_tokens, p1.reason), (60, 42, prefix_cache::MissReason::PrefixHit));
+        assert!(err0.lock().unwrap().is_none() && err1.lock().unwrap().is_none());
+
+        // 2. Hit >= prompt_tokens clamps to prompt_tokens and reports ExactHit.
+        let (r2, mut rx2, c2, rep2, _) = make_tracked("exact", 30);
+        let q2 = Mutex::new(std::collections::VecDeque::from([r2]));
+        drive_batched_slots(256, 2, &q2, &tok, &mut |call| match call {
+            BatchedSlotCall::Prefill(_) => Ok(vec![33]),
+            BatchedSlotCall::LastHits => Ok(vec![99]),
+            _ => Ok(Vec::new()),
+        });
+        assert_eq!(rx2.try_recv().unwrap(), 33);
+        assert_eq!(c2.load(std::sync::atomic::Ordering::Acquire), 30);
+        let p2 = rep2.lock().unwrap().clone().unwrap();
+        assert_eq!((p2.restored_tokens, p2.reason), (30, prefix_cache::MissReason::ExactHit));
+
+        // 3. Prefill failure publishes disabled/0 alongside error_out.
+        let (r3, _rx3, c3, rep3, err3) = make_tracked("fail", 40);
+        let q3 = Mutex::new(std::collections::VecDeque::from([r3]));
+        drive_batched_slots(256, 2, &q3, &tok, &mut |call| match call {
+            BatchedSlotCall::Prefill(_) => anyhow::bail!("boom"),
+            _ => Ok(Vec::new()),
+        });
+        assert_eq!(c3.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(rep3.lock().unwrap().as_ref().unwrap().reason, prefix_cache::MissReason::Disabled);
+        assert!(err3.lock().unwrap().as_deref().unwrap().contains("boom"));
     }
 }

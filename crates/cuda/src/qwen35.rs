@@ -1438,6 +1438,7 @@ pub struct Qwen35Cuda {
     // One prefix snapshot per batched slot (empty when `LUNATIC_NO_BATCH_PREFIX=1` or `--slots 1`).
     batch_cache: Vec<Q35BatchSlotCache>,
     last_batch_prefix_hit: usize,
+    last_batch_prefix_hits: Vec<usize>,
     // Optional external GGUF DFlash / DFlash 2 block drafter (`0 MiB` when None!)
     dflash: Option<Q35DFlashState>,
     // Captured CUDA Graphs
@@ -1930,6 +1931,7 @@ impl Qwen35Cuda {
             d_kv_batch,
             batch_cache,
             last_batch_prefix_hit: 0,
+            last_batch_prefix_hits: Vec::new(),
             dflash: None,
             graph_m1: [None, None],
             graph_verify: [None, None, None],
@@ -2157,6 +2159,11 @@ impl Qwen35Cuda {
     /// `batch_cache` (`0` = the prompt was prefilled in full).
     pub fn last_batch_prefix_hit(&self) -> usize {
         self.last_batch_prefix_hit
+    }
+
+    /// Per-slot cached prefix lengths reused by the most recent `prefill_ragged_slots` call.
+    pub fn last_batch_prefix_hits(&self) -> &[usize] {
+        &self.last_batch_prefix_hits
     }
 
     /// The free slot in `candidates` whose cached prompt is the longest non-empty proper prefix of `ids`
@@ -4213,6 +4220,8 @@ impl Qwen35Cuda {
         reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)],
     ) -> Result<Vec<u32>> {
         let mut first = Vec::with_capacity(reqs.len());
+        self.last_batch_prefix_hits.clear();
+        self.last_batch_prefix_hits.reserve(reqs.len());
         for &(slot, ids, sample) in reqs {
             let tok = match sample {
                 None => self.prefill_batched_slot(slot, ids)?,
@@ -4221,6 +4230,7 @@ impl Qwen35Cuda {
                     self.sample_logits_rows_gpu(self.scratch.d_logits.ptr(), 1, &cfg, seed, 0)?[0]
                 }
             };
+            self.last_batch_prefix_hits.push(self.last_batch_prefix_hit);
             first.push(tok);
         }
         Ok(first)

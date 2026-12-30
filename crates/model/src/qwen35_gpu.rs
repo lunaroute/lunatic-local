@@ -1451,8 +1451,8 @@ pub struct Qwen35Gpu {
     slot_hist: Vec<Vec<u32>>,
     /// Per-slot frozen post-prefill GDN/conv snapshots (`--slots > 1`; empty when `LUNATIC_NO_BATCH_PREFIX=1`).
     slot_prefix_snaps: Vec<Q35BatchSlotSnap>,
-    /// Cached prefix tokens reused by the most recent `prefill_ragged_slots` slot.
-    last_batch_prefix_hit: usize,
+    /// Cached prefix tokens reused per slot by the most recent `prefill_ragged_slots` call.
+    last_batch_prefix_hits: Vec<usize>,
     i_logits: usize,
     i_argmax: usize,
     // MTP decode buffers
@@ -3137,7 +3137,7 @@ impl Qwen35Gpu {
             ms_kv_stride: if n_conc_slots > 0 { (total_kv_layers * ctx as usize) as u32 } else { 0 },
             slot_hist: vec![Vec::new(); n_conc_slots],
             slot_prefix_snaps,
-            last_batch_prefix_hit: 0,
+            last_batch_prefix_hits: Vec::new(),
             i_logits,
             i_argmax,
             i_mtp_tok_emb,
@@ -3770,7 +3770,7 @@ impl Qwen35Gpu {
         for snap in &mut self.slot_prefix_snaps {
             snap.tokens.clear();
         }
-        self.last_batch_prefix_hit = 0;
+        self.last_batch_prefix_hits.clear();
         Ok(())
     }
 
@@ -3844,7 +3844,12 @@ impl Qwen35Gpu {
 
     /// Cached prefix length reused by the most recent `prefill_ragged_slots` slot (0 on cold prefill).
     pub fn last_batch_prefix_hit(&self) -> usize {
-        self.last_batch_prefix_hit
+        self.last_batch_prefix_hits.last().copied().unwrap_or(0)
+    }
+
+    /// Per-slot cached prefix lengths reused by the most recent `prefill_ragged_slots` call.
+    pub fn last_batch_prefix_hits(&self) -> &[usize] {
+        &self.last_batch_prefix_hits
     }
 
     /// Drop the single-sequence bookkeeping so the c=1 path never restores stale prefix state
@@ -3885,6 +3890,8 @@ impl Qwen35Gpu {
         }
         anyhow::ensure!(self.prefill.is_some(), "prefill_ragged_slots requires the Qwen35 prefill plan");
         let mut out = Vec::with_capacity(reqs.len());
+        self.last_batch_prefix_hits.clear();
+        self.last_batch_prefix_hits.reserve(reqs.len());
         for &(slot, ids) in reqs {
             if slot >= self.n_conc_slots {
                 bail!("prefill_ragged_slots slot={slot} >= n_conc_slots={}", self.n_conc_slots);
@@ -4021,7 +4028,7 @@ impl Qwen35Gpu {
             if record_snap {
                 self.slot_prefix_snaps[slot].tokens = ids[..snap_end].to_vec();
             }
-            self.last_batch_prefix_hit = pos0;
+            self.last_batch_prefix_hits.push(pos0);
             self.slot_hist[slot] = ids.to_vec();
             self.clear_sequence_bookkeeping();
             out.push(pred);

@@ -552,7 +552,7 @@ pub struct InklingGpu {
     /// Per-slot frozen post-prefill conv/SWA snapshots (`--slots > 1`; empty when `LUNATIC_NO_BATCH_PREFIX=1`).
     slot_prefix_snaps: Vec<InkBatchSlotSnap>,
     slot_prefix_tokens: RefCell<Vec<Vec<u32>>>,
-    last_batch_prefix_hit: std::cell::Cell<usize>,
+    last_batch_prefix_hits: RefCell<Vec<usize>>,
     /// Pre-recorded 4-step M=1 output head (DEPTH_MIX_NORM_Q -> lm_head -> softcap -> argmax)
     cmd_out_head_m1: RecordedCmd,
     /// Pre-recorded 1-copy command buffers committing conv_snap[0..batch_m] -> live conv_state (~36 us)
@@ -1735,7 +1735,7 @@ impl InklingGpu {
             msg_model_tok_id,
             slot_prefix_snaps,
             slot_prefix_tokens: RefCell::new(vec![Vec::new(); n_seq_slots]),
-            last_batch_prefix_hit: std::cell::Cell::new(0),
+            last_batch_prefix_hits: RefCell::new(Vec::new()),
             cmd_out_head_m1,
             cmd_commit_conv,
             i_dummy,
@@ -1869,7 +1869,7 @@ impl InklingGpu {
         for t in self.slot_prefix_tokens.borrow_mut().iter_mut() {
             t.clear();
         }
-        self.last_batch_prefix_hit.set(0);
+        self.last_batch_prefix_hits.borrow_mut().clear();
         Ok(())
     }
 
@@ -3239,7 +3239,12 @@ impl InklingGpu {
 
     /// Cached prefix length reused by the most recent `prefill_ragged_slots` slot (0 on cold prefill).
     pub fn last_batch_prefix_hit(&self) -> usize {
-        self.last_batch_prefix_hit.get()
+        self.last_batch_prefix_hits.borrow().last().copied().unwrap_or(0)
+    }
+
+    /// Per-slot cached prefix lengths reused by the most recent `prefill_ragged_slots` call.
+    pub fn last_batch_prefix_hits(&self) -> Vec<usize> {
+        self.last_batch_prefix_hits.borrow().clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3563,8 +3568,7 @@ impl InklingGpu {
                 }
             }
         }
-        self.last_batch_prefix_hit
-            .set(slot_plan.last().map_or(0, |&(_, pos0, _)| pos0));
+        *self.last_batch_prefix_hits.borrow_mut() = slot_plan.iter().map(|&(_, pos0, _)| pos0).collect();
         Ok((out_first, total_secs))
     }
 

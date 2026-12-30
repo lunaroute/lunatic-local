@@ -3174,6 +3174,16 @@ impl CudaEngine {
         }
     }
 
+    /// Per-slot cached prefix lengths reused by the most recent `prefill_ragged_slots` call.
+    pub fn last_batch_prefix_hits(&self) -> &[usize] {
+        match self {
+            Self::Qwen35Tp1 { runner, .. } => runner.last_batch_prefix_hits(),
+            Self::Qwen4Tp1 { runner, .. } => runner.last_batch_prefix_hits(),
+            Self::Qwen4Tp2(tp) => tp.rank0.last_batch_prefix_hits(),
+            _ => &[],
+        }
+    }
+
     pub fn kv_fp8(&self) -> bool {
         match self {
             Self::InklingTp1(r) => r.kv_fp8(),
@@ -4823,6 +4833,7 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.prefill_ragged_slots(reqs),
             Self::Qwen4Tp2(tp) => {
                 let mut out = Vec::with_capacity(reqs.len());
+                let mut hits = Vec::with_capacity(reqs.len());
                 for &(slot, ids, sample) in reqs {
                     let sampled = sample.filter(|(c, _)| c.temp > 0.0);
                     let need_logits = sampled.is_some();
@@ -4843,7 +4854,9 @@ impl CudaEngine {
                         r1?;
                         out.push(r0?);
                     }
+                    hits.push(tp.rank0.last_batch_prefix_hit());
                 }
+                tp.rank0.set_last_batch_prefix_hits(hits);
                 Ok(out)
             }
             _ => bail!("multi-slot ragged prefill is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1/2/4)"),

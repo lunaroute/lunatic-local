@@ -3360,6 +3360,8 @@ pub struct Qwen4Cuda {
     batch: Option<crate::qwen4_slots::BatchArena>,
     /// Tokens reused from the batched slot's prefix snapshot on the most recent `prefill_slot`.
     last_batch_prefix_hit: usize,
+    /// Per-slot cached prefix lengths reused by the most recent `prefill_ragged_slots` call.
+    last_batch_prefix_hits: Vec<usize>,
     /// Request slot whose state the next single-sequence launch (prefill) addresses; `None` = the single-slot arena.
     active_slot: Option<usize>,
     /// Rows every `[max_m, …]` scratch buffer holds (`max(chunk, ring_m, slots).max(16)`); bounds a batched step.
@@ -5084,6 +5086,7 @@ impl Qwen4Cuda {
             tok_hist: Vec::new(),
             batch,
             last_batch_prefix_hit: 0,
+            last_batch_prefix_hits: Vec::new(),
             active_slot: None,
             scratch_rows: max_rows.max(16),
             max_logit_rows: scratch_row_caps(max_rows, n_slots).0,
@@ -11267,6 +11270,15 @@ impl Qwen4Cuda {
         self.last_batch_prefix_hit
     }
 
+    /// Per-slot cached prefix lengths reused by the most recent `prefill_ragged_slots` call.
+    pub fn last_batch_prefix_hits(&self) -> &[usize] {
+        &self.last_batch_prefix_hits
+    }
+
+    pub(crate) fn set_last_batch_prefix_hits(&mut self, hits: Vec<usize>) {
+        self.last_batch_prefix_hits = hits;
+    }
+
     /// Free batched slot in `candidates` whose cached prompt is the longest strict proper prefix of `ids`
     /// (`>= Q4_BATCH_PREFIX_MIN` tokens).
     pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
@@ -11297,6 +11309,7 @@ impl Qwen4Cuda {
             ensure!(slot < self.num_slots(), "slot {slot} out of range");
         }
         let mut first_toks = vec![0u32; reqs.len()];
+        let mut hits = vec![0usize; reqs.len()];
         let mut groups: Vec<(&[u32], bool, Vec<usize>)> = Vec::new();
         for (idx, &(slot, ids, _)) in reqs.iter().enumerate() {
             let fresh = self.slot_pos(slot) == 0;
@@ -11318,6 +11331,7 @@ impl Qwen4Cuda {
                 None => self.prefill_slot(lead_sl, ids)?,
             };
             first_toks[lead_i] = t0;
+            hits[lead_i] = self.last_batch_prefix_hit;
             if idxs.len() > 1 {
                 // Ensure `d_logits` row 0 is populated if any duplicate needs sampling and the lead was greedy
                 // (`d_cur_*` still holds the lead's last-row mixed hidden).
@@ -11358,6 +11372,7 @@ impl Qwen4Cuda {
                 }
             }
         }
+        self.last_batch_prefix_hits = hits;
         Ok(first_toks)
     }
 
