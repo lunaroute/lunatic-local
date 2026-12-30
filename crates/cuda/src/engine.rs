@@ -3840,6 +3840,15 @@ impl CudaEngine {
         if let Self::Qwen35Tp1 { runner, .. } = self {
             return runner.eval_logits_batch(prefix, suffixes);
         }
+        if let Self::Glimmer(r) = self {
+            return r.eval_logits_batch_with_cached(prefix, suffixes);
+        }
+        if let Self::GlimmerTp1(r) = self {
+            return r.eval_logits_batch(prefix, suffixes);
+        }
+        if let Self::GlimmerTpN(g) = self {
+            return g.eval_logits_batch(prefix, suffixes);
+        }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;
         for suf in suffixes {

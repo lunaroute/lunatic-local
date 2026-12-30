@@ -424,9 +424,13 @@ LF_KERNEL(gl_q4k_qk_norm_rope_kv, GlimmerQ4kAttnArgs) {
         float x0 = sv[2 * tid];
         float x1 = sv[2 * tid + 1];
         float freq = powf(a.rope_base, -2.f * (float)tid * (1.f / 128.f));
-        // Tree rows have distinct physical KV slots but share RoPE positions
-        // at equal depth. Each ancestor mask includes the row itself.
-        uint32_t logical = a.frame[2] ? a.frame[0] + __popc(a.frame[3 + m]) - 1 : pos;
+        // Tree rows (`frame[2] == 1`) have distinct physical KV slots but share RoPE positions
+        // at equal depth. Segmented batch rows (`frame[2] == 2`) read logical RoPE positions
+        // from `frame[4 + m]`.
+        uint32_t fmode = a.frame[2];
+        uint32_t logical = (fmode == 1u)
+            ? (a.frame[0] + __popc(a.frame[3 + m]) - 1)
+            : ((fmode == 2u) ? a.frame[4 + m] : pos);
         float ang = (float)logical * freq;
         float sn, cs;
         __sincosf(ang, &sn, &cs);
@@ -632,14 +636,23 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_q4k_attn_prefill_tc(cons
     __shared__ __align__(128) SharedBuf sm;
 
     int kh = (int)blockIdx.y;
-    int sk = (int)blockIdx.z;
-    if (kh >= a.n_kv || a.m <= 0) return;
+    bool seg_mode = (a.frame[2] == 2u);
+    int sk = seg_mode ? 0 : (int)blockIdx.z;
+    int seg_off = 0;
+    int seg_len = a.m;
+    if (seg_mode) {
+        int stab = (int)a.frame[3];
+        int s = (int)blockIdx.z;
+        seg_off = (int)a.frame[stab + 2 * s];
+        seg_len = (int)a.frame[stab + 2 * s + 1];
+    }
+    if (kh >= a.n_kv || seg_len <= 0) return;
 
     int group = a.n_head / a.n_kv;
     int toks_per_cta = max(1, 128 / group);
     int tok_base = (int)blockIdx.x * toks_per_cta;
-    if (tok_base >= a.m) return;
-    int n_toks = min(toks_per_cta, a.m - tok_base);
+    if (tok_base >= seg_len) return;
+    int n_toks = min(toks_per_cta, seg_len - tok_base);
     int total_q = n_toks * group;
 
     int tid = (int)threadIdx.x;
@@ -662,8 +675,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_q4k_attn_prefill_tc(cons
         int q_hd_a = kh * group + (q_idx_a - q_tok_a * group);
         int q_tok_b = q_pos_b - base_pos;
         int q_hd_b = kh * group + (q_idx_b - q_tok_b * group);
-        const float* qr_a = (q_idx_a < total_q) ? (a.q + ((int64_t)(tok_base + q_tok_a) * a.n_head + q_hd_a) * 128) : nullptr;
-        const float* qr_b = (q_idx_b < total_q) ? (a.q + ((int64_t)(tok_base + q_tok_b) * a.n_head + q_hd_b) * 128) : nullptr;
+        const float* qr_a = (q_idx_a < total_q) ? (a.q + ((int64_t)(seg_off + tok_base + q_tok_a) * a.n_head + q_hd_a) * 128) : nullptr;
+        const float* qr_b = (q_idx_b < total_q) ? (a.q + ((int64_t)(seg_off + tok_base + q_tok_b) * a.n_head + q_hd_b) * 128) : nullptr;
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             int d0 = 16 * ks + 2 * t;
@@ -678,7 +691,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_q4k_attn_prefill_tc(cons
     // TP4 has eight local Q heads per KV: the two MMA row groups
     // in one warp can belong to different nodes. A partial tile can
     // leave the second group inactive, with no corresponding mask.
-    bool tree = a.frame[2] != 0;
+    bool tree = (a.frame[2] == 1u);
     int root = a.frame[0];
     uint32_t ancestor_a = tree && q_idx_a < total_q ? a.frame[3 + q_pos_a - root] : 0;
     uint32_t ancestor_b = tree && q_idx_b < total_q ? a.frame[3 + q_pos_b - root] : 0;
@@ -713,7 +726,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_q4k_attn_prefill_tc(cons
             int kr = step * 8 + wid;
             int kp = k0 + kr;
             if (kp < p_hi) {
-                int slot = is_swa ? (kp % a.kv_len) : kp;
+                int kp_phys = (seg_mode && kp >= root) ? (root + seg_off + (kp - root)) : kp;
+                int slot = is_swa ? (kp_phys % a.kv_len) : kp_phys;
                 int64_t off = (int64_t)slot * slot_stride;
                 float kf[4], vf[4];
                 gl_warp_load_kv128_f4(k_layer + off, lane, kf);
@@ -869,7 +883,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_q4k_attn_prefill_tc(cons
         }
         __syncthreads();
         for (int qi = wid; qi < total_q; qi += 8) {
-            int tok_i = tok_base + (qi / group);
+            int tok_i = seg_off + tok_base + (qi / group);
             int head_i = kh * group + (qi % group);
             int64_t g_off = ((int64_t)tok_i * a.n_head + head_i) * 128;
             int64_t ds_off = ((int64_t)tok_i * a.n_head + head_i) * 8;

@@ -1200,7 +1200,7 @@ impl GlimmerRank {
             sample_temps: alloc(GLIMMER_MAX_SMALL_M * 4 * 4)?,
             sample_seeds: alloc(GLIMMER_MAX_SMALL_M * 8)?,
             sample_ids: alloc(GLIMMER_MAX_SMALL_M * 4)?,
-            frame: alloc(19 * 4)?,
+            frame: alloc((4 + chunk + 2 * GLIMMER_MAX_SMALL_M).max(19) * 4)?,
         };
 
         let no_graph = std::env::var("LUNATIC_GLIMMER_NO_GRAPH").ok().as_deref() == Some("1");
@@ -1395,6 +1395,25 @@ impl GlimmerRank {
 
     fn write_frame(&self, pos: usize, m: usize) -> Result<()> {
         let fr = [pos as i32, m as i32, 0i32, 0i32, 0, 0, 0, 0];
+        self.scratch.frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
+    }
+
+    fn write_seg_frame(&self, pos0: usize, packed_m: usize, segs: &[(usize, usize)]) -> Result<()> {
+        let stab = 4 + packed_m;
+        let mut fr = Vec::with_capacity(stab + 2 * segs.len());
+        fr.push(pos0 as u32);
+        fr.push(packed_m as u32);
+        fr.push(2u32); // segmented batch mode
+        fr.push(stab as u32);
+        for &(_off, len) in segs {
+            for lt in 0..len {
+                fr.push((pos0 + lt) as u32);
+            }
+        }
+        for &(off, len) in segs {
+            fr.push(off as u32);
+            fr.push(len as u32);
+        }
         self.scratch.frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)
     }
 
@@ -2120,6 +2139,17 @@ impl GlimmerRank {
         capture_taps: bool,
         mm_overrides: &[(usize, &[f32])],
     ) -> Result<()> {
+        self.launch_trunk_inner(m, head, capture_taps, mm_overrides, None)
+    }
+
+    fn launch_trunk_inner(
+        &self,
+        m: usize,
+        head: GlimmerHead,
+        capture_taps: bool,
+        mm_overrides: &[(usize, &[f32])],
+        seg_info: Option<(usize, usize)>,
+    ) -> Result<()> {
         ensure!(m >= 1 && m <= self.chunk, "launch_trunk m={m} out of 1..={}", self.chunk);
         let cfg = &self.full_cfg;
         let sh = self.shard;
@@ -2200,7 +2230,15 @@ impl GlimmerRank {
                 (&lw.wk, tl.and_then(|t| t.wk.as_ref()), self.scratch.k_raw.ptr()),
                 (&lw.wv, tl.and_then(|t| t.wv.as_ref()), self.scratch.v_raw.ptr()),
             ];
-            let split_k = if m == 1 { 32 } else if m <= GLIMMER_MAX_SMALL_M { 16 } else { 1 };
+            let split_k = if seg_info.is_some() {
+                1
+            } else if m == 1 {
+                32
+            } else if m <= GLIMMER_MAX_SMALL_M {
+                16
+            } else {
+                1
+            };
             let mut aa = self.gl_attn_common(l, m, split_k);
             let [q, gate, k, v] = self.launch_projections(m, inputs)?;
             (aa.q_src, aa.q_split) = q;
@@ -2215,7 +2253,18 @@ impl GlimmerRank {
                     &pdl_cfg([(sh.n_head + sh.n_kv) as u32, m as u32, 1], [128, 1, 1], &self.stream, use_pdl),
                     &mut aa,
                 )?;
-                if m == 1 {
+                if let Some((n_segs, max_seg_len)) = seg_info {
+                    let toks_per_cta = (128 / sh.gqa).max(1);
+                    self.kernels.launch(
+                        "gl_q4k_attn_prefill_tc",
+                        &LaunchConfig::new(
+                            [max_seg_len.div_ceil(toks_per_cta) as u32, sh.n_kv as u32, n_segs as u32],
+                            [256, 1, 1],
+                            &self.stream,
+                        ),
+                        &mut aa,
+                    )?;
+                } else if m == 1 {
                     self.kernels.launch(
                         "gl_attn_decode_gqa",
                         &pdl_cfg([sh.n_kv as u32, split_k as u32, 1], [sh.gqa.max(8) as u32 * 32, 1, 1], &self.stream, true),
@@ -2688,6 +2737,73 @@ impl GlimmerRank {
         self.stream.synchronize()?;
         Ok(())
     }
+
+    /// Run a segmented read-only suffix batch starting at logical prefix length `pos0`,
+    /// writing suffix KVs into disjoint physical slots `[pos0 .. pos0 + m)` and returning
+    /// `[segs.len() * local_vocab]` raw local logits for each segment's final token.
+    pub fn prefill_segmented(
+        &mut self,
+        packed_toks: &[u32],
+        pos0: usize,
+        segs: &[(usize, usize)],
+    ) -> Result<Vec<f32>> {
+        let m = packed_toks.len();
+        let n_segs = segs.len();
+        ensure!(
+            n_segs >= 1 && n_segs <= GLIMMER_MAX_SMALL_M,
+            "prefill_segmented n_segs={n_segs} out of 1..={GLIMMER_MAX_SMALL_M}"
+        );
+        ensure!(m >= 1 && m <= self.chunk, "prefill_segmented m={m} out of 1..={}", self.chunk);
+        ensure!(pos0 + m <= self.ctx_cap, "prefill_segmented exceeds ctx");
+        let max_seg_len = segs.iter().map(|&(_, l)| l).max().unwrap_or(0);
+        ensure!(max_seg_len >= 1, "empty segment in prefill_segmented");
+        self.ctx.bind()?;
+        self.upload_embeds(packed_toks)?;
+        self.write_seg_frame(pos0, m, segs)?;
+        self.launch_trunk_inner(m, GlimmerHead::Skip, false, &[], Some((n_segs, max_seg_len)))?;
+        // Gather the `n_segs` tail rows `seg_off + seg_len - 1` into rows `0..n_segs`.
+        // Because `segs` are strictly increasing, `s <= tail` for every segment so in-place copy is safe.
+        let h = self.full_cfg.n_embd as usize;
+        let bf16_bytes = h * 2;
+        let q8_bytes = h;
+        let ds_bytes = (h / 16) * 8;
+        for (s, &(seg_off, seg_len)) in segs.iter().enumerate() {
+            let tail = seg_off + seg_len - 1;
+            if tail != s {
+                crate::runtime::copy_dtod_async(
+                    self.scratch.xn_bf16.ptr() + (s * bf16_bytes) as u64,
+                    self.scratch.xn_bf16.ptr() + (tail * bf16_bytes) as u64,
+                    bf16_bytes,
+                    &self.stream,
+                )?;
+                crate::runtime::copy_dtod_async(
+                    self.scratch.xn_q8.ptr() + (s * q8_bytes) as u64,
+                    self.scratch.xn_q8.ptr() + (tail * q8_bytes) as u64,
+                    q8_bytes,
+                    &self.stream,
+                )?;
+                crate::runtime::copy_dtod_async(
+                    self.scratch.xn_ds.ptr() + (s * ds_bytes) as u64,
+                    self.scratch.xn_ds.ptr() + (tail * ds_bytes) as u64,
+                    ds_bytes,
+                    &self.stream,
+                )?;
+            }
+        }
+        self.launch_linear_auto(
+            &self.w_output,
+            self.tiled_output.as_ref(),
+            n_segs,
+            self.scratch.logits.ptr(),
+            self.scratch.xn_bf16.ptr(),
+            self.scratch.xn_q8.ptr(),
+            self.scratch.xn_ds.ptr(),
+            1,
+            false,
+        )?;
+        self.stream.synchronize()?;
+        self.read_local_logits(n_segs)
+    }
 }
 
 /// Launch the dedicated Q4_K M<=16 verify GEMM with split-K into an f32 output buffer.
@@ -3071,8 +3187,18 @@ impl GlimmerQ4kCuda {
     }
 
     fn restore_live_prefix(&mut self, ids: &[u32], digests: &[u64], need_dflash: bool) -> Result<usize> {
+        self.restore_live_prefix_ex(ids, digests, need_dflash, false)
+    }
+
+    fn restore_live_prefix_ex(
+        &mut self,
+        ids: &[u32],
+        digests: &[u64],
+        need_dflash: bool,
+        allow_exact: bool,
+    ) -> Result<usize> {
         let max_valid = if need_dflash { self.dflash_valid_len } else { self.tok_hist.len() };
-        let hit = live_prefix_hit(
+        let hit = live_prefix_hit_ex(
             &self.tok_hist,
             &self.mm_hist,
             ids,
@@ -3080,6 +3206,7 @@ impl GlimmerQ4kCuda {
             self.cfg.n_swa as usize,
             self.rank.swa_ring_len,
             max_valid,
+            allow_exact,
         );
         if hit == 0 {
             self.reset()?;
@@ -3265,8 +3392,127 @@ impl GlimmerQ4kCuda {
         Ok((logits, hit))
     }
 
-    pub fn prime_prefix(&mut self, _prefix: &[u32]) -> Result<usize> {
-        Ok(0)
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let zeros = vec![0u64; prefix.len()];
+        let hit = self.restore_live_prefix_ex(prefix, &zeros, false, true)?;
+        if hit < prefix.len() {
+            let _ = self.prefill_logits(&prefix[hit..], false)?;
+        }
+        Ok(hit)
+    }
+
+    pub fn eval_logits_batch(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        let seq_fallback = |this: &mut Self| -> Result<(Vec<Vec<f32>>, usize)> {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = this.eval_logits(&full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            Ok((out, total_cached))
+        };
+        if prefix.is_empty() || suffixes.len() == 1 {
+            return seq_fallback(self);
+        }
+        let pos0 = prefix.len();
+        for suf in suffixes {
+            ensure!(
+                pos0 + suf.len() <= self.rank.ctx_cap,
+                "prompt len {} exceeds ctx {}",
+                pos0 + suf.len(),
+                self.rank.ctx_cap
+            );
+        }
+        let swa_free = self.rank.swa_ring_len.saturating_sub(self.cfg.n_swa as usize);
+        let glob_free = self.rank.ctx_cap.saturating_sub(pos0);
+        let eff_cap = self.rank.chunk.min(swa_free).min(glob_free);
+        if eff_cap < 2 {
+            return seq_fallback(self);
+        }
+
+        // 1. Prime `prefix` once into `[0..pos0)` (reusing exact live prefix when valid).
+        let zeros = vec![0u64; pos0];
+        let prefix_hit = self.restore_live_prefix_ex(prefix, &zeros, false, true)?;
+        if prefix_hit < pos0 {
+            let mut off = prefix_hit;
+            while off < pos0 {
+                let take = (pos0 - off).min(self.rank.chunk);
+                let slice = &prefix[off..off + take];
+                self.rank.prefill_chunk(slice, off, GlimmerHead::Skip, false)?;
+                self.tok_hist.extend_from_slice(slice);
+                self.mm_hist.resize(self.tok_hist.len(), 0);
+                off += take;
+            }
+        }
+        self.tok_hist.truncate(pos0);
+        self.mm_hist.truncate(pos0);
+        self.dflash_valid_len = self.dflash_valid_len.min(pos0);
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut pending: Vec<usize> = Vec::with_capacity(suffixes.len());
+        let mut oversized: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if suf.len() > eff_cap {
+                oversized.push(i);
+            } else {
+                pending.push(i);
+            }
+        }
+        let mut total_cached = prefix_hit + pending.len().saturating_sub(1) * pos0;
+        let vocab = self.cfg.vocab_size as usize;
+
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let mut batch: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            while cursor < pending.len() && batch.len() < GLIMMER_MAX_SMALL_M {
+                let idx = pending[cursor];
+                let len = suffixes[idx].len();
+                if sub_n + len > eff_cap {
+                    break;
+                }
+                batch.push(idx);
+                sub_n += len;
+                cursor += 1;
+            }
+            let mut packed_toks = Vec::with_capacity(sub_n);
+            let mut segs = Vec::with_capacity(batch.len());
+            for &idx in &batch {
+                let off = packed_toks.len();
+                let suf = suffixes[idx];
+                packed_toks.extend_from_slice(suf);
+                segs.push((off, suf.len()));
+            }
+            let raw = self.rank.prefill_segmented(&packed_toks, pos0, &segs)?;
+            let scaled = self.full_logits_from_local(raw, batch.len());
+            for (s, &idx) in batch.iter().enumerate() {
+                results[idx] = Some(scaled[s * vocab..(s + 1) * vocab].to_vec());
+            }
+        }
+        for idx in oversized {
+            let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suffixes[idx]);
+            let (logits, hit) = self.eval_logits(&full)?;
+            total_cached += hit;
+            results[idx] = Some(logits);
+        }
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32]) -> Result<usize> {
@@ -3697,7 +3943,7 @@ fn fnv1a_f32_digest(embds: &[f32]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-fn live_prefix_hit(
+fn live_prefix_hit_ex(
     tok_hist: &[u32],
     mm_hist: &[u64],
     new_ids: &[u32],
@@ -3705,11 +3951,12 @@ fn live_prefix_hit(
     n_swa: usize,
     swa_ring_len: usize,
     max_valid_len: usize,
+    allow_exact: bool,
 ) -> usize {
     let lim = tok_hist
         .len()
         .min(mm_hist.len())
-        .min(new_ids.len().saturating_sub(1))
+        .min(if allow_exact { new_ids.len() } else { new_ids.len().saturating_sub(1) })
         .min(max_valid_len);
     let mut l = 0usize;
     while l < lim && tok_hist[l] == new_ids[l] && mm_hist[l] == new_digests[l] {
@@ -3818,6 +4065,11 @@ enum TpCmd {
         head: GlimmerHead,
         capture_taps: bool,
         mm_overrides: Arc<[(usize, Vec<f32>)]>,
+    },
+    PrefillSegmented {
+        toks: Vec<u32>,
+        pos0: usize,
+        segs: Vec<(usize, usize)>,
     },
     Verify { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
     VerifyLogits { toks: Vec<u32>, pos: usize, parents: Option<[u32; 16]> },
@@ -3986,6 +4238,12 @@ impl TpNGlimmer {
                                         },
                                         _ => TpAck::Ok,
                                     },
+                                    Err(e) => TpAck::Err(format!("{e:#}")),
+                                }
+                            }
+                            TpCmd::PrefillSegmented { toks, pos0, segs } => {
+                                match r.prefill_segmented(&toks, pos0, &segs) {
+                                    Ok(v) => TpAck::Logits(v),
                                     Err(e) => TpAck::Err(format!("{e:#}")),
                                 }
                             }
@@ -4210,8 +4468,18 @@ impl TpNGlimmer {
     }
 
     fn restore_live_prefix(&mut self, ids: &[u32], digests: &[u64], need_dflash: bool) -> Result<usize> {
+        self.restore_live_prefix_ex(ids, digests, need_dflash, false)
+    }
+
+    fn restore_live_prefix_ex(
+        &mut self,
+        ids: &[u32],
+        digests: &[u64],
+        need_dflash: bool,
+        allow_exact: bool,
+    ) -> Result<usize> {
         let max_valid = if need_dflash { self.dflash_valid_len } else { self.tok_hist.len() };
-        let hit = live_prefix_hit(
+        let hit = live_prefix_hit_ex(
             &self.tok_hist,
             &self.mm_hist,
             ids,
@@ -4219,6 +4487,7 @@ impl TpNGlimmer {
             self.cfg.n_swa as usize,
             self.rank0.swa_ring_len,
             max_valid,
+            allow_exact,
         );
         if hit == 0 {
             self.reset()?;
@@ -4485,8 +4754,165 @@ impl TpNGlimmer {
         Ok((logits, hit))
     }
 
-    pub fn prime_prefix(&mut self, _prefix: &[u32]) -> Result<usize> {
-        Ok(0)
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let zeros = vec![0u64; prefix.len()];
+        let hit = self.restore_live_prefix_ex(prefix, &zeros, false, true)?;
+        if hit < prefix.len() {
+            let _ = self.prefill_logits(&prefix[hit..], false)?;
+        }
+        Ok(hit)
+    }
+
+    pub fn eval_logits_batch(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        let seq_fallback = |this: &mut Self| -> Result<(Vec<Vec<f32>>, usize)> {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = this.eval_logits(&full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            Ok((out, total_cached))
+        };
+        if prefix.is_empty() || suffixes.len() == 1 {
+            return seq_fallback(self);
+        }
+        let pos0 = prefix.len();
+        for suf in suffixes {
+            ensure!(
+                pos0 + suf.len() <= self.rank0.ctx_cap,
+                "prompt len {} exceeds ctx {}",
+                pos0 + suf.len(),
+                self.rank0.ctx_cap
+            );
+        }
+        let swa_free = self.rank0.swa_ring_len.saturating_sub(self.cfg.n_swa as usize);
+        let glob_free = self.rank0.ctx_cap.saturating_sub(pos0);
+        let eff_cap = self.rank0.chunk.min(swa_free).min(glob_free);
+        if eff_cap < 2 {
+            return seq_fallback(self);
+        }
+
+        // 1. Prime `prefix` once across all ranks into `[0..pos0)`.
+        let zeros = vec![0u64; pos0];
+        let prefix_hit = self.restore_live_prefix_ex(prefix, &zeros, false, true)?;
+        if prefix_hit < pos0 {
+            let mut off = prefix_hit;
+            while off < pos0 {
+                let take = (pos0 - off).min(self.rank0.chunk);
+                let slice = &prefix[off..off + take];
+                let toks_v = slice.to_vec();
+                self.send_workers(|| TpCmd::PrefillChunk {
+                    toks: toks_v.clone(),
+                    pos: off,
+                    head: GlimmerHead::Skip,
+                    capture_taps: false,
+                })?;
+                self.rank0.prefill_chunk(slice, off, GlimmerHead::Skip, false)?;
+                let _ = self.wait_workers()?;
+                self.tok_hist.extend_from_slice(slice);
+                self.mm_hist.resize(self.tok_hist.len(), 0);
+                off += take;
+            }
+        }
+        self.tok_hist.truncate(pos0);
+        self.mm_hist.truncate(pos0);
+        self.dflash_valid_len = self.dflash_valid_len.min(pos0);
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut pending: Vec<usize> = Vec::with_capacity(suffixes.len());
+        let mut oversized: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if suf.len() > eff_cap {
+                oversized.push(i);
+            } else {
+                pending.push(i);
+            }
+        }
+        let mut total_cached = prefix_hit + pending.len().saturating_sub(1) * pos0;
+        let vocab = self.cfg.vocab_size as usize;
+        let scale = self.cfg.logit_scale;
+        let cap = self.cfg.final_logit_softcapping;
+
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let mut batch: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            while cursor < pending.len() && batch.len() < GLIMMER_MAX_SMALL_M {
+                let idx = pending[cursor];
+                let len = suffixes[idx].len();
+                if sub_n + len > eff_cap {
+                    break;
+                }
+                batch.push(idx);
+                sub_n += len;
+                cursor += 1;
+            }
+            let mut packed_toks = Vec::with_capacity(sub_n);
+            let mut segs = Vec::with_capacity(batch.len());
+            for &idx in &batch {
+                let off = packed_toks.len();
+                let suf = suffixes[idx];
+                packed_toks.extend_from_slice(suf);
+                segs.push((off, suf.len()));
+            }
+            let toks_v = packed_toks.clone();
+            let segs_v = segs.clone();
+            self.send_workers(|| TpCmd::PrefillSegmented {
+                toks: toks_v.clone(),
+                pos0,
+                segs: segs_v.clone(),
+            })?;
+            let l0 = self.rank0.prefill_segmented(&packed_toks, pos0, &segs)?;
+            let acks = self.wait_workers()?;
+            let mut rank_logits: Vec<Vec<f32>> = Vec::with_capacity(self.tp);
+            rank_logits.push(l0);
+            for a in acks {
+                match a {
+                    TpAck::Logits(v) => rank_logits.push(v),
+                    _ => bail!("unexpected TpAck in eval_logits_batch"),
+                }
+            }
+            for (s, &idx) in batch.iter().enumerate() {
+                let mut full = Vec::with_capacity(vocab);
+                for (r_idx, r_buf) in rank_logits.iter().enumerate() {
+                    let lv = self.local_vocabs[r_idx];
+                    let slice = &r_buf[s * lv..(s + 1) * lv];
+                    for &v in slice {
+                        let mut x = v * scale;
+                        if cap > 0.0 {
+                            x = (x / cap).tanh() * cap;
+                        }
+                        full.push(x);
+                    }
+                }
+                full.truncate(vocab);
+                results[idx] = Some(full);
+            }
+        }
+        for idx in oversized {
+            let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suffixes[idx]);
+            let (logits, hit) = self.eval_logits(&full)?;
+            total_cached += hit;
+            results[idx] = Some(logits);
+        }
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32]) -> Result<usize> {
