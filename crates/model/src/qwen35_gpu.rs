@@ -1763,7 +1763,9 @@ impl Qwen35Gpu {
         let mut mtp_donor: Option<(Gguf, Sidecar, usize)> = None;
         // External donors are a Linux Vulkan feature; the Metal engine path stays untouched.
         if load_mtp && !inline_mtp && cfg!(not(target_os = "macos")) {
-            if let Some(p) = crate::qwen35::discover_qwen35_external_mtp(&g.path, cfg.n_embd) {
+            // Try every header-matching `*mtp*.gguf` candidate in order; skip one that fails to
+            // open / is not a dense FFN block / cannot be sidecar-packed and take the next.
+            for p in crate::qwen35::discover_qwen35_external_mtp_candidates(&g.path, cfg.n_embd) {
                 let opened = (|| -> Result<(Gguf, Sidecar, usize)> {
                     let gm = Gguf::open(&p).with_context(|| format!("open {}", p.display()))?;
                     let mi = crate::qwen35::find_qwen35_mtp_block(&gm, cfg.n_embd)
@@ -1778,7 +1780,10 @@ impl Qwen35Gpu {
                     Ok((gm, scm, mi))
                 })();
                 match opened {
-                    Ok(v) => mtp_donor = Some(v),
+                    Ok(v) => {
+                        mtp_donor = Some(v);
+                        break;
+                    }
                     Err(err) => eprintln!("lunatic-local: skipping external MTP {}: {err:#}", p.display()),
                 }
             }

@@ -186,9 +186,12 @@ hf download ggml-org/Qwen3.8-27B-GGUF Qwen3.8-27B-NVFP4.gguf mtp-Qwen3.8-27B-Q8_
   decode of the 27B goes from `5.5-5.6` to `8.8-10.5 tok/s` (`1.62x` on the 3-activities prompt,
   `1.84x` on the counting prompt where the single draft token was accepted 100% of the time; the
   worst case at 0% acceptance is the 7 ms draft + 186 ms verify = `193 ms/tok`, ~5% slower than
-  `--no-draft`). A donor that fails to load (missing tensors, MoE block, allocation) logs one
-  warning and the model runs plain `M=1`. External donors are Linux Vulkan only — the Metal path
-  is unchanged.
+  `--no-draft`). Donors are tried in sorted order (header-matching `*mtp*.gguf` candidates): one
+  that fails to open, is not a dense FFN block (`blk.{mi}.ffn_gate.weight` missing) or cannot be
+  sidecar-packed logs one warning and the next candidate is tried (verified: a bogus
+  `mtp-a-bogus.gguf` was skipped and `mtp-z-good.gguf` loaded, `external MTP loaded (blk.64)`);
+  with no usable donor the model runs plain `M=1`. External donors are Linux Vulkan only — the
+  Metal path is unchanged.
 - Not wired on Vulkan:
   MoE `NVFP4` (`gemm_nvfp4_moe.comp` has no Intel XMX branch).
 

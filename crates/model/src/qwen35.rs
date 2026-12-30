@@ -685,11 +685,14 @@ pub fn find_qwen35_mtp_block(g: &Gguf, embd: u32) -> Option<usize> {
     find_qwen35_mtp_block_in(&g.tensors, embd)
 }
 
-/// Auto-discover a sibling or `MTP/` external Qwen3.5 MTP GGUF (`mtp*.gguf` / `*mtp*.gguf`) whose
-/// header carries a `blk.*.nextn.eh_proj.weight` matching `embd` (header-only check). Mirrors the
-/// CUDA rule in `crates/cuda/src/qwen35.rs`; the Vulkan engine loads the block from the donor.
-pub fn discover_qwen35_external_mtp(model_path: &std::path::Path, embd: u32) -> Option<std::path::PathBuf> {
-    let dir = model_path.parent()?;
+/// All external Qwen3.5 MTP donor candidates (`*mtp*.gguf` sibling or `MTP/`, sorted) whose header
+/// carries a `blk.*.nextn.eh_proj.weight` matching `embd` (header-only check). The Vulkan engine
+/// tries them in order and skips one that fails to open / is not a dense FFN block.
+pub fn discover_qwen35_external_mtp_candidates(
+    model_path: &std::path::Path,
+    embd: u32,
+) -> Vec<std::path::PathBuf> {
+    let Some(dir) = model_path.parent() else { return Vec::new() };
     let mut cands: Vec<std::path::PathBuf> = Vec::new();
     for sd in [dir.to_path_buf(), dir.join("MTP")] {
         let Ok(rd) = std::fs::read_dir(&sd) else { continue };
@@ -709,11 +712,19 @@ pub fn discover_qwen35_external_mtp(model_path: &std::path::Path, embd: u32) -> 
         }
     }
     cands.sort();
-    cands.into_iter().find(|p| {
-        Gguf::open_header_only(p)
-            .map(|(_, ts, _)| find_qwen35_mtp_block_in(&ts, embd).is_some())
-            .unwrap_or(false)
-    })
+    cands
+        .into_iter()
+        .filter(|p| {
+            Gguf::open_header_only(p)
+                .map(|(_, ts, _)| find_qwen35_mtp_block_in(&ts, embd).is_some())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// First of [`discover_qwen35_external_mtp_candidates`] (CUDA rule in `crates/cuda/src/qwen35.rs`).
+pub fn discover_qwen35_external_mtp(model_path: &std::path::Path, embd: u32) -> Option<std::path::PathBuf> {
+    discover_qwen35_external_mtp_candidates(model_path, embd).into_iter().next()
 }
 
 /// Footprint of the auto-discovered external Qwen3.5/3.8 MTP donor: `(path, block index, bytes)`
@@ -723,16 +734,22 @@ pub fn external_mtp_footprint(
     model_path: &std::path::Path,
     embd: u32,
 ) -> Option<(std::path::PathBuf, usize, u64)> {
-    let p = discover_qwen35_external_mtp(model_path, embd)?;
-    let (_, tensors, _) = Gguf::open_header_only(&p).ok()?;
-    let mi = find_qwen35_mtp_block_in(&tensors, embd)?;
-    let pfx = format!("blk.{mi}.");
-    let bytes = tensors
-        .iter()
-        .filter(|t| t.name.starts_with(&pfx))
-        .map(|t| t.nbytes)
-        .sum();
-    Some((p, mi, bytes))
+    for p in discover_qwen35_external_mtp_candidates(model_path, embd) {
+        let Ok((_, tensors, _)) = Gguf::open_header_only(&p) else { continue };
+        let Some(mi) = find_qwen35_mtp_block_in(&tensors, embd) else { continue };
+        let pfx = format!("blk.{mi}.");
+        // Same dense-FFN check the engine makes before it takes a donor.
+        if !tensors.iter().any(|t| t.name == format!("{pfx}ffn_gate.weight")) {
+            continue;
+        }
+        let bytes = tensors
+            .iter()
+            .filter(|t| t.name.starts_with(&pfx))
+            .map(|t| t.nbytes)
+            .sum();
+        return Some((p, mi, bytes));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -787,6 +804,33 @@ mod external_mtp_tests {
     }
 
     #[test]
+    fn candidates_try_next_and_footprint_skips_a_non_dense_donor() {
+        let dir = std::env::temp_dir().join(format!("q35_mtp_cands_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let trunk = dir.join("Qwen3.8-27B-NVFP4.gguf");
+        write_gguf(&trunk, &[("blk.0.attn_q.weight", vec![5120, 5120], 0)]);
+        // Header-matching eh_proj but no dense FFN tensors: the engine must skip it.
+        write_gguf(
+            &dir.join("mtp-a-bogus.gguf"),
+            &[("blk.64.nextn.eh_proj.weight", vec![10240, 5120], 0)],
+        );
+        write_gguf(
+            &dir.join("mtp-b-good.gguf"),
+            &[
+                ("blk.64.nextn.eh_proj.weight", vec![10240, 5120], 0),
+                ("blk.64.ffn_gate.weight", vec![5120, 1024], 0),
+            ],
+        );
+        let cands = discover_qwen35_external_mtp_candidates(&trunk, 5120);
+        assert_eq!(cands, vec![dir.join("mtp-a-bogus.gguf"), dir.join("mtp-b-good.gguf")]);
+        let (p, mi, bytes) = external_mtp_footprint(&trunk, 5120).unwrap();
+        assert_eq!((p, mi), (dir.join("mtp-b-good.gguf"), 64));
+        assert_eq!(bytes, (10240u64 * 5120 + 5120 * 1024) * 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn footprint_counts_only_the_donor_block() {
         let dir = std::env::temp_dir().join(format!("q35_mtp_fp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -799,13 +843,14 @@ mod external_mtp_tests {
             &[
                 ("blk.64.nextn.eh_proj.weight", vec![10240, 5120], 0),
                 ("blk.64.attn_q.weight", vec![5120, 5120], 0),
+                ("blk.64.ffn_gate.weight", vec![5120, 1024], 0),
                 ("token_embd.weight", vec![100, 100], 0),
                 ("output.weight", vec![100, 100], 0),
             ],
         );
         let (p, mi, bytes) = external_mtp_footprint(&trunk, 5120).unwrap();
         assert_eq!((p, mi), (donor, 64));
-        assert_eq!(bytes, (10240u64 * 5120 + 5120 * 5120) * 4);
+        assert_eq!(bytes, (10240u64 * 5120 + 5120 * 5120 + 5120 * 1024) * 4);
         assert_eq!(external_mtp_footprint(&trunk, 998), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
