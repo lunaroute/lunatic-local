@@ -2843,9 +2843,11 @@ fn dflash_device_round_args_and_graphed_propose_match_ungraphed() -> Result<()> 
 fn batch_slots_policy_accepts_and_rejects() {
     use cuda::qwen4_slots::batch_slots_policy;
     assert_eq!(batch_slots_policy(8, 1, 1, false, false, false, 128).unwrap(), 8);
+    assert_eq!(batch_slots_policy(8, 2, 1, false, false, false, 128).unwrap(), 8);
+    assert_eq!(batch_slots_policy(8, 4, 1, false, false, false, 128).unwrap(), 8);
     assert_eq!(batch_slots_policy(1, 1, 1, false, true, true, 64).unwrap(), 1, "slots=1 never needs the batched arena");
     for (args, needle) in [
-        ((8usize, 2usize, 1usize, false, false, false, 128usize), "--tp"),
+        ((8usize, 3usize, 1usize, false, false, false, 128usize), "--tp"),
         ((8, 1, 2, false, false, false, 128), "--pp"),
         ((8, 1, 1, true, false, false, 128), "--moe-stream"),
         ((8, 1, 1, false, true, false, 128), "--host-kv"),
