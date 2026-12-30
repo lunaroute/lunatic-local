@@ -1213,3 +1213,48 @@ fn dory2_cuda_burst_edit_matches_plain_greedy() -> Result<()> {
     assert!(st_partial.drafted > 0, "expected Dory2 BurstEdit to draft on partial prediction");
     Ok(())
 }
+
+#[test]
+fn dory2_cuda_on_load_q8_0_and_q4_1_match_bf16_oracle() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let t = toy();
+    let p = prompt();
+    let o = opts(CTX, 2, 4, 32);
+
+    let mut e_bf16 = Dory2Cuda::open_on_device_with_quant(dev, &t.g, &t.sc, o.ctx, o.chunk, o, model::dory2::Dory2Quant::Bf16)?;
+    let mut e_q8 = Dory2Cuda::open_on_device_with_quant(dev, &t.g, &t.sc, o.ctx, o.chunk, o, model::dory2::Dory2Quant::Q8_0)?;
+    let mut e_q4 = Dory2Cuda::open_on_device_with_quant(dev, &t.g, &t.sc, o.ctx, o.chunk, o, model::dory2::Dory2Quant::Q4_1)?;
+    assert_eq!(e_bf16.quant(), model::dory2::Dory2Quant::Bf16);
+    assert_eq!(e_q8.quant(), model::dory2::Dory2Quant::Q8_0);
+    assert_eq!(e_q4.quant(), model::dory2::Dory2Quant::Q4_1);
+
+    let (l_bf16, _) = e_bf16.eval_logits(&p)?;
+    let (l_q8, _) = e_q8.eval_logits(&p)?;
+    let (l_q4, _) = e_q4.eval_logits(&p)?;
+
+    let cos = |a: &[f32], b: &[f32]| -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+        let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&y| (y as f64) * (y as f64)).sum::<f64>().sqrt();
+        dot / (na * nb)
+    };
+    let c_q8 = cos(&l_bf16, &l_q8);
+    let c_q4 = cos(&l_bf16, &l_q4);
+    eprintln!("Dory2 CUDA on-load quant cosine vs BF16: Q8_0={c_q8:.6}, Q4_1={c_q4:.6}");
+    assert!(c_q8 > 0.999, "Q8_0 cosine {c_q8:.6} too low");
+    assert!(c_q4 > 0.97, "Q4_1 cosine {c_q4:.6} too low");
+
+    // Verify Q8_0 & Q4_1 step_greedy + BurstEdit parity against their own plain M=1.
+    for q in [model::dory2::Dory2Quant::Q8_0, model::dory2::Dory2Quant::Q4_1] {
+        let mut a = Dory2Cuda::open_on_device_with_quant(dev, &t.g, &t.sc, o.ctx, o.chunk, o, q)?;
+        let (plain, plain_st) = a.generate_stream(&p, 16, None, &mut |_| true)?;
+        let mut b = Dory2Cuda::open_on_device_with_quant(dev, &t.g, &t.sc, o.ctx, o.chunk, o, q)?;
+        let (burst, burst_st) = b.generate_stream_with_burst(&p, 16, None, Some(&plain), &[], &mut |_| true)?;
+        assert_eq!(burst, plain, "Dory2 {q:?} BurstEdit diverged from plain M=1");
+        assert!(burst_st.accepted > 0 && burst_st.rounds < plain_st.rounds);
+    }
+    Ok(())
+}

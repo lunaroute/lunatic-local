@@ -49,8 +49,8 @@ fn cuda_request_keeps_sampling_parameters_and_seed() {
 /// The weight precision a CUDA Dory 2 load runs at: `Native` keeps each tensor's
 /// sidecar format, `Bf16` is the `--bf16` HF cache pair or a BF16 GGUF. A directory
 /// defaults to `Native` unless `--bf16`; a GGUF is `Native` only when its tensors
-/// are NVFP4 (`nvfp4_sidecar`). `LUNATIC_DORY_QUANT` names it explicitly; `q8_0`
-/// and `q4_1` are refused because the CUDA engine has no on-load quantizer.
+/// are NVFP4 (`nvfp4_sidecar`). `LUNATIC_DORY_QUANT` names it explicitly (`native`,
+/// `bf16`, `q8_0`, `q4_1`).
 #[cfg(feature = "cuda")]
 pub(crate) fn dory2_quant(
     bf16: bool,
@@ -64,10 +64,11 @@ pub(crate) fn dory2_quant(
         return match v.as_str() {
             "native" => Ok(Dory2Quant::Native),
             "bf16" => Ok(Dory2Quant::Bf16),
-            "q8_0" | "q8" | "q4_1" | "q4" => bail!(
-                "Dory 2 CUDA runs each tensor in its sidecar format or as BF16: --quant {v} is not supported, pass --bf16 or --quant native"
+            "q8_0" | "q8" => Ok(Dory2Quant::Q8_0),
+            "q4_1" | "q4" => Ok(Dory2Quant::Q4_1),
+            other => bail!(
+                "unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16, q8_0, q4_1, or native)"
             ),
-            other => bail!("unsupported Dory 2 --quant / LUNATIC_DORY_QUANT {other:?} (expected bf16 or native)"),
         };
     }
     Ok(if is_dir {
@@ -89,7 +90,7 @@ mod dory2_quant_tests {
     }
 
     #[test]
-    fn dory2_quant_takes_sidecar_formats_or_bf16_and_refuses_on_load_quantizers() {
+    fn dory2_quant_takes_sidecar_formats_bf16_and_on_load_quantizers() {
         let none = |_: &str| None;
         // An HF directory keeps each tensor's format unless `--bf16` asks for the BF16 cache.
         assert_eq!(dory2_quant(false, &none, true, false).unwrap(), Dory2Quant::Native);
@@ -98,14 +99,11 @@ mod dory2_quant_tests {
         assert_eq!(dory2_quant(false, &none, false, false).unwrap(), Dory2Quant::Bf16);
         assert_eq!(dory2_quant(false, &none, false, true).unwrap(), Dory2Quant::Native);
         assert_eq!(dory2_quant(true, &none, false, true).unwrap(), Dory2Quant::Native);
-        // `LUNATIC_DORY_QUANT` names the precision explicitly, for a file or a directory.
+        // `LUNATIC_DORY_QUANT` names the precision explicitly, including on-load q8_0 / q4_1.
         assert_eq!(dory2_quant(false, &var("native"), false, false).unwrap(), Dory2Quant::Native);
         assert_eq!(dory2_quant(false, &var("bf16"), true, false).unwrap(), Dory2Quant::Bf16);
-        // q8_0 / q4_1 have no CUDA quantizer: the error names the two accepted spellings.
-        for q in ["q8_0", "q4_1"] {
-            let err = dory2_quant(false, &var(q), true, false).unwrap_err().to_string();
-            assert!(err.contains("--bf16") && err.contains("native"), "{q}: {err}");
-        }
+        assert_eq!(dory2_quant(false, &var("q8_0"), false, false).unwrap(), Dory2Quant::Q8_0);
+        assert_eq!(dory2_quant(false, &var("q4_1"), false, false).unwrap(), Dory2Quant::Q4_1);
         let err = dory2_quant(false, &var("fp8"), true, false).unwrap_err().to_string();
         assert!(err.contains("fp8"), "{err}");
     }
@@ -1688,15 +1686,21 @@ impl Engine {
                     let lookup = |k: &str| std::env::var(k).ok();
                     // `--bf16` (or `LUNATIC_DORY_QUANT=bf16`) selects the BF16 cache pair.
                     let quant = dory2_quant(bf16, &lookup, true, false)?;
-                    let hf_bf16 = quant == model::dory2::Dory2Quant::Bf16;
+                    let hf_bf16 = matches!(
+                        quant,
+                        model::dory2::Dory2Quant::Bf16
+                            | model::dory2::Dory2Quant::Q8_0
+                            | model::dory2::Dory2Quant::Q4_1
+                    );
                     let (g, sc) = model::dory2_hf::open_or_build_dory2_hf_cache(model, hf_bf16)?;
                     let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
-                    let eng = cuda::dory2::Dory2Cuda::open_default(
+                    let eng = cuda::dory2::Dory2Cuda::open_default_with_quant(
                         &g,
                         &sc,
                         ctx_usize,
                         chunk.unwrap_or(model::dory2::DORY2_DEFAULT_CHUNK),
+                        quant,
                         first_cuda_device_ordinal(devices_spec).unwrap_or(0) as u32,
                     )?;
                     let max_model_len = eng.slot_ctx_cap() as u32;
@@ -2042,13 +2046,14 @@ impl Engine {
                     // cannot apply; `q8_0`/`q4_1` are refused here. The engine derives the precision
                     // from the loaded weights, so only validate the requested `--quant` value.
                     let nvfp4 = g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4));
-                    dory2_quant(bf16, &|k| std::env::var(k).ok(), false, nvfp4)?;
+                    let quant = dory2_quant(bf16, &|k| std::env::var(k).ok(), false, nvfp4)?;
                     let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
-                    let eng = cuda::dory2::Dory2Cuda::open_default(
+                    let eng = cuda::dory2::Dory2Cuda::open_default_with_quant(
                         &g,
                         &sc,
                         ctx as usize,
                         chunk.unwrap_or(model::dory2::DORY2_DEFAULT_CHUNK),
+                        quant,
                         first_cuda_device_ordinal(devices_spec).unwrap_or(0) as u32,
                     )?;
                     let max_model_len = eng.slot_ctx_cap() as u32;

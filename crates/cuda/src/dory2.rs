@@ -189,6 +189,119 @@ struct Dory2Weights {
 impl Dory2Weights {
     /// One weight matrix: `QscLinear::upload_full` with its NVFP4 global scale,
     /// repacked for `sm_120a`/`sm_121a` when it is `Canonical::Nvfp4`.
+    /// Quantize one or more floating-point (`Bf16`/`F16`/`F32`) sidecar tensors (sharing `cols`,
+    /// `cols % 32 == 0`) in parallel on CPU into a single contiguous `(codes, params)` stream
+    /// for `Canonical::Q8` (`Q8_0`) or `Canonical::Q4_1` (`Q4_1`).
+    fn quantize_float_tensors_to_qsc(
+        ctx: &Context,
+        sc: &Sidecar,
+        names: &[&str],
+        cols: usize,
+        target: Canonical,
+    ) -> Result<(QscLinear, Vec<usize>)> {
+        ensure!(cols % 32 == 0, "on-load quant requires cols ({cols}) % 32 == 0");
+        ensure!(matches!(target, Canonical::Q8 | Canonical::Q4_1), "unsupported on-load quant {target:?}");
+        let nb32 = cols / 32;
+        let mut row_counts = Vec::with_capacity(names.len());
+        let mut total_rows = 0usize;
+        for &name in names {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            ensure!(e.dims[0] as usize == cols, "{name}: cols {} != {cols}", e.dims[0]);
+            row_counts.push(e.rows as usize);
+            total_rows += e.rows as usize;
+        }
+        let (code_b_per_blk, param_b_per_blk) = match target {
+            Canonical::Q8 => (32usize, 2usize),
+            Canonical::Q4_1 => (16usize, 4usize),
+            _ => unreachable!(),
+        };
+        let row_code_b = nb32 * code_b_per_blk;
+        let row_param_b = nb32 * param_b_per_blk;
+        let mut codes = vec![0u8; total_rows * row_code_b];
+        let mut params = vec![0u8; total_rows * row_param_b];
+
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
+        let mut row_base = 0usize;
+        for (&name, &rows) in names.iter().zip(&row_counts) {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            let canon = e.canonical;
+            let src_codes = sc.codes(e);
+            let be = canon.block_elems() as usize;
+            let bb = canon.block_bytes() as usize;
+            let src_row_b = (cols / be) * bb;
+            let dst_codes = &mut codes[row_base * row_code_b..(row_base + rows) * row_code_b];
+            let dst_params = &mut params[row_base * row_param_b..(row_base + rows) * row_param_b];
+            let rows_per = rows.div_ceil(n_threads).max(1);
+            std::thread::scope(|scope| {
+                let mut r0 = 0usize;
+                for (cc, pc) in dst_codes
+                    .chunks_mut(rows_per * row_code_b)
+                    .zip(dst_params.chunks_mut(rows_per * row_param_b))
+                {
+                    let cnt = cc.len() / row_code_b;
+                    let src_slice = &src_codes[r0 * src_row_b..(r0 + cnt) * src_row_b];
+                    scope.spawn(move || {
+                        let mut frow = vec![0.0f32; cols];
+                        for lr in 0..cnt {
+                            dequant_row(canon, &src_slice[lr * src_row_b..(lr + 1) * src_row_b], &mut frow);
+                            let cr = &mut cc[lr * row_code_b..(lr + 1) * row_code_b];
+                            let pr = &mut pc[lr * row_param_b..(lr + 1) * row_param_b];
+                            match target {
+                                Canonical::Q8 => {
+                                    for b in 0..nb32 {
+                                        let sb = &frow[b * 32..(b + 1) * 32];
+                                        let mut amax = 0.0f32;
+                                        for &v in sb {
+                                            amax = amax.max(v.abs());
+                                        }
+                                        let dh = half::f16::from_f32(amax * (1.0 / 127.0));
+                                        pr[b * 2..b * 2 + 2].copy_from_slice(&dh.to_le_bytes());
+                                        let d = dh.to_f32();
+                                        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                                        let cb = &mut cr[b * 32..(b + 1) * 32];
+                                        for j in 0..32 {
+                                            cb[j] = (sb[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                                        }
+                                    }
+                                }
+                                Canonical::Q4_1 => {
+                                    for b in 0..nb32 {
+                                        let sb = &frow[b * 32..(b + 1) * 32];
+                                        let mut vmin = f32::INFINITY;
+                                        let mut vmax = f32::NEG_INFINITY;
+                                        for &v in sb {
+                                            vmin = vmin.min(v);
+                                            vmax = vmax.max(v);
+                                        }
+                                        let dh = half::f16::from_f32((vmax - vmin) * (1.0 / 15.0));
+                                        let mh = half::f16::from_f32(vmin);
+                                        pr[b * 4..b * 4 + 2].copy_from_slice(&dh.to_le_bytes());
+                                        pr[b * 4 + 2..b * 4 + 4].copy_from_slice(&mh.to_le_bytes());
+                                        let d = dh.to_f32();
+                                        let m = mh.to_f32();
+                                        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                                        let cb = &mut cr[b * 16..(b + 1) * 16];
+                                        for j in 0..16 {
+                                            let q0 = ((sb[j] - m) * inv).round().clamp(0.0, 15.0) as u8;
+                                            let q1 = ((sb[j + 16] - m) * inv).round().clamp(0.0, 15.0) as u8;
+                                            cb[j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                                        }
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    });
+                    r0 += cnt;
+                }
+            });
+            row_base += rows;
+        }
+        let lin = QscLinear::from_host_streams(ctx, target, &codes, &params, total_rows, cols, None)?;
+        Ok((lin, row_counts))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn upload_linear(
         ctx: &Context,
         kernels: &Kernels,
@@ -197,7 +310,16 @@ impl Dory2Weights {
         sc: &Sidecar,
         name: &str,
         enable_rep: bool,
+        target_q: Option<Canonical>,
     ) -> Result<QscLinear> {
+        if let Some(tq) = target_q {
+            let e = sc.tensor(name).with_context(|| format!("missing .qsc tensor {name}"))?;
+            let cols = e.dims[0] as usize;
+            if cols % 32 == 0 && matches!(e.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
+                let (lin, _) = Self::quantize_float_tensors_to_qsc(ctx, sc, &[name], cols, tq)?;
+                return Ok(lin);
+            }
+        }
         let scale = crate::qwen35::read_nvfp4_scalar_scale(g, name)?;
         let mut lin = QscLinear::upload_full(ctx, sc, name, scale, true)?;
         if enable_rep {
@@ -408,6 +530,7 @@ impl Dory2Weights {
         cols: usize,
         cap: usize,
         enable_rep: bool,
+        target_q: Option<Canonical>,
     ) -> Result<ProjGroup> {
         ensure!(!names.is_empty(), "empty projection group");
         let mut canon = Vec::with_capacity(names.len());
@@ -423,6 +546,28 @@ impl Dory2Weights {
             canon.push(e.canonical);
             rows.push(e.rows as usize);
             scale.push(crate::qwen35::read_nvfp4_scalar_scale(g, name)?);
+        }
+        if let Some(tq) = target_q {
+            if cols % 32 == 0
+                && canon.iter().all(|c| matches!(c, Canonical::Bf16 | Canonical::F16 | Canonical::F32))
+            {
+                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let (lin, rcs) = Self::quantize_float_tensors_to_qsc(ctx, sc, &name_refs, cols, tq)?;
+                let mut parts = Vec::with_capacity(rcs.len());
+                let mut off = 0usize;
+                for r in rcs {
+                    parts.push((0usize, off));
+                    off += r;
+                }
+                let part_scales = vec![1.0f32; parts.len()];
+                let out_buf = DeviceBuffer::alloc(ctx, (cap * off * 4).max(16))?;
+                return Ok(ProjGroup {
+                    parts,
+                    part_scales,
+                    linears: vec![lin],
+                    outs: vec![out_buf],
+                });
+            }
         }
         let mut parts: Vec<(usize, usize)> = Vec::with_capacity(names.len());
         let mut part_scales: Vec<f32> = Vec::with_capacity(names.len());
@@ -497,8 +642,18 @@ impl Dory2Weights {
         sc: &Sidecar,
         cfg: &Dory2Config,
         cap: usize,
+        req_quant: Dory2Quant,
     ) -> Result<Self> {
         let d = cfg.n_embd;
+        let head_q = match req_quant {
+            Dory2Quant::Q8_0 | Dory2Quant::Q4_1 => Some(Canonical::Q8),
+            Dory2Quant::Bf16 | Dory2Quant::Native => None,
+        };
+        let trunk_q = match req_quant {
+            Dory2Quant::Q8_0 => Some(Canonical::Q8),
+            Dory2Quant::Q4_1 => Some(Canonical::Q4_1),
+            Dory2Quant::Bf16 | Dory2Quant::Native => None,
+        };
         let enable_rep = matches!(kernels.sm, Sm::Sm120a | Sm::Sm121a);
         let n_mlp = cfg.layers.iter().filter(|&&k| k == Dory2LayerKind::Mlp).count();
         let down_t_bytes = n_mlp * cfg.n_ff * d * 2;
@@ -515,8 +670,8 @@ impl Dory2Weights {
         let alpha: Vec<f32> = tensor_f32(g, "state_alpha.weight", &[d])?.into_iter().map(softplus).collect();
         let alpha = upload_f32s(ctx, &alpha)?;
         let state_update =
-            Self::upload_linear(ctx, kernels, stream, g, sc, "state_update.weight", enable_rep)?;
-        let mut output = Self::upload_linear(ctx, kernels, stream, g, sc, "output.weight", enable_rep)?;
+            Self::upload_linear(ctx, kernels, stream, g, sc, "state_update.weight", enable_rep, head_q)?;
+        let mut output = Self::upload_linear(ctx, kernels, stream, g, sc, "output.weight", enable_rep, head_q)?;
         let _ = output.enable_q8p_screen(ctx, kernels, stream)?;
 
         let hv = cfg.gdp_val_heads;
@@ -528,16 +683,16 @@ impl Dory2Weights {
             let norm = upload_f32s(ctx, &tensor_f32(g, &pfx("attn_norm.weight"), &[d])?)?;
             let adapter = if p >= cfg.n_input {
                 Some((
-                    Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("loop_adapter_down.weight"), enable_rep)?,
-                    Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("loop_adapter_up.weight"), enable_rep)?,
+                    Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("loop_adapter_down.weight"), enable_rep, head_q)?,
+                    Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("loop_adapter_up.weight"), enable_rep, head_q)?,
                 ))
             } else {
                 None
             };
             let mixer = match kind {
                 Dory2LayerKind::Mlp => {
-                    let up = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_up.weight"), enable_rep)?;
-                    let down = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_down.weight"), enable_rep)?;
+                    let up = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_up.weight"), enable_rep, trunk_q)?;
+                    let down = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ffn_down.weight"), enable_rep, trunk_q)?;
                     let down_t = if sparse {
                         if down.canonical == Canonical::Bf16 {
                             Some(SparseDown::Bf16(Self::transposed_bf16(
@@ -565,8 +720,9 @@ impl Dory2Weights {
                         d,
                         cap,
                         enable_rep,
+                        trunk_q,
                     )?;
-                    let o = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("attn_output.weight"), enable_rep)?;
+                    let o = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("attn_output.weight"), enable_rep, trunk_q)?;
                     MixerW::Attn { qkv, o }
                 }
                 Dory2LayerKind::Gdp => {
@@ -589,8 +745,9 @@ impl Dory2Weights {
                         d,
                         cap,
                         enable_rep,
+                        trunk_q,
                     )?;
-                    let out = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ssm_out.weight"), enable_rep)?;
+                    let out = Self::upload_linear(ctx, kernels, stream, g, sc, &pfx("ssm_out.weight"), enable_rep, trunk_q)?;
                     let ssm_a = upload_f32s(ctx, &tensor_f32(g, &pfx("ssm_a"), &[hv])?)?;
                     let dt_bias = upload_f32s(ctx, &tensor_f32(g, &pfx("ssm_dt.bias"), &[hv])?)?;
                     let conv_w = upload_f32s(
@@ -896,6 +1053,18 @@ impl Dory2Cuda {
         chunk: usize,
         opts: Dory2Opts,
     ) -> Result<Self> {
+        Self::open_on_device_with_quant(dev, g, sc, ctx_len, chunk, opts, Dory2Quant::Native)
+    }
+
+    pub fn open_on_device_with_quant(
+        dev: Device,
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        opts: Dory2Opts,
+        req_quant: Dory2Quant,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
@@ -962,8 +1131,12 @@ impl Dory2Cuda {
         let tables = Dory2CondTables::build(g, &cfg)?;
         let (cond_tab, cond_offs) = build_cond_table(&cfg, &tables, opts.max_loops);
         let d_cond = upload_f32s(&ctx, &cond_tab)?;
-        let weights = Dory2Weights::load(&ctx, &kernels, &stream, g, sc, &cfg, cap)?;
-        let quant = if weights.needs_q8 { Dory2Quant::Native } else { Dory2Quant::Bf16 };
+        let weights = Dory2Weights::load(&ctx, &kernels, &stream, g, sc, &cfg, cap, req_quant)?;
+        let quant = match req_quant {
+            Dory2Quant::Q8_0 | Dory2Quant::Q4_1 if weights.needs_q8 => req_quant,
+            _ if weights.needs_q8 => Dory2Quant::Native,
+            _ => Dory2Quant::Bf16,
+        };
         let scratch = Dory2Scratch::new(&ctx, &cfg, cap, weights.needs_q8, opts.max_loops, ctx_len)?;
         let schedule = cfg.schedule(opts.loops);
 
@@ -1041,10 +1214,21 @@ impl Dory2Cuda {
     /// Open on `device` (a CUDA ordinal) with the loop settings from the
     /// `LUNATIC_DORY_*` variables and the default prefill chunk.
     pub fn open_default(g: &Gguf, sc: &Sidecar, ctx_len: usize, chunk: usize, device: u32) -> Result<Self> {
+        Self::open_default_with_quant(g, sc, ctx_len, chunk, Dory2Quant::Native, device)
+    }
+
+    pub fn open_default_with_quant(
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        quant: Dory2Quant,
+        device: u32,
+    ) -> Result<Self> {
         let cfg = Dory2Config::from_gguf(g)?;
         let opts = Dory2Opts::from_lookup(ctx_len, cfg.max_loops, &|k| std::env::var(k).ok())?;
         let dev = Device::get(device as usize)?;
-        Self::open_on_device(dev, g, sc, ctx_len, chunk, opts)
+        Self::open_on_device_with_quant(dev, g, sc, ctx_len, chunk, opts, quant)
     }
 
     pub fn device_name(&self) -> String {
