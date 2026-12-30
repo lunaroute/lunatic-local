@@ -429,9 +429,10 @@ impl TinyAsrEngine {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().min(4))
-                    .unwrap_or(4)
+                // Physical cores (with the Linux hybrid L3 budget), capped at 8: measured 1.21x over 4 on a
+                // 16-core Core Ultra X7 358H (8 = 114 ms vs 139 ms for 11 s JFK) and 1.24x on a 24-thread
+                // Strix Point; past 8 the decoder regresses, so 16 is slower than 4.
+                crate::cohere_asr_cpu::kernels::default_thread_count().min(8)
             })
             .max(1);
         let beam = std::env::var("LUNATIC_TINYASR_BEAM")

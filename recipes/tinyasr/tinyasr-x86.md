@@ -19,7 +19,7 @@ On x86_64, `lunatic-local` probes CPUID once and automatically selects the faste
 ### Environment Overrides
 - `LUNATIC_ASR_SIMD=auto|scalar|avx2|avx512` (default `auto`; fails closed if forced tier is unsupported by CPUID)
 - `LUNATIC_ASR_VNNI=auto|0|1` (default `auto`; `0` forces non-VNNI fallback within AVX-512 or AVX2)
-- `LUNATIC_ASR_THREADS=<N>` (default `min(cpus, 4)`)
+- `LUNATIC_ASR_THREADS=<N>` (default `min(physical cores, 8)`, using the same physical-core / Linux hybrid-L3 budget as the other CPU ASR engines; previously `min(cpus, 4)`)
 - `LUNATIC_TINYASR_MAX_PACKS=<N>` (default `2`, ~200 MiB RAM)
 - `LUNATIC_TINYASR_BEAM=<N>` (default `4`; `1` = greedy)
 - `LUNATIC_TINYASR_TIMING=1` (prints per-stage `vad`, `lid`, `load`, `mel`, `embed`, `stacks`, `dec` breakdown to stderr)
@@ -95,9 +95,9 @@ Measured via `tinyasr_live` on three real human speech clips (`PolyAI/minds14` E
 |---|---:|---:|---:|---:|---|
 | Zipformer2 warm (`jfk.wav`, `--lang en`) | 1 | 11.00 s | 169.2 ms | 65.0× RT | single Zen 5 core |
 | Zipformer2 warm (`jfk.wav`, `--lang en`) | 2 | 11.00 s | 127.3 ms | 86.4× RT | |
-| Zipformer2 warm (`jfk.wav`, `--lang en`) | 4 *(default)* | 11.00 s | **98.7 ms** | **111.5× RT** | leaves 8 cores free |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 4 | 11.00 s | 98.7 ms | 111.5× RT | pre-default count |
 | Zipformer2 warm (`jfk.wav`, `--lang en`) | 6 | 11.00 s | 91.0 ms | 120.8× RT | |
-| Zipformer2 warm (`jfk.wav`, `--lang en`) | 8 | 11.00 s | 88.3 ms | 124.6× RT | |
+| Zipformer2 warm (`jfk.wav`, `--lang en`) | 8 *(default)* | 11.00 s | **88.3 ms** | **124.6× RT** | leaves 4 cores free (12-thread box) |
 | Zipformer2 warm (`jfk.wav`, `--lang en`) | 12 | 11.00 s | **86.6 ms** | **127.1× RT** | |
 | HTTP `/v1/audio/transcriptions` warm auto-LID (DE) | 4 | 5.85 s | **29.9 ms** | **195.4× RT** | `verbose_json` |
 | HTTP `/v1/audio/transcriptions` warm auto-LID (KO) | 4 | 5.21 s | **49.9 ms** | **104.3× RT** | Zapformer `verbose_json` |
@@ -107,7 +107,7 @@ Measured via `tinyasr_live` on three real human speech clips (`PolyAI/minds14` E
 
 ## 3b. Measured Performance — Intel Core Ultra X7 358H (Panther Lake, AVX2 + AVX-VNNI)
 
-Hardware: Intel Core Ultra X7 358H (16 cores / 16 threads, no SMT; **AVX2 + FMA + AVX-VNNI, no AVX-512**), 23 GiB Vulkan heap (Arc B390), `--release`, `beam = 4`. CPUID selects tier 3 **`avx2+vnni`** (256-bit `vpdpbusd`). Suffixes of the warm `[tinyasr]` line: `vad/mel/embed/stacks/dec`; `load` is the pack load inside `transcribe` (the CLI process itself also parses the VAD/tinylid companions and discovers packs).
+Hardware: Intel Core Ultra X7 358H (16 cores / 16 threads, no SMT; **AVX2 + FMA + AVX-VNNI, no AVX-512**), 23 GiB Vulkan heap (Arc B390), `--release`, `beam = 4`. CPUID selects tier 3 **`avx2+vnni`** (256-bit `vpdpbusd`). The thread-scaling table below was measured with the old default 4; the default is now 8 (§1). Suffixes of the warm `[tinyasr]` line: `vad/mel/embed/stacks/dec`; `load` is the pack load inside `transcribe` (the CLI process itself also parses the VAD/tinylid companions and discovers packs).
 
 ### SIMD tiers (`jfk.wav`, 11.00 s, `--lang en`, 4 threads, pack load excluded)
 
@@ -121,12 +121,12 @@ All three tiers produce the same transcript (*"And so my fellow Americans. Ask n
 
 ### Threads (`jfk.wav`, warm pack, compute = `total − load`)
 
-| Threads | 1 | 2 | 4 *(default)* | 6 | 8 | 12 | 16 |
+| Threads | 1 | 2 | 4 | 6 | 8 *(default)* | 12 | 16 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Compute | 218 ms | 160 ms | 139 ms | 127 ms | **114 ms** | 113 ms | 130 ms |
 | `dec` | 53 ms | 40 ms | 32 ms | 31 ms | 29 ms | 30 ms | 45–58 ms |
 
-`LUNATIC_ASR_THREADS=8` is **1.21×** the default 4; past 8 the decoder regresses (8–16 threads is all 16 physical cores here, no SMT to hide the beam-search barriers). 16 threads is slower than 4.
+The default is now **8** (physical cores, capped at 8 — see §1): **1.21×** the old default 4; past 8 the decoder regresses (8–16 threads is all 16 physical cores here, no SMT to hide the beam-search barriers) and 16 threads is slower than 4. With the default 8, `jfk.wav` CLI wall is ~200 ms (`transcribe total` ~155 ms).
 
 ### Decompressed-file cache (`LUNATIC_TINYASR_CACHE`)
 
