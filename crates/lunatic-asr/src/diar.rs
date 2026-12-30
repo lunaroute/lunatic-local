@@ -20,10 +20,10 @@ pub fn is_diarizer_dir(dir: &Path) -> bool {
 /// Only models with model-aligned word times qualify.
 pub fn diarization_support(info: &ModelInfo) -> std::result::Result<(), String> {
     match info.family {
-        ModelFamily::CohereTranscribe | ModelFamily::NemotronAsr => Ok(()),
+        ModelFamily::CohereTranscribe | ModelFamily::NemotronAsr | ModelFamily::TinyAsr => Ok(()),
         _ => Err(format!(
             "model '{}' ({}) gives estimated word times, so its words cannot be labelled with speakers; \
-             use Cohere Transcribe 2.0 or Nemotron 3.5 ASR",
+             use Cohere Transcribe 2.0, Nemotron 3.5 ASR, or TinyASR",
             info.name,
             info.family.as_str()
         )),
@@ -138,11 +138,12 @@ mod tests {
     fn support_by_family() {
         assert!(diarization_support(&info("c", ModelFamily::CohereTranscribe)).is_ok());
         assert!(diarization_support(&info("n", ModelFamily::NemotronAsr)).is_ok());
+        assert!(diarization_support(&info("t", ModelFamily::TinyAsr)).is_ok());
         let e = diarization_support(&info("whisper-large-v3", ModelFamily::Whisper)).unwrap_err();
         assert_eq!(
             e,
             "model 'whisper-large-v3' (whisper) gives estimated word times, so its words cannot be labelled \
-             with speakers; use Cohere Transcribe 2.0 or Nemotron 3.5 ASR"
+             with speakers; use Cohere Transcribe 2.0, Nemotron 3.5 ASR, or TinyASR"
         );
         let e = diarization_support(&info("big", ModelFamily::NemotronTranscribe30B)).unwrap_err();
         assert!(e.contains("estimated") && e.contains("nemotron_h_moe_transcribe"), "{e}");

@@ -156,6 +156,7 @@ pub enum ModelFamily {
     NemotronAsr,
     NemotronTranscribe30B,
     Whisper,
+    TinyAsr,
 }
 
 impl ModelFamily {
@@ -165,6 +166,7 @@ impl ModelFamily {
             Self::NemotronAsr => "nemotron3_5_asr",
             Self::NemotronTranscribe30B => "nemotron_h_moe_transcribe",
             Self::Whisper => "whisper",
+            Self::TinyAsr => "tinyasr",
         }
     }
 }
@@ -222,9 +224,21 @@ pub const WHISPER_LANGUAGES: &[&str] = &[
     "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue",
 ];
 
-/// Inspect a HuggingFace checkpoint directory (`config.json`) and return its [`ModelInfo`]
-/// without loading weights onto the GPU.
+/// Inspect a HuggingFace checkpoint directory (`config.json`) or a TinyASR `.tzf`/`.tzf.gz`
+/// pack file/directory and return its [`ModelInfo`] without loading weights.
 pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
+    if let Some(layout) = model::tinyasr::discover_tinyasr(dir)? {
+        return Ok(Some(ModelInfo {
+            name: layout.name,
+            family: ModelFamily::TinyAsr,
+            arch: "tinyasr",
+            languages: model::tinyasr::TINYASR_LANGUAGES,
+            supports_streaming: true,
+            timestamps: TimestampQuality::Exact,
+            supports_translate: false,
+            default_quant: "int4",
+        }));
+    }
     let name = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -348,6 +362,7 @@ impl Default for TranscribeOptions {
 enum BackendEngine {
     CohereCpu(model::cohere_asr_cpu::CohereAsrCpu),
     WhisperCpu(model::whisper_cpu::WhisperCpu),
+    TinyAsr(model::tinyasr::TinyAsrEngine),
     #[cfg(feature = "cuda")]
     CohereCuda(cuda::CohereAsrCuda),
     #[cfg(feature = "cuda")]
@@ -390,6 +405,9 @@ fn choose_auto_backend(
     cuda_ready: bool,
     gpu_ready: bool,
 ) -> AutoChoice {
+    if family == ModelFamily::TinyAsr {
+        return AutoChoice::Cpu;
+    }
     if cuda_ready {
         return AutoChoice::Cuda;
     }
@@ -479,11 +497,17 @@ fn load_cuda_engine(
             let q = CohereQuant::from_str(quant_s)?;
             BackendEngine::WhisperCuda(cuda::WhisperCuda::load(dir, q, device)?)
         }
+        ModelFamily::TinyAsr => {
+            bail!("TinyASR runs on CPU only (omit --device or pass --device cpu)")
+        }
     })
 }
 
 #[cfg(feature = "gpu")]
 fn load_vulkan_engine(info: &ModelInfo, dir: &Path, quant_s: &str) -> Result<BackendEngine> {
+    if info.family == ModelFamily::TinyAsr {
+        bail!("TinyASR runs on CPU only (omit --device or pass --device cpu)");
+    }
     let gpu = vk::Gpu::new()?;
     Ok(match info.family {
         ModelFamily::CohereTranscribe => {
@@ -503,16 +527,32 @@ fn load_vulkan_engine(info: &ModelInfo, dir: &Path, quant_s: &str) -> Result<Bac
             let q = CohereQuant::from_str(quant_s)?;
             BackendEngine::Whisper(model::whisper_gpu::WhisperGpu::load(&gpu, dir, q)?, gpu)
         }
+        ModelFamily::TinyAsr => unreachable!(),
     })
+}
+
+fn check_tinyasr_quant(quant_s: &str) -> Result<()> {
+    if quant_s.eq_ignore_ascii_case("int4") || quant_s.eq_ignore_ascii_case("auto") {
+        Ok(())
+    } else {
+        bail!("TinyASR uses pre-quantized int4 .tzf packs; unsupported --quant '{quant_s}' (use int4 or omit --quant)")
+    }
 }
 
 impl AsrEngine {
     /// Load the CPU engine explicitly (any architecture; AVX2/AVX-512 dispatched when
-    /// available). Supports `cohere_asr_v2` and `whisper` checkpoints.
+    /// available). Supports `cohere_asr_v2`, `whisper`, and `tinyasr` checkpoints.
     pub fn load_cpu(dir: &Path, quant: Option<&str>) -> Result<Self> {
         let info = inspect_model(dir)?
-            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2 or whisper)", dir.display()))?;
+            .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, whisper, or tinyasr)", dir.display()))?;
         let quant_s = quant.unwrap_or(info.default_quant);
+        if info.family == ModelFamily::TinyAsr {
+            check_tinyasr_quant(quant_s)?;
+            return Ok(Self {
+                info,
+                inner: BackendEngine::TinyAsr(model::tinyasr::TinyAsrEngine::load(dir)?),
+            });
+        }
         let q = CohereQuant::from_str(quant_s)?;
         let inner = match info.family {
             ModelFamily::CohereTranscribe => {
@@ -520,7 +560,7 @@ impl AsrEngine {
             }
             ModelFamily::Whisper => BackendEngine::WhisperCpu(WhisperCpu::load(dir, q)?),
             other => bail!(
-                "CPU backend supports Cohere Transcribe 2.0 and Whisper only (got {})",
+                "CPU backend supports Cohere Transcribe 2.0, Whisper, and TinyASR only (got {})",
                 other.as_str()
             ),
         };
@@ -605,6 +645,13 @@ impl AsrEngine {
                 unreachable!()
             }
             AutoChoice::Cpu => {
+                if info.family == ModelFamily::TinyAsr {
+                    check_tinyasr_quant(quant_s)?;
+                    return Ok(Self {
+                        info,
+                        inner: BackendEngine::TinyAsr(model::tinyasr::TinyAsrEngine::load(dir)?),
+                    });
+                }
                 let q = CohereQuant::from_str(quant_s)?;
                 let inner = match info.family {
                     ModelFamily::CohereTranscribe => {
@@ -612,7 +659,7 @@ impl AsrEngine {
                     }
                     ModelFamily::Whisper => BackendEngine::WhisperCpu(WhisperCpu::load(dir, q)?),
                     other => bail!(
-                        "CPU backend supports Cohere Transcribe 2.0 and Whisper only (got {})",
+                        "CPU backend supports Cohere Transcribe 2.0, Whisper, and TinyASR only (got {})",
                         other.as_str()
                     ),
                 };
@@ -664,6 +711,7 @@ impl AsrEngine {
             BackendEngine::WhisperCpu(e) => {
                 e.transcribe_with_filter(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens, &opts.whisper_filter)
             }
+            BackendEngine::TinyAsr(e) => e.transcribe(pcm_16k_mono, lang),
             #[cfg(feature = "cuda")]
             BackendEngine::CohereCuda(e) => {
                 e.transcribe(pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)
@@ -756,6 +804,36 @@ mod tests {
         assert!(matches!(choose_auto_backend(ModelFamily::Whisper, true, true, false), AutoChoice::Cuda));
         assert!(matches!(choose_auto_backend(ModelFamily::Whisper, false, false, false), AutoChoice::Unsupported));
         assert!(matches!(choose_auto_backend(ModelFamily::NemotronAsr, true, false, false), AutoChoice::Unsupported));
+        assert!(matches!(choose_auto_backend(ModelFamily::TinyAsr, false, true, true), AutoChoice::Cpu));
+    }
+
+    #[test]
+    fn inspect_model_detects_tinyasr_file_and_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TZF3");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&7u16.to_le_bytes());
+        buf.extend_from_slice(b"n_langs");
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        buf.extend_from_slice(b"lang.0");
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(b"en");
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let file = dir.path().join("en.tzf");
+        std::fs::write(&file, &buf).unwrap();
+
+        for p in [dir.path(), file.as_path()] {
+            let info = inspect_model(p).unwrap().unwrap();
+            assert_eq!(info.family, ModelFamily::TinyAsr);
+            assert_eq!(info.arch, "tinyasr");
+            assert_eq!(info.timestamps, TimestampQuality::Exact);
+            assert!(!info.supports_translate);
+            assert_eq!(info.default_quant, "int4");
+        }
     }
 
     #[test]
@@ -778,7 +856,7 @@ mod tests {
             Ok(_) => panic!("expected non-Cohere rejection"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("Cohere Transcribe 2.0 and Whisper only"), "unexpected error: {err}");
+        assert!(err.contains("Cohere Transcribe 2.0, Whisper, and TinyASR only"), "unexpected error: {err}");
     }
 
     #[test]
