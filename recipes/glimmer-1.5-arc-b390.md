@@ -206,9 +206,12 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
 | 8960 × 1536 × 512 | 6.0 ms (2.3) | 5.5–7.1 ms (~2.5) | 0.92–1.20× (noise) |
 
   So the int8 kernel is **parity to ~1.16× over F16**, shape-dependent and noisy — it is not a
-  uniform win; the reliable edge is at the larger token count (2048). For the ViT W8A8 path it is
-  slower than Q8_0 weights + F16 activations on the real `mmproj` (1120×840 warm encode 4.04 s vs
-  3.43 s), so W8A8 stays RDNA-only.
-- ViT W8A8 (`LUNATIC_VISION_Q8=8`, int8 activations) stays **RDNA-only**: on Intel XMX it measured
-  *slower* than Q8_0-weights/F16-activations for the real mmproj (1120×840 warm encode `4.04 s` vs
-  `3.43 s`), so Intel keeps W8A16.
+  uniform win; the reliable edge is at the larger token count (2048). Re-checked after the
+  double-buffered staging: real `mmproj` (`LUNATIC_PROFILE_VISION=1` `gpu=`) renders `1120×840`
+  in `2.74–2.80 s` with W8A8 on XMX vs `2.41–2.45 s` with W8A16 (slower: the 64×64 XMX tile
+  reloads weights twice as often as `qwen4_mm`'s 128×128/256 tiles), while `784×560` is faster
+  (`1.25 s` vs `1.54 s`); one transient `device lost` was seen on the very first W8A8-on-XMX run
+  and did not reproduce. So W8A8 stays RDNA-only.
+- ViT W8A8 (`LUNATIC_VISION_Q8=8`, int8 activations) stays **RDNA-only**: on Intel XMX it is
+  slower at the largest images (real mmproj `1120×840` warm encode `2.74–2.80 s` vs `2.41–2.45 s`
+  W8A16) and only wins at mid sizes (`784×560` `1.25 s` vs `1.54 s`), so Intel keeps W8A16.
