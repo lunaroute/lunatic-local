@@ -9,7 +9,9 @@
 //! Wave32/Wave64, Intel Xe, NVIDIA). On Apple Silicon `voice_id_ops` is the native Metal port
 //! `crates/vk/metal_shaders/voice_id_ops.metal` (an 8 x 4 = 32-accumulator GEMM tile; the
 //! Vulkan 16 x 4 tile spills on an Apple GPU) and `voice_id_fbank` is transpiled to MSL by
-//! `crates/kernels/build.rs`.
+//! `crates/kernels/build.rs`. Intel Xe Vulkan uses the Vulkan shader with the 64-row tile
+//! (`vi_gemm_tile`) for the same reason (32 accumulators instead of 64; the 128-row tile spills
+//! on Xe's 128-GRF file: Arc B390 30 s network 609 ms -> 45 ms).
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
@@ -42,6 +44,19 @@ pub const VI_GEMM_BN: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
 pub const VI_GEMM_BT: u32 = 64;
 /// GEMM workgroup size (specialization constant 2; a multiple of 16).
 pub const VI_GEMM_WG: u32 = 128;
+
+/// GEMM tile for this device: `(BN rows, BT frames, WG threads)`. The default 128 x 64 tile puts
+/// 16 x 4 = 64 FP32 accumulators in one thread, which fits RDNA's 256-VGPR file but spills on
+/// Intel Xe's 128-GRF file (like Apple's Metal shader, which uses its own 8 x 4 = 32-accumulator
+/// tile): on an Arc B390 with the real ECAPA checkpoint the 30 s clip's network time measured
+/// 609 ms -> 45 ms with `64 x 64` (1 s 39 -> 7.3 ms); correctness is unchanged (same k order).
+pub fn vi_gemm_tile(gpu: &Gpu) -> (u32, u32, u32) {
+    #[cfg(not(target_os = "macos"))]
+    let wide = gpu.props.vendor_id != 0x8086;
+    #[cfg(target_os = "macos")]
+    let wide = false;
+    if wide { (VI_GEMM_BN, VI_GEMM_BT, VI_GEMM_WG) } else { (64, 64, VI_GEMM_WG) }
+}
 /// GEMM k-step depth (specialization constant 4; a multiple of 4).
 pub const VI_GEMM_BK: u32 = 32;
 /// In-place ReLU / BN / tanh. `a` = (C, T, flags); `o` = (x, scale, shift). Flags: 1 relu, 2 tanh.
@@ -92,12 +107,13 @@ const _: () = assert!(std::mem::size_of::<PcVi>() == 72);
 /// Create one voice id op pipeline bound to the single arena buffer.
 pub fn pipe_vi_op(gpu: &Gpu, op: u32, arena: &Buf) -> Result<Pipe> {
     let is_gemm = op == VI_OP_GEMM;
+    let (bn, bt, wg) = if is_gemm { vi_gemm_tile(gpu) } else { (VI_GEMM_BN, VI_GEMM_BT, VI_GEMM_WG) };
     gpu.new_pipe_sg(
         voice_id_spv(op),
         &[arena],
         std::mem::size_of::<PcVi>() as u32,
-        if is_gemm { VI_GEMM_WG } else { VI_WG },
-        &[(0, op), (1, VI_GEMM_BN), (2, if is_gemm { VI_GEMM_WG } else { VI_WG }), (3, VI_GEMM_BT)],
+        if is_gemm { wg } else { VI_WG },
+        &[(0, op), (1, bn), (2, if is_gemm { wg } else { VI_WG }), (3, bt)],
         None::<u32>,
     )
 }

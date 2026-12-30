@@ -276,6 +276,8 @@ pub struct EcapaVk {
     fbank_n_fft: usize,
     fbank_n_bins: usize,
     fbank_hop: usize,
+    /// `(BN, BT)` of the GEMM tile this device's pipelines were specialized with.
+    gemm_tile: (u32, u32),
 }
 
 impl EcapaVk {
@@ -431,6 +433,10 @@ impl EcapaVk {
             fbank_n_fft: n_fft,
             fbank_n_bins: n_bins,
             fbank_hop: cfg.fbank.hop_length,
+            gemm_tile: {
+                let (bn, bt, _) = vi_gemm_tile(gpu);
+                (bn, bt)
+            },
         })
     }
 
@@ -527,7 +533,7 @@ impl EcapaVk {
             (true, 2) => XSrc { mode: 6, a4: cv.k as u32, bits: cv.d as u32 | (cv.pad as u32) << 8, ..src },
             _ => src,
         };
-        let (bn_tile, bt) = (VI_GEMM_BN, VI_GEMM_BT);
+        let (bn_tile, bt) = self.gemm_tile;
         // Split K over S slices when few tiles would leave the GPU mostly idle behind the
         // dependent k-steps (short clips): aim for 64 workgroups within the partials budget.
         let tiles = (n as u32).div_ceil(bt) * (cv.c_out as u32).div_ceil(bn_tile);

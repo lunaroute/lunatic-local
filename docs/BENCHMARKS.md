@@ -475,20 +475,20 @@ VOICE_ID_DIR=/path/to/ecapa-tdnn-voxceleb cargo test --release --locked -p model
 
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Intel Arc Xe3 Vulkan (Arc B390)
 
-The same `model::speaker_embedding::EcapaVk` shaders run on Intel Arc through ANV unchanged (`backend=vulkan`, `268.6 MiB` GPU arena, cold load `207–234 ms`, `380 MB` peak RSS). Real pinned `speechbrain/spkrec-ecapa-voxceleb` export (`model_key ecapa_tdnn_speaker:v1:192:e980bb75f097ab8e`, 233 tensors) on **Intel Core Ultra X7 358H / Arc B390**:
+The same `model::speaker_embedding::EcapaVk` kernels run on Intel Arc through ANV (`backend=vulkan`, `268.6 MiB` GPU arena, cold load `207–241 ms`, `363–380 MB` peak RSS), with the **64-row GEMM tile** (`vi_gemm_tile`: vendor `0x8086` → `64×64`, 32 accumulators/thread; the default `128×64` tile spills on Intel Xe's 128-GRF file — 30 s network `609 → 45 ms`, 1 s `39 → 7.6 ms`). Real pinned `speechbrain/spkrec-ecapa-voxceleb` export (`233` tensors, `model_key ecapa_tdnn_speaker:v1:192:e980bb75f097ab8e`) on **Intel Core Ultra X7 358H / Arc B390** (`perf_voice_id` medians, `--device cpu` = this host's x86 CPU):
 
-| clip | **Arc B390 Vulkan** | **RTFx** | x86 CPU (`--device cpu`) | Speedup vs CPU | Cosine vs CPU |
+| clip | **Arc B390 Vulkan** | **RTFx** | x86 CPU | Speedup vs CPU | Cosine vs CPU |
 |---:|---:|---:|---:|---:|---:|
-| 1 s | 38.5 ms | 26× | 333 ms | 8.6× | `1.00000000` |
-| 5 s | 141 ms | 35× | 1,481 ms | 10.5× | `1.00000000` |
-| 11 s (`jfk.wav`, `perf_voice_id`) | **251 ms** (`380 MB` RSS, 1,000-candidate gallery `0.52 ms`) | 43.8× | 3,296 ms | 13.1× | `1.00000000` |
-| 15 s | 320 ms | 47× | 4,952 ms | 15.5× | `1.00000000` |
-| 30 s | 614 ms (`47.4×` in `perf_voice_id`) | 49–60× | 10,941 ms | 17.8× | `1.00000000` |
-| 45 s | 974 ms | 46× | 14,621 ms | 15.0× | `1.00000000` |
+| 1 s | **6.5 ms** | 153× | ~270 ms | ~40× | `1.00000000` |
+| 1.5 s | **9.1 ms** | 165× | 333–340 ms | 37× | `1.00000000` |
+| 5 s | **12.6 ms** | 397× | 1,481–1,494 ms | ~118× | `1.00000000` |
+| 11 s `jfk.wav` | **20.2 ms** (`363 MB` RSS, 1,000-candidate gallery `0.52 ms`) | 543× | 3,296 ms | 163× | `1.00000000` |
+| 15 s | **27.2 ms** | 551× | 4,843–4,952 ms | ~180× | `1.00000000` |
+| 30 s | **52.1 ms** | 576× | 10,941–11,049 ms | ~211× | `1.00000000` |
+| 45 s | **67.5 ms** | 548× | 14,449–14,621 ms | ~215× | `1.00000000` |
 
-- All 23 layer taps `max_abs <= 6.9e-5`, embedding max `|diff|` `6.4e-7`; the 2 non-ignored synthetic `voice_id_vk` tests pass on the Arc.
-- **~8–9× slower than Radeon 890M** (30 s `67.9 ms`): stage profile (`ecapa_vk_stage_profile`) is network-bound in the `VI_OP_GEMM` kernel — 15 s `fbank 5.9 ms / net 272 ms`, 30 s `fbank 12.5 / net 486 ms`; the `128×64` FP32 tile is RDNA-tuned (XMX/tile variant = follow-up).
-- HTTP `serve <spk_dir>` on the Arc: `/v1/audio/embeddings` `200`, `/v1/audio/voiceprints/identify` `matched (jfk)` with thresholds and `400 model_uncalibrated` without; triple stack (`serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model <spk_dir>`) diarised `identify_speakers=true` → `speaker_identities [{A, matched, jfk}]` + 192-d `speaker_embeddings` in `0.42 s` wall.
+- Worst layer tap `fc` `max_abs 1.77e-4` (Radeon `<= 1.91e-4`), others `<= 1.1e-4`; synthetic `voice_id_vk` tests pass; on par with / slightly faster at 11–45 s than Radeon 890M (`29.6 ms` jfk, `67.9 ms` @ 30 s).
+- HTTP warm `/v1/audio/embeddings`: 1.5 s 7.5 ms, 5 s 17 ms, 11 s 34 ms, 15 s 43 ms, 30 s 84 ms; `/v1/audio/voiceprints/identify` matched `(jfk)` with thresholds, `400 model_uncalibrated` without; triple stack (`serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model <spk_dir>`) diarised `identify_speakers=true` → `speaker_identities [{A, matched, jfk}]` + 192-d embedding, `0.16–0.22 s` wall. Stage profile (`ecapa_vk_stage_profile`): 30 s `fbank 15.1 ms / net 45.3 ms`.
 
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on Apple Silicon Metal
 

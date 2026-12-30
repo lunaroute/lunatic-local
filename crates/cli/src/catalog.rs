@@ -1650,7 +1650,7 @@ pub const MODELS: &[ModelSpec] = &[
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW_PLUS_CPU,
-            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Metal on Apple Silicon, Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else; verified on Intel Arc B390 Vulkan (cosine 1.0, 49× RT at 30 s)",
+            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Metal on Apple Silicon, Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else; verified on Intel Arc B390 Vulkan (cosine 1.0, 576× RT at 30 s with the 64-row GEMM tile)",
         }],
     },
     ModelSpec {

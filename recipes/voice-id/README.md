@@ -191,18 +191,19 @@ Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1)** on the **real 
 
 The engine is GEMM-bound at ~2 TFLOPS FP32 on this part.
 
-**Intel Arc Xe3 Vulkan (Arc B390 / Panther Lake, ANV, 16-core Core Ultra X7 358H) — measured:** the same shaders run unchanged (`backend=vulkan`, `268.6 MiB` GPU arena, cold load `207–234 ms`, `380 MB` peak RSS; the 4 non-ignored synthetic tests in `voice_id_vk.rs` pass). Real pinned export (`speechbrain/spkrec-ecapa-voxceleb` @ `0f99f2d0…` exported with `tools/voice_id_reference/export_ecapa.py`, `model_key ecapa_tdnn_speaker:v1:192:e980bb75f097ab8e`):
+**Intel Arc Xe3 Vulkan (Arc B390 / Panther Lake, ANV, 16-core Core Ultra X7 358H) — measured:** the same shaders run unchanged (`backend=vulkan`, `268.6 MiB` GPU arena, cold load `207–241 ms`, `363–380 MB` peak RSS; all synthetic + real-checkpoint tests in `voice_id_vk.rs` pass). Real pinned export (`speechbrain/spkrec-ecapa-voxceleb` @ `0f99f2d0…`, `233` tensors, `model_key ecapa_tdnn_speaker:v1:192:e980bb75f097ab8e`; `--device cpu` = this host's x86 CPU):
 
-| clip | **Arc B390 Vulkan** | **RTFx** | this host's x86 CPU (`--device cpu`) | Speedup vs CPU | Cosine vs CPU |
+| clip | **Arc B390 Vulkan** (`perf_voice_id` median) | **RTFx** | x86 CPU (`--device cpu`) | Speedup vs CPU | Cosine vs CPU |
 |---:|---:|---:|---:|---:|---:|
-| 1 s | **38.5 ms** | 26× | 333 ms | 8.6× | `1.00000000` |
-| 5 s | **141 ms** | 35× | 1,481 ms | 10.5× | `1.00000000` |
-| 11 s (`jfk.wav`, `perf_voice_id` median, `251 ms` warm HTTP) | **251 ms** (`380 MB` RSS, 1,000-candidate gallery `0.52 ms`) | 43.8× | 3,296 ms | 13.1× | `1.00000000` |
-| 15 s | **320 ms** | 47× | 4,952 ms | 15.5× | `1.00000000` |
-| 30 s | **614 ms** (`632.9 ms` in `perf_voice_id`, `47.4×`) | 49–60× | 10,941 ms | 17.8× | `1.00000000` |
-| 45 s (two 15 s windows) | **974 ms** | 46× | 14,621 ms | 15.0× | `1.00000000` |
+| 1 s | **6.5 ms** | 153× | ~270 ms | ~40× | `1.00000000` |
+| 1.5 s | **9.1 ms** | 165× | 333–340 ms | 37× | `1.00000000` |
+| 5 s | **12.6 ms** | 397× | 1,481–1,494 ms | ~118× | `1.00000000` |
+| 11 s `jfk.wav` (`363 MB` RSS, 1,000-candidate gallery `0.52 ms`) | **20.2 ms** | 543× | 3,296 ms | 163× | `1.00000000` |
+| 15 s | **27.2 ms** | 551× | 4,843–4,952 ms | ~180× | `1.00000000` |
+| 30 s | **52.1 ms** | 576× | 10,941–11,049 ms | ~211× | `1.00000000` |
+| 45 s (two 15 s windows) | **67.5 ms** | 548× | 14,449–14,621 ms | ~215× | `1.00000000` |
 
-All 23 layer taps `max_abs <= 6.9e-5` (embedding max `|diff|` `6.4e-7` on `jfk.wav`). **~8–9× slower than the Radeon 890M's 30 s `67.9 ms`:** the stage breakdown (`ecapa_vk_stage_profile`, ignored, `VOICE_ID_DIR`) is network-bound in the FP32 `VI_OP_GEMM` kernel — 15 s `fbank 5.9 ms`, `net 272 ms`; 30 s `fbank 12.5 ms`, `net 486 ms` (the GEMM tile is RDNA-tuned; an XMX/tile variant is the obvious follow-up). Endpoints verified on the Arc: HTTP `serve <spk_dir>` `/v1/audio/embeddings` `200` (`speech_ms 5120`), `/v1/audio/voiceprints/identify` → `matched` (`jfk`) with `accept_threshold=0.5 ambiguity_margin=0.1` and `400 model_uncalibrated` without thresholds; CLI `identify-voice` same (`matched` / `unknown` for another clip / fail-closed error); triple stack `serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model <spk_dir>` `diarized_json + identify_speakers=true + return_speaker_embeddings=true` on `jfk.wav` → `speaker_identities: [{speaker A, status matched, voiceprint_id jfk}]` + `speaker_embeddings` 192-d in `0.42 s` wall (TinyASR CPU, diarizer on the Arc).
+**Intel uses the 64-row GEMM tile** (`vi_gemm_tile`: vendor id `0x8086` → `64×64` = 32 FP32 accumulators per thread, the same reason Metal's native shader uses 8×4): the default `128×64` tile has 16×4 = 64 accumulators per thread and spills on Intel Xe's 128-GRF register file — 30 s network `609 ms → 45 ms` (13.4×), 1 s `39 → 7.6 ms`. With it the Arc matches or beats the Radeon 890M (`29.6 ms` jfk, `67.9 ms` @ 30 s). Worst layer tap `fc` `max_abs 1.77e-4` (Radeon `<= 1.91e-4`), all other taps `<= 1.1e-4`, embedding `cosine 1.00000000` at every duration. HTTP warm `/v1/audio/embeddings`: 1.5 s `7.5 ms`, 5 s `17 ms`, 11 s `34 ms`, 15 s `43 ms`, 30 s `84 ms`; `/v1/audio/voiceprints/identify` matched `(jfk)` with thresholds and `400 model_uncalibrated` without; triple stack (`serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model <spk_dir>`) `diarized_json + identify_speakers=true + return_speaker_embeddings=true` on `jfk.wav`: `0.16–0.22 s` wall, `speaker_identities [{speaker A, matched, jfk}]` + 192-d embedding. Stage profile (`ecapa_vk_stage_profile`): 30 s `fbank 15.1 ms / net 45.3 ms`.
 
 ## 5. Proxy
 
