@@ -812,6 +812,14 @@ Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x
 
 ---
 
+## Benchmarks (NVIDIA DGX Spark — `GB10`, 128 GB LPDDR5x, `sm_121a` CUDA: Thinking Machines Inkling-2-Mini + DSpark)
+
+Measured on `1× NVIDIA GB10` (`sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5x, driver `580.196.07`, CUDA `13.0`, `0` `ptxas` stack spills across all 5 `inkling2_*.cu` cubins) on native `thinkingmachines/Inkling-2-Mini` (`NVFP4` + `MXFP8` + `BF16` + `mtp.safetensors`, `TP=1`, `--ctx 32768`, `23.5 GiB` UMA, zero env flags). Full recipe: [`recipes/inkling-2-mini/inkling-2-mini-dgx-spark.md`](../recipes/inkling-2-mini/inkling-2-mini-dgx-spark.md).
+
+- **`pp512`: `2,347 tok/s`** (`218 ms`), **`pp4096`: `2,457–2,491 tok/s`** (`1.64–1.67 s`), **`tg128`: `51.1 tok/s` plain / `120.2–120.8 tok/s` lossless DSpark (`2.36×`, `5.48 tok/rnd`, `5/5` `--verify-parity` exact) / `126.9 tok/s` `--spec-margin 0.7`**, **`32K` NIAH: PASS** (`1,382 tok/s` pf, **`67.8 tok/s`** DSpark / `43.3 tok/s` plain @ 32K).
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
 Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).

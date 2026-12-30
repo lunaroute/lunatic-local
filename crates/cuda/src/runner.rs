@@ -2314,7 +2314,13 @@ impl InklingCuda {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        self.ctx.mem_info().map(|(free, total)| total.saturating_sub(free)).unwrap_or(0)
+        self.ctx
+            .mem_info()
+            .map(|(raw_free, total)| {
+                let free = self.ctx.memory_for_slots().unwrap_or(raw_free);
+                total.saturating_sub(free)
+            })
+            .unwrap_or(0)
     }
 
     pub(crate) fn draft_label(&self) -> &'static str {
