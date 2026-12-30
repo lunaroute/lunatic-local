@@ -449,17 +449,23 @@ cargo build --release --locked --no-default-features --features cuda --bin lunat
 
 ### Voice ID (SpeechBrain ECAPA-TDNN speaker embeddings) on AMD RDNA 3.5 Vulkan (Radeon 890M)
 
-The Linux Vulkan engine (`model::speaker_embedding::EcapaVk`: GPU SpeechBrain fbank + FP32 ECAPA-TDNN in two shader modules over a single arena buffer, no tensor cores, no cooperative matrix) reproduces the CPU engine to `cosine 1.00000000` (network max `|diff|` `4.4e-7`, fbank max `|diff|` `5.4e-4`, every intermediate tap within `2.5e-5`) on the model crate's synthetic checkpoint; candidate profiles enrolled on the CPU or CUDA engine carry over unchanged. Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1)** with the default `vulkan` build (`cargo test --release --locked -p model --test voice_id_vk -- --nocapture`), using a **synthetic checkpoint with the real model's shapes** (`channels [1024, 1024, 1024, 1024, 3072]`, `res2net_scale 8`, `attention_channels 128`, `embedding_dim 192`) and random weights — the real `speechbrain/spkrec-ecapa-voxceleb` export was not available on this host, so these are shape-equivalent timings, not real-checkpoint numbers:
+The Linux Vulkan engine (`model::speaker_embedding::EcapaVk`: GPU SpeechBrain fbank + FP32 ECAPA-TDNN in two shader modules over a single arena buffer, no tensor cores, no cooperative matrix) reproduces the CPU engine to **`cosine 1.00000000`** on both the synthetic checkpoint (network max `|diff|` `4.3e-7`, fbank max `|diff|` `5.4e-4`) and the **real pinned `speechbrain/spkrec-ecapa-voxceleb` export** (all 23 layer taps `max_abs <= 1.91e-4`, `cosine 1.00000000` across `1 s`–`45 s`); candidate profiles enrolled on CPU, CUDA, Metal, or Vulkan carry over unchanged.
 
-| clip | engine time | RT (real time) | notes |
-|---:|---:|---:|---|
-| 1 s | **5.8 ms** | 172x | split-K on the GEMMs (few tiles at this length) |
-| 5 s | **15.3 ms** | 327x | |
-| 15 s | **36 ms** | 417x | |
-| 30 s | **67 ms** | 447x | one pass |
-| 45 s | **108 ms** | 417x | two 15 s windows, averaged and re-normalized |
+Measured on **AMD Ryzen AI 9 HX 370 (Zen 5) / Radeon 890M (RADV STRIX1)** with the real exported checkpoint (`model.safetensors` `83,250,532` bytes, `268.6 MiB` GPU arena, cold load `139.6–170.1 ms` Vulkan / `71.8 ms` CPU):
 
-Arena 269 MiB (weights repacked into 16-wide k blocks at load, fbank tables, scratch and a 32 MiB split-K partials region); cold load ~0.15 s after the Vulkan device exists. The network is GEMM-bound: the FP32 tiled GEMM (`128 x 64` rows x frames per 128-thread workgroup, 16-deep k-step, fused bias / ReLU / folded-BatchNorm / tanh epilogue, activations gathered in the loader) sustains ~2 TFLOPS on this part (`gemm_f32.comp` lands at the same ceiling; a pure-register FMA kernel reaches 9-10 TFLOPS, so the gap is shared-memory operand reads), and the `3072 x 3072` MFA projection alone is ~35% of the FLOPs. Against the CPU engine on the same host the Vulkan engine is ~150-400x faster per clip.
+| clip | **Radeon 890M Vulkan** | **RTFx** | Zen 5 CPU (`--device cpu`) | Speedup vs CPU | Cosine vs CPU |
+|---:|---:|---:|---:|---:|---:|
+| 1 s | **9.0 ms** *(6.7 ms warm)* | **111×** *(150×)* | 229.5 ms | **25×** *(34×)* | `1.00000000` |
+| 5 s | **15.4 ms** | **325×** | 950.8 ms | **62×** | `1.00000000` |
+| 11.00 s (`jfk.wav`, `perf_voice_id` median 5 runs) | **29.6 ms** (`397.9 MB` RSS) | **371.3×** | 2,161.0 ms (`5.1×`) | **73×** | `1.00000000` |
+| 15 s | **36.6 ms** | **410×** | 2,945.5 ms | **80×** | `1.00000000` |
+| 30 s | **67.9 ms** | **442×** | 6,014.5 ms | **89×** | `1.00000000` |
+| 45 s (two 15 s windows) | **110.9 ms** | **406×** | 8,767.1 ms | **79×** | `1.00000000` |
+
+- **Gallery matching (`perf_voice_id` on `jfk.wav`, Vulkan)**: `0.0156 / 0.0788 / 0.0600 / 0.6025 ms` at `10 / 50 / 100 / 1,000` candidates (`~1,660 matches/s` at 1,000).
+- **Full Strix Point triple stack (`serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model models/ecapa-tdnn-voxceleb`)**: 22.84 s 2-speaker clip (`verbose_json`, `diarize=true`, `identify_speakers=true`, `return_speaker_embeddings=true`, `accept_threshold=0.35`, `ambiguity_margin=0.05`) completed in **`276.4 ms` wall (`82.6× RT` end-to-end)**: TinyASR Zen 5 CPU `194.0 ms`, Vulkan diarizer `27.4 ms`, Vulkan Voice ID `45.9 ms`, matching both speakers (`A -> jfk`, `B -> caller_en`) and returning both 192-d embeddings.
+
+Arena 268.6 MiB (weights repacked into 16-wide k blocks at load, fbank tables, scratch and a 32 MiB split-K partials region). The network is GEMM-bound: the FP32 tiled GEMM (`128 x 64` rows x frames per 128-thread workgroup, 16-deep k-step, fused bias / ReLU / folded-BatchNorm / tanh epilogue, activations gathered in the loader) sustains ~2 TFLOPS on this part, and the `3072 x 3072` MFA projection alone is ~35% of the FLOPs.
 
 ```bash
 cargo test --release --locked -p model --test voice_id_vk -- --nocapture                     # parity on the synthetic tiny checkpoint

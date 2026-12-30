@@ -184,7 +184,12 @@ cargo build --release --locked --bin lunatic-local --bin perf_voice_id
 ./target/release/lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip16k.wav --device 0 --json
 ```
 
-Measured on AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1) with a synthetic checkpoint of the real model's shapes (random weights; real-checkpoint latency is still pending on this host): **5.8 ms** (1 s clip), **15.3 ms** (5 s), **36 ms** (15 s), **67 ms** (30 s), **108 ms** (45 s) per clip, cosine `1.00000000` against the CPU engine on the synthetic tiny checkpoint. The engine is GEMM-bound at ~2 TFLOPS FP32 on this part; the GPU holds one 269 MiB arena. Intel Arc Vulkan devices run the same shaders (no 32-lane subgroup or cooperative-matrix requirement) but are not measured here.
+Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1)** on the **real pinned `speechbrain/spkrec-ecapa-voxceleb` export** (`233` tensors, `80 MiB`, `268.6 MiB` GPU arena, cold load `139.6–170.1 ms`):
+- **`ecapa_vk_matches_cpu_and_latency_on_real_checkpoint`** (real weights, Vulkan vs Zen 5 CPU): **9.0 ms** (1 s, `111× RT`, `25×` CPU), **15.4 ms** (5 s, `325× RT`, `62×` CPU), **36.6 ms** (15 s, `410× RT`, `80×` CPU), **67.9 ms** (30 s, `442× RT`, `89×` CPU), **110.9 ms** (45 s, `406× RT`, `79×` CPU) — **`cosine = 1.00000000`** vs CPU on every duration, all 23 layer taps `max_abs <= 1.91e-4`.
+- **`perf_voice_id` on 11.00 s `jfk.wav`**: Vulkan **`29.6 ms`** median (**`371.3× RT`**, `397.9 MB` RSS, `1,000`-candidate gallery `0.60 ms`) vs Zen 5 CPU **`2,161.0 ms`** (`5.1× RT`, `73×` slower).
+- **Full Strix Point triple stack (`serve models/tinyasr --diarizer models/nemotron-3-diarization --speaker-model models/ecapa-tdnn-voxceleb`)**: 22.84 s 2-speaker clip (`verbose_json`, `diarize=true`, `identify_speakers=true`, `return_speaker_embeddings=true`, `accept_threshold=0.35`, `ambiguity_margin=0.05`) completed in **`276.4 ms` wall (`82.6× RT` end-to-end)**: TinyASR CPU `194.0 ms`, Vulkan diarizer `27.4 ms`, Vulkan Voice ID `45.9 ms`, matching both speakers (`A -> jfk`, `B -> caller_en`) and returning both 192-d embeddings.
+
+The engine is GEMM-bound at ~2 TFLOPS FP32 on this part. Intel Arc Vulkan devices run the same shaders (no 32-lane subgroup or cooperative-matrix requirement) but are not measured here.
 
 ## 5. Proxy
 
