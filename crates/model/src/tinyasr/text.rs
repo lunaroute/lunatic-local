@@ -209,6 +209,7 @@ pub fn transcribe_recording(
         let mut pause_run = 0usize;
         let mut seen_speech = false;
         let mut cut_at_eou = false;
+        let mut cached_enc: Option<(Vec<f32>, usize)> = None;
 
         for f in open0..limit {
             if vf[f] {
@@ -229,6 +230,7 @@ pub fn transcribe_recording(
                             if p >= 0.5 {
                                 cut = f + 1;
                                 cut_at_eou = true;
+                                cached_enc = Some((enc, te));
                                 break;
                             }
                         }
@@ -242,7 +244,7 @@ pub fn transcribe_recording(
 
         let s0 = open0.saturating_sub(ctx_frames);
         let seg_audio = &padded[s0 * FR..cut * FR];
-        let mut ws = if let Some((enc, te)) = model.encode_audio(seg_audio, lang) {
+        let mut ws = if let Some((enc, te)) = cached_enc.or_else(|| model.encode_audio(seg_audio, lang)) {
             let toks = model.search(&enc, te, lang, beam);
             let t0 = (s0 * FR) as f64 / SR as f64;
             let open_t = (open0 * FR) as f64 / SR as f64;

@@ -3,7 +3,8 @@
 
 use super::fbank::Fbank;
 use super::kernels::{
-    exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, softmax_inplace, tanh, Linear, Packed, Weight,
+    exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, softmax_inplace, tanh, Linear, Packed, Quant,
+    Weight,
 };
 use super::par;
 use super::tzf::{Data, Tensors};
@@ -1090,7 +1091,10 @@ impl PackModel {
         }
         let jb = w.vec("joiner.output_linear.bias", vocab)?;
         let first_all = w.cfg.get("first_block_all").is_none_or(|&v| v != 0);
-        let jw_f32 = jdata.f32(&jd);
+        let jw_int = match jdata {
+            Data::Int(q) if q.row >= jdim && q.row % q.group == 0 => Ok(q),
+            other => Err(other.f32(&jd)),
+        };
         let (shared, size) = (shared as u32, size as u32);
         let out = (0..n as u32)
             .map(|k| {
@@ -1112,18 +1116,25 @@ impl PackModel {
                             .is_some_and(|p| p.chars().any(|c| theirs.contains(&c)))
                     });
                 }
-                let mut rows = Vec::with_capacity(ids.len() * jdim);
-                for &i in &ids {
-                    rows.extend_from_slice(&jw_f32[i as usize * jdim..(i as usize + 1) * jdim]);
-                }
+                let lw = match &jw_int {
+                    Ok(q) => Weight::Int(Quant::from_fn(
+                        ids.len(),
+                        jdim,
+                        q.bits,
+                        q.group,
+                        |j, p| q.code(ids[j] as usize, p),
+                        |j, g| q.scale(ids[j] as usize, g * q.group),
+                    )),
+                    Err(jw_f32) => {
+                        let mut rows = Vec::with_capacity(ids.len() * jdim);
+                        for &i in &ids {
+                            rows.extend_from_slice(&jw_f32[i as usize * jdim..(i as usize + 1) * jdim]);
+                        }
+                        Weight::F32(Packed::from_rows(&rows, ids.len(), jdim))
+                    }
+                };
                 let b = ids.iter().map(|&i| jb[i as usize]).collect();
-                (
-                    Linear {
-                        w: Weight::F32(Packed::from_rows(&rows, ids.len(), jdim)),
-                        b: Some(b),
-                    },
-                    ids,
-                )
+                (Linear { w: lw, b: Some(b) }, ids)
             })
             .collect::<Vec<_>>();
         if out.iter().any(|(_, ids)| ids.first() != Some(&0)) {

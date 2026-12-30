@@ -56,7 +56,7 @@ fn tinyasr_multipack_tinylid_and_lru_live() {
         assert!(timing.timestamps_exact);
         assert!(!timing.words.is_empty());
 
-        let (txt_shortlist, _) = eng
+        let (txt_shortlist, timing_warm) = eng
             .transcribe(
                 &pcm,
                 &TranscribeOptions {
@@ -65,13 +65,23 @@ fn tinyasr_multipack_tinylid_and_lru_live() {
                 },
             )
             .expect("transcribe EN shortlist");
-        println!("EN shortlist (en,de): {txt_shortlist:?}");
+        println!(
+            "EN shortlist warm (en,de, {:.2}s in {:.1}ms, {:.1}x RT): {txt_shortlist:?}",
+            timing_warm.audio_s,
+            timing_warm.total_ms,
+            timing_warm.audio_s / (timing_warm.total_ms / 1000.0)
+        );
         assert_eq!(txt_shortlist, txt_explicit);
 
-        let (txt_auto, _) = eng
+        let (txt_auto, timing_auto) = eng
             .transcribe(&pcm, &TranscribeOptions::default())
             .expect("transcribe EN auto");
-        println!("EN auto (tinylid): {txt_auto:?}");
+        println!(
+            "EN auto warm (tinylid, {:.2}s in {:.1}ms, {:.1}x RT): {txt_auto:?}",
+            timing_auto.audio_s,
+            timing_auto.total_ms,
+            timing_auto.audio_s / (timing_auto.total_ms / 1000.0)
+        );
         assert_eq!(txt_auto, txt_explicit);
     }
 
