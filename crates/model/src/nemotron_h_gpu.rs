@@ -10,7 +10,7 @@
 use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::flint::{read_expert_scales, read_weight_scale_scalar};
 use crate::nemotron_h::{NemotronHConfig, NemotronHLayerKind};
-use crate::sample::{argmax, sample as sample_tok, Rng, SampleCfg};
+use crate::sample::{argmax, sample_penalized, PresencePenalty, Rng, SampleCfg};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::gemv_generic_pipe;
@@ -3472,7 +3472,7 @@ impl NemotronHGpu {
         }
 
         let mut mtp_drafts: Vec<u32> = Vec::new();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
         let mtp_active = greedy && use_mtp && self.has_mtp;
         let burst_enabled = greedy
             && use_mtp
@@ -3501,10 +3501,12 @@ impl NemotronHGpu {
         self.gpu_kv_tokens.extend_from_slice(suffix);
 
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_size as usize);
         let mut cur_tok = match (sample, rng.as_mut()) {
-            (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(&logits, cfg, r),
+            (Some((cfg, _)), Some(r)) if !cfg.is_greedy_plain() => sample_penalized(&logits, cfg, r, &presence),
             _ => argmax(&logits),
         };
+        presence.record(cur_tok);
         let mut emitted = 1usize;
         if !sink(cur_tok) || emitted >= max_new || ids.len() >= self.ctx as usize {
             return Ok((emitted, cached));
@@ -3639,9 +3641,9 @@ impl NemotronHGpu {
 
             let t_step = std::time::Instant::now();
             let next_t = match (sample, rng.as_mut()) {
-                (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => {
+                (Some((cfg, _)), Some(r)) if !cfg.is_greedy_plain() => {
                     let (_, logits) = self.step(gpu, cur_tok, pos)?;
-                    sample_tok(&logits, cfg, r)
+                    sample_penalized(&logits, cfg, r, &presence)
                 }
                 _ => self.step_argmax(gpu, cur_tok, pos)?,
             };
@@ -3652,6 +3654,7 @@ impl NemotronHGpu {
                 b.push_committed(&[cur_tok]);
             }
             cur_tok = next_t;
+            presence.record(cur_tok);
             emitted += 1;
             if !sink(cur_tok) {
                 break;

@@ -14,7 +14,7 @@
 use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::flint::dequant_gguf_row;
 use crate::glimmer_vk::GlimmerConfig;
-use crate::sample::{argmax, sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{argmax, sample as sample_logits, sample_penalized, PresencePenalty, Rng, SampleCfg};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::flint::{pipe_flint_attn, PcFlintAttn};
@@ -1609,8 +1609,10 @@ impl GlimmerGpu {
         let mut rng_state = sample.map(|(s, seed)| (s, Rng::new(seed)));
         let h_embd = self.cfg.n_embd as usize;
         let emb_tail = |from: usize| emb_rows_from(embs, from, h_embd);
-        let greedy = rng_state.as_ref().map(|(s, _)| s.temp <= 0.0).unwrap_or(true);
+        let greedy = rng_state.as_ref().map(|(s, _)| s.is_greedy_plain()).unwrap_or(true);
+        let has_pp = rng_state.as_ref().is_some_and(|(s, _)| s.has_presence_penalty());
         let vocab = self.cfg.vocab_size as usize;
+        let mut presence = PresencePenalty::from_sample(sample, vocab);
         let mut out = Vec::new();
         if max_new == 0 || prompt.is_empty() {
             self.reset();
@@ -1625,7 +1627,8 @@ impl GlimmerGpu {
         }
         let reuse = self.reusable_prefix_len(prompt);
 
-        if let Some(df) = df2.as_deref_mut() {
+        if !has_pp {
+            if let Some(df) = df2.as_deref_mut() {
             let df_reuse = if reuse > 0 && reuse == self.df_prefix_len { reuse } else { 0 };
             self.last_report = prefix_cache::build_simple_report(
                 prompt, df_reuse, std::iter::once(self.hist.as_slice()), false, false, false,
@@ -1827,6 +1830,7 @@ impl GlimmerGpu {
             }
             self.df_prefix_len = self.pos as usize;
             return Ok(out);
+            }
         }
 
         // Non-DFlash: prefix-cache reuse. Greedy uses BurstEdit/lookup; sampled uses the M=1 loop.
@@ -1844,8 +1848,9 @@ impl GlimmerGpu {
             argmax(&logits)
         } else {
             let (sc_cfg, rng) = rng_state.as_mut().unwrap();
-            sample_logits(&logits, sc_cfg, rng)
+            sample_penalized(&logits, sc_cfg, rng, &presence)
         };
+        presence.record(next);
         out.push(next);
         if !on_tok(next) || out.len() >= max_new {
             return Ok(out);
@@ -1947,7 +1952,8 @@ impl GlimmerGpu {
             while out.len() < max_new && self.pos < self.ctx {
                 let lg = self.step(g, gpu, next)?.to_vec();
                 let (sc_cfg, rng) = rng_state.as_mut().unwrap();
-                next = sample_logits(&lg, sc_cfg, rng);
+                next = sample_penalized(&lg, sc_cfg, rng, &presence);
+                presence.record(next);
                 out.push(next);
                 if !on_tok(next) {
                     break;

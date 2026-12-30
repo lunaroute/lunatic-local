@@ -28,14 +28,109 @@ pub struct SampleCfg {
     pub top_p: f32,
     /// 0 = disabled; keeps tokens with p >= max_p * min_p (always at least top-1)
     pub min_p: f32,
+    /// 0 = disabled; OpenAI-style presence penalty (`-2.0..=2.0`) subtracted from raw logits of
+    /// distinct generated tokens before temperature / top-k / min-p / top-p / argmax.
+    pub presence_penalty: f32,
 }
 
 impl Default for SampleCfg {
-    fn default() -> Self { Self { temp: 0.0, top_k: 40, top_p: 0.95, min_p: 0.0 } }
+    fn default() -> Self {
+        Self { temp: 0.0, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 }
+    }
 }
 
 impl SampleCfg {
-    pub fn greedy() -> Self { Self { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 } }
+    pub fn greedy() -> Self {
+        Self { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 }
+    }
+
+    #[inline]
+    pub fn has_presence_penalty(&self) -> bool {
+        self.presence_penalty != 0.0 && self.presence_penalty.is_finite()
+    }
+
+    /// True when decoding is plain unpenalized greedy argmax (`temp <= 0` and `presence_penalty == 0`).
+    #[inline]
+    pub fn is_greedy_plain(&self) -> bool {
+        !(self.temp > 0.0 && self.temp.is_finite()) && !self.has_presence_penalty()
+    }
+}
+
+/// Tracks distinct generated token IDs for OpenAI-style `presence_penalty`.
+/// Zero allocations when `penalty == 0.0`.
+#[derive(Clone, Debug, Default)]
+pub struct PresencePenalty {
+    penalty: f32,
+    seen_ids: Vec<u32>,
+    bits: Vec<u64>,
+}
+
+impl PresencePenalty {
+    pub fn new(penalty: f32, vocab: usize) -> Self {
+        if !(penalty != 0.0 && penalty.is_finite()) || vocab == 0 {
+            return Self::default();
+        }
+        Self {
+            penalty,
+            seen_ids: Vec::new(),
+            bits: vec![0u64; vocab.div_ceil(64)],
+        }
+    }
+
+    pub fn from_sample(sample: Option<(&SampleCfg, u64)>, vocab: usize) -> Self {
+        let p = sample.map_or(0.0, |(sc, _)| sc.presence_penalty);
+        Self::new(p, vocab)
+    }
+
+    #[inline]
+    pub fn penalty(&self) -> f32 {
+        self.penalty
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.penalty != 0.0
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.penalty != 0.0 && !self.seen_ids.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, id: u32) -> bool {
+        let idx = (id >> 6) as usize;
+        idx < self.bits.len() && ((self.bits[idx] >> (id & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub fn record(&mut self, id: u32) {
+        if self.penalty == 0.0 {
+            return;
+        }
+        let idx = (id >> 6) as usize;
+        if idx >= self.bits.len() {
+            return;
+        }
+        let mask = 1u64 << (id & 63);
+        if (self.bits[idx] & mask) == 0 {
+            self.bits[idx] |= mask;
+            self.seen_ids.push(id);
+        }
+    }
+
+    /// Subtract `penalty` from every seen token ID in `logits` in place (`O(|seen|)`).
+    pub fn apply_f32(&self, logits: &mut [f32]) {
+        if !self.is_active() {
+            return;
+        }
+        let pen = self.penalty;
+        for &id in &self.seen_ids {
+            if let Some(v) = logits.get_mut(id as usize) {
+                *v -= pen;
+            }
+        }
+    }
 }
 
 /// Sample one token id from `logits` (len = vocab). temp 0 -> argmax.
@@ -401,6 +496,132 @@ pub fn sample(logits: &[f32], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
     draw_from_probs(&ids, &probs, rng)
 }
 
+/// Exact normalized sampling distribution with `presence_penalty` applied to distinct generated
+/// tokens in `seen` (`logit[id] -= penalty`), without copying `logits`.
+pub fn target_distribution_penalized(
+    logits: &[f32],
+    cfg: &SampleCfg,
+    seen: &PresencePenalty,
+) -> (Vec<u32>, Vec<f32>) {
+    if !seen.is_active() {
+        return target_distribution(logits, cfg);
+    }
+    let k = if !(cfg.temp > 0.0 && cfg.temp.is_finite()) {
+        1
+    } else if cfg.top_k == 0 {
+        MAX_K
+    } else {
+        (cfg.top_k as usize).min(MAX_K)
+    };
+    let pen = seen.penalty();
+    let cmp_cand = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+
+    if pen > 0.0 {
+        // Every penalized value is <= raw logit, so raw blocks <= floor can be skipped via SIMD.
+        let mut rest = 0usize;
+        while top.len() < k && rest < logits.len() {
+            let raw = logits[rest];
+            let id = rest as u32;
+            let v = if seen.contains(id) { raw - pen } else { raw };
+            if v.is_finite() {
+                top.push((v, id));
+            }
+            rest += 1;
+        }
+        top.sort_unstable_by(cmp_cand);
+        if top.len() == k {
+            for (b, block) in logits[rest..].chunks(64).enumerate() {
+                let floor = top[k - 1].0;
+                if !block.iter().fold(false, |any, &v| any | (v > floor)) {
+                    continue;
+                }
+                for (j, &raw) in block.iter().enumerate() {
+                    if raw > top[k - 1].0 {
+                        let id = (rest + b * 64 + j) as u32;
+                        let v = if seen.contains(id) { raw - pen } else { raw };
+                        if v > top[k - 1].0 && v.is_finite() {
+                            top[k - 1] = (v, id);
+                            top.sort_unstable_by(cmp_cand);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Negative presence penalty boosts seen tokens; score seen IDs first, then scan unseen IDs.
+        for &id in &seen.seen_ids {
+            if let Some(&raw) = logits.get(id as usize) {
+                let v = raw - pen;
+                if !v.is_finite() {
+                    continue;
+                }
+                if top.len() < k {
+                    top.push((v, id));
+                    if top.len() == k {
+                        top.sort_unstable_by(cmp_cand);
+                    }
+                } else if cmp_cand(&(v, id), &top[k - 1]).is_lt() {
+                    top[k - 1] = (v, id);
+                    top.sort_unstable_by(cmp_cand);
+                }
+            }
+        }
+        top.sort_unstable_by(cmp_cand);
+        let mut rest = 0usize;
+        while top.len() < k && rest < logits.len() {
+            let id = rest as u32;
+            if !seen.contains(id) {
+                let v = logits[rest];
+                if v.is_finite() {
+                    top.push((v, id));
+                }
+            }
+            rest += 1;
+        }
+        top.sort_unstable_by(cmp_cand);
+        if top.len() == k {
+            for (b, block) in logits[rest..].chunks(64).enumerate() {
+                let floor = top[k - 1].0;
+                if !block.iter().fold(false, |any, &v| any | (v >= floor)) {
+                    continue;
+                }
+                for (j, &v) in block.iter().enumerate() {
+                    if v >= top[k - 1].0 && v.is_finite() {
+                        let id = (rest + b * 64 + j) as u32;
+                        if !seen.contains(id) && cmp_cand(&(v, id), &top[k - 1]).is_lt() {
+                            top[k - 1] = (v, id);
+                            top.sort_unstable_by(cmp_cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    finalize_top_k(&top, cfg)
+}
+
+/// Sample one token from `logits`, applying `presence_penalty` for tokens in `seen`.
+/// Handles both `temp > 0` (stochastic) and `temp <= 0` (greedy argmax over penalized logits).
+pub fn sample_penalized(
+    logits: &[f32],
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    seen: &PresencePenalty,
+) -> u32 {
+    if !seen.is_active() {
+        return sample(logits, cfg, rng);
+    }
+    let (ids, probs) = target_distribution_penalized(logits, cfg, seen);
+    if ids.is_empty() {
+        return 0;
+    }
+    if !(cfg.temp > 0.0 && cfg.temp.is_finite()) {
+        return ids[0];
+    }
+    draw_from_probs(&ids, &probs, rng)
+}
+
 pub fn argmax(logits: &[f32]) -> u32 {
     let mut best = 0u32;
     let mut bv = f32::NEG_INFINITY;
@@ -486,6 +707,20 @@ pub fn sample_f16(logits_f16: &[u16], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
         }
     }
     top[top.len() - 1].1
+}
+
+/// Sample one token from FP16 `logits_f16` with `presence_penalty` applied to tokens in `seen`.
+pub fn sample_f16_penalized(
+    logits_f16: &[u16],
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    seen: &PresencePenalty,
+) -> u32 {
+    if !seen.is_active() {
+        return sample_f16(logits_f16, cfg, rng);
+    }
+    let f32s: Vec<f32> = logits_f16.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect();
+    sample_penalized(&f32s, cfg, rng, seen)
 }
 
 /// Exact Leviathan/Chen speculative rejection sampling for a deterministic point-mass draft (`q(draft_tok) = 1`):
@@ -831,7 +1066,7 @@ pub fn verify_draft_tree(
 }
 
 /// Softmax configuration used by greedy `<think>`-only relaxed verification (`top_k = 64` fits `LM_HEAD_RANKED_MAX_K`).
-pub const RELAX_THINK_GREEDY_CFG: SampleCfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 1.0, min_p: 0.0 };
+pub const RELAX_THINK_GREEDY_CFG: SampleCfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
 
 /// Optional `<think>`-only entropy-adaptive relaxed speculative acceptance configuration.
 ///
@@ -1116,7 +1351,7 @@ mod tests {
         let l = logits_peak_at(7, 100);
         let mut rng = Rng::new(42);
         for _ in 0..32 {
-            let cfg = SampleCfg { temp: 1e-4, top_k: 0, top_p: 1.0, min_p: 0.0 };
+            let cfg = SampleCfg { temp: 1e-4, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
             assert_eq!(sample(&l, &cfg, &mut rng), 7);
         }
     }
@@ -1126,7 +1361,7 @@ mod tests {
         let l = logits_peak_at(3, 50);
         let mut rng = Rng::new(9);
         for temp in [0.7f32, 1.0, 3.0] {
-            let cfg = SampleCfg { temp, top_k: 1, top_p: 1.0, min_p: 0.0 };
+            let cfg = SampleCfg { temp, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
             assert_eq!(sample(&l, &cfg, &mut rng), 3);
         }
     }
@@ -1137,7 +1372,7 @@ mod tests {
         for i in 0..l.len() {
             l[i] = -(i as f32); // descending
         }
-        let cfg = SampleCfg { temp: 1.0, top_k: 5, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 5, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let mut rng = Rng::new(7);
         for _ in 0..64 {
             let t = sample(&l, &cfg, &mut rng);
@@ -1150,7 +1385,7 @@ mod tests {
         // one dominant token + long tail: top_p 0.5 must keep only it
         let mut l = vec![0f32; 1000];
         l[0] = 50.0;
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 0.5, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 0.5, min_p: 0.0, presence_penalty: 0.0 };
         let mut rng = Rng::new(3);
         for _ in 0..32 {
             assert_eq!(sample(&l, &cfg, &mut rng), 0);
@@ -1160,7 +1395,7 @@ mod tests {
     #[test]
     fn deterministic_with_seed() {
         let l = logits_peak_at(11, 200);
-        let cfg = SampleCfg { temp: 1.0, top_k: 20, top_p: 0.9, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 20, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
         let mut a = Rng::new(123);
         let mut b = Rng::new(123);
         for _ in 0..10 {
@@ -1187,7 +1422,7 @@ mod tests {
                 let mut want: Vec<u32> = (0..n as u32).filter(|&i| logits[i as usize].is_finite()).collect();
                 want.sort_by(|&a, &b| logits[b as usize].partial_cmp(&logits[a as usize]).unwrap().then(a.cmp(&b)));
                 want.truncate(k);
-                let cfg = SampleCfg { temp: 1.0, top_k: top_k as u32, top_p: 1.0, min_p: 0.0 };
+                let cfg = SampleCfg { temp: 1.0, top_k: top_k as u32, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
                 assert_eq!(target_distribution(&logits, &cfg).0, want, "case {case}, top_k {top_k}");
             }
         }
@@ -1195,7 +1430,7 @@ mod tests {
 
     #[test]
     fn fixed_draft_respects_min_p() {
-        let cfg = SampleCfg { temp: 1.0, top_k: 2, top_p: 1.0, min_p: 0.5 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 2, top_p: 1.0, min_p: 0.5, presence_penalty: 0.0 };
         // exp(-1) < min_p. Seed 5 would accept token 1 without the filter.
         let mut rng = Rng::new(5);
         assert_eq!(accept_or_resample_f32(&[0.0, -1.0], 1, &cfg, &mut rng), (false, 0));
@@ -1205,7 +1440,7 @@ mod tests {
     fn fixed_draft_matches_sample_and_rng() {
         let logits = [0.0, -1.0];
         for temp in [0.0, 1e-8, 1.0] {
-            let cfg = SampleCfg { temp, top_k: 2, top_p: 1.0, min_p: 0.0 };
+            let cfg = SampleCfg { temp, top_k: 2, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
             let mut plain = Rng::new(42);
             let mut spec = plain.clone();
             for draft in [0, 1] {
@@ -1227,14 +1462,14 @@ mod tests {
         for v in &mut l[2..20] {
             *v = 8.0;
         }
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.5 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.5, presence_penalty: 0.0 };
         let mut rng = Rng::new(99);
         for _ in 0..128 {
             let tok = sample(&l, &cfg, &mut rng);
             assert!(tok == 0 || tok == 1, "min_p=0.5 leaked low-prob token {tok}");
         }
         // min_p = 1.0 always keeps at least top-1
-        let cfg_max = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 1.0 };
+        let cfg_max = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 1.0, presence_penalty: 0.0 };
         for _ in 0..32 {
             assert_eq!(sample(&l, &cfg_max, &mut rng), 0);
         }
@@ -1244,7 +1479,7 @@ mod tests {
     fn exact_speculative_rejection_sampling_matches_target_distribution() {
         let raw = [2.4f32, 1.9, 1.3, 0.8, 0.1, -0.7, -2.0, -4.0];
         let f16_row: Vec<u16> = raw.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
-        let cfg = SampleCfg { temp: 0.85, top_k: 6, top_p: 0.92, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 0.85, top_k: 6, top_p: 0.92, min_p: 0.0, presence_penalty: 0.0 };
         let trials = 40_000usize;
 
         let mut base_counts = [0usize; 8];
@@ -1273,14 +1508,14 @@ mod tests {
     fn sampler_never_emits_zero_weight_tail_or_clamps_small_temp() {
         let mut logits = vec![0.0f32; 12];
         logits.push(-1000.0);
-        let cfg = SampleCfg { temp: 1.0, top_k: 13, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 13, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let mut rng = Rng::new(1_574_392);
         for _ in 0..10_000 {
             let tok = sample(&logits, &cfg, &mut rng);
             assert_ne!(tok, 12, "zero-probability token 12 must never be sampled");
         }
         // Small positive temperature (1e-8) must not be clamped to 1e-6.
-        let (_, probs) = target_distribution(&[0.0, -1e-7], &SampleCfg { temp: 1e-8, top_k: 0, top_p: 1.0, min_p: 0.0 });
+        let (_, probs) = target_distribution(&[0.0, -1e-7], &SampleCfg { temp: 1e-8, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 });
         assert!(probs[0] > 0.9999, "expected sharp prob > 0.9999 at T=1e-8, got {}", probs[0]);
     }
 
@@ -1355,7 +1590,7 @@ mod tests {
     const LOGITS: [f32; 8] = [2.5, 2.0, 1.25, 0.75, 0.125, -0.75, -2.0, -4.0];
 
     fn cfgs() -> Vec<SampleCfg> {
-        let c = |temp, top_k, top_p, min_p| SampleCfg { temp, top_k, top_p, min_p };
+        let c = |temp, top_k, top_p, min_p| SampleCfg { temp, top_k, top_p, min_p, presence_penalty: 0.0 };
         vec![
             c(1.0, 0, 1.0, 0.0),
             c(0.6, 0, 1.0, 0.0),
@@ -1408,7 +1643,7 @@ mod tests {
 
     #[test]
     fn plain_sampling_follows_the_exact_target() {
-        for cfg in cfgs().into_iter().chain([SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.2 }]) {
+        for cfg in cfgs().into_iter().chain([SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.2, presence_penalty: 0.0 }]) {
             let want = exact_target(&wide(&LOGITS), &cfg);
             check_distribution(&want, DRAWS, 0xBA5E, |rng| sample(&LOGITS, &cfg, rng) as usize)
                 .unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
@@ -1428,8 +1663,8 @@ mod tests {
         // Each token's successor has its own logits.
         let next = [[1.0f32, 0.25, -0.5, -2.0], [-1.0, 1.5, 0.5, 0.0], [0.0, 0.25, 0.5, 0.75], [2.0, -1.0, 1.75, -3.0]];
         for cfg in [
-            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 0.8, top_k: 3, top_p: 0.9, min_p: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.8, top_k: 3, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 },
         ] {
             let p: Vec<Vec<f64>> = next.iter().map(|r| exact_target(&wide(r), &cfg)).collect();
             let want: Vec<f64> = (0..64).map(|s| p[0][s / 16] * p[s / 16][s / 4 % 4] * p[s / 4 % 4][s % 4]).collect();
@@ -1506,7 +1741,7 @@ mod tests {
             println!("{name}: {e}");
         }
         // Small bias: 1.5% of the draws replaced by the draft token.
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let e = check_distribution(&exact_target(&wide(&LOGITS), &cfg), DRAWS, 0xD1CE, |rng| {
             if rng.next_f64() < 0.015 { 3 } else { sample(&LOGITS, &cfg, rng) as usize }
         })
@@ -1551,8 +1786,8 @@ mod tests {
     #[test]
     fn draft_tree_walks_follow_the_joint_target() {
         for cfg in [
-            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 0.8, top_k: 3, top_p: 0.9, min_p: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.8, top_k: 3, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 },
         ] {
             let (longest, siblings) =
                 check_tree_walk(&cfg, |t, p, f| walk_drafts(t, p, |n| Ok(f(n))).unwrap()).unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
@@ -1567,7 +1802,7 @@ mod tests {
             })
             .unwrap()
         };
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         println!("draws again: {}", check_tree_walk(&cfg, redraws).expect_err("a walk that draws again must fail"));
     }
 
@@ -1622,13 +1857,13 @@ mod tests {
         };
 
         let test_cfgs = [
-            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 0.6, top_k: 0, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 1.5, top_k: 0, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 1.0, top_k: 3, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 1.0, top_k: 0, top_p: 0.8, min_p: 0.0 },
-            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.2 },
-            SampleCfg { temp: 0.85, top_k: 3, top_p: 0.9, min_p: 0.05 },
+            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.6, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.5, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 3, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 0, top_p: 0.8, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.2, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.85, top_k: 3, top_p: 0.9, min_p: 0.05, presence_penalty: 0.0 },
         ];
         for cfg in &test_cfgs {
             let p: Vec<Vec<f64>> = next.iter().map(|r| exact_target(&wide(r), cfg)).collect();
@@ -1691,7 +1926,7 @@ mod tests {
             [2.0, -1.0, 1.75, -3.0],
         ];
         let q_prop = NodeProposal { ids: vec![0, 1, 2, 3], probs: vec![0.4, 0.3, 0.2, 0.1] };
-        let cfg = SampleCfg { temp: 0.9, top_k: 3, top_p: 0.92, min_p: 0.05 };
+        let cfg = SampleCfg { temp: 0.9, top_k: 3, top_p: 0.92, min_p: 0.05, presence_penalty: 0.0 };
         let p: Vec<Vec<f64>> = next.iter().map(|r| exact_target(&wide(r), &cfg)).collect();
         let want: Vec<f64> = (0..64).map(|s| p[0][s / 16] * p[s / 16][s / 4 % 4] * p[s / 4 % 4][s % 4]).collect();
 
@@ -1784,7 +2019,7 @@ mod tests {
         use crate::qwen4_spec::{DraftPolicy, StepCosts};
 
         let logits = [0.0f32, 0.0, -1.0, -2.0];
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let want = exact_target(&wide(&logits), &cfg);
         let q_prop = NodeProposal { ids: vec![0, 1, 2, 3], probs: vec![0.65, 0.15, 0.15, 0.05] };
         // Costs where width(&[0.38]) == 1, width(&[0.30]) == 0, width(&[0.30, 0.65]) == 2, width(&[0.30, 0.01]) == 0.
@@ -1902,7 +2137,7 @@ mod tests {
     #[test]
     fn verify_draft_tree_unified_dispatch_respects_spec_reject_flag() {
         let logits = [0.0f32, 0.0, -10.0, -10.0]; // p = [0.5, 0.5, 0, 0]
-        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let q_prop = NodeProposal { ids: vec![0, 1], probs: vec![0.5, 0.5] }; // q == p -> 100% accept under rejection!
         let proposals = [q_prop.clone(), q_prop];
         let is_det = [false, false];
@@ -2022,11 +2257,11 @@ mod tests {
 
                 let cfgs = [
                     SampleCfg::greedy(),
-                    SampleCfg { temp: 0.7, top_k: 0, top_p: 1.0, min_p: 0.0 },
-                    SampleCfg { temp: 0.8, top_k: 1, top_p: 0.9, min_p: 0.0 },
-                    SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05 },
-                    SampleCfg { temp: 1.2, top_k: 64, top_p: 0.85, min_p: 0.01 },
-                    SampleCfg { temp: 1e-8, top_k: 40, top_p: 1.0, min_p: 0.0 },
+                    SampleCfg { temp: 0.7, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+                    SampleCfg { temp: 0.8, top_k: 1, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 },
+                    SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 },
+                    SampleCfg { temp: 1.2, top_k: 64, top_p: 0.85, min_p: 0.01, presence_penalty: 0.0 },
+                    SampleCfg { temp: 1e-8, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
                 ];
                 for cfg in &cfgs {
                     let (want_ids, want_probs) = target_distribution(&dense, cfg);
@@ -2060,7 +2295,7 @@ mod tests {
     #[test]
     fn sparse_tiles_edge_cases_match_dense() {
         let tile_cols = 32usize;
-        let cfg_t = SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+        let cfg_t = SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05, presence_penalty: 0.0 };
         let cfg_g = SampleCfg::greedy();
 
         // 1. Sentinel / OOB-only tiles, empty tiles, and all-nonfinite rows.
@@ -2205,7 +2440,7 @@ mod tests {
         assert_eq!(bonus, 0);
 
         // 6. Sampled spec_reject inside <think>: accepts qualifying draft even when rejection would reject.
-        let cfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let q_prop = NodeProposal { ids: vec![1], probs: vec![1.0] };
         let props = [q_prop.clone(), q_prop];
         let is_det = [false, false];
@@ -2334,7 +2569,7 @@ mod tests {
         const THINK_O: u32 = 248_068;
         const THINK_C: u32 = 248_069;
         let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
-        let cfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0 };
+        let cfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let low_conf = (vec![0u32, 1, 2, 3], vec![0.50f32, 0.30, 0.15, 0.05]);
         let high_conf = (vec![0u32, 1, 2], vec![0.80f32, 0.15, 0.05]);
         let q_prop = NodeProposal { ids: vec![1, 2], probs: vec![0.6, 0.4] };
@@ -2413,10 +2648,10 @@ mod tests {
         sorted.truncate(MAX_K);
 
         let cfgs = [
-            SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 },
-            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0 },
-            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.85, min_p: 0.05 },
-            SampleCfg { temp: 1.3, top_k: 0, top_p: 1.0, min_p: 0.0 },
+            SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.85, min_p: 0.05, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.3, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
         ];
         for cfg in &cfgs {
             let mut rng_a = Rng::new(0xDEAD_BEEF);
@@ -2428,5 +2663,84 @@ mod tests {
                 assert_eq!(rng_a.0, rng_b.0, "RNG drift for cfg={cfg:?}");
             }
         }
+    }
+    #[test]
+    fn presence_penalty_matches_mutated_logits_for_positive_negative_and_greedy() {
+        let mut rng_gen = Rng::new(0xC0FFEE);
+        let vocab = 1024usize;
+        let mut logits: Vec<f32> = (0..vocab)
+            .map(|_| (rng_gen.next_f64() as f32) * 10.0 - 5.0)
+            .collect();
+        logits[10] = 4.5;
+        logits[200] = 4.5;
+        logits[500] = 4.5;
+        logits[33] = f32::NAN;
+        logits[77] = f32::NEG_INFINITY;
+
+        let seen_list = [10u32, 200, 10, 42, 700, 999, 33, 500];
+        for pen in [0.0f32, 1.5, 2.0, -1.5, -2.0] {
+            let mut pp = PresencePenalty::new(pen, vocab);
+            for &t in &seen_list {
+                pp.record(t);
+            }
+            let mut mutated = logits.clone();
+            pp.apply_f32(&mut mutated);
+            assert!((mutated[10] - (logits[10] - pen)).abs() < 1e-6);
+
+            let cfgs = [
+                SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: pen },
+                SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: pen },
+                SampleCfg { temp: 1.0, top_k: 0, top_p: 0.9, min_p: 0.0, presence_penalty: pen },
+                SampleCfg { temp: 1.2, top_k: 64, top_p: 1.0, min_p: 0.01, presence_penalty: pen },
+            ];
+            for cfg in &cfgs {
+                let (ids_got, probs_got) = target_distribution_penalized(&logits, cfg, &pp);
+                let mut ref_cfg = cfg.clone();
+                ref_cfg.presence_penalty = 0.0;
+                if cfg.temp <= 0.0 {
+                    assert_eq!(ids_got, vec![argmax(&mutated)], "greedy mismatch pen={pen}");
+                } else {
+                    let (ids_ref, probs_ref) = target_distribution(&mutated, &ref_cfg);
+                    assert_eq!(ids_got, ids_ref, "ids mismatch pen={pen} cfg={cfg:?}");
+                    assert_eq!(probs_got, probs_ref, "probs mismatch pen={pen} cfg={cfg:?}");
+                }
+                for seed in [1u64, 42, 999] {
+                    let mut r1 = Rng::new(seed);
+                    let mut r2 = Rng::new(seed);
+                    assert_eq!(
+                        sample_penalized(&logits, cfg, &mut r1, &pp),
+                        sample(&mutated, &ref_cfg, &mut r2),
+                        "draw mismatch pen={pen} cfg={cfg:?} seed={seed}"
+                    );
+                }
+            }
+
+            let f16s: Vec<u16> = logits.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+            let mut f16_mut: Vec<f32> = f16s.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect();
+            pp.apply_f32(&mut f16_mut);
+            let cfg_f16 = SampleCfg { temp: 0.8, top_k: 16, top_p: 0.9, min_p: 0.0, presence_penalty: pen };
+            let mut r1 = Rng::new(77);
+            let mut r2 = Rng::new(77);
+            assert_eq!(
+                sample_f16_penalized(&f16s, &cfg_f16, &mut r1, &pp),
+                sample(&f16_mut, &SampleCfg { presence_penalty: 0.0, ..cfg_f16 }, &mut r2),
+            );
+        }
+    }
+
+    #[test]
+    fn presence_penalty_breaks_greedy_repetition_loop() {
+        let logits = [1.0f32, 5.0, 4.2, 3.0];
+        let cfg = SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 1.5 };
+        let mut pp = PresencePenalty::new(cfg.presence_penalty, logits.len());
+        let mut rng = Rng::new(1);
+        let t0 = sample_penalized(&logits, &cfg, &mut rng, &pp);
+        assert_eq!(t0, 1);
+        pp.record(t0);
+        let t1 = sample_penalized(&logits, &cfg, &mut rng, &pp);
+        assert_eq!(t1, 2);
+        pp.record(t1);
+        let t2 = sample_penalized(&logits, &cfg, &mut rng, &pp);
+        assert_eq!(t2, 1);
     }
 }

@@ -267,7 +267,7 @@ fn agreement(s: &Setup, eng: &mut Qwen4Gpu, prompt: &[u32], reply: &[u32], sampl
 fn replies_in_lanes_follow_the_target_as_single_ones_do() -> Result<()> {
     let Some(s) = setup()? else { return Ok(()) };
     let r = &mut Rng(4242);
-    let cfg = SampleCfg { temp: 0.15, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.15, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     for (drafter, sampled) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut eng = s.engine(1024, drafter, 4, 4)?;
         // `agreement()` replays M=1 with the same RNG seed, which tests the `--spec-reject off` seeded-identity mode.
@@ -335,7 +335,7 @@ fn spec_reject_lanes_accept_repeat_and_preserve_state() -> Result<()> {
     let prev_vr = std::env::var("LUNATIC_VERIFY_ROWS").ok();
     // SAFETY: `setup()` holds `GPU_TEST_LOCK`, serializing tests in this binary.
     unsafe { std::env::set_var("LUNATIC_VERIFY_ROWS", "all") };
-    let cfg = SampleCfg { temp: 0.15, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.15, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let r = &mut Rng(9001);
     let prompts: Vec<Vec<u32>> = (0..3)
         .map(|_| {
@@ -726,7 +726,7 @@ fn the_prefix_cache_survives_random_lanes() -> Result<()> {
 fn a_lone_request_does_not_notice_lanes() -> Result<()> {
     let Some(s) = setup()? else { return Ok(()) };
     let r = &mut Rng(31);
-    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let prompts: Vec<Vec<u32>> = [40, 90, 300].map(|n| r.tokens(n)).into();
     let mut all = Vec::new();
     for lanes in [0, 4] {
@@ -1112,7 +1112,7 @@ fn lanes_and_everything_else_share_one_prefix_cache() -> Result<()> {
     let steps: usize = std::env::var("LANES_STEPS").ok().map_or(150, |v| v.parse().unwrap());
     let first_seed: u64 = std::env::var("LANES_SEED").ok().map_or(1, |v| v.parse().unwrap());
     let seeds: u64 = std::env::var("LANES_SEEDS").ok().map_or(3, |v| v.parse().unwrap());
-    let cfg = SampleCfg { temp: 0.3, top_k: 20, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.3, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let (mut whole, mut mixed, mut unknown, mut lowest) = (0, 0, 0, std::collections::BTreeMap::new());
     let mut did = std::collections::BTreeMap::<&str, usize>::new();
     for seed in first_seed..first_seed + seeds {
@@ -1429,7 +1429,7 @@ fn lanes_admit_batch_matches_single_admit_and_handles_edge_cases() -> Result<()>
     let Some(s) = setup()? else { return Ok(()) };
     let r = &mut Rng(707);
     let prompts = [r.tokens(96), r.tokens(104), r.tokens(112)];
-    let cfg = SampleCfg { temp: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
 
     // 1. Greedy + sampled parity against sequential `lane_admit`.
     for sampled in [false, true] {
@@ -1555,7 +1555,7 @@ fn segmented_cold_lane_admit_matches_single_and_handles_identicals_and_cancel() 
     let p103 = r.tokens(103); // non-4-aligned (103 % 4 == 3) -> exercises raw indexer tail copy!
     let p128 = r.tokens(128);
     let p77 = r.tokens(77);   // non-4-aligned (77 % 4 == 1)
-    let cfg = SampleCfg { temp: 0.65, top_k: 40, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.65, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
 
     // 1. Dense-only (48, 63), sparse-only (72, 103, 128), and cross-threshold (64, 103, 128) cold batches,
     //    with and without DFlash-2, greedy & sampled.
@@ -1817,7 +1817,7 @@ fn ranked_prefill_tail_m1_and_seg_admit_match_full_logits() -> Result<()> {
     let mut r = Rng(0x4096_5353_CAFE_1234);
     let p1: Vec<u32> = (0..64).map(|_| 3 + r.below(4093) as u32).collect();
     let p2: Vec<u32> = (0..72).map(|_| 3 + r.below(4093) as u32).collect();
-    let scfg = SampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.05 };
+    let scfg = SampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
     let seed1 = 0x1111_2222_3333_4444u64;
     let seed2 = 0x5555_6666_7777_8888u64;
 
@@ -1838,7 +1838,7 @@ fn ranked_prefill_tail_m1_and_seg_admit_match_full_logits() -> Result<()> {
         assert_eq!(a1.outcome, Admission::Done);
 
         // Repeat exact prompt with DIFFERENT wider `top_k = 0` (must NOT have cached sparse logits!).
-        let scfg_wide = SampleCfg { temp: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05 };
+        let scfg_wide = SampleCfg { temp: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
         let want_wide = model::sample::sample(&lg1_ref, &scfg_wide, &mut model::sample::Rng::new(seed1 ^ 0xFF));
         let req1_rep = LaneRequest { prompt: &p1, max_new: 1, n_draft: 0, sample: Some((&scfg_wide, seed1 ^ 0xFF)), prediction: None, shadow_views: &[] };
         let a1_rep = eng_single.lane_admit(&s.gpu, Some(&sc), &req1_rep, &mut |_| Ok(true))?;
@@ -1871,7 +1871,7 @@ fn ranked_prefill_tail_m1_and_seg_admit_match_full_logits() -> Result<()> {
         }
 
         // Exact repeat of `p1` with `top_k = 0` must materialize full logits (proving `cap_logits = None`).
-        let scfg_wide = SampleCfg { temp: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05 };
+        let scfg_wide = SampleCfg { temp: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
         let want_wide = model::sample::sample(&lg1_ref, &scfg_wide, &mut model::sample::Rng::new(seed1 ^ 0xAA));
         let req1_rep = LaneRequest { prompt: &p1, max_new: 1, n_draft: 0, sample: Some((&scfg_wide, seed1 ^ 0xAA)), prediction: None, shadow_views: &[] };
         let a1_rep = eng_seg.lane_admit(&s.gpu, Some(&sc), &req1_rep, &mut |_| Ok(true))?;

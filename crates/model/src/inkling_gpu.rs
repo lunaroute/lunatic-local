@@ -11,7 +11,7 @@
 
 use crate::dspark_gpu::DsparkGpu;
 use crate::inkling::InklingConfig;
-use crate::sample::{accept_or_resample_f32, sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{accept_or_resample_f32, sample as sample_logits, sample_penalized, PresencePenalty, Rng, SampleCfg};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpecStats {
@@ -3586,18 +3586,20 @@ impl InklingGpu {
         }
         self.reset_state(gpu)?;
         let mut rng = Rng::new(sample.map(|(_, s)| s).unwrap_or(1));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_unpadded as usize);
         let (tok_opt, _) = self.prefill_embds(gpu, &embds, 0, true)?;
         let mut next = tok_opt.unwrap();
         if let Some((sc, _)) = sample {
-            if sc.temp > 0.0 {
+            if !sc.is_greedy_plain() {
                 let logits = self.read_softcapped_logits(gpu)?;
-                next = sample_logits(&logits, sc, &mut rng);
+                next = sample_penalized(&logits, sc, &mut rng, &presence);
             }
         }
         let mut out = Vec::with_capacity(max_new);
         let mut pos = total as u32;
         for _ in 0..max_new {
             out.push(next);
+            presence.record(next);
             if !sink(next) {
                 break;
             }
@@ -3605,9 +3607,9 @@ impl InklingGpu {
                 break;
             }
             let (tok, _) = self.step(gpu, g, next, pos)?;
-            next = if let Some((sc, _)) = sample.filter(|(s, _)| s.temp > 0.0) {
+            next = if let Some((sc, _)) = sample.filter(|(s, _)| !s.is_greedy_plain()) {
                 let logits = self.read_softcapped_logits(gpu)?;
-                sample_logits(&logits, sc, &mut rng)
+                sample_penalized(&logits, sc, &mut rng, &presence)
             } else {
                 tok
             };
@@ -3915,16 +3917,18 @@ impl InklingGpu {
         for snap in snaps {
             self.prefix_cache.borrow_mut().insert(snap);
         }
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_unpadded as usize);
         if let Some((sc, _)) = sample {
-            if sc.temp > 0.0 {
+            if !sc.is_greedy_plain() {
                 let logits = self.read_softcapped_logits_slot(gpu, last_slot)?;
-                next = sample_logits(&logits, sc, &mut rng);
+                next = sample_penalized(&logits, sc, &mut rng, &presence);
             }
         }
         let mut out = Vec::with_capacity(max_new);
         let mut pos = prompt.len() as u32;
         for _ in 0..max_new {
             out.push(next);
+            presence.record(next);
             if !sink(next) {
                 break;
             }
@@ -3933,9 +3937,9 @@ impl InklingGpu {
             }
             let (tok, _) = self.step(gpu, g, next, pos)?;
             next = if let Some((sc, _)) = sample {
-                if sc.temp > 0.0 {
+                if !sc.is_greedy_plain() {
                     let logits = self.read_softcapped_logits(gpu)?;
-                    sample_logits(&logits, sc, &mut rng)
+                    sample_penalized(&logits, sc, &mut rng, &presence)
                 } else {
                     tok
                 }
@@ -3973,6 +3977,10 @@ impl InklingGpu {
         );
         if prompt.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
+        }
+        if sample.is_some_and(|(sc, _)| sc.has_presence_penalty()) {
+            let out = self.generate_stream(gpu, g, prompt, max_new, sample, sink)?;
+            return Ok((out, stats));
         }
         let sample_cfg = sample.map(|(sc, _)| sc).filter(|sc| sc.temp > 0.0);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));

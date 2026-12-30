@@ -194,6 +194,7 @@ struct SrvCtx {
     dialect: ModelDialect,
     supports_vision: bool,
     supports_tools: bool,
+    supports_presence_penalty: bool,
     decision_only: bool,
     is_qwen4: bool,
     native_qwen4: bool,
@@ -223,6 +224,7 @@ impl SrvCtx {
             num_slots,
             dialect,
             supports_vision,
+            supports_presence_penalty,
             decision_only,
             is_qwen4,
             native_qwen4,
@@ -238,6 +240,7 @@ impl SrvCtx {
                 eng.num_slots().max(eng.lanes()).max(1),
                 eng.model_dialect(),
                 eng.supports_vision(),
+                eng.supports_presence_penalty(),
                 eng.is_decision_only(),
                 eng.is_qwen4(),
                 match &eng.backend {
@@ -265,6 +268,7 @@ impl SrvCtx {
             dialect,
             supports_vision,
             supports_tools,
+            supports_presence_penalty,
             decision_only,
             is_qwen4,
             native_qwen4,
@@ -279,9 +283,17 @@ impl SrvCtx {
         })
     }
 
-    /// Per-request sampler for this server, honouring `--default-temperature` when the body omits it.
-    fn sample_of(&self, v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
-        sample_of_with_default(v, self.default_temperature)
+    /// Per-request sampler for this server, honouring `--default-temperature` when the body omits it
+    /// and validating `presence_penalty` (`-2.0..=2.0`, rejected with 400 on unsupported backends).
+    fn sample_of(&self, v: &Value) -> Result<Option<(model::sample::SampleCfg, u64)>, (StatusCode, String)> {
+        let pp = parse_presence_penalty(v)?;
+        if pp != 0.0 && !self.supports_presence_penalty {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "presence_penalty is not supported on this backend".into(),
+            ));
+        }
+        Ok(sample_of_with_default_and_presence(v, self.default_temperature, pp))
     }
 
     fn model_meta(&self) -> ModelMetadata<'_> {
@@ -295,6 +307,7 @@ impl SrvCtx {
             is_qwen4: self.is_qwen4,
             supports_vision: self.supports_vision,
             supports_tools: self.supports_tools,
+            supports_presence_penalty: self.supports_presence_penalty,
             decision_only: self.decision_only,
         }
     }
@@ -508,6 +521,7 @@ pub struct ModelMetadata<'a> {
     pub is_qwen4: bool,
     pub supports_vision: bool,
     pub supports_tools: bool,
+    pub supports_presence_penalty: bool,
     pub decision_only: bool,
 }
 
@@ -629,6 +643,9 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
             "ignore_eos",
             "prediction",
         ]);
+        if meta.supports_presence_penalty {
+            supported_parameters.push("presence_penalty");
+        }
         if meta.supports_tools {
             supported_parameters.extend_from_slice(&["tools", "tool_choice"]);
         }
@@ -808,6 +825,7 @@ pub fn format_models_list_with_surfaces(
         is_qwen4: !decision_only,
         supports_vision,
         supports_tools: !decision_only,
+        supports_presence_penalty: !decision_only && cfg!(feature = "vulkan"),
         decision_only,
     })
 }
@@ -1242,21 +1260,38 @@ fn request_num_loops(limits: Option<(u8, u8)>, v: &Value) -> Result<Option<u8>, 
 /// (both document `1` as the default). An explicit `temperature <= 0` always decodes greedily.
 pub const DEFAULT_TEMPERATURE: f32 = 1.0;
 
-/// `sample_of` with the server-wide `--default-temperature` applied to bodies that omit `temperature`.
-/// A non-finite server default falls back to `DEFAULT_TEMPERATURE`.
-pub fn sample_of_with_default(v: &Value, default_temp: f32) -> Option<(model::sample::SampleCfg, u64)> {
+/// Validate OpenAI-style `presence_penalty` (`-2.0..=2.0`, default `0.0`).
+pub fn parse_presence_penalty(v: &Value) -> Result<f32, (StatusCode, String)> {
+    match v.get("presence_penalty") {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(x) if x.is_finite() && (-2.0..=2.0).contains(&x) => Ok(x as f32),
+            _ => Err((
+                StatusCode::BAD_REQUEST,
+                "presence_penalty must be a number in -2.0..=2.0".into(),
+            )),
+        },
+        Some(_) => Err((
+            StatusCode::BAD_REQUEST,
+            "presence_penalty must be a number in -2.0..=2.0".into(),
+        )),
+    }
+}
+
+fn sample_of_with_default_and_presence(
+    v: &Value,
+    default_temp: f32,
+    presence_penalty: f32,
+) -> Option<(model::sample::SampleCfg, u64)> {
     let temp = match v.get("temperature").and_then(|t| t.as_f64()) {
         Some(t) => t as f32,
         None if default_temp.is_finite() => default_temp,
         None => DEFAULT_TEMPERATURE,
     };
-    if !temp.is_finite() || temp <= 0.0 {
+    let is_greedy_temp = !temp.is_finite() || temp <= 0.0;
+    if is_greedy_temp && presence_penalty == 0.0 {
         return None; // greedy speculative fast path
     }
-    let top_p = v.get("top_p").and_then(|t| t.as_f64()).unwrap_or(1.0) as f32;
-    let top_k = v.get("top_k").and_then(|t| t.as_u64()).unwrap_or(40) as u32;
-    let raw_min_p = v.get("min_p").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
-    let min_p = if raw_min_p.is_finite() { raw_min_p.clamp(0.0, 1.0) } else { 0.0 };
     let seed = v
         .get("seed")
         .and_then(|s| s.as_u64().or_else(|| s.as_i64().map(|i| i as u64)))
@@ -1266,7 +1301,30 @@ pub fn sample_of_with_default(v: &Value, default_temp: f32) -> Option<(model::sa
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
         });
-    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
+    if is_greedy_temp {
+        return Some((
+            model::sample::SampleCfg {
+                temp: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                presence_penalty,
+            },
+            seed,
+        ));
+    }
+    let top_p = v.get("top_p").and_then(|t| t.as_f64()).unwrap_or(1.0) as f32;
+    let top_k = v.get("top_k").and_then(|t| t.as_u64()).unwrap_or(40) as u32;
+    let raw_min_p = v.get("min_p").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
+    let min_p = if raw_min_p.is_finite() { raw_min_p.clamp(0.0, 1.0) } else { 0.0 };
+    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p, presence_penalty }, seed))
+}
+
+/// `sample_of` with the server-wide `--default-temperature` applied to bodies that omit `temperature`.
+/// A non-finite server default falls back to `DEFAULT_TEMPERATURE`.
+pub fn sample_of_with_default(v: &Value, default_temp: f32) -> Option<(model::sample::SampleCfg, u64)> {
+    let pp = parse_presence_penalty(v).unwrap_or(0.0);
+    sample_of_with_default_and_presence(v, default_temp, pp)
 }
 
 /// `sample_of` with the standard OpenAI / Anthropic default (`temperature = 1`) for omitted bodies.
@@ -3591,7 +3649,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         shadow_views: Vec::new(),
         prompt_hints: prefix_cache::PromptHints::default(),
     };
-    let sample = ctx.sample_of(&v);
+    let sample = match ctx.sample_of(&v) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None, num_loops, ignore_eos) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -3921,11 +3982,15 @@ async fn chat_completions(
         Ok(k) => k.map(crate::logprobs::Capture::new),
         Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
     };
+    let sample = match ctx.sample_of(&v) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
         max_new: crate::responses::resolve_max_new(&v, ctx.max_model_len as usize),
-        sample: ctx.sample_of(&v),
+        sample,
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };
@@ -4392,11 +4457,15 @@ async fn responses_openai(
         "output_config": v.get("output_config"),
         "prediction": v.get("prediction"),
     });
+    let sample = match ctx.sample_of(&v) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let req = GenReq {
         messages: msgs,
         system: None, // instructions ride inside messages
         max_new,
-        sample: ctx.sample_of(&v),
+        sample,
         stream,
         reasoning_effort: effort,
     };
@@ -4804,11 +4873,15 @@ async fn messages(
             StatusCode::UNPROCESSABLE_ENTITY,
         ));
     }
+    let sample = match ctx.sample_of(&v) {
+        Ok(s) => s,
+        Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
     let req = GenReq {
         messages: msgs,
         system,
         max_new,
-        sample: ctx.sample_of(&v),
+        sample,
         stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
         reasoning_effort: v.get("reasoning_effort").and_then(|s| s.as_str()).map(|s| s.to_string()),
     };

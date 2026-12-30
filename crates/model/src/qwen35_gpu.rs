@@ -23,7 +23,7 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::qwen35::{Qwen35Config, Qwen35Ffn};
 use crate::qwen35_prefill::{Qwen35Prefill, PF_MAX_SEGS};
-use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{sample as sample_logits, sample_penalized, PresencePenalty, Rng, SampleCfg};
 
 const N_PREFIX_SLOTS: usize = 4;
 const Q35_BANK_GROW_STRIDE: usize = 512;
@@ -1582,7 +1582,7 @@ fn ends_burst(target: u32, proposal: Option<&u32>) -> bool {
 
 #[test]
 fn wave_point_proposals_preserve_target_distribution() {
-    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05 };
+    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05, presence_penalty: 0.0 };
     // After temperature and truncation p=(4/7, 2/7, 1/7, 0).
     for draft in [0, 2, 3] {
         let mut sampler = WaveSampler {
@@ -5342,8 +5342,10 @@ impl Qwen35Gpu {
         if max_new == 0 || (suffix.is_empty() && self.tok_hist.is_empty()) {
             return Ok(0);
         }
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
+        let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_size as usize);
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let pos0 = self.tok_hist.len() as u32;
         let prefilled_fast = self.prefill.is_some() && suffix.len() >= 8;
@@ -5366,19 +5368,21 @@ impl Qwen35Gpu {
         if !greedy {
             let (sc, _) = sample.unwrap();
             self.read_full_logits(gpu, &mut logits_buf)?;
-            next_tok = sample_logits(&logits_buf, sc, rng.as_mut().unwrap());
+            next_tok = sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence);
         }
 
         let prompt_end = self.tok_hist.len();
         let mut pos = prompt_end as u32;
         let mut emitted = 1usize;
+        presence.record(next_tok);
         if !sink(next_tok) || emitted >= max_new || pos >= self.ctx {
             return Ok(emitted);
         }
 
         let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
-        let can_burst = self.prefill.is_some()
+        let can_burst = !has_pp
+            && self.prefill.is_some()
             && self.cmd_ver_m4.is_some()
             && (greedy || cfg!(target_os = "macos") || use_qsa_wave32(gpu));
         if can_burst {
@@ -5495,10 +5499,11 @@ impl Qwen35Gpu {
             } else {
                 let (sc, _) = sample.unwrap();
                 self.step_sample(gpu, next_tok, pos, &mut logits_buf)?;
-                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
+                sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence)
             };
             pos += 1;
             emitted += 1;
+            presence.record(next_tok);
             if !sink(next_tok) || emitted >= max_new {
                 break;
             }
@@ -5820,19 +5825,21 @@ impl Qwen35Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_size as usize);
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let (mut next_tok, total) = self.prefill_fast_mm(gpu, segs, !greedy)?;
         if !greedy {
             let (sc, _) = sample.unwrap();
             self.read_full_logits(gpu, &mut logits_buf)?;
-            next_tok = sample_logits(&logits_buf, sc, rng.as_mut().unwrap());
+            next_tok = sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence);
         }
         let mut pos = total as u32;
         let mut emitted = 0usize;
         for i in 0..max_new {
             emitted += 1;
+            presence.record(next_tok);
             if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
                 break;
             }
@@ -5841,7 +5848,7 @@ impl Qwen35Gpu {
             } else {
                 let (sc, _) = sample.unwrap();
                 self.step_sample(gpu, next_tok, pos, &mut logits_buf)?;
-                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
+                sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence)
             };
             pos += 1;
         }

@@ -1071,7 +1071,7 @@ fn dflash_propose_and_verify_parity() -> Result<()> {
         seq_out.push(id);
         true
     })?;
-    let scfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.01 };
+    let scfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.01, presence_penalty: 0.0 };
     let mut sampled_ref = Vec::new();
     plain.reset();
     plain.generate(&gpu_plain, &prompt, 48, Some((&scfg, 12345)), &mut |id| {
@@ -2324,7 +2324,7 @@ fn mm_engine_image_prompt_paths() -> Result<()> {
     let (l4, _) = model.eval_logits_mm(&gpu, &segs_2)?;
     assert!(l4.iter().all(|v| v.is_finite()));
     // Sampled generation with an image prompt is deterministic for a fixed seed.
-    let cfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.01 };
+    let cfg = sample::SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.01, presence_penalty: 0.0 };
     model.reset();
     let mut t1 = Vec::new();
     let n = model.generate_stream_mm(&gpu, &segs, 6, Some((&cfg, 7)), None, &[], &mut |t| {
@@ -3147,8 +3147,8 @@ fn gpu_top64_sampler_matches_cpu_sample_exact() -> Result<()> {
         gpu.read_buf(&out_buf, bytemuck::cast_slice_mut(&mut top64))?;
 
         let cfgs = [
-            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0 },
-            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.90, min_p: 0.05 },
+            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.90, min_p: 0.05, presence_penalty: 0.0 },
         ];
         for row in 0..n {
             let mut cpu_row = logits[row * vocab..(row + 1) * vocab].to_vec();
@@ -4805,6 +4805,7 @@ fn glimmer_multislot_30b_prefill_decode_and_dflash_parity() -> Result<()> {
         top_p: 0.95,
         top_k: 64,
         min_p: 0.0,
+        presence_penalty: 0.0,
     };
     let mut rngs = [sample::Rng::new(101), sample::Rng::new(202), sample::Rng::new(303)];
     for s in 0..3 {

@@ -1215,8 +1215,10 @@ impl Qwen35MetalEngine {
             Some((c, s)) => (c.clone(), s),
             None => (SampleCfg::greedy(), 1),
         };
-        let greedy = scfg.temp <= 0.0;
+        let greedy = scfg.is_greedy_plain();
+        let has_pp = scfg.has_presence_penalty();
         let mut rng = Rng::new(seed);
+        let mut presence = sample::PresencePenalty::new(scfg.presence_penalty, self.dec.vocab as usize);
         self.governor.reset_for_request();
 
         // 1. Restore longest GPU history-bank / live checkpoint or cold prefill via `GpuPrefill`.
@@ -1255,7 +1257,8 @@ impl Qwen35MetalEngine {
             }
         };
 
-        let mut pending = sample::sample(&logits0, &scfg, &mut rng);
+        let mut pending = sample::sample_penalized(&logits0, &scfg, &mut rng, &presence);
+        presence.record(pending);
         if self.cfg.hunyuan {
             self.live_prompt = Some((ids.to_vec(), logits0));
         }
@@ -1287,7 +1290,7 @@ impl Qwen35MetalEngine {
         let mut burst_full_streak = 0usize;
         let mut wide_strikes = 0usize;
 
-        if self.dflash.is_some() {
+        if self.dflash.is_some() && !has_pp {
             // ---- Path A: Hybrid `DFlash + Weaver + ShadowBurst (M <= 16 & Wide M = 64/128)` ----
             let blk_sz = self.dflash.as_ref().unwrap().runner.cfg.block_size.clamp(2, 16);
             if let Some(df) = &mut self.dflash {
@@ -1692,7 +1695,7 @@ impl Qwen35MetalEngine {
                     narrow_max_d
                 };
 
-                let prop = if wide_max_d >= 2 {
+                let prop = if !has_pp && wide_max_d >= 2 {
                     burst.propose(pending, wide_max_d).filter(|p| self.governor.allow_spec(p))
                 } else {
                     None
@@ -1845,8 +1848,9 @@ impl Qwen35MetalEngine {
                     pending = if greedy {
                         am
                     } else {
-                        sample::sample(self.read_m1_logits_slice(), &scfg, &mut rng)
+                        sample::sample_penalized(self.read_m1_logits_slice(), &scfg, &mut rng, &presence)
                     };
+                    presence.record(pending);
                     burst.push_committed(&[cur_tok]);
                     committed_tokens.push(cur_tok);
                     pos += 1;

@@ -665,7 +665,7 @@ OPTIONS:
     let seed = flag_u32("--seed", if sampled_flag { 42 } else { 1 }) as u64;
     let dump_tokens = args.iter().any(|a| a == "--dump-tokens");
     let sample_cfg = if temp > 0.0 {
-        Some(model::sample::SampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0 })
+        Some(model::sample::SampleCfg { temp, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 })
     } else {
         None
     };

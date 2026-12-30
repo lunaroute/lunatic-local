@@ -82,6 +82,7 @@ pub struct NemoSampleCfg {
     pub top_k: usize,
     pub min_p: f32,
     pub rep_penalty: f32,
+    pub presence_penalty: f32,
 }
 
 impl Default for NemoSampleCfg {
@@ -92,6 +93,7 @@ impl Default for NemoSampleCfg {
             top_k: 0,
             min_p: 0.0,
             rep_penalty: 1.0,
+            presence_penalty: 0.0,
         }
     }
 }
@@ -3813,9 +3815,20 @@ impl NemoChonkMetal {
         sample_cfg: Option<(&NemoSampleCfg, u64)>,
         seen: &[u32],
     ) -> u32 {
+        self.sample_from_logits_with_presence(logits, pos, sample_cfg, seen, &sample::PresencePenalty::default())
+    }
+
+    fn sample_from_logits_with_presence(
+        &self,
+        logits: &[f32],
+        pos: usize,
+        sample_cfg: Option<(&NemoSampleCfg, u64)>,
+        seen: &[u32],
+        presence: &sample::PresencePenalty,
+    ) -> u32 {
         match sample_cfg {
             None => greedy_argmax(logits),
-            Some((cfg, _seed)) if cfg.temp <= 0.0 => greedy_argmax(logits),
+            Some((cfg, _seed)) if cfg.temp <= 0.0 && cfg.presence_penalty == 0.0 => greedy_argmax(logits),
             Some((cfg, seed)) => {
                 let s_seed = seed.wrapping_add((pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut rng = sample::Rng::new(s_seed);
@@ -3824,6 +3837,7 @@ impl NemoChonkMetal {
                     top_k: cfg.top_k as u32,
                     top_p: cfg.top_p,
                     min_p: cfg.min_p,
+                    presence_penalty: cfg.presence_penalty,
                 };
                 if cfg.rep_penalty > 1.0 && !seen.is_empty() {
                     let mut buf = logits.to_vec();
@@ -3833,9 +3847,9 @@ impl NemoChonkMetal {
                             if *v > 0.0 { *v *= inv; } else { *v *= cfg.rep_penalty; }
                         }
                     }
-                    sample::sample(&buf, &sc, &mut rng)
+                    sample::sample_penalized(&buf, &sc, &mut rng, presence)
                 } else {
-                    sample::sample(logits, &sc, &mut rng)
+                    sample::sample_penalized(logits, &sc, &mut rng, presence)
                 }
             }
         }
@@ -4015,7 +4029,12 @@ impl NemoChonkMetal {
         Ok(drafts)
     }
 
-    fn step_m1(&mut self, cur_tok: u32, sample_cfg: Option<(&NemoSampleCfg, u64)>) -> Result<u32> {
+    fn step_m1(
+        &mut self,
+        cur_tok: u32,
+        sample_cfg: Option<(&NemoSampleCfg, u64)>,
+        presence: &sample::PresencePenalty,
+    ) -> Result<u32> {
         let dim_bytes = (self.cfg.dim * 2) as u64;
         let tid = [cur_tok as i32];
         self.write_tokens(&tid)?;
@@ -4027,7 +4046,7 @@ impl NemoChonkMetal {
             self.run_mtp_forward(1, self.pos - 1, 0, false)?;
             self.mtp_pos = self.pos;
         }
-        let greedy = sample_cfg.is_none_or(|(s, _)| s.temp <= 0.0);
+        let greedy = sample_cfg.is_none_or(|(s, _)| s.temp <= 0.0 && s.presence_penalty == 0.0);
         self.run_trunk_forward(1, self.pos, true, greedy, false)?;
         let next = if greedy {
             let mut tok = 0u32;
@@ -4040,9 +4059,9 @@ impl NemoChonkMetal {
                 let mut seen = Vec::with_capacity(self.active_tokens.len() + 1);
                 seen.extend_from_slice(&self.active_tokens);
                 seen.push(cur_tok);
-                self.sample_from_logits(&logits, self.pos + 1, sample_cfg, &seen)
+                self.sample_from_logits_with_presence(&logits, self.pos + 1, sample_cfg, &seen, presence)
             } else {
-                self.sample_from_logits(&logits, self.pos + 1, sample_cfg, &[])
+                self.sample_from_logits_with_presence(&logits, self.pos + 1, sample_cfg, &[], presence)
             }
         };
         if self.mtp.is_some() {
@@ -4170,15 +4189,21 @@ impl NemoChonkMetal {
             return Ok(stats);
         }
 
+        let has_pp = sample.is_some_and(|(c, _)| c.presence_penalty != 0.0 && c.presence_penalty.is_finite());
+        let mut presence = sample::PresencePenalty::new(
+            sample.map_or(0.0, |(c, _)| c.presence_penalty),
+            self.cfg.vocab_size,
+        );
         let t_pf = Instant::now();
         let logits0 = self.prefill_internal(prompt, true)?.unwrap();
-        let tok0 = self.sample_from_logits(&logits0, self.pos, sample, &self.active_tokens);
+        let tok0 = self.sample_from_logits_with_presence(&logits0, self.pos, sample, &self.active_tokens, &presence);
+        presence.record(tok0);
         stats.prefill_secs = t_pf.elapsed().as_secs_f64();
         stats.cached_tokens = self.last_hit;
 
-        let use_mtp = self.weights.mtp.is_some();
-        let has_pred = prediction_tokens.is_some_and(|p| !p.is_empty());
-        let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
+        let use_mtp = self.weights.mtp.is_some() && !has_pp;
+        let has_pred = !has_pp && prediction_tokens.is_some_and(|p| !p.is_empty());
+        let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0 && c.presence_penalty == 0.0);
         let allow_ctx_burst = greedy && std::env::var("LUNATIC_CTX_BURST").as_deref() == Ok("1");
         if has_pred || allow_ctx_burst {
             if let Some(pred) = prediction_tokens {
@@ -4312,7 +4337,8 @@ impl NemoChonkMetal {
             let start_pos = self.pos;
             self.prefix_ring.will_overwrite_from(start_pos, &[cur_tok]);
             let t_v = Instant::now();
-            let next = self.step_m1(cur_tok, sample)?;
+            let next = self.step_m1(cur_tok, sample, &presence)?;
+            presence.record(next);
             stats.verify_secs += t_v.elapsed().as_secs_f64();
             self.active_tokens.push(cur_tok);
             if cur_tok == 35 {

@@ -35,7 +35,7 @@ fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
 #[cfg(all(test, feature = "cuda"))]
 #[test]
 fn cuda_request_keeps_sampling_parameters_and_seed() {
-    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05 };
+    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
     for seed in [0, 37, u64::MAX] {
         let (params, first) = cuda_sample(&cfg, seed);
         assert_eq!(first, seed);
@@ -3496,6 +3496,20 @@ impl Engine {
         self.is_nemotron_decision()
     }
 
+    /// Whether this engine applies OpenAI-style `presence_penalty` (`-2.0..=2.0`) during generation.
+    /// Supported on all Vulkan and Metal text models; CUDA on-GPU samplers fail closed until wired.
+    pub fn supports_presence_penalty(&self) -> bool {
+        if self.is_decision_only() {
+            return false;
+        }
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { .. } => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     pub fn model_dialect(&self) -> ModelDialect {
         #[cfg(feature = "vulkan")]
         if matches!(&self.backend, Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan) {
@@ -4428,7 +4442,8 @@ impl Engine {
                             cached = c_tok;
                         }
                         ModelGraph::Qwen35(q35, nd) => {
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
+                            let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
                             q35.set_prediction_tokens(prediction_tokens);
                             if !shadow_views.is_empty() {
                                 q35.set_shadow_views(shadow_views.to_vec());
@@ -4446,18 +4461,18 @@ impl Engine {
                                 Ok("1") | Ok("true") => true,
                                 _ => cfg!(target_os = "macos") || gpu.coopmat.f16_m == 16,
                             };
-                            if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
+                            if !has_pp && *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
                                 && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
                                 && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
                                 publish_cached_out(cached_out, q35.reusable_prefix_len(ids, greedy && q35.has_mtp));
                                 q35.generate_adaptive(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
-                            } else if q35.has_dflash() && *nd > 0 && (greedy || sample_draft) {
+                            } else if !has_pp && q35.has_dflash() && *nd > 0 && (greedy || sample_draft) {
                                 publish_cached_out(cached_out, q35.reusable_prefix_len(ids, false));
                                 q35.generate_dflash(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else {
-                                let use_mtp = greedy && q35.has_mtp && *nd > 0;
+                                let use_mtp = !has_pp && greedy && q35.has_mtp && *nd > 0;
                                 cached = q35.restore_prefix_for_chat(gpu, ids, use_mtp)?;
                                 publish_cached_out(cached_out, cached);
                                 let suffix = &ids[cached..];
@@ -4531,6 +4546,7 @@ impl Engine {
                                         top_k: sc.top_k as usize,
                                         min_p: sc.min_p,
                                         rep_penalty: 1.0,
+                                        presence_penalty: sc.presence_penalty,
                                     },
                                     seed,
                                 )
@@ -4614,7 +4630,7 @@ impl Engine {
                             cached = gl.last_prefix_report().restored_tokens;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
                             if greedy && *use_mtp {
                                 nh.set_prediction_tokens(prediction_tokens.map(|p| p.to_vec()));
                             } else {
@@ -5357,7 +5373,7 @@ fn hunyuan_vulkan_translation() -> Result<()> {
 
     // Greedy caches an ID, not scores. Sampling must replay the last prompt row
     // once, then reuse its full scores even after decoding the generated suffix.
-    let cfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0, presence_penalty: 0.0 };
     let sampled = |eng: &mut Engine| -> Result<(Vec<u32>, usize)> {
         let mut out = Vec::new();
         let (_, hit) = eng.chat_tokens_with_opts(&ids, 8, Some((&cfg, 42)), None, &[], &mut |id| {
@@ -6323,7 +6339,9 @@ pub fn drain_generation_queue(
                         let cap = gl.slot_ctx_cap();
                         gl.num_slots() > 1
                             && q.front().is_some_and(|r| {
-                                r.ids.len() >= cap || r.ids.len().saturating_add(r.max_new) > cap
+                                r.ids.len() >= cap
+                                    || r.ids.len().saturating_add(r.max_new) > cap
+                                    || r.sample.as_ref().is_some_and(|(s, _)| s.has_presence_penalty())
                             })
                     } else {
                         false
@@ -6407,7 +6425,7 @@ pub fn drain_generation_queue(
             #[cfg(feature = "vulkan")]
             let can_park = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 item.park = None;
-                q4.can_park()
+                q4.can_park() && !item.sample.as_ref().is_some_and(|(s, _)| s.has_presence_penalty())
             } else {
                 false
             };
@@ -6702,6 +6720,7 @@ pub fn drain_generation_queue(
                             if q.front().is_some_and(|r| {
                                 r.ids.len() >= slot_ctx_cap
                                     || r.ids.len().saturating_add(r.max_new) > slot_ctx_cap
+                                    || r.sample.as_ref().is_some_and(|(s, _)| s.has_presence_penalty())
                             }) {
                                 break;
                             }
@@ -7367,7 +7386,7 @@ mod queue_order_tests {
             first_ms: Some(20),
         };
         let (mut r, _rx) = req("a", 5);
-        (r.max_new, r.sample) = (10, Some((model::sample::SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 7)));
+        (r.max_new, r.sample) = (10, Some((model::sample::SampleCfg { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 }, 7)));
         r.step_aside(&seg(&[8, 9], 3, 0), false);
         r.step_aside(&seg(&[4], 7, 500), true);
         assert_eq!((&r.ids[..], r.max_new, r.sample.as_ref().unwrap().1), (&[1, 1, 1, 1, 1, 8, 9, 4][..], 7, 9));

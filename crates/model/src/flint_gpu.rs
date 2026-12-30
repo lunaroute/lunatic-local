@@ -10,7 +10,7 @@
 //! - GPU-resident multi-turn prefix cache (~0.2 ms SWA-513 ring save/restore, zero global KV copy).
 
 use crate::flint::{read_expert_scales, read_weight_scale_scalar, FlintConfig};
-use crate::sample::{sample as sample_logits, Rng, SampleCfg};
+use crate::sample::{sample_penalized, PresencePenalty, Rng, SampleCfg};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::flint::*;
@@ -1917,8 +1917,9 @@ impl FlintGpu {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_size as usize);
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
 
         let t0 = std::time::Instant::now();
@@ -1952,7 +1953,7 @@ impl FlintGpu {
         if !greedy {
             let (sc, _) = sample.unwrap();
             gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
-            next_tok = sample_logits(&logits_buf, sc, rng.as_mut().unwrap());
+            next_tok = sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence);
         }
         if !has_pre_gen {
             let _ = self.save_prefix_ckpt(gpu);
@@ -2046,6 +2047,7 @@ impl FlintGpu {
         } else {
             for i in 0..max_new {
                 emitted += 1;
+                presence.record(next_tok);
                 if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
                     break;
                 }
@@ -2056,7 +2058,7 @@ impl FlintGpu {
                 } else {
                     let (sc, _) = sample.unwrap();
                     gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits_buf))?;
-                    sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
+                    sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence)
                 };
                 pos += 1;
             }

@@ -594,7 +594,7 @@ fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Re
     assert_eq!(a0_out1, run_cold(&agent0_t1, 8)?, "Agent 0 Turn 1 MTP diverged from cold oracle");
 
     // 2. Identical prompt retry (`l == prompt.len()`): 100% cache hit (`hit == 140`, 0 prefill tokens) for BOTH T > 0 & greedy!
-    let scfg = SampleCfg { temp: 0.85, top_k: 40, top_p: 0.95, min_p: 0.0 };
+    let scfg = SampleCfg { temp: 0.85, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let retry_hit_t = eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?;
     assert_eq!(retry_hit_t, agent0_t1.len());
     let mut retry_sampled = Vec::new();
@@ -1888,7 +1888,7 @@ fn qwen4_dflash2_replay_ssm_burst_edit_and_rejection_sampling_parity() -> Result
     assert_eq!(warm_df2, cold_df2, "warm PrefixSlot DFlash2 KV restore diverged from cold prefill");
 
     // 5. Exact `T > 0` Leviathan/Chen speculative rejection sampling (`accept_or_resample_f32`) determinism check!
-    let scfg = SampleCfg { temp: 0.7, top_p: 0.9, top_k: 32, min_p: 0.0 };
+    let scfg = SampleCfg { temp: 0.7, top_p: 0.9, top_k: 32, min_p: 0.0, presence_penalty: 0.0 };
     eng.reset_state(&gpu)?;
     let mut samp_a = Vec::new();
     eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 10, 7, Some((&scfg, 42)), None, &[], &mut |t| {
@@ -2948,7 +2948,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
 
     // 6. Sampled `T = 0.6, top_p = 0.95, top_k = 20` (official Swift-Qwen4 sampling config!) speculative rejection sampling
     //    with `blk.40` MTP + `ShadowBurstDrafter`: deterministic for fixed seed!
-    let scfg = SampleCfg { temp: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0 };
+    let scfg = SampleCfg { temp: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0 };
     eng.reset_state(&gpu)?;
     let mut samp_a = Vec::new();
     let st_samp = eng.generate_stream_spec(
@@ -2988,7 +2988,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
     // 7. Direct bit-exact draft-token & KV parity between batched M=2 `cmd_mtp_acc_and_draft` and sequential
     //    2x M=1 `[kv_only(d0) + draft(bonus)]` under high-acceptance `T = 2.5` MTP-only rejection sampling!
     //    Whether a seed accepts a draft at all is luck, so several run and each must agree.
-    let scfg_hi = SampleCfg { temp: 2.5, top_p: 1.0, top_k: 0, min_p: 0.0 };
+    let scfg_hi = SampleCfg { temp: 2.5, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0 };
     drop(eng);
     let mut run_hi = |sequential: bool| -> Result<Vec<(usize, Vec<u32>)>> {
         if sequential { unsafe { std::env::set_var("LUNATIC_NO_BATCH_MTP_ACC", "1") }; }
@@ -3314,7 +3314,7 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
     let hyb_dec_s = (t_hyb.elapsed().as_secs_f64() - st_hyb.prefill_secs).max(1e-6);
     assert_eq!(hyb_toks, ref_toks);
 
-    let scfg = SampleCfg { temp: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0 };
+    let scfg = SampleCfg { temp: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0 };
     eng.reset_state(&gpu)?;
     let mut samp_toks = Vec::new();
     let t_samp = Instant::now();
@@ -4754,7 +4754,7 @@ fn qwen4_phase1_short_qsa_fused_q6k_argmax_and_pipelined_df2_commit_parity() -> 
     }
 
     // 5. Sampled replies repeat.
-    let scfg = SampleCfg { temp: 0.65, top_p: 0.9, top_k: 32, min_p: 0.0 };
+    let scfg = SampleCfg { temp: 0.65, top_p: 0.9, top_k: 32, min_p: 0.0, presence_penalty: 0.0 };
     eng.reset_state(&gpu)?;
     let mut s1 = Vec::new();
     eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 14, 7, Some((&scfg, 777)), None, &[], &mut |t| {
@@ -5610,7 +5610,7 @@ fn qwen4_sampled_tree_drafts_repeat_plain_sampling_and_its_state() -> Result<()>
         let _env = EnvRestore::set(&[("LUNATIC_DFLASH_ALWAYS", on), ("LUNATIC_VERIFY_ROWS", always.then_some("all"))]);
         for seed in 1..=60u64 {
             // Few candidates, so that drafts are often right, and a different end on every seed.
-            let cfg = SampleCfg { temp: 0.7, top_k: 3, top_p: 0.95, min_p: 0.05 };
+            let cfg = SampleCfg { temp: 0.7, top_k: 3, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
             let max_new = 6 + (seed % 17) as usize;
             let quit_at = if seed % 3 == 0 { max_new / 2 } else { usize::MAX };
             // The reply, then the logits after two more tokens, which show the state the reply left.
@@ -5672,7 +5672,7 @@ fn qwen4_spec_reject_default_on_is_deterministic_and_preserves_state() -> Result
     let prompt = toy_tokens(24, 13, 5);
     // `top_k = 64` over the 128-token toy vocab ensures non-trivial overlap between the untrained toy drafter's
     // top-16 proposals and the toy target's support so pure stochastic rejection genuinely accepts drafts.
-    let cfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 1.0, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
     let _env = EnvRestore::set(&[("LUNATIC_DFLASH_ALWAYS", Some("1")), ("LUNATIC_VERIFY_ROWS", Some("all"))]);
 
     let mut total_acc = 0usize;
@@ -5726,7 +5726,7 @@ fn qwen4_drafted_reply_at_the_context_end_equals_plain() -> Result<()> {
     // Exact seeded-reply identity with plain sampling is the `--spec-reject off` (`LUNATIC_SPEC_REJECT=0`) mode.
     eng.set_spec_reject(false);
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
-    let cfg = SampleCfg { temp: 0.7, top_k: 3, top_p: 0.95, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.7, top_k: 3, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let mut bad = Vec::new();
     for sample in [None, Some((&cfg, 7))] {
         for short in 4..24u32 {
@@ -6472,7 +6472,7 @@ fn qwen4_small_tail_verify_nax_matches_reference_and_exact_retry() -> Result<()>
     assert_eq!(hit0, 0);
     eng.generate_stream_spec(&gpu, Some(&t.sc), &base, 2, 7, None, None, &[], &mut |_| true)?;
 
-    let cfg = model::sample::SampleCfg { temp: 0.6, top_k: 32, top_p: 0.95, min_p: 0.0 };
+    let cfg = model::sample::SampleCfg { temp: 0.6, top_k: 32, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     for tail_len in [2usize, 3, 7, 15, 16] {
         let mut full = base.clone();
         full.extend((0..tail_len).map(|i| 100 + ((i * 13 + tail_len * 3) % 300) as u32));

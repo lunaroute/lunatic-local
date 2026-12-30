@@ -1623,9 +1623,9 @@ impl Engine {
         sample: Option<(&crate::sample::SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<()> {
-        use crate::sample::{sample as draw, Rng};
+        use crate::sample::{sample_penalized, PresencePenalty, Rng};
         self.prompt(gpu, ids)?;
-        if self.draft.is_some() && !sample.is_some_and(|(cfg, _)| cfg.temp > 0.) {
+        if self.draft.is_some() && !sample.is_some_and(|(cfg, _)| !cfg.is_greedy_plain()) {
             let result = self.speculate(gpu, max_new, sink);
             if result.is_err() {
                 // A failed command may have partially changed the convolution history.
@@ -1637,9 +1637,12 @@ impl Engine {
         }
         let mut winners = vec![[0u32; 2]; WINNERS];
         let mut rng = Rng::new(sample.map_or(1, |(_, seed)| seed));
+        let mut presence = PresencePenalty::from_sample(sample, V);
         for n in 0..max_new {
             let tok = match sample {
-                Some((cfg, _)) if cfg.temp > 0. => draw(&self.scores(gpu)?, cfg, &mut rng),
+                Some((cfg, _)) if !cfg.is_greedy_plain() => {
+                    sample_penalized(&self.scores(gpu)?, cfg, &mut rng, &presence)
+                }
                 _ => {
                     gpu.read_buf(
                         &self.bufs["candidates"],
@@ -1648,6 +1651,7 @@ impl Engine {
                     eagle::best(&winners)
                 }
             };
+            presence.record(tok);
             if !sink(tok) || self.pos == self.ctx || n + 1 == max_new {
                 break;
             }

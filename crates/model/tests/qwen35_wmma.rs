@@ -133,7 +133,7 @@ fn speculative_greedy_matches_plain() -> anyhow::Result<()> {
     if draft.is_some() {
         // Top-k=1 takes the full-logits path without introducing sampling
         // ambiguity. Stop inside an accepted block, then retry from scratch.
-        let cfg = model::sample::SampleCfg { temp: 0.7, top_k: 1, top_p: 1.0, min_p: 0.0 };
+        let cfg = model::sample::SampleCfg { temp: 0.7, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         for limit in [5, 37] {
             model.reset_state(&gpu)?;
             let mut sampled = Vec::new();

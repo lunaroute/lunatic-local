@@ -277,7 +277,7 @@ fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::
             })?;
             assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
 
-            let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
+            let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
             let mut sampled_toks = Vec::new();
             let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
                 if t == eos || t == 256 {
@@ -607,6 +607,7 @@ fn models_metadata_and_props_reflect_dialect_capabilities_and_context_limits() {
         is_qwen4: false,
         supports_vision: false,
         supports_tools: true,
+        supports_presence_penalty: true,
         decision_only: false,
     };
     let ink_list = format_models_list_from_meta(ink_meta);
@@ -626,6 +627,11 @@ fn models_metadata_and_props_reflect_dialect_capabilities_and_context_limits() {
         .unwrap()
         .iter()
         .any(|p| p == "tools"));
+    assert!(ink["supported_parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "presence_penalty"));
 
     let ink_props = format_server_props(ink_meta);
     assert_eq!(ink_props["total_slots"], 4);
@@ -649,6 +655,7 @@ fn models_metadata_and_props_reflect_dialect_capabilities_and_context_limits() {
         is_qwen4: false,
         supports_vision: false,
         supports_tools: false,
+        supports_presence_penalty: false,
         decision_only: true,
     };
     let dec = format_model_entry(dec_meta);
@@ -673,9 +680,15 @@ fn models_metadata_and_props_reflect_dialect_capabilities_and_context_limits() {
         is_qwen4: false,
         supports_vision: false,
         supports_tools: false,
+        supports_presence_penalty: false,
         decision_only: false,
     };
     let hy = format_model_entry(hy_meta);
+    assert!(!hy["supported_parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "presence_penalty"));
     assert_eq!(hy["capabilities"]["chat"]["supported"], true);
     assert_eq!(hy["capabilities"]["thinking"]["supported"], false);
     assert_eq!(hy["capabilities"]["effort"]["supported"], false);
@@ -711,6 +724,51 @@ fn sample_of_honors_seed_and_min_p() {
     .unwrap();
     assert_eq!(cfg2.min_p, 1.0);
     assert_eq!(seed2, u64::MAX);
+}
+
+#[test]
+fn presence_penalty_parsing_and_validation() {
+    use serve::http::{parse_presence_penalty, sample_of};
+
+    assert_eq!(parse_presence_penalty(&serde_json::json!({})).unwrap(), 0.0);
+    assert_eq!(parse_presence_penalty(&serde_json::json!({"presence_penalty": null})).unwrap(), 0.0);
+    assert_eq!(parse_presence_penalty(&serde_json::json!({"presence_penalty": 0.0})).unwrap(), 0.0);
+    assert!((parse_presence_penalty(&serde_json::json!({"presence_penalty": 1.5})).unwrap() - 1.5).abs() < 1e-6);
+    assert!((parse_presence_penalty(&serde_json::json!({"presence_penalty": -2.0})).unwrap() + 2.0).abs() < 1e-6);
+    assert!((parse_presence_penalty(&serde_json::json!({"presence_penalty": 2.0})).unwrap() - 2.0).abs() < 1e-6);
+
+    for bad in [
+        serde_json::json!({"presence_penalty": 2.01}),
+        serde_json::json!({"presence_penalty": -2.5}),
+        serde_json::json!({"presence_penalty": "1.5"}),
+        serde_json::json!({"presence_penalty": true}),
+    ] {
+        assert!(parse_presence_penalty(&bad).is_err(), "must reject {bad}");
+    }
+
+    // Greedy + zero presence_penalty stays on the fast `None` path.
+    assert!(sample_of(&serde_json::json!({"temperature": 0.0, "presence_penalty": 0.0})).is_none());
+
+    // Greedy + non-zero presence_penalty returns `Some` with `temp == 0.0` so argmax runs over penalized logits.
+    let (gcfg, _) = sample_of(&serde_json::json!({"temperature": 0.0, "presence_penalty": 1.5})).unwrap();
+    assert_eq!(gcfg.temp, 0.0);
+    assert!((gcfg.presence_penalty - 1.5).abs() < 1e-6);
+    assert!(gcfg.has_presence_penalty());
+    assert!(!gcfg.is_greedy_plain());
+
+    // Sampled + presence_penalty preserves all sampling knobs.
+    let (scfg, seed) = sample_of(&serde_json::json!({
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 20,
+        "min_p": 0.05,
+        "presence_penalty": 1.5,
+        "seed": 77
+    }))
+    .unwrap();
+    assert!((scfg.temp - 0.7).abs() < 1e-6);
+    assert!((scfg.presence_penalty - 1.5).abs() < 1e-6);
+    assert_eq!(seed, 77);
 }
 
 /// Issue #181: an omitted `temperature` must sample (OpenAI / Anthropic default to 1), not decode

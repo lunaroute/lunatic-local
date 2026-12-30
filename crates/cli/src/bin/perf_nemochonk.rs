@@ -868,7 +868,7 @@ fn main() -> Result<()> {
     });
     let prompt_ids = tok.encode(&prompt_txt)?;
     let sample_cfg = if temp > 0.0 {
-        Some(NemoSampleCfg { temp, top_p: 0.95, top_k: 40, min_p: 0.0, rep_penalty: 1.0 })
+        Some(NemoSampleCfg { temp, top_p: 0.95, top_k: 40, min_p: 0.0, rep_penalty: 1.0, presence_penalty: 0.0 })
     } else {
         None
     };

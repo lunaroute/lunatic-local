@@ -411,7 +411,7 @@ fn replies_reach_the_context_end() {
 fn sampled_replies_have_their_length_and_stops_end_them() {
     let Some(mut s) = Server::start(4096, 3) else { return };
     let r = &mut Rng(48);
-    let cfg = model::sample::SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0 };
+    let cfg = model::sample::SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
     let mut a = s.send_as(&r.tokens(60), 300, |q| q.sample = Some((cfg.clone(), 7)));
     let mut b = s.send_as(&r.tokens(60), 300, |q| q.sample = Some((cfg.clone(), 7)));
     let stops: Vec<u32> = (0..VOCAB as u32 / 8).collect();

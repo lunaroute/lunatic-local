@@ -1063,7 +1063,7 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
 
             // Active rows must match full argmax, exact top-K IDs vs full_logits, AND bit-exact
             // `target_distribution` / `sample` against legacy COMPACT_TILES=0!
-            let cfg = SampleCfg { temp: 0.7, top_k: most, top_p: 0.95, min_p: 0.05 };
+            let cfg = SampleCfg { temp: 0.7, top_k: most, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
             for t in 0..m as usize {
                 if active_mask != 0 && ((active_mask >> t) & 1) == 0 {
                     continue;
@@ -1169,7 +1169,7 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
                 assert_eq!(got_logits[10 * v_big + c0 + 31], 999.0f32, "rejected tile {tile} modified on row 10");
             }
         }
-        let cfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05 };
+        let cfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
         for row in 0..11 {
             let want = target_distribution(&full_logits[row * v_big..(row + 1) * v_big], &cfg);
             let got = target_distribution_sparse_tiles(&got_logits[row * v_big..(row + 1) * v_big], &tiles, 32, v_big, &cfg);
@@ -1250,7 +1250,7 @@ fn compact_tiles_bench_248k() -> Result<()> {
     };
 
     eprintln!("\n=== Compact Zero-Write vs Legacy -inf Write (V=248,320, K=2048, most=20, 5x A/B) ===");
-    let scfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05 };
+    let scfg = SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
     for &m in &[1u32, 8, 16] {
         let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
         let pc_lm = PcLmSplit { n_rows: vocab as u32, n_blocks: nb as u32, most: 20, flags: 1 };
@@ -1425,7 +1425,7 @@ fn probe_compact_tiles_tail_vocab_all_survive_and_m32_mask() -> Result<()> {
                         if mask == 0 {
                             assert_eq!(tiles.len(), nt as usize, "zero row 0 should force all {nt} tiles to survive (V={vocab} M={m})");
                         }
-                        let cfg = SampleCfg { temp: 0.7, top_k: most, top_p: 0.95, min_p: 0.05 };
+                        let cfg = SampleCfg { temp: 0.7, top_k: most, top_p: 0.95, min_p: 0.05, presence_penalty: 0.0 };
                         for r in 0..m as usize {
                             if mask != 0 && ((mask >> r) & 1) == 0 { continue; }
                             let want_am = top_k_sorted(&cpu_ref[r * vocab..(r + 1) * vocab], 1)[0].0;

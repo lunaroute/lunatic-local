@@ -1719,8 +1719,9 @@ impl HunyuanGpu {
             Some((c, s)) => (c.clone(), s),
             None => (SampleCfg::greedy(), 1),
         };
-        let greedy = scfg.temp <= 0.0;
+        let greedy = scfg.is_greedy_plain();
         let mut rng = Rng::new(seed);
+        let mut presence = sample::PresencePenalty::new(scfg.presence_penalty, self.vocab);
         let emb_bytes = g.tensor_bytes("token_embd.weight")?;
 
         // 1. Exact prompt cache hit, shared prefix reuse, or cold WMMA prefill
@@ -1738,7 +1739,7 @@ impl HunyuanGpu {
         {
             self.live_tokens.truncate(ids.len());
             let l = &self.live_exact_logits.as_ref().unwrap().1;
-            (sample::sample(l, &scfg, &mut rng), ids.len())
+            (sample::sample_penalized(l, &scfg, &mut rng, &presence), ids.len())
         } else {
             let shared = self.live_tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
             let start = shared.min(ids.len() - 1);
@@ -1746,7 +1747,7 @@ impl HunyuanGpu {
             let first = if greedy {
                 greedy_tok
             } else {
-                sample::sample(logits_opt.as_ref().unwrap(), &scfg, &mut rng)
+                sample::sample_penalized(logits_opt.as_ref().unwrap(), &scfg, &mut rng, &presence)
             };
             (first, start)
         };
@@ -1831,9 +1832,10 @@ impl HunyuanGpu {
                 self.live_tokens.push(pending);
                 pending = next;
             } else {
+                presence.record(pending);
                 let logits = self.step_m1_logits_raw(gpu, emb_bytes, pending, pos)?;
                 self.live_tokens.push(pending);
-                pending = sample::sample(&logits, &scfg, &mut rng);
+                pending = sample::sample_penalized(&logits, &scfg, &mut rng, &presence);
             }
             pos += 1;
         }

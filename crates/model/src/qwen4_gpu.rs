@@ -17,8 +17,8 @@ use crate::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Df2DraftTree, Qwen4DFlash
 use crate::qwen4_prefill::{pf_ncap_for, safe_idx_ring_chunk, Qwen4Prefill, PF_CHUNK, PF_MAX_SEGS};
 use crate::qwen4_spec::{self, CostTable, DraftPolicy, LookupAcceptance, LookupAgreement, Phase, StepCosts, VerifyBudget};
 use crate::sample::{
-    sample as sample_logits, sample_logits_sparse_tiles, sort_survived_tiles, target_distribution,
-    target_distribution_sparse_tiles, verify_draft_tree_relaxed, RelaxThinkCfg, Rng, SampleCfg,
+    sample as sample_logits, sample_logits_sparse_tiles, sample_penalized, sort_survived_tiles, target_distribution,
+    target_distribution_sparse_tiles, verify_draft_tree_relaxed, PresencePenalty, RelaxThinkCfg, Rng, SampleCfg,
     RELAX_THINK_GREEDY_CFG,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -9801,13 +9801,14 @@ impl Qwen4Gpu {
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let mut stats = SpecStats::default();
-        let mut sampler = sample.filter(|(sc, _)| !(sc.temp <= 0.0)).map(|(sc, seed)| (sc, Rng::new(seed)));
+        let mut sampler = sample.filter(|(sc, _)| !sc.is_greedy_plain()).map(|(sc, seed)| (sc, Rng::new(seed)));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_size as usize);
         let scored = observe.is_some();
         let need_logits = scored || sampler.is_some();
         let mut logits_buf = Vec::new();
         let t0 = std::time::Instant::now();
         let (mut next_tok, mut pos) = if let Some((ep, _, elog)) = exact_hit {
-            let nt = pick_target(ep, &mut sampler, scored, &mut logits_buf, |buf| {
+            let nt = pick_target(ep, &mut sampler, &presence, scored, &mut logits_buf, |buf| {
                 *buf = self.materialize_restored_logits(gpu, elog)?;
                 Ok(())
             })?;
@@ -9843,7 +9844,7 @@ impl Qwen4Gpu {
                 nt
             };
             let end_pos = pos0 + prompt.len() as u32;
-            let nt = pick_target(raw_pred, &mut sampler, scored, &mut logits_buf, |buf| {
+            let nt = pick_target(raw_pred, &mut sampler, &presence, scored, &mut logits_buf, |buf| {
                 buf.resize(self.cfg.vocab_size as usize, 0.);
                 self.read_full_logits(gpu, buf)
             })?;
@@ -9864,13 +9865,14 @@ impl Qwen4Gpu {
             if let Some(callback) = observe.as_deref_mut() {
                 callback(next_tok, &logits_buf)?;
             }
+            presence.record(next_tok);
             if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
                 break;
             }
             let (arg, secs) = self.step(gpu, next_tok, pos)?;
             stats.verify_secs += secs;
             stats.rounds += 1;
-            next_tok = pick_target(arg, &mut sampler, scored, &mut logits_buf, |buf| {
+            next_tok = pick_target(arg, &mut sampler, &presence, scored, &mut logits_buf, |buf| {
                 self.read_full_logits(gpu, buf)
             })?;
             pos += 1;
@@ -10393,20 +10395,22 @@ impl Qwen4Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy_plain()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.vocab_size as usize);
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let (mut next_tok, total) = self.prefill_fast_mm(gpu, segs)?;
         if !greedy {
             let (sc, _) = sample.unwrap();
             self.read_full_logits(gpu, &mut logits_buf)?;
-            next_tok = sample_logits(&logits_buf, sc, rng.as_mut().unwrap());
+            next_tok = sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence);
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let mut pos = total as u32;
         let mut emitted = 0usize;
         for i in 0..max_new {
             emitted += 1;
+            presence.record(next_tok);
             if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
                 break;
             }
@@ -10416,7 +10420,7 @@ impl Qwen4Gpu {
             } else {
                 let (sc, _) = sample.unwrap();
                 self.read_full_logits(gpu, &mut logits_buf)?;
-                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
+                sample_penalized(&logits_buf, sc, rng.as_mut().unwrap(), &presence)
             };
             pos += 1;
         }
@@ -11232,6 +11236,11 @@ impl Qwen4Gpu {
     ) -> Result<SpecStats> {
         if prompt.is_empty() && !self.has_restored_exact() {
             bail!("empty prompt");
+        }
+        // Presence penalty depends on the exact set of emitted tokens and full unscreened logits;
+        // run the exact M=1 full-logits path instead of speculative drafting or Q6KP screening.
+        if sample.is_some_and(|(sc, _)| sc.has_presence_penalty()) {
+            return self.generate_stream(gpu, prompt, max_new, sample, sink);
         }
         let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
         let has_pred_or_shadow = prediction_tokens.map(|p| !p.is_empty()).unwrap_or(false) || !shadow_views.is_empty();
@@ -12127,6 +12136,7 @@ fn default_spec_reject() -> bool {
 fn pick_target(
     greedy_id: u32,
     sampler: &mut Option<(&SampleCfg, Rng)>,
+    presence: &PresencePenalty,
     scored: bool,
     buf: &mut Vec<f32>,
     read: impl FnOnce(&mut Vec<f32>) -> Result<()>,
@@ -12135,7 +12145,7 @@ fn pick_target(
         read(buf)?;
     }
     Ok(match sampler {
-        Some((cfg, rng)) => sample_logits(buf, cfg, rng),
+        Some((cfg, rng)) => sample_penalized(buf, cfg, rng, presence),
         None => greedy_id,
     })
 }
@@ -12144,24 +12154,25 @@ fn pick_target(
 fn logprobs_greedy_reads_only_on_request_and_sampled_reads_once() -> Result<()> {
     let mut buf = Vec::new();
     let mut sampler = None;
-    assert_eq!(pick_target(7, &mut sampler, false, &mut buf, |_| panic!("ordinary greedy read"))?, 7);
+    let no_pp = PresencePenalty::default();
+    assert_eq!(pick_target(7, &mut sampler, &no_pp, false, &mut buf, |_| panic!("ordinary greedy read"))?, 7);
     let mut calls = 0;
     let mut load = |buf: &mut Vec<f32>| { calls += 1; *buf = vec![1., 2.]; Ok(()) };
     // The decoder's chosen ID, not the rank of the re-materialized logits, is authoritative.
-    assert_eq!(pick_target(0, &mut sampler, true, &mut buf, &mut load)?, 0);
+    assert_eq!(pick_target(0, &mut sampler, &no_pp, true, &mut buf, &mut load)?, 0);
     assert_eq!(buf, [1., 2.]);
     let cfg = SampleCfg { temp: 1., top_k: 1, ..SampleCfg::default() };
     let mut sampler = Some((&cfg, Rng::new(1)));
-    assert_eq!(pick_target(0, &mut sampler, true, &mut buf, &mut load)?, 1);
-    assert_eq!(pick_target(0, &mut sampler, false, &mut buf, &mut load)?, 1);
+    assert_eq!(pick_target(0, &mut sampler, &no_pp, true, &mut buf, &mut load)?, 1);
+    assert_eq!(pick_target(0, &mut sampler, &no_pp, false, &mut buf, &mut load)?, 1);
     assert_eq!(calls, 3);
     let mut restored = Some(vec![2., 1.]);
-    assert_eq!(pick_target(1, &mut sampler, true, &mut buf, |b| {
+    assert_eq!(pick_target(1, &mut sampler, &no_pp, true, &mut buf, |b| {
         *b = restored.take().unwrap();
         Ok(())
     })?, 0);
     assert_eq!(buf, [2.,1.]);
-    assert!(pick_target(1, &mut sampler, true, &mut buf, |_| bail!("read failed")).is_err());
+    assert!(pick_target(1, &mut sampler, &no_pp, true, &mut buf, |_| bail!("read failed")).is_err());
     Ok(())
 }
 

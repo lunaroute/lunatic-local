@@ -839,6 +839,7 @@ fn build_cold(
                 is_qwen4: text.is_qwen4,
                 supports_vision: false,
                 supports_tools: text.supports_tools,
+                supports_presence_penalty: cfg!(feature = "vulkan") && !cfg!(feature = "cuda"),
                 decision_only: false,
             });
             entry["display_name"] = json!(model.name);
@@ -857,6 +858,7 @@ fn build_cold(
                 is_qwen4: false,
                 supports_vision: false,
                 supports_tools: false,
+                supports_presence_penalty: false,
                 decision_only: true,
             });
             entry["display_name"] = json!(model.name);

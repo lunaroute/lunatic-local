@@ -3149,6 +3149,19 @@ impl GpuDecode {
         sample: Option<(&sample::SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, usize, usize, f64)> {
+        if sample.is_some_and(|(cfg, _)| cfg.has_presence_penalty()) {
+            let t0 = std::time::Instant::now();
+            let out = self.generate_stream_mm(
+                gpu,
+                g,
+                &[crate::vision::InputSegment::Text(prompt)],
+                n_gen,
+                sample,
+                sink,
+            )?;
+            let n = out.len();
+            return Ok((out, 0, n, t0.elapsed().as_secs_f64()));
+        }
         // batched prefill: prompt chunks of 3 through the B=3 verify graph
         // (one weight sweep per chunk); padded tails roll back via the
         // reject-restore levels. One headless MTP pass per position fills
@@ -3509,10 +3522,11 @@ impl GpuDecode {
             last_lane = l - 1;
             kv_pos += l;
         }
-        if let Some((cfg, seed)) = sample.filter(|(s, _)| s.temp > 0.0) {
+        let mut presence = sample::PresencePenalty::from_sample(sample, self.vocab as usize);
+        if let Some((cfg, seed)) = sample.filter(|(s, _)| !s.is_greedy_plain()) {
             let logits = self.read_vrole(gpu, "logits", last_lane)?;
             let mut rng = sample::Rng::new(seed);
-            next = sample::sample(&logits, cfg, &mut rng);
+            next = sample::sample_penalized(&logits, cfg, &mut rng, &presence);
         }
 
         // Autoregressive 1-token decode using verify lane 0 with explicit `(kv_pos, rope_pos)`!
@@ -3527,6 +3541,7 @@ impl GpuDecode {
         let mut out = Vec::with_capacity(n_gen);
         for step_i in 0..n_gen {
             out.push(next);
+            presence.record(next);
             if !sink(next) || step_i + 1 >= n_gen || kv_pos >= self.ctx as usize {
                 break;
             }
@@ -3542,10 +3557,10 @@ impl GpuDecode {
             let p_trio = [(rope_pos, rope_pos, rope_pos); 3];
             let c = self.verify_run_embds_mrope(gpu, &self.v, &e_trio, kv_pos as u32, &p_trio)?;
             self.restore_level(gpu, &self.v, 0)?;
-            next = if let Some((cfg, seed)) = sample.filter(|(s, _)| s.temp > 0.0) {
+            next = if let Some((cfg, seed)) = sample.filter(|(s, _)| !s.is_greedy_plain()) {
                 let logits = self.read_vrole(gpu, "logits", 0)?;
                 let mut rng = sample::Rng::new(seed ^ (step_i as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15));
-                sample::sample(&logits, cfg, &mut rng)
+                sample::sample_penalized(&logits, cfg, &mut rng, &presence)
             } else {
                 c[0]
             };

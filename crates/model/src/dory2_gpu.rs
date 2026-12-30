@@ -26,7 +26,7 @@ use crate::dory2::{
 };
 pub(crate) use crate::dory2::{build_cond_table, CondOffK, LayerOff};
 pub use crate::dory2::{Dory2Opts, DORY2_DEFAULT_CHUNK};
-use crate::sample::{accept_or_resample_f32, argmax, sample as sample_tok, Rng, SampleCfg};
+use crate::sample::{accept_or_resample_f32, argmax, sample as sample_tok, sample_penalized, PresencePenalty, Rng, SampleCfg};
 use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::nemotron_h::{nh_op_push, pipe_nh_attn, pipe_nh_op, PcNhAttn, NH_OP_KV_WRITE};
@@ -1610,12 +1610,14 @@ impl Dory2Gpu {
         let start = self.begin(gpu, ids, false)?;
         let mut logits = self.prefill_from(gpu, ids, start, true, true)?.context("prefill produced no logits")?;
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
+        let mut presence = PresencePenalty::from_sample(sample, self.cfg.n_vocab);
         let mut emitted = 0usize;
         loop {
             let tok = match (sample, rng.as_mut()) {
-                (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(&logits, cfg, r),
+                (Some((cfg, _)), Some(r)) if !cfg.is_greedy_plain() => sample_penalized(&logits, cfg, r, &presence),
                 _ => argmax(&logits),
             };
+            presence.record(tok);
             emitted += 1;
             if !sink(tok) || STOP_IDS.contains(&tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
                 break;
@@ -1639,7 +1641,8 @@ impl Dory2Gpu {
         shadow_views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
-        let burst_on = self.cap >= MAX_VERIFY
+        let burst_on = !sample.is_some_and(|(sc, _)| sc.has_presence_penalty())
+            && self.cap >= MAX_VERIFY
             && std::env::var("LUNATIC_NO_BURST").ok().as_deref() != Some("1")
             && (self.quant != Dory2Quant::Q4_1
                 || gpu.has_nax()

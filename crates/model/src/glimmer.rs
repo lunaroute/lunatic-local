@@ -3777,7 +3777,8 @@ impl Glimmer {
         if count == 0 {
             return Ok(hit);
         }
-        if self.draft.is_some() && embs.is_none() {
+        let has_pp = sampling.is_some_and(|(cfg, _)| cfg.has_presence_penalty());
+        if self.draft.is_some() && embs.is_none() && !has_pp {
             self.observe_draft_tokens(gpu, ids)?;
             if let Err(err) = self.speculate(gpu, count, sampling, prediction, views, sink) {
                 self.reset();
@@ -3789,18 +3790,20 @@ impl Glimmer {
         }
 
         // Draft-free generation with zero-VRAM `ShadowBurstDrafter` (`BurstEdit` / `"prediction"` up to `N = 64`!).
-        let sampled_cfg = sampling.and_then(|(cfg, _)| (cfg.temp > 0.0).then_some(cfg));
+        let sampled_cfg = sampling.and_then(|(cfg, _)| (!cfg.is_greedy_plain()).then_some(cfg));
+        let mut presence = sample::PresencePenalty::from_sample(sampling, self.logits.len());
         let mut cur = if let Some((cfg, _)) = sampling {
-            sample::sample(&self.logits, cfg, &mut rng)
+            sample::sample_penalized(&self.logits, cfg, &mut rng, &presence)
         } else {
             sample::argmax(&self.logits)
         };
+        presence.record(cur);
         let mut left = count - 1;
         if !sink(cur) || left == 0 {
             return Ok(hit);
         }
 
-        if self.burst_verify.is_some() && self.decode.len() == 1 {
+        if !has_pp && self.burst_verify.is_some() && self.decode.len() == 1 {
             self.governor.reset_for_request();
             let mut burst = ShadowBurstDrafter::new(&self.history, prediction, views);
             let vocab = self.logits.len();
@@ -3925,16 +3928,17 @@ impl Glimmer {
         }
 
         while left > 0 {
-            let next = if sampling.is_none() && self.decode_greedy.is_some() {
+            let next = if sampled_cfg.is_none() && self.decode_greedy.is_some() {
                 self.run_greedy_step(gpu, cur)?
             } else {
                 self.run_token(gpu, cur, sampled_cfg.is_some())?;
                 if let Some((cfg, _)) = sampling {
-                    sample::sample(&self.logits, cfg, &mut rng)
+                    sample::sample_penalized(&self.logits, cfg, &mut rng, &presence)
                 } else {
                     sample::argmax(&self.logits)
                 }
             };
+            presence.record(next);
             left -= 1;
             cur = next;
             if !sink(cur) {

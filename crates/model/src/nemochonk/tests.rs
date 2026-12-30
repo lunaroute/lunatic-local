@@ -965,7 +965,7 @@ fn e2e_toy_seeded_temp_and_multiturn_snapback() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     write_toy_nemochonk_checkpoint(tmp.path())?;
     let prompt = [3u32, 8, 12, 16, 20];
-    let scfg = NemoSampleCfg { temp: 0.8, top_p: 0.9, top_k: 8, min_p: 0.0, rep_penalty: 1.0 };
+    let scfg = NemoSampleCfg { temp: 0.8, top_p: 0.9, top_k: 8, min_p: 0.0, rep_penalty: 1.0, presence_penalty: 0.0 };
 
     let mut plain = NemoChonkMetal::open(
         tmp.path(),

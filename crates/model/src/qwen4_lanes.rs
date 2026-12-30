@@ -2717,7 +2717,7 @@ impl Qwen4Gpu {
         self.lanes_prepare(gpu)?;
         self.reset_state(gpu)?;
         let res = (|| -> Result<()> {
-            let scfg = SampleCfg { temp, top_k: 40, top_p: 1.0, min_p: 0.0 };
+            let scfg = SampleCfg { temp, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
             for (i, prompt) in prompts.iter().enumerate() {
                 let req = LaneRequest {
                     prompt,

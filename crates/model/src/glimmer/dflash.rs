@@ -1606,9 +1606,9 @@ fn dflash_sampled_rejection_matches_target_distribution() -> Result<()> {
     let vocab = 12usize;
     let base_logits = [3.1f32, 2.7, 2.2, 1.5, 0.9, 0.1, -0.4, -1.2, -2.0, -3.5, 1.9, 0.5];
     let cfgs = [
-        SampleCfg { temp: 0.3, top_k: 40, top_p: 0.95, min_p: 0.0 },
-        SampleCfg { temp: 0.8, top_k: 6, top_p: 0.90, min_p: 0.05 },
-        SampleCfg { temp: 1.2, top_k: 0, top_p: 1.0, min_p: 0.0 },
+        SampleCfg { temp: 0.3, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
+        SampleCfg { temp: 0.8, top_k: 6, top_p: 0.90, min_p: 0.05, presence_penalty: 0.0 },
+        SampleCfg { temp: 1.2, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
     ];
     let trials = 50_000usize;
     for (ci, cfg) in cfgs.iter().enumerate() {
@@ -1689,7 +1689,7 @@ fn dflash_sampled_rejection_matches_target_distribution() -> Result<()> {
         let mut two_rows = Vec::from(base_logits.as_slice());
         two_rows.extend_from_slice(&base_logits);
         let mut top1_out = Vec::new();
-        let greedy_like = SampleCfg { temp: 1e-4, top_k: 1, top_p: 1.0, min_p: 0.0 };
+        let greedy_like = SampleCfg { temp: 1e-4, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
         let top1_res = verify_prefix_sampled(
             &[0, top1_id],
             &mut two_rows,
@@ -2143,7 +2143,7 @@ fn verify_tree_greedy_walks_branch_and_stops_cleanly() -> Result<()> {
 #[test]
 fn verify_tree_sampled_matches_plain_rng_for_rng() -> Result<()> {
     let vocab = 8usize;
-    let cfg = SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
+    let cfg = SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
     let (scale, cap) = (0.8f32, 20.0f32);
     let rows = [
         [2.5f32, 2.3, 1.9, 1.2, 0.4, -0.5, -1.0, -2.0], // root 0

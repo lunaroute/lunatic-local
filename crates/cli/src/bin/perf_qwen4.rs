@@ -467,7 +467,7 @@ fn time_lanes(
     let prompts = (0..lanes.min(q4.max_lanes()))
         .map(|i| tok.encode(&format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n", TASKS[i % TASKS.len()])))
         .collect::<Result<Vec<_>, _>>()?;
-    let cfg = model::sample::SampleCfg { temp, top_k: 40, top_p: 1.0, min_p: 0.0 };
+    let cfg = model::sample::SampleCfg { temp, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
     let eos = |t: u32| t == 248046 || t == 248044;
     for run in 0..runs {
         let sample = (temp > 0.0).then_some((&cfg, 7 + run as u64));

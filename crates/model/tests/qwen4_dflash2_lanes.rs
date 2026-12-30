@@ -453,7 +453,7 @@ fn stochastic_lanes_preserve_pre_draw_reach_and_repeat_across_batches() -> Resul
         gpu.run_items(&items, 1)?;
     }
     let emb = rng.f32s(H, 0.0, 0.3);
-    let cfg = model::sample::SampleCfg { temp: 1.0, top_k: 16, top_p: 0.95, min_p: 0.0 };
+    let cfg = model::sample::SampleCfg { temp: 1.0, top_k: 16, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
     let pol = policy();
 
     let draft_one = |d: &mut Qwen4DFlash2Gpu, seed: u64, with_peer: bool| -> Result<Df2DraftTree> {
