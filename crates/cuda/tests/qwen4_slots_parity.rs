@@ -523,3 +523,144 @@ fn batched_prefix_snapshot_respects_disable_env_and_clears_on_miss() -> Result<(
     assert_eq!(batch.batched_slot_hint(&p2, &[0]), None, "short unrelated prompt must invalidate old tag");
     Ok(())
 }
+
+#[test]
+fn batched_cuda_graphs_match_ungraphed_across_buckets_dense_sparse_and_sampled() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    // Mix dense (`< 16` for toy `top_blk = 4`) and sparse (`>= 16`) slots across warmup, capture, and replay,
+    // switching batch sizes `B = 3 -> B = 2 -> B = 3` and greedy -> sampled waves.
+    let prompts = [prompt(14, 1), prompt(22, 5), prompt(19, 9)];
+    let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0 };
+
+    let run_seq = |no_graph: bool| -> Result<Vec<Vec<u32>>> {
+        let saved = std::env::var_os("QWEN4_NO_GRAPH");
+        if no_graph {
+            unsafe { std::env::set_var("QWEN4_NO_GRAPH", "1") };
+        } else {
+            unsafe { std::env::remove_var("QWEN4_NO_GRAPH") };
+        }
+        let res = (|| -> Result<Vec<Vec<u32>>> {
+            let mut b = open(&g, &sc, &shard2, 1024, 4)?;
+            let mut toks = b.prefill_ragged_slots(&[
+                (0, &prompts[0], None),
+                (1, &prompts[1], None),
+                (2, &prompts[2], None),
+            ])?;
+            let mut pos = [prompts[0].len(), prompts[1].len(), prompts[2].len()];
+            let mut out = vec![vec![toks[0]], vec![toks[1]], vec![toks[2]]];
+            // 6 greedy steps at B=3 (step 0 warm, step 1 capture, steps 2..5 replay; slot 0 crosses dense->sparse!).
+            for _ in 0..6 {
+                let got = b.step_batched_slots(&[0, 1, 2], &toks, &pos, &[None, None, None])?;
+                for i in 0..3 {
+                    toks[i] = got[i];
+                    pos[i] += 1;
+                    out[i].push(got[i]);
+                }
+            }
+            // 4 greedy steps at B=2 (different batch bucket: warm, capture, 2 replays).
+            for _ in 0..4 {
+                let got = b.step_batched_slots(&[0, 2], &[toks[0], toks[2]], &[pos[0], pos[2]], &[None, None])?;
+                toks[0] = got[0];
+                toks[2] = got[1];
+                pos[0] += 1;
+                pos[2] += 1;
+                out[0].push(got[0]);
+                out[2].push(got[1]);
+            }
+            // 4 mixed greedy + sampled steps at B=3 (trunk graph warm, capture, 2 replays + per-row sampling).
+            for step in 0..4u64 {
+                let samps = [None, Some((cfg, 100 + step)), Some((cfg, 200 + step))];
+                let got = b.step_batched_slots(&[0, 1, 2], &toks, &pos, &samps)?;
+                for i in 0..3 {
+                    toks[i] = got[i];
+                    pos[i] += 1;
+                    out[i].push(got[i]);
+                }
+            }
+            Ok(out)
+        })();
+        match saved {
+            Some(v) => unsafe { std::env::set_var("QWEN4_NO_GRAPH", v) },
+            None => unsafe { std::env::remove_var("QWEN4_NO_GRAPH") },
+        }
+        res
+    };
+
+    let graphed = run_seq(false)?;
+    let ungraphed = run_seq(true)?;
+    assert_eq!(graphed, ungraphed, "CUDA-graphed batched decode must match QWEN4_NO_GRAPH=1 bit-for-bit");
+    Ok(())
+}
+
+#[test]
+fn prefill_ragged_slots_deduplicates_identical_prompts_greedy_and_sampled() -> Result<()> {
+    if !have_gpu() {
+        eprintln!("skipping qwen4 slots test: no CUDA GPU");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let sc_path = shard1.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    // Length 25 crosses the toy indexer pool boundary (top_blk=4 => 16) AND leaves a 1-token `idx_raw` tail (`25 & 3 == 1`).
+    let p_a = prompt(25, 3);
+    let p_b = prompt(21, 11);
+    let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0 };
+
+    let mut dedup = open(&g, &sc, &shard2, 1024, 4)?;
+    let first_dedup = dedup.prefill_ragged_slots(&[
+        (0, &p_a, None),
+        (1, &p_a, Some((cfg, 77))),
+        (2, &p_a, None),
+        (3, &p_b, None),
+    ])?;
+
+    // Cold independent reference per slot (no deduplication).
+    let mut ref_eng = open(&g, &sc, &shard2, 1024, 4)?;
+    let first_ref = vec![
+        ref_eng.prefill_slot(0, &p_a)?,
+        ref_eng.prefill_slot_sampled(1, &p_a, &cfg, 77)?,
+        ref_eng.prefill_slot(2, &p_a)?,
+        ref_eng.prefill_slot(3, &p_b)?,
+    ];
+    assert_eq!(first_dedup, first_ref, "dedup first tokens (greedy + sampled) must match independent prefills");
+    assert_eq!(first_dedup[0], first_dedup[2]);
+
+    // Decode 6 steps on all 4 slots: cloned slots 1 and 2 must match independent slots bit-for-bit.
+    let mut td = first_dedup;
+    let mut tr = first_ref;
+    let mut pos = [p_a.len(), p_a.len(), p_a.len(), p_b.len()];
+    for step in 0..6 {
+        td = dedup.step_batched_slots(&[0, 1, 2, 3], &td, &pos, &[None, None, None, None])?;
+        tr = ref_eng.step_batched_slots(&[0, 1, 2, 3], &tr, &pos, &[None, None, None, None])?;
+        assert_eq!(td, tr, "post-clone decode mismatch at step {step}");
+        for p in &mut pos {
+            *p += 1;
+        }
+    }
+
+    // Cloned slot 2 must also have saved a usable prefix snapshot for a follow-up turn.
+    let mut p_a_ext = p_a.clone();
+    p_a_ext.extend_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(dedup.batched_slot_hint(&p_a_ext, &[2]), Some(2));
+    dedup.reset_seq_slot(2)?;
+    let warm_t0 = dedup.prefill_slot(2, &p_a_ext)?;
+    assert_eq!(dedup.last_batch_prefix_hit(), p_a.len());
+    ref_eng.reset_seq_slot(2)?;
+    let ref_t0 = ref_eng.prefill_slot(2, &p_a_ext)?;
+    assert_eq!(warm_t0, ref_t0, "follow-up turn on cloned slot must match reference");
+    Ok(())
+}

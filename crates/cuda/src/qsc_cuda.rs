@@ -3256,6 +3256,42 @@ impl QscLinear {
             };
             if let Some(kname) = ktc {
                 let gn = (self.rows as u32).div_ceil(64);
+                let wave = kernels.sm_count.saturating_mul(2);
+                let n_bk = self.cols / 128;
+                if gn < wave && n_bk >= 8 {
+                    if let Some((sp_ptr, sp_bytes)) = splitk_scratch.filter(|&(p, _)| p != 0) {
+                        let plane = m.saturating_mul(self.rows).saturating_mul(4);
+                        let fit = if plane > 0 { (sp_bytes / plane).min(16) } else { 0 };
+                        let want = wave.div_ceil(gn.max(1)).min((n_bk / 2) as u32) as usize;
+                        let sk = want.min(fit);
+                        if sk >= 2 {
+                            let mut la_sk = la;
+                            la_sk.out = sp_ptr;
+                            la_sk.mode = 1 | ((sk as i32) << 16);
+                            unsafe {
+                                kernels.launch(kname, &LaunchConfig::new([gn, sk as u32, 1], [128, 1, 1], stream), &mut la_sk)?;
+                            }
+                            let total = (m * self.rows) as i32;
+                            let mut ra = QscSplitKReduceArgs {
+                                partials: sp_ptr,
+                                out: out_ptr,
+                                total_elems: total,
+                                split_k: sk as i32,
+                                mode,
+                                unpadded_n: la.unpadded_n,
+                                n: self.rows as i32,
+                                softcap: la.softcap,
+                            };
+                            return unsafe {
+                                kernels.launch(
+                                    "qsc_splitk_reduce_f32",
+                                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                                    &mut ra,
+                                )
+                            };
+                        }
+                    }
+                }
                 return unsafe {
                     kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
                 };

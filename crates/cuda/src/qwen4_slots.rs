@@ -340,8 +340,75 @@ impl BatchArena {
         Ok(())
     }
 
-    fn per_slot(buf: &DeviceBuffer, slots: usize) -> usize {
-        buf.len() / slots.max(1)
+    pub fn n_qsa(&self) -> usize {
+        self.n_qsa
+    }
+
+    /// Clone a freshly prefilled slot (`src`, length `pos`) into `dst` (for duplicate prompts in
+    /// `prefill_ragged_slots`): copies live recurrent state, `[0..pos)` KV, `[0..pos/4)` indexer
+    /// pool, and the `pos & 3` trailing `idx_raw` rows, plus host state and prefix snapshot.
+    pub fn clone_slot(&mut self, dst: usize, src: usize, ctx_aligned: usize, stream: &Stream) -> Result<()> {
+        ensure!(dst < self.n_slots && src < self.n_slots, "clone_slot {src} -> {dst} out of range");
+        if dst == src {
+            return Ok(());
+        }
+        let pos = self.slots[src].pos;
+        if let Some(s) = self.prefix_snaps.get_mut(dst) {
+            s.tokens.clear();
+        }
+        for buf in [&self.gdn_state, &self.gdn_conv, &self.ple_hist] {
+            let per = per_slot(buf, self.n_slots);
+            copy_dtod_async(
+                buf.ptr() + (per * dst) as u64,
+                buf.ptr() + (per * src) as u64,
+                per,
+                stream,
+            )?;
+        }
+        if pos > 0 {
+            let kv_slot_bytes = per_slot(&self.kv, self.n_slots);
+            let kv_layer_bytes = kv_slot_bytes / self.n_qsa;
+            let kv_tok_bytes = kv_layer_bytes / ctx_aligned;
+            let kv_copy = pos * kv_tok_bytes;
+            let kv_src_base = self.kv.ptr() + (kv_slot_bytes * src) as u64;
+            let kv_dst_base = self.kv.ptr() + (kv_slot_bytes * dst) as u64;
+            for qi in 0..self.n_qsa {
+                let off = (qi * kv_layer_bytes) as u64;
+                copy_dtod_async(kv_dst_base + off, kv_src_base + off, kv_copy, stream)?;
+            }
+            let n_pool = pos / 4;
+            if n_pool > 0 {
+                let pool_slot_bytes = per_slot(&self.idx_pool, self.n_slots);
+                let pool_layer_bytes = pool_slot_bytes / self.n_qsa;
+                let pool_copy = n_pool * self.idx_row_bytes;
+                let p_src = self.idx_pool.ptr() + (pool_slot_bytes * src) as u64;
+                let p_dst = self.idx_pool.ptr() + (pool_slot_bytes * dst) as u64;
+                for qi in 0..self.n_qsa {
+                    let off = (qi * pool_layer_bytes) as u64;
+                    copy_dtod_async(p_dst + off, p_src + off, pool_copy, stream)?;
+                }
+            }
+            let tail_len = pos & 3;
+            if tail_len > 0 {
+                let pos_tail = (pos & !3) & (IDX_RAW_RING - 1);
+                let raw_slot_bytes = per_slot(&self.idx_raw, self.n_slots);
+                let ring_layer_bytes = IDX_RAW_RING * self.idx_row_bytes;
+                let copy_bytes = tail_len * self.idx_row_bytes;
+                let r_src = self.idx_raw.ptr() + (raw_slot_bytes * src) as u64;
+                let r_dst = self.idx_raw.ptr() + (raw_slot_bytes * dst) as u64;
+                for qi in 0..self.n_qsa {
+                    let off = (qi * ring_layer_bytes + pos_tail * self.idx_row_bytes) as u64;
+                    copy_dtod_async(r_dst + off, r_src + off, copy_bytes, stream)?;
+                }
+            }
+        }
+        let cloned_hist = self.slots[src].tok_hist.clone();
+        self.slots[dst].pos = pos;
+        self.slots[dst].tok_hist = cloned_hist.clone();
+        if !cloned_hist.is_empty() {
+            self.save_prefix_snap(dst, &cloned_hist, stream)?;
+        }
+        Ok(())
     }
 
     /// Pointers for `slot`'s state. Batched kernels get the arena base and add `row_slot[m] * stride`
@@ -403,14 +470,14 @@ fn per_slot(buf: &DeviceBuffer, slots: usize) -> usize {
 }
 
 /// Per-launch batched row addressing for the GGUF decode kernels (`launch_block_timed` in batched mode).
-pub struct BatchRows<'a> {
-    /// Request slot of each row (host side, for the per-slot indexer / PLE-conv loops).
-    pub slot_ids: &'a [usize],
+/// All fields are fixed device pointers / constants so the entire batched trunk + head is CUDA-Graph capturable.
+#[derive(Clone, Copy)]
+pub struct BatchRows {
     /// `i32[B]` device rows → `row_slot[m]`.
     pub row_slot: u64,
     /// `i32[B]` device rows → `row_pos[m]`.
     pub row_pos: u64,
-    /// `u32[B * 8]` per-row frames `[pos, 0, 1, 0, 0, 0, 0, 0]`.
-    pub slot_frame: u64,
+    /// QSA layers per slot in `idx_raw`/`idx_pool` (passed via `Q4QsaArgs.kv_slot_stride` to indexer kernels).
+    pub n_qsa: i64,
     pub b: usize,
 }

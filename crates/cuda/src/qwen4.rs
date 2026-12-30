@@ -2830,6 +2830,8 @@ struct Q4Scratch {
     h_ple_rows: PinnedStage,
     h_ple_bf16: PinnedStage,
     h_mtp_stage: PinnedStage,
+    h_row_slot: PinnedStage,
+    h_row_pos: PinnedStage,
     tmp_ple_rows: Vec<u32>,
     // Owned backing pools for strictly lifetime-disjoint scratch phases (`HC` / `PLE` / `GDN` / `QSA` / `MoE`).
     _d_phase_pool: DeviceBuffer,
@@ -2901,10 +2903,9 @@ struct Q4Scratch {
     d_am_vals: DeviceBuffer,
     d_am_idxs: DeviceBuffer,
     d_argmax: DeviceBuffer,
-    /// Batched `--slots` row addressing: `i32[max_rows]` slot ids, `i32[max_rows]` positions, `u32[max_rows * 8]` per-row frames.
+    /// Batched `--slots` row addressing: `i32[max_rows]` slot ids and `i32[max_rows]` positions.
     b_row_slot: DeviceBuffer,
     b_row_pos: DeviceBuffer,
-    b_slot_frame: DeviceBuffer,
     d_q6kp_xabs: DeviceBuffer,
     d_q6kp_meta: DeviceBuffer,
     d_sample_cfg: DeviceBuffer,
@@ -2991,7 +2992,7 @@ impl Q4Scratch {
         };
         let ple_blk_rows = if has_ple_block { max_rows } else { 0 };
         let idx_scores_bytes = if idx_fp16_tc {
-            (max_rows * max_pool * 2).max(16 * max_pool * 4)
+            (max_rows * max_pool * 2).max(slots.max(16) * max_pool * 4)
         } else {
             max_rows * max_pool * 4
         };
@@ -3067,6 +3068,8 @@ impl Q4Scratch {
             h_ple_rows: PinnedStage::alloc(ctx, align256(max_rows * ple_heads * 4)),
             h_ple_bf16: PinnedStage::alloc(ctx, align256(max_rows * pe_dim * 2)),
             h_mtp_stage: PinnedStage::alloc(ctx, 64),
+            h_row_slot: PinnedStage::alloc(ctx, align256(max_rows.max(1) * 4)),
+            h_row_pos: PinnedStage::alloc(ctx, align256(max_rows.max(1) * 4)),
             tmp_ple_rows: Vec::with_capacity(max_rows * ple_heads),
             _d_phase_pool: d_phase_pool,
             _d_idx_exp_pool: d_idx_exp_pool,
@@ -3136,7 +3139,6 @@ impl Q4Scratch {
             d_argmax: alloc(max_logit_rows.max(8) * 4)?,
             b_row_slot: alloc(max_rows.max(1) * 4)?,
             b_row_pos: alloc(max_rows.max(1) * 4)?,
-            b_slot_frame: alloc(max_rows.max(1) * 32)?,
             d_q6kp_xabs: alloc(16 * (e / 16).max(1) * 4)?,
             d_q6kp_meta: alloc(16 * 32)?,
             d_sample_cfg: alloc(64)?,
@@ -3384,6 +3386,11 @@ pub struct Qwen4Cuda {
     graph_batch_sample_m4: Option<GraphExec>,
     graph_row_sample_logits: [Option<GraphExec>; 9],
     row_sample_logits_warmed_mask: u32,
+    /// Per-batch-size CUDA Graphs for `--slots N` batched decode (`1..=64` rows).
+    batch_graphs_greedy: std::collections::HashMap<usize, GraphExec>,
+    batch_graphs_trunk: std::collections::HashMap<usize, GraphExec>,
+    batch_warmed_greedy: u64,
+    batch_warmed_trunk: u64,
     graph_batch_ext: Option<GraphExec>,
     graph_mtp_draft: Option<GraphExec>,
     graph_mtp_draft_k: Option<(usize, GraphExec)>,
@@ -4603,7 +4610,11 @@ impl Qwen4Cuda {
         moe_streaming: bool,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
-            if !head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)? {
+            // `Q6KP` repacks `codes` in place and restricts full-logit GEMM to `m <= 4`; for high-slot
+            // servers (`slots > 8`), keeping canonical `Q6_K` unlocks single-pass IMMA GEMM for greedy
+            // `B = 9..64` and `16`-row slabs for sampled waves (vs per-row screening / 4-row slabs).
+            let q6kp_ok = slots <= 8 && head.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
+            if !q6kp_ok {
                 let (free_pre_q8p, _) = ctx.mem_info().unwrap_or((0, 0));
                 let q8p_need = (head.w_output.rows * (head.w_output.cols / 2)) + (512usize << 20);
                 if free_pre_q8p >= q8p_need {
@@ -5052,6 +5063,10 @@ impl Qwen4Cuda {
             graph_batch_sample_m4: None,
             graph_row_sample_logits: std::array::from_fn(|_| None),
             row_sample_logits_warmed_mask: 0,
+            batch_graphs_greedy: std::collections::HashMap::new(),
+            batch_graphs_trunk: std::collections::HashMap::new(),
+            batch_warmed_greedy: 0,
+            batch_warmed_trunk: 0,
             graph_batch_ext: None,
             graph_mtp_draft: None,
             graph_mtp_draft_k: None,
@@ -6419,7 +6434,11 @@ impl Qwen4Cuda {
             && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0");
         let is_q5k_hc = blk40_fast && w_down.canonical == Canonical::Q5K && w_up.canonical == Canonical::Q5K;
         let is_q4k_hc = blk40_fast && w_down.canonical == Canonical::Q4K && w_up.canonical == Canonical::Q4K;
-        let max_fused_m = if (is_q8_hc && lr == 256) || is_q8_q6k_hc { 16 } else { 8 };
+        let max_fused_m = if !self.kernels.sm.has_imma_s8() && ((is_q8_hc && lr == 256) || is_q8_q6k_hc) {
+            16
+        } else {
+            8
+        };
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
             && m <= max_fused_m
             && (lr == 256 || (lr == 320 && hc == 4 && is_q8_hc))
@@ -6527,7 +6546,7 @@ impl Qwen4Cuda {
                 && is_q8_hc
                 && lr == 256
                 && std::env::var("LUNATIC_HC_V3").ok().as_deref() != Some("0")
-                && (m <= 4 || (self.dflash.is_some() && m <= 8 && use_512_hc))
+                && (m <= 4 || (m <= 8 && use_512_hc))
                 && hc == 4
                 && (e & 31) == 0;
             if hc_v3 {
@@ -7000,18 +7019,11 @@ impl Qwen4Cuda {
                 if let Some(_) = tree {
                     self.kernels.launch("q4_qsc_ple_conv_add_tree", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
                 } else if let Some(b) = batch {
-                    // One sequence per row: advance each row's own conv history against its slot.
-                    for bi in 0..b.b {
-                        let mut pr = pa;
-                        pr.m = 1;
-                        pr.frame = b.slot_frame + (bi * 32) as u64;
-                        pr.res_hc = res_ptr + (bi * hc_dim * 4) as u64;
-                        pr.gated = self.scratch.d_ple_gated.ptr() + (bi * hc_dim * 4) as u64;
-                        pr.normed = self.scratch.d_ple_normed.ptr() + (bi * hc_dim * 4) as u64;
-                        let spi = self.batch.as_ref().unwrap().slot_ptrs(b.slot_ids[bi], 0);
-                        pr.conv_state = spi.ple_hist;
-                        self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pr)?;
-                    }
+                    // Single `grid.y = B` launch: each row reads its own slot from `b.row_slot` (CUDA-Graph safe).
+                    let mut pb = pa;
+                    pb.fmt_and_flags |= 0x20000;
+                    pb.row_indices = b.row_slot;
+                    self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut pb)?;
                 } else {
                     self.kernels.launch("q4_qsc_ple_conv_add", &LaunchConfig::new([(hc_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream), &mut pa)?;
                 }
@@ -7454,7 +7466,8 @@ impl Qwen4Cuda {
                     Some("0") => false,
                     _ => max_pool >= 16_384,
                 };
-                let use_par_topk = want_par_topk
+                let use_par_topk = batch.is_none()
+                    && want_par_topk
                     && use_idx_fast
                     && !kv_only
                     && m <= 4
@@ -7464,6 +7477,10 @@ impl Qwen4Cuda {
                     && self.scratch.d_idx_scores.len() >= (m + 1) * (max_pool as usize) * 4;
                 let mut qa_idx = qa_prep;
                 qa_idx.layer = *qsa_idx as i32;
+                if let Some(b) = batch {
+                    // Indexer kernels use `kv_slot_stride` as `n_qsa` layers per slot.
+                    qa_idx.kv_slot_stride = b.n_qsa;
+                }
                 if use_par_topk {
                     qa_idx.split_k_and_flags |= 0x40000; // zero multi-CTA histogram scratch in q4_qsa_idx_prep
                 }
@@ -7472,49 +7489,36 @@ impl Qwen4Cuda {
                     self.kernels.launch("q4_qsa_prep", &self.lcfg([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
                 }
                 end_mark(&mut prof, "qsa_proj", t_qproj)?;
-                let idx_rows = batch.map_or(1, |b| b.b);
-                for bi in 0..idx_rows {
-                    // Batched: one launch per row against that row's slot (indexer position, `idx_q`/`idx_k_in` row,
-                    // `idx_sel` row, slot indexer arena). Single-slot: the original single launch with `mr = m`.
-                    let mr = if batch.is_some() { 1 } else { m };
-                    let mut qa_row = qa_idx;
-                    if let Some(b) = batch {
-                        let spi = self.batch.as_ref().unwrap().slot_ptrs(b.slot_ids[bi], 0);
-                        qa_row.frame = b.slot_frame + (bi * 32) as u64;
-                        qa_row.idx_q += (bi * idx_h as usize * idx_hd as usize * 4) as u64;
-                        qa_row.idx_k_in += (bi * idx_hd as usize * 4) as u64;
-                        qa_row.idx_sel += (bi * top_blk as usize * 4) as u64;
-                        qa_row.idx_raw = spi.idx_raw;
-                        qa_row.idx_pool = spi.idx_pool;
-                        qa_row.m = 1;
+                // `q4_qsa_idx_prep_par` only writes the trailing 4 `idx_raw` slots (`m >= a.m - 4`),
+                // so speculative verifies (`save_replay` or `m <= 16` MTP/BurstEdit) and batched decode
+                // use `q4_qsa_idx_prep` (single `grid.y = B` launch when `batch.is_some()`).
+                unsafe {
+                    if batch.is_none() && !save_replay && (17..=2048).contains(&m) && idx_hd == 128 && !use_par_topk {
+                        self.kernels.launch("q4_qsa_idx_prep_par", &self.lcfg([m as u32, (idx_h + 1) as u32, 1], [128, 1, 1], &self.stream, m), &mut qa_idx)?;
+                    } else {
+                        let gy = if batch.is_some() { m as u32 } else { 1 };
+                        self.kernels.launch("q4_qsa_idx_prep", &self.lcfg([(idx_h + 1) as u32, gy, 1], [128, 1, 1], &self.stream, m), &mut qa_idx)?;
                     }
-                    // `q4_qsa_idx_prep_par` only writes the trailing 4 `idx_raw` slots (`m >= a.m - 4`),
-                    // so speculative verifies (`save_replay` or `m <= 16` MTP/BurstEdit) must use serial
-                    // `q4_qsa_idx_prep` so any partial prefix `0..eff_keep` keeps intact raw keys for pooling.
-                    unsafe {
-                        if batch.is_none() && !save_replay && (17..=2048).contains(&m) && idx_hd == 128 && !use_par_topk {
-                            self.kernels.launch("q4_qsa_idx_prep_par", &self.lcfg([m as u32, (idx_h + 1) as u32, 1], [128, 1, 1], &self.stream, m), &mut qa_row)?;
-                        } else {
-                            self.kernels.launch("q4_qsa_idx_prep", &self.lcfg([(idx_h + 1) as u32, 1, 1], [128, 1, 1], &self.stream, mr), &mut qa_row)?;
-                        }
-                    }
+                }
                 if kv_only {
                     return Ok(());
                 }
                 if max_pool as i32 > top_blk {
-                    let use_idx_tc_fp16 = !use_par_topk
-                        && mr > 16
+                    let use_idx_tc_fp16 = batch.is_none()
+                        && !use_par_topk
+                        && m > 16
                         && idx_hd == 128
                         && idx_h == 4
                         && self.kernels.sm.has_imma_s8()
                         && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
-                    let use_idx_tc_det = !use_par_topk
+                    let use_idx_tc_det = batch.is_none()
+                        && !use_par_topk
                         && !use_idx_tc_fp16
-                        && mr > 16
+                        && m > 16
                         && idx_hd == 128
                         && self.kernels.sm.has_imma_s8()
                         && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
-                    let n_pool_max_host = (sp.hist_len + mr) / 4;
+                    let n_pool_max_host = (sp.hist_len + m) / 4;
                     let t_is = mark(&mut prof)?;
                     unsafe {
                         if use_par_topk {
@@ -7525,46 +7529,46 @@ impl Qwen4Cuda {
                             {
                                 let cap_ctas = (self.kernels.sm_count as u32 * 4).max(128);
                                 let idx_grid = max_pool.div_ceil(32).min(cap_ctas);
-                                self.kernels.launch("q4_qsa_idx_score_fast_tc", &LaunchConfig::new([idx_grid, 1, 1], [128, 1, 1], &self.stream), &mut qa_row)?;
+                                self.kernels.launch("q4_qsa_idx_score_fast_tc", &LaunchConfig::new([idx_grid, 1, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
                             } else {
                                 let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
                                 let idx_grid = max_pool.div_ceil(8).min(idx_cap);
-                                self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_row)?;
+                                self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else if use_idx_tc_fp16 {
                             if n_pool_max_host > top_blk as usize {
-                                let gx = (mr as u32).div_ceil(16);
+                                let gx = (m as u32).div_ceil(16);
                                 let gy = (n_pool_max_host as u32).div_ceil(1024);
-                                self.kernels.launch("q4_qsa_idx_score_tc_fp16", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_row)?;
+                                self.kernels.launch("q4_qsa_idx_score_tc_fp16", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else if use_idx_tc_det {
                             if n_pool_max_host > top_blk as usize {
                                 let gx = (n_pool_max_host as u32).div_ceil(64);
-                                let gy = (mr as u32).div_ceil(32);
-                                self.kernels.launch("q4_qsa_idx_score_tc", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_row)?;
+                                let gy = (m as u32).div_ceil(32);
+                                self.kernels.launch("q4_qsa_idx_score_tc", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else {
                             let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
                             let idx_grid = max_pool.div_ceil(8).min(idx_cap);
-                            self.kernels.launch("q4_qsa_idx_score", &self.lcfg([idx_grid, 1, 1], [256, 1, 1], &self.stream, mr), &mut qa_row)?;
+                            let gy = if batch.is_some() { m as u32 } else { 1 };
+                            self.kernels.launch("q4_qsa_idx_score", &self.lcfg([idx_grid, gy, 1], [256, 1, 1], &self.stream, m), &mut qa_idx)?;
                         }
                     }
                     end_mark(&mut prof, "qsa_idx_sc", t_is)?;
                     let t_tk = mark(&mut prof)?;
                     unsafe {
                         if use_par_topk {
-                            self.kernels.launch("q4_qsa_idx_topk_stage1", &LaunchConfig::new([32, mr as u32, 1], [256, 1, 1], &self.stream), &mut qa_row)?;
-                            self.kernels.launch("q4_qsa_idx_topk_stage2", &LaunchConfig::new([32, mr as u32, 1], [256, 1, 1], &self.stream), &mut qa_row)?;
+                            self.kernels.launch("q4_qsa_idx_topk_stage1", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            self.kernels.launch("q4_qsa_idx_topk_stage2", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                         } else if use_idx_tc_fp16 {
                             if n_pool_max_host > top_blk as usize {
-                                self.kernels.launch("q4_qsa_idx_topk_fp16", &LaunchConfig::new([1, mr as u32, 1], [256, 1, 1], &self.stream), &mut qa_row)?;
+                                self.kernels.launch("q4_qsa_idx_topk_fp16", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                             }
                         } else if !use_idx_tc_det || n_pool_max_host > top_blk as usize {
-                            self.kernels.launch("q4_qsa_idx_topk", &self.lcfg([1, mr as u32, 1], [256, 1, 1], &self.stream, mr), &mut qa_row)?;
+                            self.kernels.launch("q4_qsa_idx_topk", &self.lcfg([1, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_idx)?;
                         }
                     }
                     end_mark(&mut prof, "qsa_idx_tk", t_tk)?;
-                }
                 }
                 let gqa_rep = nh / nkv;
                 // Batched rows use the per-row decode kernels (mixed dense/sparse positions in one wave).
@@ -10735,8 +10739,8 @@ impl Qwen4Cuda {
         Ok(last_pred)
     }
 
-    /// Stage `B` batched rows: tokens, per-row slot ids / positions, per-row frames and PLE rows
-    /// (each row against its own slot's history). The trunk frame is the neutral `[0, 0, 1, 0, ...]`.
+    /// Stage `B` batched rows via pinned async DMA (tokens, per-row slot ids / positions, neutral
+    /// trunk frame, and per-row PLE indices). Zero synchronous host-to-device copies.
     fn stage_trunk_inputs_batched(&mut self, toks: &[u32], positions: &[usize], slot_ids: &[usize]) -> Result<()> {
         if self.stage_dma_pending {
             self.ev_stage_dma.synchronize()?;
@@ -10748,26 +10752,24 @@ impl Qwen4Cuda {
             for (o, &t) in dst.iter_mut().zip(toks) {
                 *o = t as i32;
             }
-            unsafe {
-                self.scratch.d_tokens.write_from_ptr_async(0, self.scratch.h_tokens.as_ptr(), b * 4, &self.stream)?;
+            let sdst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_row_slot.as_mut_slice()[..b * 4]);
+            for (o, &s) in sdst.iter_mut().zip(slot_ids) {
+                *o = s as i32;
             }
-            let slot_i32: Vec<i32> = slot_ids.iter().map(|&s| s as i32).collect();
-            let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
-            self.scratch.b_row_slot.write(0, bytemuck::cast_slice(&slot_i32))?;
-            self.scratch.b_row_pos.write(0, bytemuck::cast_slice(&pos_i32))?;
-            let mut frames = vec![0u32; b * 8];
-            for (bi, &p) in positions.iter().enumerate() {
-                frames[bi * 8..bi * 8 + 4].copy_from_slice(&[p as u32, 0, 1, 0]);
+            let pdst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_row_pos.as_mut_slice()[..b * 4]);
+            for (o, &p) in pdst.iter_mut().zip(positions) {
+                *o = p as i32;
             }
-            self.scratch.b_slot_frame.write(0, bytemuck::cast_slice(&frames))?;
             let frame = [0u32, 0, 1, 0, 0, 0, 0, 0];
             self.scratch.h_frame.as_mut_slice()[..32].copy_from_slice(bytemuck::cast_slice(&frame));
             unsafe {
+                self.scratch.d_tokens.write_from_ptr_async(0, self.scratch.h_tokens.as_ptr(), b * 4, &self.stream)?;
+                self.scratch.b_row_slot.write_from_ptr_async(0, self.scratch.h_row_slot.as_ptr(), b * 4, &self.stream)?;
+                self.scratch.b_row_pos.write_from_ptr_async(0, self.scratch.h_row_pos.as_ptr(), b * 4, &self.stream)?;
                 self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
             }
         }
-        if let Some(ref ple) = self.ple {
-            let _ = ple;
+        if self.ple.is_some() {
             let prev_need = self.full_cfg.ple_ngram_size.saturating_sub(1) as usize;
             let full_heads = self.full_cfg.ple_n_heads as usize;
             self.scratch.tmp_ple_rows.resize(b * full_heads, 0);
@@ -10775,39 +10777,56 @@ impl Qwen4Cuda {
             for (bi, &tok) in toks.iter().enumerate() {
                 let hist = &b_arena.slots[slot_ids[bi]].tok_hist;
                 let base = hist.len();
-                let tail: Vec<u32> = hist[base.saturating_sub(prev_need)..base].to_vec();
+                let tail = &hist[base.saturating_sub(prev_need)..base];
                 self.full_cfg.ple_row_indices_into(
                     tok,
-                    &tail,
+                    tail,
                     &mut self.scratch.tmp_ple_rows[bi * full_heads..(bi + 1) * full_heads],
                 );
             }
-            unsafe {
-                self.scratch.d_ple_rows.write_from_ptr_async(
-                    0,
-                    self.scratch.tmp_ple_rows.as_ptr() as *const u8,
-                    (b * full_heads) * 4,
-                    &self.stream,
-                )?;
+            let n_loc = b * full_heads;
+            let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_ple_rows.as_mut_slice()[..n_loc * 4]);
+            for (o, &r) in dst.iter_mut().zip(&self.scratch.tmp_ple_rows[..n_loc]) {
+                *o = r as i32;
             }
-            self.ev_stage_dma.record(&self.stream)?;
-            self.stage_dma_pending = true;
+            unsafe {
+                self.scratch.d_ple_rows.write_from_ptr_async(0, self.scratch.h_ple_rows.as_ptr(), n_loc * 4, &self.stream)?;
+            }
         }
+        self.ev_stage_dma.record(&self.stream)?;
+        self.stage_dma_pending = true;
         Ok(())
     }
 
-    /// Batched trunk: `b` rows, each an independent sequence (`BatchRows`), then the greedy head on all rows.
-    fn launch_trunk_body_batched(&self, b: usize, slot_ids: &[usize], samples: &[Option<(CudaSampleCfg, u64)>]) -> Result<()> {
+    /// Batched trunk (`b` independent sequences, 100% device-driven by `b_row_slot`/`b_row_pos`,
+    /// CUDA-Graph capturable). When `with_greedy_head` is true, also runs `launch_output_head_scratch`.
+    fn launch_trunk_body_batched(
+        &self,
+        b: usize,
+        with_greedy_head: bool,
+        mut prof: Option<&mut Vec<(&'static str, Event, Event)>>,
+    ) -> Result<()> {
         let arena = self.batch.as_ref().context("batched trunk without a batch arena")?;
         let sp = arena.slot_ptrs(0, 0);
         let rows = crate::qwen4_slots::BatchRows {
-            slot_ids,
             row_slot: self.scratch.b_row_slot.ptr(),
             row_pos: self.scratch.b_row_pos.ptr(),
-            slot_frame: self.scratch.b_slot_frame.ptr(),
+            n_qsa: arena.n_qsa() as i64,
             b,
         };
+        let ev_e0 = if prof.is_some() {
+            let e = Event::new_timed(&self.ctx)?;
+            e.record(&self.stream)?;
+            Some(e)
+        } else {
+            None
+        };
         self.launch_stage_entry_ex(b, false, true, false)?;
+        if let (Some(e0), Some(p)) = (ev_e0, prof.as_deref_mut()) {
+            let e1 = Event::new_timed(&self.ctx)?;
+            e1.record(&self.stream)?;
+            p.push(("entry", e0, e1));
+        }
 
         for (il, blk) in self.weights.blocks.iter().enumerate() {
             let kv_layer = match &blk.mixer {
@@ -10827,7 +10846,7 @@ impl Qwen4Cuda {
                 true,
                 false,
                 0,
-                None,
+                prof.as_deref_mut(),
                 false,
                 false,
                 &sp,
@@ -10835,13 +10854,22 @@ impl Qwen4Cuda {
                 None,
             )?;
         }
-        let any_sampled = samples.iter().any(|s| s.as_ref().is_some_and(|(c, _)| c.temp > 0.0));
-        if any_sampled {
-            let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
-            self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)
-        } else {
-            self.launch_output_head_scratch(b, self.scratch.d_res_hc.ptr())
+        if with_greedy_head {
+            let ev_h0 = if prof.is_some() {
+                let e = Event::new_timed(&self.ctx)?;
+                e.record(&self.stream)?;
+                Some(e)
+            } else {
+                None
+            };
+            self.launch_output_head_scratch(b, self.scratch.d_res_hc.ptr())?;
+            if let (Some(e0), Some(p)) = (ev_h0, prof.as_deref_mut()) {
+                let e1 = Event::new_timed(&self.ctx)?;
+                e1.record(&self.stream)?;
+                p.push(("lm_head", e0, e1));
+            }
         }
+        Ok(())
     }
 
     /// Full-vocabulary logits of the last `m` rows computed by the plain (non-screened) head path (tests).
@@ -10869,13 +10897,16 @@ impl Qwen4Cuda {
         ensure!(samples.is_empty() || samples.len() == rows, "head samples length mismatch");
         let (q6kp, q8p) = (head.w_output.is_q6kp(), head.w_output.is_q8p());
         let sampled = !samples.is_empty() && samples.iter().any(|(c, _)| c.temp > 0.0);
+        // Screened `Q8P` is a per-row GEMV: faster than full IMMA GEMM for `rows <= 8`, slower for
+        // `rows > 8` where `Q8P` still has intact row-major `codes` for a single-pass IMMA GEMM.
+        let use_screened = !sampled && (q6kp || (q8p && rows <= 8));
         let slab = if sampled {
             if q6kp {
                 4
             } else {
                 16.min(self.scratch_row_cap())
             }
-        } else if q6kp || q8p {
+        } else if use_screened {
             16
         } else {
             rows
@@ -10890,7 +10921,7 @@ impl Qwen4Cuda {
             let n = slab.min(rows - off);
             self.launch_hc_mix(n, res_ptr + (off * hc_dim * 4) as u64, head.out_hc_norm.ptr(), &head.w_out_hc_down, &head.w_out_hc_up, false, false, false, Self::linear_needs_bf16_x(&head.w_output))?;
             let arg = argmax_ptr + (off * 4) as u64;
-            if !sampled && (q6kp || q8p) {
+            if use_screened {
                 if q6kp {
                     head.w_output.launch_q6kp_screened_argmax(&self.kernels, &self.stream, self.scratch.d_cur_q8.ptr(), self.scratch.d_cur_ds.ptr(), self.scratch.d_q6kp_xabs.ptr(), logits_ptr, self.scratch.d_q6kp_meta.ptr(), 0, arg, n, 0)?;
                 } else {
@@ -10990,11 +11021,71 @@ impl Qwen4Cuda {
         }
         self.ctx.bind()?;
         self.stage_trunk_inputs_batched(toks, positions, slot_ids)?;
+        let any_sampled = samples.iter().any(|s| s.as_ref().is_some_and(|(c, _)| c.temp > 0.0));
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none() && self.pp.pp_stages == 1 && (1..=64).contains(&b);
+        let prof_pos: usize = std::env::var("LUNATIC_STAGE_PROFILE_POS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let prof_now = env_flag("LUNATIC_STAGE_PROFILE") && positions[0] == prof_pos;
         let saved = (self.live_slot, self.n_state_slots, self.mrope_delta);
         self.live_slot = 0;
         self.n_state_slots = 1;
         self.mrope_delta = 0;
-        let r = self.launch_trunk_body_batched(b, slot_ids, samples);
+        let r = (|| -> Result<()> {
+            if prof_now {
+                let mut prof = Vec::with_capacity(420);
+                let ev_t0 = Event::new_timed(&self.ctx)?;
+                ev_t0.record(&self.stream)?;
+                self.launch_trunk_body_batched(b, !any_sampled, Some(&mut prof))?;
+                if any_sampled {
+                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+                    self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)?;
+                }
+                let ev_t1 = Event::new_timed(&self.ctx)?;
+                ev_t1.record(&self.stream)?;
+                self.stream.synchronize()?;
+                let tot_ms = ev_t1.elapsed_ms(&ev_t0)?;
+                let mut sums: std::collections::BTreeMap<&'static str, (f64, usize)> = Default::default();
+                for (name, e0, e1) in &prof {
+                    let dt = e1.elapsed_ms(e0)? as f64;
+                    let ent = sums.entry(*name).or_insert((0.0, 0));
+                    ent.0 += dt;
+                    ent.1 += 1;
+                }
+                let mut rows_v: Vec<_> = sums.into_iter().collect();
+                rows_v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+                eprintln!("[prof batch_b{b} pos={}] total={tot_ms:.2} ms", positions[0]);
+                for (name, (ms, cnt)) in rows_v {
+                    eprintln!("  {name:14} {ms:7.2} ms ({:5.1}%, n={cnt})", 100.0 * ms / tot_ms as f64);
+                }
+            } else if use_graph {
+                let bit = 1u64 << (b - 1);
+                if any_sampled {
+                    if let Some(ge) = self.batch_graphs_trunk.get(&b) {
+                        ge.launch(&self.stream)?;
+                    } else if (self.batch_warmed_trunk & bit) == 0 {
+                        self.launch_trunk_body_batched(b, false, None)?;
+                        self.batch_warmed_trunk |= bit;
+                    } else if let Some(ge) = try_capture_graph(&self.stream, || self.launch_trunk_body_batched(b, false, None))? {
+                        self.batch_graphs_trunk.insert(b, ge);
+                    }
+                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+                    self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)?;
+                } else if let Some(ge) = self.batch_graphs_greedy.get(&b) {
+                    ge.launch(&self.stream)?;
+                } else if (self.batch_warmed_greedy & bit) == 0 {
+                    self.launch_trunk_body_batched(b, true, None)?;
+                    self.batch_warmed_greedy |= bit;
+                } else if let Some(ge) = try_capture_graph(&self.stream, || self.launch_trunk_body_batched(b, true, None))? {
+                    self.batch_graphs_greedy.insert(b, ge);
+                }
+            } else {
+                self.launch_trunk_body_batched(b, !any_sampled, None)?;
+                if any_sampled {
+                    let per_row: Vec<(CudaSampleCfg, u64)> = samples.iter().map(|s| s.unwrap_or((CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0))).collect();
+                    self.launch_head_batched(b, self.scratch.d_res_hc.ptr(), &per_row)?;
+                }
+            }
+            Ok(())
+        })();
         self.live_slot = saved.0;
         self.n_state_slots = saved.1;
         self.mrope_delta = saved.2;
@@ -11049,23 +11140,81 @@ impl Qwen4Cuda {
         let b = self.batch.as_mut().unwrap();
         ensure!(slot < b.n_slots, "slot {slot} out of range ({})", b.n_slots);
         b.reset_slot_recurrent(slot, &self.stream)?;
-        self.stream.synchronize()?;
         b.slots[slot] = Default::default();
         Ok(())
     }
 
-    /// Serial prefill of `reqs` into their slots (identical prompts are prefilled once per request).
-    /// Returns each request's first (greedy) token.
+    /// Serial prefill of `reqs` into their slots, deduplicating identical prompts in the same wave
+    /// (prefills the lead slot once and clones its KV/recurrent/indexer state to duplicate slots).
     pub fn prefill_ragged_slots(&mut self, reqs: &[(usize, &[u32], Option<(CudaSampleCfg, u64)>)]) -> Result<Vec<u32>> {
         ensure!(self.batch.is_some(), "prefill_ragged_slots on a single-slot engine");
         ensure!(reqs.len() <= self.num_slots(), "{} requests exceed {} slots", reqs.len(), self.num_slots());
-        for (slot, _, sample) in reqs {
-            ensure!(*slot < self.num_slots(), "slot {slot} out of range");
+        for &(slot, _, _) in reqs {
+            ensure!(slot < self.num_slots(), "slot {slot} out of range");
         }
-        reqs.iter().map(|&(slot, ids, sample)| match sample {
-            Some((c, s)) => self.prefill_slot_sampled(slot, ids, &c, s),
-            None => self.prefill_slot(slot, ids),
-        }).collect()
+        let mut first_toks = vec![0u32; reqs.len()];
+        let mut groups: Vec<(&[u32], bool, Vec<usize>)> = Vec::new();
+        for (idx, &(slot, ids, _)) in reqs.iter().enumerate() {
+            let fresh = self.slot_pos(slot) == 0;
+            if fresh {
+                if let Some(g) = groups.iter_mut().find(|(p, f, _)| *f && *p == ids) {
+                    g.2.push(idx);
+                    continue;
+                }
+            }
+            groups.push((ids, fresh, vec![idx]));
+        }
+        let ctx_cap = self.ctx_cap;
+        for (ids, _, idxs) in groups {
+            let lead_i = idxs[0];
+            let (lead_sl, _, lead_samp) = reqs[lead_i];
+            let lead_sampled = lead_samp.is_some_and(|(c, _)| c.temp > 0.0);
+            let t0 = match lead_samp {
+                Some((c, s)) => self.prefill_slot_sampled(lead_sl, ids, &c, s)?,
+                None => self.prefill_slot(lead_sl, ids)?,
+            };
+            first_toks[lead_i] = t0;
+            if idxs.len() > 1 {
+                // Ensure `d_logits` row 0 is populated if any duplicate needs sampling and the lead was greedy
+                // (`d_cur_*` still holds the lead's last-row mixed hidden).
+                let any_dup_sampled = idxs[1..].iter().any(|&i| reqs[i].2.is_some_and(|(c, _)| c.temp > 0.0));
+                if any_dup_sampled && !lead_sampled {
+                    let head = self.weights.head.as_ref().context("output head missing")?;
+                    head.w_output.launch_prequant(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_bf16.ptr(),
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_logits.ptr(),
+                        1,
+                        1,
+                        0.0,
+                        0,
+                    )?;
+                }
+                for &dup_i in &idxs[1..] {
+                    let (dup_sl, _, dup_samp) = reqs[dup_i];
+                    self.batch.as_mut().unwrap().clone_slot(dup_sl, lead_sl, ctx_cap, &self.stream)?;
+                    first_toks[dup_i] = if let Some((cfg, seed)) = dup_samp.filter(|(c, _)| c.temp > 0.0) {
+                        self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[(cfg, seed)], self.scratch.d_argmax.ptr())?;
+                        let mut id_bytes = [0u8; 4];
+                        self.scratch.d_argmax.read(0, &mut id_bytes)?;
+                        i32::from_le_bytes(id_bytes) as u32
+                    } else if !lead_sampled {
+                        t0
+                    } else {
+                        // Lead was sampled (`d_logits` row 0 has exact full logits), duplicate is greedy.
+                        let greedy_cfg = CudaSampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+                        self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[(greedy_cfg, 0)], self.scratch.d_argmax.ptr())?;
+                        let mut id_bytes = [0u8; 4];
+                        self.scratch.d_argmax.read(0, &mut id_bytes)?;
+                        i32::from_le_bytes(id_bytes) as u32
+                    };
+                }
+            }
+        }
+        Ok(first_toks)
     }
 
     /// Chunked prefill of `ids` into batched request `slot` (plain path: no MTP/DFlash, no prefix
