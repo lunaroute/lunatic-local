@@ -94,13 +94,22 @@ See [`docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md`]
 
 - Each slot owns KV / index-pool / raw-ring region and state slot `s + 1`; region and state slot 0 is
   the single-sequence scratch used by per-slot prefill and by `c = 1` requests.
-- Prompts prefill one at a time (`prefill_ragged_slots`: prefills into region 0, copies KV / pool / raw
-  to the slot; state lands in the slot directly), then `step_decode_slots` decodes every active slot in
-  one `M = B` trunk pass with the multislot frame (`Q4_RMODE_MULTISLOT`, per-row position and slot) on
-  the smallest recorded trunk graph that fits (`cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_batch` M=8).
-- Batched rows are greedy and text-only: sampled or multimodal requests stay on the `c = 1` path, which
-  keeps MTP / DFlash-2 / `BurstEdit` and prefix anchors. After any batched pass, the single-sequence
-  bookkeeping is cleared so the next `c = 1` request starts cold rather than restoring stale prefix KV.
+- Prompts prefill one at a time (`prefill_ragged_slots`: prefills into region 0, copies the new KV/pool
+  slice and aligned 4-row `idx_raw` tail to the slot; state lands in the slot directly), then
+  `step_decode_slots` decodes every active slot in one `M = B` trunk pass with the multislot frame
+  (`Q4_RMODE_MULTISLOT`, per-row position and slot) on the smallest recorded trunk graph that fits
+  (`cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_batch` M=8).
+- **Per-slot batched prefix reuse:** each concurrent slot keeps a frozen post-prefill snapshot
+  (`gdn_state`, `gdn_conv`, `ple_conv`, and the aligned 4-row `idx_raw` tail per trunk QSA layer;
+  `LUNATIC_NO_BATCH_PREFIX=1` disables snapshot allocation and reuse), and `serve` routes returning
+  multi-turn conversations back to their matching free slot via `batched_slot_hint` (including solo
+  `--no-draft` turns). On Radeon 890M (`--no-draft --ctx 8192 --slots 4`, two interleaved ~5.2K–5.4K-token
+  conversations, Turn-2 submission order reversed B/A): Turn-2 (`C = 2`) TTFT drops **`18,411 ms` → `463 ms`
+  (`39.8×`)** and Turn-3 (`C = 1` solo) drops **`9,439 ms` → `269 ms` (`35.1×`)** with byte-identical outputs.
+- Batched rows are greedy and text-only: sampled, `prediction` (`BurstEdit`), or multimodal requests stay
+  on the `c = 1` path, which keeps MTP / DFlash-2 / `BurstEdit` and prefix anchors. After any batched pass,
+  the single-sequence bookkeeping is cleared so the next `c = 1` request starts cold rather than restoring
+  stale prefix KV.
 - Memory: `N + 1` KV regions and state slots; `info --slots N` budgets the extra scratch region.
   `--slots 1` (default) still allocates up to 6 grow-on-demand history banks + 12 recurrent anchors.
 

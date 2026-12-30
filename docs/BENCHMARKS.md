@@ -1633,21 +1633,28 @@ Qwen3.x Wave32 reuses recorded graphs for prefill, verification and recurrent re
 `Qwen35Gpu` serves `N` concurrent greedy sequences with the same scheme as Qwen4: `--slots N`
 (N > 1, capped at 8 rows per pass) gives each slot its own KV region and state slot (`N + 1`
 regions, slot 0 stays the single-sequence scratch), `prefill_ragged_slots` prefills one prompt at a
-time into region 0 and copies the KV region to the slot (state lands in the slot directly), and
-`step_decode_slots` runs one `M = B` trunk pass with the multislot frame (`Q4_RMODE_MULTISLOT`,
-smallest recorded graph: `cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_m8`). `--slots 1` keeps the history
-banks; sampled/multimodal requests stay on the `c = 1` path (MTP, DFlash, `BurstEdit`). Q6KP is
-disabled while `--slots > 1` (its 5-step screening head is not used for `M > 2`), and no prefix
-anchors are saved in this mode.
+time into region 0 and syncs only the new KV slice to `slot + 1` (state lands in the slot directly),
+and `step_decode_slots` runs one `M = B` trunk pass with the multislot frame (`Q4_RMODE_MULTISLOT`,
+smallest recorded graph: `cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_m8`). Each slot also keeps a frozen
+post-prefill GDN/conv snapshot (split right before a trailing `<think>` token when present so ChatML
+`reasoning_effort: "none"` Turn 2 extends the cached prefix; `LUNATIC_NO_BATCH_PREFIX=1` opts out),
+and `serve` routes returning multi-turn conversations back to their matching free slot via
+`batched_slot_hint` (including solo `--no-draft` turns). `--slots 1` keeps the history banks;
+sampled, `prediction` (`BurstEdit`), and multimodal requests stay on the `c = 1` path. Q6KP is
+disabled while `--slots > 1` (its 5-step screening head is not used for `M > 2`).
 
-Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M** (RADV), `Qwen3.6-35B-A3B-UD-IQ4_XS`,
-`serve --no-draft --ctx 1024`, 32-token greedy `/v1/chat/completions`, outputs compared to serial
-`--slots 1`: **`34.4 tok/s` aggregate with 3 concurrent requests vs `22.0 tok/s` serial (1.56×)**,
-outputs identical. Engine parity (`crates/model/tests/qwen35_multislot.rs`,
-`LUNATIC_TEST_MODEL=<gguf> cargo test --release --locked --features vulkan -p model --test
-qwen35_multislot -- --ignored`): 8/8 greedy tokens per slot vs single-sequence runs on
-`Qwen3.6-35B-A3B` at `--slots 2/3/4/8` (MoE), and `Qwen3.5-4B` / `Qwen3.8-27B` (dense) at
-`--slots 3/4`, plus `reset_seq_slot` + re-prefill and a lone post-reset step.
+Measured on **AMD Ryzen AI 9 HX 370 / Radeon 890M** (RADV), `Qwen3.6-35B-A3B-UD-IQ4_XS`:
+- **Throughput** (`serve --no-draft --ctx 1024`, 32-token greedy `/v1/chat/completions`, vs serial
+  `--slots 1`): **`34.4 tok/s` aggregate with 3 concurrent requests vs `22.0 tok/s` serial (1.56×)**,
+  outputs identical.
+- **Per-slot batched prefix reuse** (`serve --no-draft --ctx 8192 --slots 4`, two interleaved
+  ~5.2K–5.4K-token conversations, `reasoning_effort: "none"`, Turn-2 submission order reversed B/A):
+  Turn-2 (`C = 2`) TTFT **`16,359 ms` → `858 ms` (`19.1×`)**, Turn-3 (`C = 1` solo) TTFT
+  **`8,378 ms` → `478 ms` (`17.5×`)**, all 3 turn outputs byte-identical vs `LUNATIC_NO_BATCH_PREFIX=1`.
+- **Engine parity** (`crates/model/tests/qwen35_multislot.rs`, `moe_nvfp4_vk.rs`): 8/8 greedy tokens
+  per slot on `Qwen3.6-35B-A3B` (`UD-IQ4_XS` & `NVFP4`), `Qwen3.5-4B` / `Qwen3.8-27B`, plus synthetic
+  Turn-2 (`>= 8` tok suffix), Turn-3 (`< 8` tok suffix), interleaved `batched_slot_hint`, exact-retry
+  miss, and `LUNATIC_NO_BATCH_PREFIX=1` opt-out checks.
 
 **Fixed alongside:** the shared-expert SwiGLU wrote its f32 mirror into the merged gate+up buffer at
 stride `n_ff_sh` (a `[M, 2*n_ff_sh]` buffer), overwriting the neighbouring row's up-half — a
@@ -1769,11 +1776,18 @@ alone at `--slots 1`:
 | C = 6 | `23.5` | `49.9` | 2.12× | identical |
 
 The gain is sublinear because each token routes to its own experts: MoE weight traffic (most of the
-model) still scales with the active rows, while shared/dense weights are read once. Engine parity
-(`crates/model/tests/qwen4_multislot.rs`, `LUNATIC_TEST_MODEL=<gguf> cargo test --release --locked
---features vulkan -p model --test qwen4_multislot -- --ignored`): three independent prompts × 8 greedy
-tokens decoded 3-at-a-time match single-sequence runs **8/8 per slot**, including `reset_seq_slot` +
-re-prefill and a lone post-reset step. `info --slots N` budgets the extra scratch region. Recipe:
+model) still scales with the active rows, while shared/dense weights are read once. Each concurrent
+slot also keeps a frozen post-prefill snapshot (`gdn_state`, `gdn_conv`, `ple_conv`, and the aligned
+4-row `idx_raw` tail per trunk QSA layer; `LUNATIC_NO_BATCH_PREFIX=1` opts out) and `serve` routes
+returning multi-turn prompts back to their matching free slot via `batched_slot_hint`: on the same
+Radeon 890M (`--no-draft --ctx 8192 --slots 4`, two interleaved ~5.2K–5.4K-token conversations,
+Turn-2 order reversed B/A), Turn-2 (`C = 2`) TTFT dropped **`18,411 ms` → `463 ms` (`39.8×`)** and
+Turn-3 (`C = 1` solo) TTFT dropped **`9,439 ms` → `269 ms` (`35.1×`)**, with byte-identical outputs
+across all 3 turns vs `LUNATIC_NO_BATCH_PREFIX=1`. Engine parity (`crates/model/tests/qwen4_multislot.rs`,
+`moe_nvfp4_vk.rs`): three independent prompts × 8 greedy tokens decoded 3-at-a-time match
+single-sequence runs **8/8 per slot**, plus synthetic non-multiple-of-4 (`39`-tok) Turn-2/Turn-3
+snapshot parity, `batched_slot_hint`, and opt-out checks. `info --slots N` budgets the extra scratch
+region and per-slot snapshot state. Recipe:
 [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md).
 
 ### Vulkan Environment Tuning Knobs

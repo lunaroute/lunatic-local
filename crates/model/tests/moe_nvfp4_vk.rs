@@ -821,3 +821,258 @@ fn qwen4exp_nvfp4_scales_prefill_decode_and_multislot_match() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn qwen35moe_batched_slot_prefix_reuse_and_hint() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    if gpu.coopmat.f16_m == 0 {
+        return Ok(());
+    }
+    let tmp = std::env::temp_dir().join(format!("lunatic-q35-bprefix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = tmp.join("toy.gguf");
+    let qsc_path = tmp.join("toy.qsc");
+    build_qwen35moe_nvfp4_toy(&gguf_path, 1.0, false, false)?;
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen35Config::from_gguf(&g)?;
+
+    // Two distinct conversations, both length 39 (non-multiple of 4), plus Turn-2 (+10 tok, >= 8)
+    // and Turn-3 (+3 tok, < 8) extensions.
+    let conv_a1: Vec<u32> = (0..39).map(|i| ((i * 7 + 3) % 250) as u32 + 1).collect();
+    let mut conv_a2 = conv_a1.clone();
+    conv_a2.extend([11, 22, 33, 44, 55, 66, 77, 88, 99, 101]);
+    let mut conv_a3 = conv_a2.clone();
+    conv_a3.extend([14, 28, 42]);
+
+    let conv_b1: Vec<u32> = (0..39).map(|i| ((i * 11 + 19) % 250) as u32 + 1).collect();
+    let mut conv_b2 = conv_b1.clone();
+    conv_b2.extend([5, 15, 25, 35, 45, 55, 65, 75, 85, 95]);
+
+    // Cold single-sequence references for Turn-2 and Turn-3 (first token + 4 decode steps).
+    let cold_run = |prompt: &[u32]| -> Result<Vec<u32>> {
+        unsafe { std::env::set_var("LUNATIC_SLOTS", "1") };
+        let mut e = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+        let (t0, _) = e.prefill_fast(&gpu, prompt, false, false)?;
+        let mut seq = vec![t0];
+        let mut cur = t0;
+        for step in 0..4 {
+            let (nxt, _) = e.step(&gpu, cur, (prompt.len() + step) as u32)?;
+            seq.push(nxt);
+            cur = nxt;
+        }
+        Ok(seq)
+    };
+    let ref_a2 = cold_run(&conv_a2)?;
+    let ref_b2 = cold_run(&conv_b2)?;
+
+    unsafe {
+        std::env::set_var("LUNATIC_SLOTS", "2");
+        std::env::remove_var("LUNATIC_NO_BATCH_PREFIX");
+    }
+    let mut eng = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+
+    // Turn 1: cold prefill into slots 0 & 1, then decode 6 steps (mutates live state & KV past len=39).
+    let mut cur = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a1), (1, &conv_b1)])?;
+    assert_eq!(eng.last_batch_prefix_hit(), 0);
+    for s in 0..6 {
+        cur = eng.step_decode_slots(&gpu, &[0, 1], &cur, &[conv_a1.len() + s, conv_b1.len() + s])?;
+    }
+
+    // Hint routing: matches each conversation to its slot, ignores busy slots, rejects exact retry.
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[0, 1]), Some(0));
+    assert_eq!(eng.batched_slot_hint(&conv_b2, &[0, 1]), Some(1));
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[1]), None);
+    assert_eq!(eng.batched_slot_hint(&conv_a1, &[0, 1]), None);
+
+    // Turn 2 (>= 8 suffix): reset_seq_slot preserves snapshots; prefill hits len=39 on both slots.
+    eng.reset_seq_slot(&gpu, 0)?;
+    eng.reset_seq_slot(&gpu, 1)?;
+    let t0_a2 = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a2)])?[0];
+    assert_eq!(eng.last_batch_prefix_hit(), conv_a1.len());
+    let t0_b2 = eng.prefill_ragged_slots(&gpu, &[(1, &conv_b2)])?[0];
+    assert_eq!(eng.last_batch_prefix_hit(), conv_b1.len());
+    let mut got_a2 = vec![t0_a2];
+    let mut got_b2 = vec![t0_b2];
+    let mut pair = vec![t0_a2, t0_b2];
+    for s in 0..4 {
+        pair = eng.step_decode_slots(&gpu, &[0, 1], &pair, &[conv_a2.len() + s, conv_b2.len() + s])?;
+        got_a2.push(pair[0]);
+        got_b2.push(pair[1]);
+    }
+    assert_eq!(got_a2, ref_a2, "Qwen35 Turn-2 warm prefix output diverged from cold");
+    assert_eq!(got_b2, ref_b2, "Qwen35 Turn-2 slot 1 warm prefix output diverged from cold");
+
+    // Turn 3 (< 8 suffix, exercises step loop + incremental KV slice copy): hits len=49.
+    // Match against cold prefill of conv_a2 followed by the same 3 single-token steps so both
+    // sides use the identical WMMA/Q8 kernel sequence (avoids near-tie flips on random weights).
+    let ref_a3_step = {
+        unsafe { std::env::set_var("LUNATIC_SLOTS", "1") };
+        let mut e = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+        let _ = e.prefill_fast(&gpu, &conv_a2, false, false)?;
+        let mut t0 = 0u32;
+        for (i, &tok) in conv_a3[conv_a2.len()..].iter().enumerate() {
+            t0 = e.step(&gpu, tok, (conv_a2.len() + i) as u32)?.0;
+        }
+        let mut seq = vec![t0];
+        let mut cur = t0;
+        for s in 0..4 {
+            cur = e.step(&gpu, cur, (conv_a3.len() + s) as u32)?.0;
+            seq.push(cur);
+        }
+        seq
+    };
+    eng.reset_seq_slot(&gpu, 0)?;
+    let t0_a3 = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a3)])?[0];
+    assert_eq!(eng.last_batch_prefix_hit(), conv_a2.len());
+    let mut got_a3 = vec![t0_a3];
+    let mut c3 = t0_a3;
+    for s in 0..4 {
+        c3 = eng.step_decode_slots(&gpu, &[0], &[c3], &[conv_a3.len() + s])?[0];
+        got_a3.push(c3);
+    }
+    assert_eq!(got_a3, ref_a3_step, "Qwen35 Turn-3 short-suffix warm prefix output diverged from cold");
+
+    // Exact-same-length retry misses cleanly (`hit == 0`).
+    eng.reset_seq_slot(&gpu, 0)?;
+    let _ = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a3)])?;
+    assert_eq!(eng.last_batch_prefix_hit(), 0);
+
+    // Full reset_state wipes batched snapshots.
+    eng.reset_state(&gpu)?;
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[0, 1]), None);
+
+    // LUNATIC_NO_BATCH_PREFIX=1 disables snapshots and reuse cleanly.
+    unsafe {
+        std::env::set_var("LUNATIC_SLOTS", "2");
+        std::env::set_var("LUNATIC_NO_BATCH_PREFIX", "1");
+    }
+    let mut eng_off = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    let _ = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a1)])?;
+    assert_eq!(eng_off.batched_slot_hint(&conv_a2, &[0, 1]), None);
+    eng_off.reset_seq_slot(&gpu, 0)?;
+    let t0_off = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a2)])?[0];
+    assert_eq!(eng_off.last_batch_prefix_hit(), 0);
+    assert_eq!(t0_off, ref_a2[0]);
+    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
+
+    eprintln!("qwen35moe batched prefix reuse PASS (Turn2 hit=39, Turn3 short-suffix hit=49, opt-out verified)");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    if gpu.coopmat.f16_m == 0 {
+        return Ok(());
+    }
+    let tmp = std::env::temp_dir().join(format!("lunatic-q4-bprefix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = tmp.join("toy.gguf");
+    let qsc_path = tmp.join("toy.qsc");
+    build_qwen4exp_nvfp4_toy(&gguf_path, 1.0)?;
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // Non-multiple-of-4 length 39 (tail = 3 in idx_raw_tail!), Turn-2 (+10 tok, >= 8), Turn-3 (+3 tok, < 8).
+    let conv_a1: Vec<u32> = (0..39).map(|i| ((i * 7 + 3) % 250) as u32 + 1).collect();
+    let mut conv_a2 = conv_a1.clone();
+    conv_a2.extend([11, 22, 33, 44, 55, 66, 77, 88, 99, 101]);
+    let mut conv_a3 = conv_a2.clone();
+    conv_a3.extend([14, 28, 42]);
+
+    let conv_b1: Vec<u32> = (0..39).map(|i| ((i * 11 + 19) % 250) as u32 + 1).collect();
+    let mut conv_b2 = conv_b1.clone();
+    conv_b2.extend([5, 15, 25, 35, 45, 55, 65, 75, 85, 95]);
+
+    let cold_run = |prompt: &[u32]| -> Result<Vec<u32>> {
+        let mut e = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 128, 1, None, false, None, 1)?;
+        let (t0, _) = e.prefill_fast(&gpu, prompt, false)?;
+        let mut seq = vec![t0];
+        let mut cur = t0;
+        for step in 0..4 {
+            let (nxt, _) = e.step(&gpu, cur, (prompt.len() + step) as u32)?;
+            seq.push(nxt);
+            cur = nxt;
+        }
+        Ok(seq)
+    };
+    let ref_a2 = cold_run(&conv_a2)?;
+    let ref_a3 = cold_run(&conv_a3)?;
+    let ref_b2 = cold_run(&conv_b2)?;
+
+    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 128, 2, None, false, None, 2)?;
+
+    // Turn 1: cold prefill into slots 0 & 1, then decode 6 steps (mutates live state, idx_pool[9], idx_raw).
+    let mut cur = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a1), (1, &conv_b1)])?;
+    assert_eq!(eng.last_batch_prefix_hit(), 0);
+    for s in 0..6 {
+        cur = eng.step_decode_slots(&gpu, &[0, 1], &cur, &[conv_a1.len() + s, conv_b1.len() + s])?;
+    }
+
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[0, 1]), Some(0));
+    assert_eq!(eng.batched_slot_hint(&conv_b2, &[0, 1]), Some(1));
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[1]), None);
+    assert_eq!(eng.batched_slot_hint(&conv_a1, &[0, 1]), None);
+
+    // Turn 2 (>= 8 suffix): restores i_idx_tail (tail=3 at pos0=39), GDN/conv/PLE, KV & idx_pool.
+    eng.reset_seq_slot(&gpu, 0)?;
+    eng.reset_seq_slot(&gpu, 1)?;
+    let t0_a2 = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a2)])?[0];
+    assert_eq!(eng.last_batch_prefix_hit(), conv_a1.len());
+    let t0_b2 = eng.prefill_ragged_slots(&gpu, &[(1, &conv_b2)])?[0];
+    assert_eq!(eng.last_batch_prefix_hit(), conv_b1.len());
+    let mut got_a2 = vec![t0_a2];
+    let mut got_b2 = vec![t0_b2];
+    let mut pair = vec![t0_a2, t0_b2];
+    for s in 0..4 {
+        pair = eng.step_decode_slots(&gpu, &[0, 1], &pair, &[conv_a2.len() + s, conv_b2.len() + s])?;
+        got_a2.push(pair[0]);
+        got_b2.push(pair[1]);
+    }
+    assert_eq!(got_a2, ref_a2, "Qwen4 Turn-2 warm prefix output diverged from cold");
+    assert_eq!(got_b2, ref_b2, "Qwen4 Turn-2 slot 1 warm prefix output diverged from cold");
+
+    // Turn 3 (< 8 suffix, exercises step loop + sub-block idx_raw_tail): hits len=49 (tail=1 -> end=52).
+    eng.reset_seq_slot(&gpu, 0)?;
+    let t0_a3 = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a3)])?[0];
+    assert_eq!(eng.last_batch_prefix_hit(), conv_a2.len());
+    let mut got_a3 = vec![t0_a3];
+    let mut c3 = t0_a3;
+    for s in 0..4 {
+        c3 = eng.step_decode_slots(&gpu, &[0], &[c3], &[conv_a3.len() + s])?[0];
+        got_a3.push(c3);
+    }
+    assert_eq!(got_a3, ref_a3, "Qwen4 Turn-3 short-suffix warm prefix output diverged from cold");
+
+    // Exact-same-length retry misses cleanly.
+    eng.reset_seq_slot(&gpu, 0)?;
+    let _ = eng.prefill_ragged_slots(&gpu, &[(0, &conv_a3)])?;
+    assert_eq!(eng.last_batch_prefix_hit(), 0);
+
+    // Full reset_state wipes batched snapshots.
+    eng.reset_state(&gpu)?;
+    assert_eq!(eng.batched_slot_hint(&conv_a2, &[0, 1]), None);
+
+    // LUNATIC_NO_BATCH_PREFIX=1 disables snapshots and reuse cleanly.
+    unsafe { std::env::set_var("LUNATIC_NO_BATCH_PREFIX", "1") };
+    let mut eng_off = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 128, 2, None, false, None, 2)?;
+    let _ = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a1)])?;
+    assert_eq!(eng_off.batched_slot_hint(&conv_a2, &[0, 1]), None);
+    eng_off.reset_seq_slot(&gpu, 0)?;
+    let t0_off = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a2)])?[0];
+    assert_eq!(eng_off.last_batch_prefix_hit(), 0);
+    assert_eq!(t0_off, ref_a2[0]);
+    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
+
+    eprintln!("qwen4exp batched prefix reuse PASS (Turn2 hit=39, Turn3 short-suffix hit=49, opt-out verified)");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

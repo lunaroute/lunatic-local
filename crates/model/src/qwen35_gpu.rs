@@ -1374,6 +1374,15 @@ fn history_admission_bounds_pinned_replacement_peak() {
     assert_eq!(cache.total_bytes, 1024);
 }
 
+/// Minimum prompt length cached in a batched slot's per-slot prefix snapshot (`--slots > 1`).
+const Q35_BATCH_PREFIX_MIN: usize = 16;
+
+struct Q35BatchSlotSnap {
+    i_gdn_state: usize,
+    i_gdn_conv: usize,
+    tokens: Vec<u32>,
+}
+
 pub struct Qwen35Gpu {
     pub cfg: Qwen35Config,
     pub ctx: u32,
@@ -1440,6 +1449,10 @@ pub struct Qwen35Gpu {
     ms_kv_stride: u32,
     /// Per-slot prompt history (conc mode only).
     slot_hist: Vec<Vec<u32>>,
+    /// Per-slot frozen post-prefill GDN/conv snapshots (`--slots > 1`; empty when `LUNATIC_NO_BATCH_PREFIX=1`).
+    slot_prefix_snaps: Vec<Q35BatchSlotSnap>,
+    /// Cached prefix tokens reused by the most recent `prefill_ragged_slots` slot.
+    last_batch_prefix_hit: usize,
     i_logits: usize,
     i_argmax: usize,
     // MTP decode buffers
@@ -2170,6 +2183,24 @@ impl Qwen35Gpu {
         let kv_row_bytes = 2 * nkv * head_u32 * 4;
         let kv_elems_u32 = total_kv_layers * ctx as usize * 2 * nkv * head_u32;
         let i_kv_cache = alloc_f32(&mut keep, gpu, kv_elems_u32 * conc_regions)?;
+
+        let no_batch_prefix = matches!(
+            std::env::var("LUNATIC_NO_BATCH_PREFIX").ok().as_deref(),
+            Some("1" | "true")
+        );
+        let mut slot_prefix_snaps = Vec::new();
+        if n_conc_slots > 0 && !no_batch_prefix {
+            slot_prefix_snaps.reserve(n_conc_slots);
+            for _ in 0..n_conc_slots {
+                let i_gs = alloc_bytes(&mut keep, gpu, gdn_state_bytes as u64)?;
+                let i_gc = alloc_f32(&mut keep, gpu, gdn_conv_elems)?;
+                slot_prefix_snaps.push(Q35BatchSlotSnap {
+                    i_gdn_state: i_gs,
+                    i_gdn_conv: i_gc,
+                    tokens: Vec::new(),
+                });
+            }
+        }
 
         let single_bank = n_conc_slots > 0
             || matches!(
@@ -3105,6 +3136,8 @@ impl Qwen35Gpu {
             n_conc_slots,
             ms_kv_stride: if n_conc_slots > 0 { (total_kv_layers * ctx as usize) as u32 } else { 0 },
             slot_hist: vec![Vec::new(); n_conc_slots],
+            slot_prefix_snaps,
+            last_batch_prefix_hit: 0,
             i_logits,
             i_argmax,
             i_mtp_tok_emb,
@@ -3734,6 +3767,10 @@ impl Qwen35Gpu {
         self.mrope_delta.set(0);
         if let Some(df) = &mut self.dflash { df.injected.clear(); }
         self.history_cache.clear();
+        for snap in &mut self.slot_prefix_snaps {
+            snap.tokens.clear();
+        }
+        self.last_batch_prefix_hit = 0;
         Ok(())
     }
 
@@ -3760,15 +3797,54 @@ impl Qwen35Gpu {
         Ok(())
     }
 
-    /// Copy the KV slot region `from` onto region `to` (disjoint ranges).
-    fn copy_kv_region(&self, gpu: &Gpu, from: usize, to: usize) -> Result<()> {
-        let kv = self.ms_kv_stride as u64 * self.kv_row_bytes as u64;
-        let (f, t) = (from as u64, to as u64);
-        gpu.run_items(
-            &[Item::Copy(&self.keep[self.i_kv_cache], f * kv, &self.keep[self.i_kv_cache], t * kv, kv)],
-            1,
-        )?;
-        Ok(())
+    /// Push per-layer KV copies for token range `[start_tok..end_tok)` between disjoint slot regions.
+    fn push_kv_range_copy<'a>(
+        &'a self,
+        items: &mut Vec<Item<'a>>,
+        from: usize,
+        to: usize,
+        start_tok: usize,
+        end_tok: usize,
+    ) {
+        if end_tok <= start_tok {
+            return;
+        }
+        let n_attn = self.cfg.n_attn() as usize;
+        let kv_reg = self.ms_kv_stride as u64 * self.kv_row_bytes as u64;
+        let layer_bytes = self.ctx as u64 * self.kv_row_bytes as u64;
+        let off0 = start_tok as u64 * self.kv_row_bytes as u64;
+        let len = (end_tok - start_tok) as u64 * self.kv_row_bytes as u64;
+        let (f, t) = (from as u64 * kv_reg, to as u64 * kv_reg);
+        let buf = &self.keep[self.i_kv_cache];
+        for l in 0..n_attn as u64 {
+            items.push(Item::Copy(buf, f + l * layer_bytes + off0, buf, t + l * layer_bytes + off0, len));
+        }
+    }
+
+    /// Return the candidate slot holding the longest strict proper cached prefix of `ids`
+    /// (`>= Q35_BATCH_PREFIX_MIN` tokens), or `None` when no candidate matches.
+    pub fn batched_slot_hint(&self, ids: &[u32], candidates: &[usize]) -> Option<usize> {
+        if self.slot_prefix_snaps.is_empty() || ids.len() <= Q35_BATCH_PREFIX_MIN {
+            return None;
+        }
+        candidates
+            .iter()
+            .copied()
+            .filter_map(|sl| {
+                let cached = &self.slot_prefix_snaps.get(sl)?.tokens;
+                if cached.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > cached.len() && ids.starts_with(cached) {
+                    Some((cached.len(), sl))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|&(len, _)| len)
+            .map(|(_, sl)| sl)
+    }
+
+    /// Cached prefix length reused by the most recent `prefill_ragged_slots` slot (0 on cold prefill).
+    pub fn last_batch_prefix_hit(&self) -> usize {
+        self.last_batch_prefix_hit
     }
 
     /// Drop the single-sequence bookkeeping so the c=1 path never restores stale prefix state
@@ -3784,7 +3860,9 @@ impl Qwen35Gpu {
         }
     }
 
-    /// Zero sequence `slot` (`0..n_conc_slots`) state and forget its prompt history.
+    /// Zero sequence `slot` (`0..n_conc_slots`) live recurrent state and forget its active prompt
+    /// history. Leaves `i_kv_cache` region `slot + 1` and `slot_prefix_snaps[slot]` intact so the
+    /// immediately following `prefill_ragged_slots` can reuse a strict proper prefix hit.
     pub fn reset_seq_slot(&mut self, gpu: &Gpu, slot: usize) -> Result<()> {
         if self.n_conc_slots == 0 {
             return Ok(());
@@ -3799,7 +3877,8 @@ impl Qwen35Gpu {
     }
 
     /// Prefill each `(slot, prompt)` into its own KV region and return each slot's first greedy
-    /// token. Prompts run one at a time through region 0 and the KV region is copied to `slot + 1`.
+    /// token. Prompts run one at a time through region 0, reusing `slot_prefix_snaps[slot]` when
+    /// `ids` strictly extends the slot's cached prompt, then syncing the new KV slice to `slot + 1`.
     pub fn prefill_ragged_slots(&mut self, gpu: &Gpu, reqs: &[(usize, &[u32])]) -> Result<Vec<u32>> {
         if self.n_conc_slots == 0 {
             bail!("prefill_ragged_slots requires --slots > 1");
@@ -3810,15 +3889,139 @@ impl Qwen35Gpu {
             if slot >= self.n_conc_slots {
                 bail!("prefill_ragged_slots slot={slot} >= n_conc_slots={}", self.n_conc_slots);
             }
+            if ids.is_empty() {
+                bail!("prefill_ragged_slots: empty prompt for slot {slot}");
+            }
             let region = slot + 1;
+            // Clear the snapshot tag BEFORE mutating GPU buffers so an error/cancel mid-prefill
+            // never leaves a stale tag pointing to overwritten KV/state.
+            let hit_cached: Option<(Vec<u32>, usize, usize)> = self.slot_prefix_snaps.get_mut(slot).and_then(|snap| {
+                let prev = std::mem::take(&mut snap.tokens);
+                if prev.len() >= Q35_BATCH_PREFIX_MIN && ids.len() > prev.len() && ids.starts_with(&prev) {
+                    Some((prev, snap.i_gdn_state, snap.i_gdn_conv))
+                } else {
+                    None
+                }
+            });
+
             let saved_live = self.live_slot;
-            self.reset_region_state(gpu, region)?;
             self.clear_sequence_bookkeeping();
+            let pos0 = if let Some((cached, i_gs, i_gc)) = hit_cached {
+                let n = cached.len();
+                let mut items = Vec::with_capacity(self.cfg.n_attn() as usize + 2);
+                self.push_kv_range_copy(&mut items, region, 0, 0, n);
+                items.push(Item::Copy(
+                    &self.keep[i_gs],
+                    0,
+                    &self.keep[self.i_gdn_state],
+                    (region * self.gdn_state_bytes) as u64,
+                    self.gdn_state_bytes as u64,
+                ));
+                items.push(Item::Copy(
+                    &self.keep[i_gc],
+                    0,
+                    &self.keep[self.i_gdn_conv],
+                    (region * self.gdn_conv_bytes) as u64,
+                    self.gdn_conv_bytes as u64,
+                ));
+                gpu.run_items(&items, 1)?;
+                self.tok_hist = cached.clone();
+                self.gpu_kv_tokens = cached;
+                n
+            } else {
+                self.reset_region_state(gpu, region)?;
+                0
+            };
+
             self.live_slot = region;
-            let res = self.prefill_fast_ex(gpu, ids, false, true, false);
+            let save_snap = slot < self.slot_prefix_snaps.len();
+            // ChatML `reasoning_effort: "none"` appends `<think>\n\n</think>\n\n` to the prompt
+            // tail and strips it when that turn moves into history; snapshot right before `<think>`
+            // so the next chat turn strictly extends the cached prefix.
+            let snap_end = if save_snap {
+                self.think_tok_id
+                    .and_then(|tid| {
+                        let tail_lo = ids.len().saturating_sub(8);
+                        ids[tail_lo..]
+                            .iter()
+                            .position(|&t| t == tid)
+                            .map(|rel| tail_lo + rel)
+                            .filter(|&sp| sp > pos0 && sp < ids.len() && sp >= Q35_BATCH_PREFIX_MIN)
+                    })
+                    .unwrap_or(ids.len())
+            } else {
+                ids.len()
+            };
+
+            let run_span = |this: &mut Self, span: &[u32], start: usize, run_head: bool| -> Result<u32> {
+                if span.len() >= 8 {
+                    this.prefill_fast_ex(gpu, span, false, run_head, false).map(|(p, _)| p)
+                } else {
+                    let mut pred = 0u32;
+                    for (i, &tok) in span.iter().enumerate() {
+                        pred = this.step(gpu, tok, (start + i) as u32)?.0;
+                    }
+                    Ok(pred)
+                }
+            };
+
+            let res: Result<(u32, bool)> = if snap_end < ids.len() {
+                run_span(self, &ids[pos0..snap_end], pos0, false).and_then(|_| {
+                    let snap = &self.slot_prefix_snaps[slot];
+                    gpu.run_items(
+                        &[
+                            Item::Copy(
+                                &self.keep[self.i_gdn_state],
+                                (region * self.gdn_state_bytes) as u64,
+                                &self.keep[snap.i_gdn_state],
+                                0,
+                                self.gdn_state_bytes as u64,
+                            ),
+                            Item::Copy(
+                                &self.keep[self.i_gdn_conv],
+                                (region * self.gdn_conv_bytes) as u64,
+                                &self.keep[snap.i_gdn_conv],
+                                0,
+                                self.gdn_conv_bytes as u64,
+                            ),
+                        ],
+                        1,
+                    )?;
+                    run_span(self, &ids[snap_end..], snap_end, true).map(|p| (p, true))
+                })
+            } else {
+                run_span(self, &ids[pos0..], pos0, true).map(|p| (p, false))
+            };
             self.live_slot = saved_live;
-            let (pred, _secs) = res?;
-            self.copy_kv_region(gpu, 0, region)?;
+            let (pred, snap_already_copied) = res?;
+
+            // Copy only the newly prefilled KV slice `[pos0..ids.len())` to `region` and (when not
+            // already saved at `snap_end`) snapshot post-prefill GDN/conv state in one submission.
+            let record_snap = save_snap && snap_end >= Q35_BATCH_PREFIX_MIN;
+            let mut items = Vec::with_capacity(self.cfg.n_attn() as usize + 2);
+            self.push_kv_range_copy(&mut items, 0, region, pos0, ids.len());
+            if record_snap && !snap_already_copied {
+                let snap = &self.slot_prefix_snaps[slot];
+                items.push(Item::Copy(
+                    &self.keep[self.i_gdn_state],
+                    (region * self.gdn_state_bytes) as u64,
+                    &self.keep[snap.i_gdn_state],
+                    0,
+                    self.gdn_state_bytes as u64,
+                ));
+                items.push(Item::Copy(
+                    &self.keep[self.i_gdn_conv],
+                    (region * self.gdn_conv_bytes) as u64,
+                    &self.keep[snap.i_gdn_conv],
+                    0,
+                    self.gdn_conv_bytes as u64,
+                ));
+            }
+            gpu.run_items(&items, 1)?;
+            if record_snap {
+                self.slot_prefix_snaps[slot].tokens = ids[..snap_end].to_vec();
+            }
+            self.last_batch_prefix_hit = pos0;
             self.slot_hist[slot] = ids.to_vec();
             self.clear_sequence_bookkeeping();
             out.push(pred);

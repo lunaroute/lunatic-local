@@ -5907,6 +5907,7 @@ pub(crate) fn should_coalesce_lanes_only(
 
 /// Engine call for one step of the multi-slot continuous batcher.
 enum BatchedSlotCall<'a> {
+    Hint(&'a [u32], &'a [usize]),
     Reset(usize),
     Prefill(&'a [(usize, &'a [u32])]),
     Step(&'a [usize], &'a [u32], &'a [usize]),
@@ -5956,9 +5957,10 @@ fn drive_batched_slots(
             let mut q = queue.lock().unwrap();
             while !free_slots.is_empty() && !q.is_empty() {
                 // This arm decodes greedily (kernels are argmax-only): leave sampled requests queued for the c=1
-                // fast path, and a multimodal request (whose ragged prefill would drop its image payload) with
-                // everything behind it. Interactive requests jump ahead of batch ones, a person's chat first.
-                let Some(req) = pop_admit(&mut q, |r| r.sample.is_some() || r.mm.is_some()) else { break; };
+                // fast path, BurstEdit (`prediction`) requests on c=1, and a multimodal request (whose ragged
+                // prefill would drop its image payload) with everything behind it. Interactive requests jump
+                // ahead of batch ones, a person's chat first.
+                let Some(req) = pop_admit(&mut q, |r| r.sample.is_some() || r.mm.is_some() || r.prediction_tokens.is_some()) else { break; };
                 if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
                     continue;
                 }
@@ -5975,7 +5977,10 @@ fn drive_batched_slots(
                     continue;
                 }
                 publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
-                let sl = free_slots.pop().unwrap();
+                let hint = call(BatchedSlotCall::Hint(req.ids.as_slice(), &free_slots))
+                    .ok()
+                    .and_then(|v| v.first().map(|&s| s as usize));
+                let sl = pick_batched_slot(&mut free_slots, hint);
                 to_admit.push((sl, req));
             }
         }
@@ -6266,7 +6271,7 @@ pub fn drain_generation_queue(
                 }
             }
         }
-        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_vulkan, front_exceeds_batch_cap) = {
+        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_vulkan, front_exceeds_batch_cap, front_vulkan_batch_solo) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
             // is not pushed into the multi-slot batcher by a stale entry, logging each dropped client.
@@ -6303,7 +6308,7 @@ pub fn drain_generation_queue(
                         Backend::Vulkan { graph: ModelGraph::Qwen35(q35, _), .. } => q35.n_conc_slots() > 1,
                         _ => false,
                     };
-                    is_argmax_only_multislot && q.front().is_some_and(|r| r.sample.is_some())
+                    is_argmax_only_multislot && q.front().is_some_and(|r| r.sample.is_some() || r.prediction_tokens.is_some())
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
@@ -6329,7 +6334,41 @@ pub fn drain_generation_queue(
                     false
                 }
             };
-            (q.len(), is_mm, sampled_cuda, sampled_vulkan, exceeds_cap)
+            // Route a solo greedy text request into Vulkan `drive_batched_slots` when per-slot
+            // prefix snapshots apply: either `--no-draft` (no spec decode to lose; builds & reuses
+            // snapshots and allows peers to join mid-decode), or a draft-enabled server where a
+            // batched slot already holds a cached prefix that c=1 does not.
+            let vulkan_batch_solo = {
+                #[cfg(feature = "vulkan")]
+                {
+                    if max_slots > 1 && !is_mm && q.len() == 1 {
+                        q.front().is_some_and(|r| {
+                            r.sample.is_none() && r.prediction_tokens.is_none() && match &eng.backend {
+                                Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } if q4.n_conc_slots() > 1 => {
+                                    let all: Vec<usize> = (0..q4.n_conc_slots()).collect();
+                                    !eng.has_draft()
+                                        || (eng.reusable_prefix_len(&r.ids) == 0
+                                            && q4.batched_slot_hint(&r.ids, &all).is_some())
+                                }
+                                Backend::Vulkan { graph: ModelGraph::Qwen35(q35, _), .. } if q35.n_conc_slots() > 1 => {
+                                    let all: Vec<usize> = (0..q35.n_conc_slots()).collect();
+                                    !eng.has_draft()
+                                        || (eng.reusable_prefix_len(&r.ids) == 0
+                                            && q35.batched_slot_hint(&r.ids, &all).is_some())
+                                }
+                                _ => false,
+                            }
+                        })
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    false
+                }
+            };
+            (q.len(), is_mm, sampled_cuda, sampled_vulkan, exceeds_cap, vulkan_batch_solo)
         };
         if q_len == 0 && mem_alone_item.is_none() {
             // Another look if a client left just now, for whom lanes were waiting.
@@ -6344,7 +6383,7 @@ pub fn drain_generation_queue(
             || max_slots <= 1
             || front_is_sampled_vulkan
             || front_exceeds_batch_cap
-            || (q_len == 1 && !front_is_sampled_cuda)
+            || (q_len == 1 && !front_is_sampled_cuda && !front_vulkan_batch_solo)
         {
             let from_mem_alone = mem_alone_item.is_some();
             // A queued image, oversized prompt, or sampled request that forces the single path drains in plain FIFO
@@ -6922,6 +6961,7 @@ pub fn drain_generation_queue(
         if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
             let ctx_cap = ig.ctx;
             drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                BatchedSlotCall::Hint(_, _) => Ok(Vec::new()),
                 BatchedSlotCall::Reset(s) => ig.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                 BatchedSlotCall::Prefill(pairs) => ig.prefill_ragged_slots(gpu, pairs).map(|(v, _)| v),
                 BatchedSlotCall::Step(slots, toks, pos) => {
@@ -6941,6 +6981,9 @@ pub fn drain_generation_queue(
             if q4.n_conc_slots() > 1 {
                 let ctx_cap = q4.ctx_cap();
                 drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                    BatchedSlotCall::Hint(ids, cands) => {
+                        Ok(q4.batched_slot_hint(ids, cands).map(|s| vec![s as u32]).unwrap_or_default())
+                    }
                     BatchedSlotCall::Reset(s) => q4.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                     BatchedSlotCall::Prefill(pairs) => q4.prefill_ragged_slots(gpu, pairs),
                     BatchedSlotCall::Step(slots, toks, pos) => q4.step_decode_slots(gpu, slots, toks, pos),
@@ -6953,6 +6996,9 @@ pub fn drain_generation_queue(
             if q35.n_conc_slots() > 1 {
                 let ctx_cap = q35.ctx_cap();
                 drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                    BatchedSlotCall::Hint(ids, cands) => {
+                        Ok(q35.batched_slot_hint(ids, cands).map(|s| vec![s as u32]).unwrap_or_default())
+                    }
                     BatchedSlotCall::Reset(s) => q35.reset_seq_slot(gpu, s).map(|_| Vec::new()),
                     BatchedSlotCall::Prefill(pairs) => q35.prefill_ragged_slots(gpu, pairs),
                     BatchedSlotCall::Step(slots, toks, pos) => q35.step_decode_slots(gpu, slots, toks, pos),
