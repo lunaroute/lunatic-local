@@ -802,6 +802,7 @@ pub fn serve_asr_http(
     let have_diarizer = diar_loaded(&diarizer);
     let vad = Arc::new(vad);
     let engines = Arc::new(Mutex::new(Engines { asr: engine, diar: diarizer }));
+    let status = Arc::new(crate::ServiceStatus::new());
     let vad_note = match (&vad.model, vad.default_enabled) {
         (Some(_), true) => format!(", vad=silero (default=on, thr={:.2})", vad.default_options.threshold),
         (Some(_), false) => format!(", vad=silero (default=off, thr={:.2})", vad.default_options.threshold),
@@ -819,8 +820,9 @@ pub fn serve_asr_http(
         let speaker = speaker.clone();
         let mname = model_name.clone();
         let dmode = default_mode.clone();
+        let st = Arc::clone(&status);
         std::thread::spawn(move || {
-            let _ = handle_conn(stream, &mname, &info, &eng, &speaker, &vad, have_diarizer, &dmode, default_max_tokens);
+            let _ = handle_conn(stream, &mname, &info, &eng, &speaker, &vad, have_diarizer, &dmode, default_max_tokens, &st);
         });
     }
     Ok(())
@@ -836,6 +838,7 @@ fn handle_conn(
     have_diarizer: bool,
     default_mode: &str,
     default_max_tokens: usize,
+    status: &crate::ServiceStatus,
 ) -> Result<()> {
     let supports_translate = info.supports_translate;
     let speaker_info = speaker.as_ref().map(|s| s.info());
@@ -879,6 +882,10 @@ fn handle_conn(
             let body = json!({ "status": "ok", "model": model_name, "type": "asr" }).to_string();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         }
+        ("GET", "/status") | ("GET", "/v1/status") => {
+            let body = status.json(model_name, "asr").to_string();
+            write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        }
         ("GET", "/v1/models") | ("GET", "/models") => {
             let entry = format_asr_model_entry_with_caps(
                 model_name,
@@ -918,6 +925,7 @@ fn handle_conn(
             }
         }
         ("POST", "/v1/audio/transcriptions") | ("POST", "/v1/audio/translations") => {
+            let mut req_guard = status.begin();
             let body = match read_http_body(&mut reader, &headers) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1129,6 +1137,7 @@ fn handle_conn(
                         ),
                         _ => format_response(&text, &tm, lang.as_deref(), &response_format, leading_space_words, task),
                     };
+                    req_guard.finish_ok();
                     write_http(&mut stream, 200, "OK", resp_ct, resp_body.as_bytes())?;
                 }
                 Err(e) => {
@@ -2048,7 +2057,8 @@ mod tests {
             let t = std::thread::spawn(move || {
                 let (s, _) = listener.accept().unwrap();
                 let no_speaker: Option<Arc<SpeakerEmbeddingEngine>> = None;
-                handle_conn(s, "whisper", &info_c, &engines_c, &no_speaker, &vad_cfg, false, "verbatim", 16).unwrap();
+                let st = crate::ServiceStatus::new();
+                handle_conn(s, "whisper", &info_c, &engines_c, &no_speaker, &vad_cfg, false, "verbatim", 16, &st).unwrap();
             });
             let mut client = TcpStream::connect(addr).unwrap();
             let body = vec![0u8; 16_000 * 2]; // 1 s s16le silence

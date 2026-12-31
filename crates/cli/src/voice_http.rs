@@ -103,6 +103,7 @@ struct VoiceState {
     info: Arc<SpeakerModelInfo>,
     engine: Arc<SpeakerEmbeddingEngine>,
     vad: Arc<Option<SileroVad>>,
+    status: crate::ServiceStatus,
 }
 
 /// Start a persistent HTTP/1.1 Voice ID server exposing `/v1/audio/embeddings`,
@@ -130,6 +131,7 @@ fn serve_listener(
         info: Arc::new(engine.info().clone()),
         engine: Arc::new(engine),
         vad: Arc::new(vad),
+        status: crate::ServiceStatus::new(),
     });
     println!(
         "serving Voice ID on http://{addr} (model={}, model_key={}, dimension={}, vad={}; \
@@ -188,6 +190,10 @@ fn handle_conn(mut stream: TcpStream, state: &VoiceState) -> Result<()> {
             let body = json!({ "status": "ok", "model": state.model_name, "type": "speaker_embedding" }).to_string();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())
         }
+        ("GET", "/status") | ("GET", "/v1/status") => {
+            let body = state.status.json(&state.model_name, "speaker_embedding").to_string();
+            write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())
+        }
         ("GET", "/v1/models") | ("GET", "/models") => {
             let entry = format_speaker_model_entry(&state.model_name, &state.info);
             let body = json!({
@@ -219,6 +225,7 @@ fn handle_conn(mut stream: TcpStream, state: &VoiceState) -> Result<()> {
             }
         }
         ("POST", "/v1/audio/embeddings") => {
+            let mut req_guard = state.status.begin();
             let body = match read_http_body_limited(&mut reader, &headers, MAX_VOICE_BODY_BYTES) {
                 Ok(b) => b,
                 Err(e) => return write_body_error(&mut stream, e),
@@ -254,9 +261,11 @@ fn handle_conn(mut stream: TcpStream, state: &VoiceState) -> Result<()> {
                 "speech_ms": embedding.speech_ms,
             })
             .to_string();
+            req_guard.finish_ok();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())
         }
         ("POST", "/v1/audio/voiceprints/identify") => {
+            let mut req_guard = state.status.begin();
             let body = match read_http_body_limited(&mut reader, &headers, MAX_VOICE_BODY_BYTES) {
                 Ok(b) => b,
                 Err(e) => return write_body_error(&mut stream, e),
@@ -340,6 +349,7 @@ fn handle_conn(mut stream: TcpStream, state: &VoiceState) -> Result<()> {
                 "speech_ms": result.speech_ms,
             })
             .to_string();
+            req_guard.finish_ok();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())
         }
         _ => write_structured_error(
@@ -560,6 +570,20 @@ mod tests {
         assert_eq!(health["status"], "ok");
         assert_eq!(health["model"], "speaker-test");
         assert_eq!(health["type"], "speaker_embedding");
+
+        for sp in ["/status", "/v1/status"] {
+            let (code, st) = request(addr, "GET", sp, None, b"");
+            assert_eq!(code, 200, "{st}");
+            assert_eq!(st["status"], "ok");
+            assert_eq!(st["model"], "speaker-test");
+            assert_eq!(st["type"], "speaker_embedding");
+            assert_eq!(st["requests"], json!({"submitted": 0, "completed": 0, "cancelled": 0, "failed": 0}));
+        }
+        let (code, _) = request(addr, "POST", "/v1/audio/embeddings", Some("audio/wav"), b"not-a-wav");
+        assert_eq!(code, 400);
+        let (code, st) = request(addr, "GET", "/status", None, b"");
+        assert_eq!(code, 200);
+        assert_eq!(st["requests"], json!({"submitted": 1, "completed": 0, "cancelled": 0, "failed": 1}));
 
         for path in ["/v1/models", "/models"] {
             let (status, models) = request(addr, "GET", path, None, b"");

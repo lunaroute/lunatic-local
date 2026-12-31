@@ -83,6 +83,7 @@ pub fn serve_tts_http(
     serve::http::report_proxy_addr(listener.local_addr()?)?;
     let info = Arc::new(engine.info().clone());
     let engine = Arc::new(Mutex::new(engine));
+    let status = Arc::new(crate::ServiceStatus::new());
     println!(
         "serving TTS on http://{bind_addr} (model={model_name}, variant={}, sr={}, voice_cloning={}; \
          POST /v1/audio/speech, GET /v1/models, GET /health)",
@@ -95,8 +96,9 @@ pub fn serve_tts_http(
         let eng = Arc::clone(&engine);
         let inf = Arc::clone(&info);
         let mname = model_name.clone();
+        let st = Arc::clone(&status);
         std::thread::spawn(move || {
-            let _ = handle_conn(stream, &mname, &inf, &eng);
+            let _ = handle_conn(stream, &mname, &inf, &eng, &st);
         });
     }
     Ok(())
@@ -533,6 +535,7 @@ fn handle_conn(
     model_name: &str,
     info: &lunatic_tts::ModelInfo,
     engine: &Arc<Mutex<TtsEngine>>,
+    status: &crate::ServiceStatus,
 ) -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -580,6 +583,11 @@ fn handle_conn(
             "languages": info.languages,
         })
         .to_string();
+        return send_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
+    }
+
+    if method == "GET" && matches!(path, "/status" | "/v1/status") {
+        let body = status.json(model_name, "tts").to_string();
         return send_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
     }
 
@@ -674,6 +682,7 @@ fn handle_conn(
         return send_err(&mut stream, HttpErr::bad_request(e.to_string()));
     }
 
+    let mut req_guard = status.begin();
     if req.stream && req.response_format == "pcm" {
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nX-Sample-Rate: {}\r\n\
@@ -715,6 +724,7 @@ fn handle_conn(
             };
             // Emit zero-length chunked terminator ONLY on verified clean EOS with non-silent audio.
             if tm.stop_reason == StopReason::Eos && emitted_samples > 0 && rms >= 1e-4 {
+                req_guard.finish_ok();
                 let _ = stream.write_all(b"0\r\n\r\n");
                 let _ = stream.flush();
             }
@@ -741,6 +751,7 @@ fn handle_conn(
         .to_string();
         return send_response(&mut stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
     }
+    req_guard.finish_ok();
     if req.response_format == "pcm" {
         send_response(&mut stream, 200, "OK", "audio/pcm", &encode_pcm16_le(&pcm))
     } else {

@@ -39,6 +39,76 @@ pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
 }
 
+/// Server-lifetime request counters for `GET /status` (`/v1/status`) on ASR, TTS, and Voice ID servers.
+pub(crate) struct ServiceStatus {
+    started_ms: u128,
+    submitted: std::sync::atomic::AtomicU64,
+    completed: std::sync::atomic::AtomicU64,
+    failed: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct StatusGuard<'a> {
+    status: &'a ServiceStatus,
+    done: bool,
+}
+
+impl ServiceStatus {
+    pub(crate) fn new() -> Self {
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        Self {
+            started_ms,
+            submitted: std::sync::atomic::AtomicU64::new(0),
+            completed: std::sync::atomic::AtomicU64::new(0),
+            failed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn begin(&self) -> StatusGuard<'_> {
+        self.submitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        StatusGuard { status: self, done: false }
+    }
+
+    pub(crate) fn json(&self, model: &str, kind: &str) -> serde_json::Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        serde_json::json!({
+            "status": "ok",
+            "model": model,
+            "type": kind,
+            "started_ms": self.started_ms,
+            "requests": {
+                "submitted": self.submitted.load(Relaxed),
+                "completed": self.completed.load(Relaxed),
+                "cancelled": 0u64,
+                "failed": self.failed.load(Relaxed),
+            },
+            "metrics": {
+                "decode_tokens": 0u64,
+                "decode_wall_ms": 0u64,
+            },
+        })
+    }
+}
+
+impl StatusGuard<'_> {
+    pub(crate) fn finish_ok(&mut self) {
+        if !self.done {
+            self.done = true;
+            self.status.completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for StatusGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.status.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 pub const BOOL_FLAGS: &[&str] = &[
     "--help",
     "-h",

@@ -170,14 +170,13 @@ fn health(views: &Views) -> Value {
 pub(super) fn live_status_targets(r: &Registry, views: &Views) -> Vec<(String, SocketAddr)> {
     r.entries
         .values()
-        .filter(|entry| is_text(entry.kind))
         .filter_map(|entry| live_for(entry, views).map(|live| (entry.id.clone(), live.addr)))
         .collect()
 }
 
 /// Build proxy `GET /status` (`GET /v1/status`) from cold/live views plus any live child `/status`
 /// snapshots. Unloaded groups are never woken.
-/// shortcut: totals sum currently live text/decision children and reset when a pooled child is
+/// shortcut: totals sum currently live children and reset when a pooled child is
 /// evicted; upgrade by banking child `/status` snapshots on graceful group stop if needed.
 pub(super) fn status(
     r: &Registry,
