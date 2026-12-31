@@ -2203,6 +2203,19 @@ mod tests {
     }
 
     #[test]
+    fn qwen35_nvfp4_runnable_on_apple_silicon() {
+        let host = mock_mac(64.0, 48.0);
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        for id in ["qwen35-4b", "qwen35-9b", "qwen35-27b", "qwen36-35b-a3b"] {
+            let e = rows
+                .iter()
+                .find(|e| e.model.id == id && e.quant.name == "NVFP4")
+                .unwrap_or_else(|| panic!("{id}/NVFP4 must be listed on Apple Silicon"));
+            assert!(e.status.runnable(), "{id}/NVFP4 on 64 GiB Apple Silicon: {:?}", e.status);
+        }
+    }
+
+    #[test]
     fn nemotron_lightning_iq4xs_runnable_on_intel_arc() {
         let mut host = mock_mac(32.0, 23.0);
         host.matched_target_id = Some("intel-arc");

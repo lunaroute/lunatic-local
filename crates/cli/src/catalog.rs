@@ -337,10 +337,11 @@ const CUDA_HW: &[&str] = &[
 /// mirrors `cuda::qwen35::MAX_BATCH_ROWS`.
 pub const QWEN35_MAX_SLOTS: usize = 64;
 
-// Dense Qwen3.5 NVFP4 GGUF: CUDA plus Linux Vulkan (AMD RDNA 3/3.5 and Intel Arc XMX — verified
-// Qwen3.5-4B/9B native NVFP4 and Qwen3.8-27B ModelOpt F8_E4M3/NVFP4 with `.scale` companions on
-// Radeon 890M, and Qwen3.5-9B MTP NVFP4 + Qwen3.8-27B NVFP4 on Arc B390).
+// Dense Qwen3.5 NVFP4 GGUF: CUDA, Apple Silicon Metal, plus Linux Vulkan (AMD RDNA 3/3.5 and Intel
+// Arc XMX — verified Qwen3.5-4B/9B native NVFP4 and Qwen3.8-27B ModelOpt F8_E4M3/NVFP4 with `.scale`
+// companions on Radeon 890M, Arc B390, and Apple Silicon Metal via Qwen35Gpu).
 const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
+    "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -350,13 +351,12 @@ const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
     "intel-arc",
 ];
 
-// MoE Qwen3.6 NVFP4 GGUF: CUDA plus Linux Vulkan — AMD RDNA 3/3.5 (verified Qwen3.6-35B-A3B-NVFP4.gguf
-// with per-expert & shared-expert `.scale` companions on Radeon 890M) and Intel Arc XMX (verified on
-// Arc B390 with the `.scale`-free 18.35 GiB `FreedomAISVR` NVFP4 GGUF resident, and the 20.95 GiB
-// per-expert `.scale` file via NVMe MoE streaming — its sidecar pins expert params so the streamed
-// id word carries the logical expert id the per-expert scale is indexed by). HF NVFP4 dirs stay
-// CUDA-only.
+// MoE Qwen3.6 NVFP4 GGUF: CUDA, Apple Silicon Metal, plus Linux Vulkan — AMD RDNA 3/3.5 (verified
+// Qwen3.6-35B-A3B-NVFP4.gguf with per-expert & shared-expert `.scale` companions on Radeon 890M),
+// Intel Arc XMX, and Apple Silicon Metal (per-expert `.scale`, fused `ffn_gate_up_exps`, and
+// multislot parity verified via Qwen35Gpu). HF NVFP4 dirs stay CUDA-only.
 const QWEN35_MOE_NVFP4_HW: &[&str] = &[
+    "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -765,7 +765,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: QWEN35_MOE_NVFP4_HW,
-                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M), Intel Arc B390 XMX (`.scale`-free 18.35 GiB FreedomAISVR file resident: 77 tok/s decode, 1,063 tok/s prefill; 20.95 GiB `.scale` file via NVMe streaming: 18.4 tok/s decode, 755 tok/s prefill) & Blackwell/GB10",
+                notes: "nvidia/Qwen3.6-35B-A3B-NVFP4 (HF dir CUDA-only) / NVFP4 GGUF incl. per-expert .scale on Apple Silicon Metal, AMD RDNA 3.5 Vulkan (Radeon 890M), Intel Arc B390 XMX & Blackwell/GB10",
             },
             QuantEntry {
                 name: "UD-IQ2_M",
@@ -837,7 +837,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: QWEN35_DENSE_NVFP4_HW,
-                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere; GGUF incl. F8_E4M3/.scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M) and Intel Arc B390 XMX, HF dir CUDA-only",
+                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere; GGUF incl. F8_E4M3/.scale on Apple Silicon Metal, AMD RDNA 3.5 Vulkan and Intel Arc B390 XMX, HF dir CUDA-only",
             },
             QuantEntry {
                 name: "UD-IQ2_XS",
@@ -909,7 +909,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: QWEN35_DENSE_NVFP4_HW,
-                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP; GGUF verified on AMD RDNA 3.5 Vulkan (Radeon 890M, MTP accepted) and Intel Arc B390 XMX (9B MTP NVFP4, inline MTP)",
+                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP; GGUF on Apple Silicon Metal, AMD RDNA 3.5 Vulkan (Radeon 890M, MTP accepted) and Intel Arc B390 XMX (9B MTP NVFP4, inline MTP)",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -965,7 +965,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: QWEN35_DENSE_NVFP4_HW,
-                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP; GGUF verified on AMD RDNA 3.5 Vulkan (Radeon 890M)",
+                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP; GGUF on Apple Silicon Metal and AMD RDNA 3.5 Vulkan (Radeon 890M)",
             },
             QuantEntry {
                 name: "IQ4_XS",
