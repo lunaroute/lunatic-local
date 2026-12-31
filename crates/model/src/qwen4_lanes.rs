@@ -707,8 +707,7 @@ impl Qwen4Gpu {
         let bytes = self.lane_state_bytes();
         let used = || gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
         // Look before any history is given up.
-        let banks = (0..self.attn_banks.len()).filter(|&i| self.can_empty_bank(i, usize::MAX)).map(|i| &self.attn_banks[i]);
-        let freed: u64 = banks.map(|b| b.kv.size + b.pool.size - self.emptied_bank().1).sum();
+        let freed = self.reclaimable_bank_bytes(usize::MAX);
         if self.bank_cap(gpu).is_some_and(|cap| used() + bytes > cap + freed) {
             bail!("{} MiB for lanes would pass the GPU memory cap", bytes >> 20);
         }

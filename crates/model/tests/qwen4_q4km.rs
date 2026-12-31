@@ -5538,14 +5538,34 @@ fn qwen4_growing_banks_evict_instead_of_passing_the_memory_cap() -> Result<()> {
     let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_bank_cap")? else { return Ok(()) };
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
-    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 4)?;
+    // Rotate four conversations through one live sequence and its compact history banks.
+    let _env = EnvRestore::set(&[("QWEN4_FULL_BANKS", None), ("LUNATIC_SINGLE_BANK", None)]);
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 1)?;
+    eng.enable_auto_history_banks(&gpu, 4)?;
+    // A request for four auto banks can fall back to two or none. Only four can park.
+    assert!(eng.can_park(), "expected four auto banks");
+    let initial = eng.history_bank_bytes();
+    assert!(initial > 0);
+    assert_eq!(initial * 32768, eng.full_bank_bytes() * 512, "auto banks start with 512 rows");
     let allocated = || gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
     let empty = allocated();
     // A 5,000-token prompt grows its bank to 16,384 rows, half of full context. Leave room for two of those.
     let grown = eng.full_bank_bytes() / 4 / 2;
     let cap = empty + 2 * grown;
-    eng.set_bank_cap_bytes(Some(cap));
     let chats: Vec<Vec<u32>> = (0..4u32).map(|c| toy_tokens(5000, 7 + 2 * c, c)).collect();
+
+    // Try the no-room case before growing any bank. Resetting the cache keeps its capacity.
+    eng.set_bank_cap_bytes(Some(empty));
+    let mut out = Vec::new();
+    eng.generate_stream(&gpu, &chats[0], 4, None, &mut |t| {
+        out.push(t);
+        true
+    })?;
+    assert_eq!(out.len(), 4);
+    assert_eq!(eng.history_bank_bytes(), initial);
+    eng.reset_state(&gpu)?;
+
+    eng.set_bank_cap_bytes(Some(cap));
     for (c, chat) in chats.iter().enumerate() {
         assert_eq!(toy_turn(&mut eng, &gpu, chat)?, 0);
         assert!(allocated() <= cap, "chat {c}: {} bytes over the cap", allocated() - cap);
@@ -5554,14 +5574,25 @@ fn qwen4_growing_banks_evict_instead_of_passing_the_memory_cap() -> Result<()> {
     let kept: Vec<usize> = (0..4).map(|c| eng.reusable_prefix_len(&next(c))).collect();
     assert_eq!(kept, [0, 0, 5000, 5000], "the two latest chats stay");
 
-    eng.reset_state(&gpu)?;
-    eng.set_bank_cap_bytes(Some(empty));
-    let mut out = Vec::new();
-    eng.generate_stream(&gpu, &chats[0], 4, None, &mut |t| {
-        out.push(t);
-        true
-    })?;
-    assert_eq!(out.len(), 4);
+    assert_eq!(eng.history_bank_bytes(), 2 * grown + initial / 2, "two victims back at their initial size");
+
+    // Restore C after D, then D after C, so both reads must come from a bank.
+    let mut warm = Vec::new();
+    for c in 2..4 {
+        assert_eq!(eng.restore_prefix_or_reset(&gpu, &next(c), false)?, chats[c].len());
+        warm.push(eng.step_logits(&gpu, 5, chats[c].len() as u32)?.1);
+        assert!(allocated() <= cap);
+    }
+    // Match the prefill/decode boundary exactly on a cold run.
+    for (chat, logits) in chats[2..].iter().zip(warm) {
+        eng.reset_state(&gpu)?;
+        assert_eq!(eng.eval_logits(&gpu, chat)?.1, 0);
+        let (_, cold, _) = eng.step_logits(&gpu, 5, chat.len() as u32)?;
+        assert_eq!(logits.len(), cfg.vocab_size as usize);
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert!(logits.into_iter().map(f32::to_bits).eq(cold.into_iter().map(f32::to_bits)));
+    }
+    eprintln!("Qwen4 bank cap: kept {kept:?}, both restored logits matched cold");
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
