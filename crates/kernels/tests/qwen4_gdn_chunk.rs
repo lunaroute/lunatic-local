@@ -4,6 +4,11 @@
 use kernels::qwen4::*;
 use vk::{Gpu, Item};
 
+// Single-slot frame. Both GDN and split-K attention read the mode in word 6.
+fn frame(pos: usize, n_tok: usize) -> [u32; 8] {
+    [pos as u32, 0, 1, n_tok as u32, 0, 0, 0, 0]
+}
+
 #[test]
 fn qwen4_gdn_chunk_parity_and_speed() {
     let gpu = match Gpu::new() {
@@ -54,8 +59,9 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let init_st: Vec<f32> = (0..state_len).map(|i| ((i as f32) * 0.013).sin() * 0.05).collect();
 
         // Serial reference via qwen4_gdn (M=1)
-        let b_fr = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr, bytemuck::cast_slice(&[0u32, 0u32, 1u32, n_tok as u32])).unwrap();
+        let fr = frame(0, n_tok);
+        let b_fr = gpu.alloc(std::mem::size_of_val(&fr) as u64).unwrap();
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&fr)).unwrap();
         let b_st_ser = gpu.alloc((state_len * 4) as u64).unwrap();
         gpu.write_buf(&b_st_ser, bytemuck::cast_slice(&init_st)).unwrap();
         let b_qkv1 = gpu.alloc((conv_dim * 4) as u64).unwrap();
@@ -99,8 +105,9 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let (nv, nk, s, n_tok) = (32usize, 16usize, 128usize, 512usize);
         let conv_dim = 2 * nk * s + nv * s;
         let state_len = nv * s * s;
-        let b_fr = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr, bytemuck::cast_slice(&[0u32, 0u32, 1u32, n_tok as u32])).unwrap();
+        let fr = frame(0, n_tok);
+        let b_fr = gpu.alloc(std::mem::size_of_val(&fr) as u64).unwrap();
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&fr)).unwrap();
         let b_qkv = gpu.alloc((n_tok * conv_dim * 4) as u64).unwrap();
         let b_gb = gpu.alloc((n_tok * 2 * nv * 4) as u64).unwrap();
         let b_st = gpu.alloc((state_len * 4) as u64).unwrap();
@@ -139,8 +146,9 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let b_g = gpu.alloc((gate.len() * 4) as u64).unwrap(); gpu.write_buf(&b_g, bytemuck::cast_slice(&gate)).unwrap();
         let b_kv = gpu.alloc((kv_u16.len() * 2) as u64).unwrap(); gpu.write_buf(&b_kv, bytemuck::cast_slice(&kv_u16)).unwrap();
         let b_out = gpu.alloc((n_tok * n_head * hd * 2) as u64).unwrap();
-        let b_fr = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr, bytemuck::cast_slice(&[pos0 as u32, 0u32, 1u32, n_tok as u32])).unwrap();
+        let fr = frame(pos0, n_tok);
+        let b_fr = gpu.alloc(std::mem::size_of_val(&fr) as u64).unwrap();
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&fr)).unwrap();
         let p_fa = pipe_q4_qsa_fa(&gpu, &b_q, &b_g, &b_kv, &b_out, &b_fr).unwrap();
         let pc_fa = PcQ4QsaFa { layer: 0, ctx: ctx as u32, n_head: n_head as u32, n_kv: n_kv as u32, n_tokens: n_tok as u32, scale: 1.0 / (hd as f32).sqrt(), mask_stride: 0, tmask_stride: 0 };
         gpu.run_items(&[Item::Dispatch2(&p_fa, bytemuck::bytes_of(&pc_fa), (n_tok as u32).div_ceil(32), n_head as u32, false)], 1).unwrap();
@@ -180,7 +188,7 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let b_g2 = gpu.alloc((n2 * n_head * hd * 4) as u64).unwrap();
         let b_kv2 = gpu.alloc((ctx2 * 2 * n_kv * hd * 2) as u64).unwrap();
         let b_o2 = gpu.alloc((n2 * n_head * hd * 2) as u64).unwrap();
-        gpu.write_buf(&b_fr, bytemuck::cast_slice(&[0u32, 0u32, 1u32, n2 as u32])).unwrap();
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&frame(0, n2))).unwrap();
         let p_fa2 = pipe_q4_qsa_fa(&gpu, &b_q2, &b_g2, &b_kv2, &b_o2, &b_fr).unwrap();
         let pc_fa2 = PcQ4QsaFa { layer: 0, ctx: ctx2 as u32, n_head: n_head as u32, n_kv: n_kv as u32, n_tokens: n2 as u32, scale: sc, mask_stride: 0, tmask_stride: 0 };
         gpu.run_items(&[Item::Dispatch2(&p_fa2, bytemuck::bytes_of(&pc_fa2), (n2 as u32).div_ceil(32), n_head as u32, false)], 3).unwrap();
@@ -273,8 +281,9 @@ fn qwen4_gdn_chunk_parity_and_speed() {
         let b_sc = gpu.alloc(((n_tok * max_pool * 2).max(n_tok.div_ceil(4) * 2049 * 4)) as u64).unwrap();
         let b_sel = gpu.alloc((n_tok * top_blk * 4) as u64).unwrap();
         let b_out = gpu.alloc((n_tok * n_head * hd * 2) as u64).unwrap();
-        let b_fr = gpu.alloc(16).unwrap();
-        gpu.write_buf(&b_fr, bytemuck::cast_slice(&[pos0 as u32, 0u32, 1u32, n_tok as u32])).unwrap();
+        let fr = frame(pos0, n_tok);
+        let b_fr = gpu.alloc(std::mem::size_of_val(&fr) as u64).unwrap();
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&fr)).unwrap();
 
         let p_sc    = pipe_q4_qsa_idx(&gpu, 0, &b_iq, &b_kp, &b_sc, &b_sel, &b_fr).unwrap();
         let p_top   = pipe_q4_qsa_idx(&gpu, 1, &b_iq, &b_kp, &b_sc, &b_sel, &b_fr).unwrap();

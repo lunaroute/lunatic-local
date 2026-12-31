@@ -488,7 +488,9 @@ fn other_steps_take_16_tokens() {
     q4("recurrent output norm", Q4_OP_GDN_NORM_GATE_Q, [32 * 128, 96 * 128, 0, 32 * 32, 32 * 4, 0], [0, 0, 128, 0, 0, 1], 32, [128, 32, 64 * 128, 96 * 128, 0], eps);
     // The joining of attention's parts reads scores and sums that are never negative; its odd words here are tame enough.
     let pc = PcQ4QsaDecXmx { layer: 0, ctx: 1024, n_head: 16, n_kv: 2, top_blk: 512, split_k: 8, scale: 1.0 / 16.0 };
-    check("attention's parts", [16 * 256, 8 * 16 * 256, 8 * 16 * 2, 16 * 64, 16 * 8, 0], [0, 0, 0, 0, 0, 16], 16, bytemuck::bytes_of(&pc).to_vec(), &|_, b| {
+    check("attention's parts", [16 * 256, 8 * 16 * 256, 8 * 16 * 2, 16 * 64, 16 * 8, 0], [0, 0, 0, 0, 0, 16], 16, bytemuck::bytes_of(&pc).to_vec(), &|m, b| {
+        // A random mode word can enable multislot and skip tokens 8..16.
+        g.write_buf(&b[5], bytemuck::cast_slice(&frame(0, m as usize, false))).unwrap();
         pipe_q4_qsa_dec_xmx(&g, 1, true, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]).unwrap()
     });
     let v = 5000usize;

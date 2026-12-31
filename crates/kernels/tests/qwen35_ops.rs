@@ -376,11 +376,13 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         let b_pml = gpu.alloc((sk * nh * 2 * 4) as u64).unwrap();
         let b_oq8 = gpu.alloc((nh * hd) as u64).unwrap();
         let b_osa = gpu.alloc((nh * (hd / 32) * 4) as u64).unwrap();
-        let b_fr = gpu.alloc(16).unwrap();
+        // Split-K attention reads the mode in frame[6] even for a single slot.
+        let frame = [(seq_len - 1) as u32, 0, 1, 0, 0, 0, 0, 0];
+        let b_fr = gpu.alloc(std::mem::size_of_val(&frame) as u64).unwrap();
         gpu.write_buf(&b_q, bytemuck::cast_slice(&q)).unwrap();
         gpu.write_buf(&b_g, bytemuck::cast_slice(&gate)).unwrap();
         gpu.write_buf(&b_kv, bytemuck::cast_slice(&kv_u32)).unwrap();
-        gpu.write_buf(&b_fr, bytemuck::cast_slice(&[(seq_len - 1) as u32, 0, 1, 0])).unwrap();
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&frame)).unwrap();
 
         let p0 = pipe_q4_qsa_dec_xmx(&gpu, 0, true, &b_q, &b_kv, &dummy, &b_po, &b_pml, &b_fr).unwrap();
         let p1 = pipe_q4_qsa_dec_xmx(&gpu, 1, true, &b_g, &b_po, &b_pml, &b_oq8, &b_osa, &b_fr).unwrap();
