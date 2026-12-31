@@ -1,4 +1,4 @@
-//! Multislot decode (`frame[6]` bit `0x04000000`, Linux Vulkan only) parity tests.
+//! Multislot decode (`frame[6]` bit `0x04000000`, Vulkan & macOS Metal) parity tests.
 //!
 //! With the bit set each row `m` of a batched decode pass is an independent sequence: its logical
 //! position is `frame[16 + m]`, its KV/index/state slot is `frame[24 + m]`, and `frame[13..16]` hold
@@ -492,4 +492,150 @@ fn multislot_splitk_decode_attention_matches_single_rows() {
     assert_eq!(oq8_ms, oq8_base, "split-K decode multislot q8 mismatch (kv_q8={kv_q8})");
     assert_eq!(osa_ms, osa_base, "split-K decode multislot scale mismatch (kv_q8={kv_q8})");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn multislot_qsa_nvfp4_kv_matches_single_sequence_runs() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let dummy = gpu.alloc(16).unwrap();
+    let (ctx, n_head, n_kv, hd, n_rot, sk) = (32u32, 8u32, 1u32, 256u32, 64u32, 8usize);
+    let head_u32 = Qwen4KvFmt::Nvfp4.head_u32(hd as usize); // 36
+    let slot_stride = 2 * n_kv as usize * head_u32;
+    let kv_region = ctx as usize * slot_stride;
+    let q_blks = (n_head as usize / n_kv as usize).div_ceil(8);
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    let norms: Vec<f32> = (0..2 * hd as usize).map(|i| 0.8 + 0.001 * i as f32).collect();
+    let b_norms = upload_f32(&gpu, &norms);
+
+    // 3 slots (2 active at different lengths + 1 inactive), writing via QSA_OP_PREP (NVFP4 KV)
+    // and reading via both QSA_OP_ATTN_GATE_Q and pipe_q4_qsa_dec_xmx (NVFP4 KV).
+    let b_kv_ms = gpu.alloc((3 * kv_region * 4) as u64).unwrap();
+    zero_buf(&gpu, &b_kv_ms);
+    let b_qg = gpu.alloc((3 * n_head as usize * 2 * hd as usize * 4) as u64).unwrap();
+    let b_ki = gpu.alloc((3 * n_kv as usize * hd as usize * 4) as u64).unwrap();
+    let b_vi = gpu.alloc((3 * n_kv as usize * hd as usize * 4) as u64).unwrap();
+    let b_q = gpu.alloc((3 * n_head as usize * hd as usize * 4) as u64).unwrap();
+    let b_gate = gpu.alloc((3 * n_head as usize * hd as usize * 4) as u64).unwrap();
+    let b_oq8 = gpu.alloc((3 * n_head as usize * hd as usize) as u64).unwrap();
+    let b_osa = gpu.alloc((3 * n_head as usize * (hd as usize / 32) * 4) as u64).unwrap();
+    let b_po = gpu.alloc((3 * sk * n_head as usize * hd as usize * 4) as u64).unwrap();
+    let b_pml = gpu.alloc((3 * sk * n_head as usize * 2 * 4) as u64).unwrap();
+    let b_fr = gpu.alloc(32 * 4).unwrap();
+
+    let p_prep_ms = pipe_q4_qsa_kv(&gpu, QSA_OP_PREP, 3, Qwen4KvFmt::Nvfp4, &b_qg, &b_ki, &b_vi, &b_norms, &b_q, &b_gate, &b_kv_ms, &b_fr).unwrap();
+    let p_attn_ms = pipe_q4_qsa_kv(&gpu, QSA_OP_ATTN_GATE_Q, 3, Qwen4KvFmt::Nvfp4, &b_q, &b_gate, &b_kv_ms, &dummy, &dummy, &b_fr, &b_oq8, &b_osa).unwrap();
+    let p_dec0_ms = pipe_q4_qsa_dec_xmx(&gpu, 0, Qwen4KvFmt::Nvfp4, &b_q, &b_kv_ms, &dummy, &b_po, &b_pml, &b_fr).unwrap();
+    let p_dec1_ms = pipe_q4_qsa_dec_xmx(&gpu, 1, Qwen4KvFmt::Nvfp4, &b_gate, &b_po, &b_pml, &b_oq8, &b_osa, &b_fr).unwrap();
+
+    let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: 0, ctx, n_head, n_kv, hd, n_rot, top_blk: 0, f0: 1e-6, f1: 10000.0 };
+    let pc_attn = PcQ4Qsa { op: QSA_OP_ATTN_GATE_Q, layer: 0, ctx, n_head, n_kv, hd, n_rot, top_blk: 0x7FFF_FFFF, f0: scale, f1: 0.0 };
+    let pc_dec = PcQ4QsaDecXmx { layer: 0, ctx, n_head, n_kv, top_blk: 0x7FFF_FFFF, split_k: sk as u32, scale };
+
+    // Populate slot 0 (positions 0..6) and slot 1 (positions 0..10) with active m_lim = 2 (row 2 inactive).
+    let mut kv_ref = [vec![0u32; kv_region], vec![0u32; kv_region]];
+    let mut oq8_attn_ref = Vec::new();
+    let mut oq8_dec_ref = Vec::new();
+    let mut q_final = vec![0.0f32; 3 * n_head as usize * hd as usize];
+    let mut g_final = vec![0.0f32; 3 * n_head as usize * hd as usize];
+
+    for step in 0..10u32 {
+        let active = if step < 6 { 2usize } else { 1usize };
+        let positions: Vec<u32> = if active == 2 { vec![step, step] } else { vec![step] };
+        let slots: Vec<u32> = if active == 2 { vec![0, 1] } else { vec![1] };
+        let mut qg = vec![0.0f32; 3 * n_head as usize * 2 * hd as usize];
+        let mut ki = vec![0.0f32; 3 * n_kv as usize * hd as usize];
+        let mut vi = vec![0.0f32; 3 * n_kv as usize * hd as usize];
+        for r in 0..3 {
+            let salt = (step as usize * 17 + r * 53) as f32;
+            for i in 0..n_head as usize * 2 * hd as usize {
+                qg[r * n_head as usize * 2 * hd as usize + i] = ((i as f32 + salt) * 0.017).sin();
+            }
+            for i in 0..n_kv as usize * hd as usize {
+                ki[r * n_kv as usize * hd as usize + i] = ((i as f32 + salt) * 0.023).cos();
+                vi[r * n_kv as usize * hd as usize + i] = ((i as f32 + salt) * 0.031).sin();
+            }
+        }
+        gpu.write_buf(&b_qg, bytemuck::cast_slice(&qg)).unwrap();
+        gpu.write_buf(&b_ki, bytemuck::cast_slice(&ki)).unwrap();
+        gpu.write_buf(&b_vi, bytemuck::cast_slice(&vi)).unwrap();
+        let fw = ms_frame_words(active, ctx, ctx / 4, 4096, &positions, &slots);
+        gpu.write_buf(&b_fr, bytemuck::cast_slice(&fw)).unwrap();
+        gpu.run_items(&[
+            Item::Dispatch2(&p_prep_ms, bytemuck::bytes_of(&pc_prep), n_head + n_kv, 3, false),
+        ], 1).unwrap();
+
+        // Mirror the exact same writes into single-sequence buffers for slots 0 and 1.
+        for (r, &sl) in slots.iter().enumerate() {
+            let s = sl as usize;
+            let b_kv1 = gpu.alloc((kv_region * 4) as u64).unwrap();
+            gpu.write_buf(&b_kv1, bytemuck::cast_slice(&kv_ref[s])).unwrap();
+            let b_qg1 = upload_f32(&gpu, &qg[r * n_head as usize * 2 * hd as usize..(r + 1) * n_head as usize * 2 * hd as usize]);
+            let b_ki1 = upload_f32(&gpu, &ki[r * n_kv as usize * hd as usize..(r + 1) * n_kv as usize * hd as usize]);
+            let b_vi1 = upload_f32(&gpu, &vi[r * n_kv as usize * hd as usize..(r + 1) * n_kv as usize * hd as usize]);
+            let b_q1 = gpu.alloc((n_head as usize * hd as usize * 4) as u64).unwrap();
+            let b_g1 = gpu.alloc((n_head as usize * hd as usize * 4) as u64).unwrap();
+            let fr1 = plain_frame(&gpu, positions[r], 0, 1);
+            let p1 = pipe_q4_qsa_kv(&gpu, QSA_OP_PREP, 1, Qwen4KvFmt::Nvfp4, &b_qg1, &b_ki1, &b_vi1, &b_norms, &b_q1, &b_g1, &b_kv1, &fr1).unwrap();
+            gpu.run_items(&[Item::Dispatch2(&p1, bytemuck::bytes_of(&pc_prep), n_head + n_kv, 1, false)], 1).unwrap();
+            kv_ref[s] = read_u32(&gpu, &b_kv1, kv_region);
+            if (s == 0 && step == 5) || (s == 1 && step == 9) {
+                q_final[s * n_head as usize * hd as usize..(s + 1) * n_head as usize * hd as usize]
+                    .copy_from_slice(&read_f32(&gpu, &b_q1, n_head as usize * hd as usize));
+                g_final[s * n_head as usize * hd as usize..(s + 1) * n_head as usize * hd as usize]
+                    .copy_from_slice(&read_f32(&gpu, &b_g1, n_head as usize * hd as usize));
+            }
+        }
+    }
+
+    // Slot 2 (inactive) must remain untouched (all zeros); slots 0 & 1 must match single-seq KV bit-for-bit.
+    let kv_all = read_u32(&gpu, &b_kv_ms, 3 * kv_region);
+    assert_eq!(&kv_all[0..kv_region], &kv_ref[0][..], "NVFP4 KV slot 0 mismatch");
+    assert_eq!(&kv_all[kv_region..2 * kv_region], &kv_ref[1][..], "NVFP4 KV slot 1 mismatch");
+    assert!(kv_all[2 * kv_region..3 * kv_region].iter().all(|&w| w == 0), "NVFP4 KV inactive slot 2 mutated");
+
+    // Now run both QSA_OP_ATTN_GATE_Q and pipe_q4_qsa_dec_xmx at different positions (5 and 9) in one multislot wave.
+    gpu.write_buf(&b_q, bytemuck::cast_slice(&q_final)).unwrap();
+    gpu.write_buf(&b_gate, bytemuck::cast_slice(&g_final)).unwrap();
+    let fw = ms_frame_words(2, ctx, ctx / 4, 4096, &[5, 9], &[0, 1]);
+    gpu.write_buf(&b_fr, bytemuck::cast_slice(&fw)).unwrap();
+    zero_buf(&gpu, &b_oq8);
+    zero_buf(&gpu, &b_osa);
+    gpu.run_items(&[Item::Dispatch2(&p_attn_ms, bytemuck::bytes_of(&pc_attn), n_head, 3, false)], 1).unwrap();
+    let oq8_attn_ms = read_u32(&gpu, &b_oq8, 2 * (n_head as usize * hd as usize) / 4);
+
+    zero_buf(&gpu, &b_oq8);
+    zero_buf(&gpu, &b_osa);
+    gpu.run_items(&[
+        Item::Dispatch2(&p_dec0_ms, bytemuck::bytes_of(&pc_dec), sk as u32, (3 * n_kv as usize * q_blks) as u32, false),
+        Item::Dispatch2(&p_dec1_ms, bytemuck::bytes_of(&pc_dec), n_head, 3, true),
+    ], 1).unwrap();
+    let oq8_dec_ms = read_u32(&gpu, &b_oq8, 2 * (n_head as usize * hd as usize) / 4);
+
+    for (s, pos) in [(0usize, 5u32), (1usize, 9u32)] {
+        let b_kv1 = gpu.alloc((kv_region * 4) as u64).unwrap();
+        gpu.write_buf(&b_kv1, bytemuck::cast_slice(&kv_ref[s])).unwrap();
+        let b_q1 = upload_f32(&gpu, &q_final[s * n_head as usize * hd as usize..(s + 1) * n_head as usize * hd as usize]);
+        let b_g1 = upload_f32(&gpu, &g_final[s * n_head as usize * hd as usize..(s + 1) * n_head as usize * hd as usize]);
+        let b_oq8_1 = gpu.alloc((n_head as usize * hd as usize) as u64).unwrap();
+        let b_osa_1 = gpu.alloc((n_head as usize * (hd as usize / 32) * 4) as u64).unwrap();
+        let b_po1 = gpu.alloc((sk * n_head as usize * hd as usize * 4) as u64).unwrap();
+        let b_pml1 = gpu.alloc((sk * n_head as usize * 2 * 4) as u64).unwrap();
+        let fr1 = plain_frame(&gpu, pos, 0, 1);
+
+        let pa = pipe_q4_qsa_kv(&gpu, QSA_OP_ATTN_GATE_Q, 1, Qwen4KvFmt::Nvfp4, &b_q1, &b_g1, &b_kv1, &dummy, &dummy, &fr1, &b_oq8_1, &b_osa_1).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pa, bytemuck::bytes_of(&pc_attn), n_head, 1, false)], 1).unwrap();
+        oq8_attn_ref.extend(read_u32(&gpu, &b_oq8_1, (n_head as usize * hd as usize) / 4));
+
+        let pd0 = pipe_q4_qsa_dec_xmx(&gpu, 0, Qwen4KvFmt::Nvfp4, &b_q1, &b_kv1, &dummy, &b_po1, &b_pml1, &fr1).unwrap();
+        let pd1 = pipe_q4_qsa_dec_xmx(&gpu, 1, Qwen4KvFmt::Nvfp4, &b_g1, &b_po1, &b_pml1, &b_oq8_1, &b_osa_1, &fr1).unwrap();
+        gpu.run_items(&[
+            Item::Dispatch2(&pd0, bytemuck::bytes_of(&pc_dec), sk as u32, (n_kv as usize * q_blks) as u32, false),
+            Item::Dispatch2(&pd1, bytemuck::bytes_of(&pc_dec), n_head, 1, true),
+        ], 1).unwrap();
+        oq8_dec_ref.extend(read_u32(&gpu, &b_oq8_1, (n_head as usize * hd as usize) / 4));
+    }
+    assert_eq!(oq8_attn_ms, oq8_attn_ref, "NVFP4 KV multislot QSA_OP_ATTN_GATE_Q mismatch");
+    assert_eq!(oq8_dec_ms, oq8_dec_ref, "NVFP4 KV multislot split-K decode mismatch");
 }

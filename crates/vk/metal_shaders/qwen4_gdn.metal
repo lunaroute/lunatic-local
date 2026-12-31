@@ -145,6 +145,23 @@ kernel void main0(
     for (uint r = 0u; r < 8u; ++r) {
         uint j = j_start + r;
         uint r_off4 = head_base4 + j * s4 + lane;
+        if ((rmode & 0x04000000u) != 0u) {
+            for (uint m = 0u; m < m_lim; ++m) {
+                uint idx_m = fr[24u + m] * snap_stride4 + r_off4;
+                float4 st_m = st_f16 ? float4(st_h4[idx_m]) : st4[idx_m];
+                st_m *= d_m[m];
+                float dk = simd_sum(dot(st_m, k_m[m]));
+                float dl = (simd_shuffle(v_m[m], ushort(r)) - dk) * b_m[m];
+                st_m = fma(k_m[m], dl, st_m);
+                if (!state_only) {
+                    float dq = simd_sum(dot(st_m, q_m[m])) * scale;
+                    if (lane == r) o_m[m] = dq;
+                }
+                if (st_f16) st_h4[idx_m] = half4(clamp(st_m, -65504.0f, 65504.0f));
+                else        st4[idx_m]   = st_m;
+            }
+            continue;
+        }
         uint src_idx = src_slot * snap_stride4 + r_off4;
         float4 st = st_f16 ? float4(st_h4[src_idx]) : st4[src_idx];
 

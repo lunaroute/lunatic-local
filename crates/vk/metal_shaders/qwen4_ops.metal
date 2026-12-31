@@ -42,6 +42,8 @@ constexpr constant uint Q4_OP_PACK_TAP_F16       = 22u;
 constexpr constant uint Q4_OP_DF2_SWIGLU_F16     = 23u;
 constexpr constant uint Q4_OP_DF2_INIT_BLOCK     = 24u;
 constexpr constant uint Q4_OP_F16_TO_Q8          = 25u;
+constexpr constant uint Q4_RMODE_MULTISLOT       = 0x04000000u;
+constexpr constant uint Q4_MS_SLOT_OFF           = 24u;
 constexpr constant uint Q4_OP_MOE_COMBINE_NORM_Q = 26u;
 constexpr constant uint Q4_OP_HC_UP_GATE_MIX_Q   = 27u;
 constexpr constant uint Q4_OP_TREE_COMPACT_KV    = 28u;
@@ -600,6 +602,22 @@ kernel void main0(
             #undef Q4_NIB
             return;
         }
+        if ((rmode & Q4_RMODE_MULTISLOT) != 0u) {
+            for (uint m = 0u; m < m_lim; ++m) {
+                uint sso_m = b5u[Q4_MS_SLOT_OFF + m] * pc.a1 + so;
+                float a0 = b2f[sso_m + 0u], a1 = b2f[sso_m + 1u], a2 = b2f[sso_m + 2u];
+                float a3 = b2f[sso_m + 3u], a4 = b2f[sso_m + 4u], a5 = b2f[sso_m + 5u];
+                float a6 = b2f[sso_m + 6u], a7 = b2f[sso_m + 7u], a8 = b2f[sso_m + 8u];
+                float x = b0f[m * ch + c];
+                float acc = a0 * w0 + a3 * w1 + a6 * w2 + x * w3;
+                float co = acc / (1.0f + exp(-acc));
+                b4f[m * ch + c] += b3f[m * ch + c] + co;
+                b2f[sso_m + 0u] = a1; b2f[sso_m + 1u] = a2; b2f[sso_m + 2u] = a3;
+                b2f[sso_m + 3u] = a4; b2f[sso_m + 4u] = a5; b2f[sso_m + 5u] = a6;
+                b2f[sso_m + 6u] = a7; b2f[sso_m + 7u] = a8; b2f[sso_m + 8u] = x;
+            }
+            return;
+        }
         float h0 = b2f[sso + 0u], h1 = b2f[sso + 1u], h2 = b2f[sso + 2u];
         float h3 = b2f[sso + 3u], h4 = b2f[sso + 4u], h5 = b2f[sso + 5u];
         float h6 = b2f[sso + 6u], h7 = b2f[sso + 7u], h8 = b2f[sso + 8u];
@@ -678,6 +696,17 @@ kernel void main0(
                 b3f[m * ch + c] = y / (1.0f + exp(-y));
             }
             #undef Q4_NIB
+            return;
+        }
+        if ((rmode & Q4_RMODE_MULTISLOT) != 0u) {
+            for (uint m = 0u; m < m_lim; ++m) {
+                uint sso_m = b5u[Q4_MS_SLOT_OFF + m] * pc.a3 + so;
+                float a0 = b2f[sso_m], a1 = b2f[sso_m + 1u], a2 = b2f[sso_m + 2u];
+                float x = b0f[m * pc.a2 + c];
+                float y = a0 * w0 + a1 * w1 + a2 * w2 + x * w3;
+                b3f[m * ch + c] = y / (1.0f + exp(-y));
+                b2f[sso_m] = a1; b2f[sso_m + 1u] = a2; b2f[sso_m + 2u] = x;
+            }
             return;
         }
         uint path_lo = (tree_mode && replay_commit) ? b5u[12] : 0u;

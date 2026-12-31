@@ -36,6 +36,9 @@ constexpr constant uint SD2 = 130u;
 constexpr constant uint SDH = 260u;
 constexpr constant uint SCH = 36u;
 constexpr constant uint SCF = 34u;
+constexpr constant uint Q4_RMODE_MULTISLOT = 0x04000000u;
+constexpr constant uint Q4_MS_POS_OFF      = 16u;
+constexpr constant uint Q4_MS_SLOT_OFF     = 24u;
 
 constant half NVFP4_LUT_XMX[16] = {
      0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
@@ -112,6 +115,8 @@ kernel void main0(
     uint h = tgid.x;
     uint tok_m = tgid.y;
     uint sk = pc.split_k;
+    if ((b5u[6] & Q4_RMODE_MULTISLOT) != 0u
+        && tok_m >= (((b5u[6] & 0xFFu) > 0u) ? min(8u, b5u[6] & 0xFFu) : 8u)) { return; }
 
     float m_tot = -3.4e38f;
     float ms[8];
@@ -200,13 +205,15 @@ kernel void main0(
     uint gqa_n = min(8u, gqa - q_blk * 8u);
     uint pos0 = b5u[0];
     bool is_tree = (b5u[6] & 0x08000000u) != 0u;
+    bool ms = (b5u[6] & Q4_RMODE_MULTISLOT) != 0u;
     uint m_lim_t = ((b5u[6] & 0xFFu) > 0u) ? min(16u, b5u[6] & 0xFFu) : 8u;
+    if (ms && tok_m >= m_lim_t) { return; }
     uint anc_mask = is_tree
         ? ((m_lim_t <= 8u)
             ? (((tok_m < 4u ? b5u[10] : b5u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu)
             : ((b5u[16u + (tok_m >> 1u)] >> ((tok_m & 1u) * 16u)) & 0xFFFFu))
         : 0xFFFFu;
-    uint q_pos = is_tree ? (pos0 + m_lim_t - 1u) : (pos0 + tok_m);
+    uint q_pos = ms ? b5u[Q4_MS_POS_OFF + tok_m] : (is_tree ? (pos0 + m_lim_t - 1u) : (pos0 + tok_m));
     uint n_pool = is_tree ? (pos0 >> 2u) : ((q_pos + 1u) >> 2u);
     bool is_sparse = n_pool > pc.top_blk;
 
@@ -237,7 +244,8 @@ kernel void main0(
 
     uint head_u32 = (KV_FMT == 2u) ? 36u : ((KV_FMT == 1u) ? 68u : HD2);
     uint slot_stride = 2u * pc.n_kv * head_u32;
-    uint kv_layer_base = pc.layer * pc.ctx * slot_stride;
+    uint kv_layer = ms ? (b5u[Q4_MS_SLOT_OFF + tok_m] * b5u[13] + pc.layer * pc.ctx) : (pc.layer * pc.ctx);
+    uint kv_layer_base = kv_layer * slot_stride;
 
     // Load up to 8 GQA query heads (2 heads per sg across 4 sgs)
     #pragma unroll
