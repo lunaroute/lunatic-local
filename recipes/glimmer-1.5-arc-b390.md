@@ -285,7 +285,9 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   128 tokens (half the weight/param global loads per output). Kernel A/B (`gemm_kq_xmx_q4k_t128_bench`,
   bit-identical): `19968×6656×256` 5.19 → 3.84 ms (1.35×), `19968×6656×1024` 20.75 → 16.15 ms
   (1.29×), `6656×19968×256` 1.05×, `4096×6656×96` 0.96×. End to end on a 651-token fresh prompt
-  (A–B–A–B): **2,636–2,789 ms vs 3,608–3,881 ms (1.36–1.39×)**, greedy output identical.
+  (A–B–A–B): **2,636–2,789 ms vs 3,608–3,881 ms (1.36–1.39×)**, greedy output identical. A
+  256-token tile (WG 512) was benched and rejected: within noise of t128 on the wide shapes and
+  slower at small chunks (`4096×6656×96` 0.72×; see the DFlash-2 spec).
   Caveat: this laptop's `xe` `power_profile` is
   `power_saving`, so the iGPU boosts to 2500 MHz for only ~5 s before settling at 900 MHz; absolute
   timings swing ~3× between runs (fresh 815-token prompt ranged 4.95–26.9 s) — compare paired or

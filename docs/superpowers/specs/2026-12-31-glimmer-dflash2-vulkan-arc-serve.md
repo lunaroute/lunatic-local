@@ -145,7 +145,14 @@ propose is at ~79 GB/s over 1.8 GiB drafter + shortlist (~7 ms above its floor);
 Prefill on Arc now runs the 64-row × 128-token XMX tile with the token-tile-major grid. Remaining
 prefill levers measured: `qwen4_mm` Q4_K F16 128×256 is 1.21–1.81× faster than `gemm_kq_xmx` on
 the wide-N `q`/`ff_gate` shapes but ~1.0× on `o`/`ff_down`; the `gemm_kq_xmx` epilogue already
-writes coalesced (no change). A 256-token tile (WG 512) was not tested; `hunyuan_gpu.rs`
+writes coalesced (no change). **Rejected: a 256-token tile** (`-DXMX_T256=1`, WG 512 = 4 row × 8
+token subgroups, ~28 KiB shared) was built and benched against t64/t128: t256 ≈ t128 within the
+±10–15 % paired spread (`19968×6656×256` 1.23–1.42× vs t64 against t128's 1.30–1.32×,
+`19968×6656×512` 1.04–1.22× vs 1.05–1.15×, `6144×2048×512` 1.08–1.30× vs 1.11–1.26×) and clearly
+worse at small or 256-multiple chunks (`4096×6656×96` 0.71–0.73×, `4096×6656×256` 0.84–1.15×,
+`4096×6656×768` 0.96–0.99×, `19968×6656×1024` 1.04× vs t128 1.06–1.21×): the 512-thread workgroup
+costs occupancy and one token tile loses the token-tile-major L2 reuse. The variant was removed
+(output was bit-identical to t64/t128 in both runs). `hunyuan_gpu.rs`
 (`HY_PF_CHUNK = 512`, row-major `pad = 0`) and `inkling_gpu.rs` also use `pipe_gemm_kq` on Xe and
 could take the same t128 pipe. Note this laptop's `xe` GPU `power_profile` reads `power_saving`
 (`powerprofilesctl` is `performance`, but the driver node is root-only: 2500 MHz boost for ~5 s,

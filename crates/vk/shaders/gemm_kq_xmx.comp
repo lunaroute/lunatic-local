@@ -24,7 +24,9 @@
 // `-DXMX_T128=1` builds the 128-token variant (WG 256 = 4 rows x 4 token subgroups); each
 // subgroup still covers 16 rows x 32 tokens with the same 32 f32 accumulators per thread, but
 // one 64-row weight tile now serves 128 tokens so the global weight/param loads halve per
-// output and the shared `sh_a`/`sh_sa`/`sh_asum2` tiles double.
+// output and the shared `sh_a`/`sh_sa`/`sh_asum2` tiles double. (A 256-token / WG 512 variant
+// was benched and rejected: within noise of t128 and slower at small chunks — see the Glimmer
+// DFlash-2 spec.)
 #ifdef XMX_T128
 const uint NTS = 4u; // token subgroups along N (32 tokens each)
 layout(local_size_x = 256) in;

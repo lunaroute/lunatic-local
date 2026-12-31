@@ -442,7 +442,8 @@ fn gemm_kq_xmx_q4k_t128_bench() {
     }
     let iters = 5u32;
     for &(m, k, n) in &[
-        (4096usize, 6656usize, 96usize),
+        (6144usize, 2048usize, 512usize),
+        (4096, 6656, 96),
         (4096, 6656, 256),
         (19968, 6656, 256),
         (6656, 19968, 256),
@@ -486,16 +487,16 @@ fn gemm_kq_xmx_q4k_t128_bench() {
         // Two alternating rounds: the GPU power profile drifts, so compare paired samples.
         let (s64a, a) = time(&px, (n as u32).div_ceil(64));
         let (s128a, b) = time(&px128, (n as u32).div_ceil(128));
-        let (s128b, _) = time(&px128, (n as u32).div_ceil(128));
         let (s64b, a2) = time(&px, (n as u32).div_ceil(64));
+        let (s128b, _) = time(&px128, (n as u32).div_ceil(128));
         assert!(a == b && a == a2, "t128 output differs from t64 at m={m} k={k} n={n}");
         let flops = 2.0 * m as f64 * k as f64 * n as f64;
         let r64 = (s64a + s64b) / 2.0;
         let r128 = (s128a + s128b) / 2.0;
         eprintln!(
-            "Q4_K {m:5}x{k:5}x{n:4}: t64 {:.2} ms ({:.2} TF/s; {:.2}/{:.2}) | t128 {:.2} ms ({:.2} TF/s; {:.2}/{:.2}) | {:.2}x",
-            r64 * 1e3, flops / r64 / 1e12, s64a * 1e3, s64b * 1e3,
-            r128 * 1e3, flops / r128 / 1e12, s128a * 1e3, s128b * 1e3, r64 / r128
+            "Q4_K {m:5}x{k:5}x{n:4}: t64 {:.2} ms ({:.2} TF/s) | t128 {:.2} ms ({:.2} TF/s; {:.2}x) | {:.2}/{:.2} vs {:.2}/{:.2} ms",
+            r64 * 1e3, flops / r64 / 1e12, r128 * 1e3, flops / r128 / 1e12, r64 / r128,
+            s64a * 1e3, s64b * 1e3, s128a * 1e3, s128b * 1e3
         );
     }
 }
