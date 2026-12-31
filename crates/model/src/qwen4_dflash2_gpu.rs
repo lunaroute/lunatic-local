@@ -2852,7 +2852,7 @@ impl Qwen4DFlash2Gpu {
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
                 meta.push((p_lm, lm_gx, 1, 1, lm_bar));
                 labels.push("lm_head");
-            } else if gpu.coop_mat_i8_rdna3 && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
+            } else if (gpu.coop_mat_i8_rdna3 || gpu.coop_mat_i8_xmx) && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
                 let (kq_fmt, cb, pb) = kq_layout(lm_fmt).unwrap();
                 let has_asum = u32::from(lm_fmt == Q4_MM_Q4K);
                 let pq = push_pipe(
@@ -2873,7 +2873,10 @@ impl Qwen4DFlash2Gpu {
                 meta.push((pq, (h / 256) as u32, bs32, 1, true));
                 labels.push("lm_f16_to_q8");
                 let nb = (h / 256) as u32;
-                let nr = if has_asum == 1 && bs32 <= 8 && sl_len >= 1024 { 2u32 } else { 1u32 };
+                // `nr = 2` wins at the 16-token propose batch on Intel Xe too (same rule as the
+                // drafter projections: 2 rows/WG at bs <= 16).
+                let nr_max = if gpu.coop_mat_i8_xmx { 16 } else { 8 };
+                let nr = if has_asum == 1 && bs32 <= nr_max && sl_len >= 1024 { 2u32 } else { 1u32 };
                 let bufs = [
                     &keep[i_lm_codes], &keep[i_lm_params], &keep[i_blk_q8], &keep[i_blk_sa],
                     &keep[i_logits], &keep[i_logits], &keep[i_logits], &keep[i_logits],

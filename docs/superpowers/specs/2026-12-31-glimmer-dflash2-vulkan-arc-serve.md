@@ -139,9 +139,23 @@ once per 64-token tile (even from L2), so every output re-pays the weight/param 
 
 ## Remaining headroom
 
-Verify is at ~95 GB/s ≈ 93 % of the 102 GB/s streaming ceiling for one 15.7 GiB weight pass;
-propose is at ~79 GB/s over 1.8 GiB drafter + shortlist (~7 ms above its floor); the tap commit
-(K/V via `qwen4_mm`, ~7 ms, ~3.5 %) and the propose tail are the only parts left in the round.
+Verify is at ~93 GB/s ≈ 91 % of the 102 GB/s streaming ceiling for one 15.7 GiB weight pass;
+propose is at ~75 GB/s over the 1.8 GiB drafter + 368 MB shortlist head, and the tap commit
+(K/V via `qwen4_mm`, ~6–8 ms) is the only other GPU tail.
+
+**Round-tail sweep (2026-12-31, `main` `d13bfb7b`).** Per-round medians on a 512-token code prompt
+(113 rounds, 4.5 tok/round): propose 33.7 ms (GPU submit 32.7), verify 169.8, commit 8.1, tap copy
+0.2, compact 0.0, shortlist observe 0 (mean 1.9, spikes to 25 ms when a token is missing from the
+shortlist); the round is ~215 ms. **Kept:** the 98,304-row `Q4_K` shortlist LM head (368 MB) now
+takes the coalesced dp4a `gemv_kq` path on Xe too (`coop_mat_i8_xmx`, `nr = 2` at the 16-token
+batch; previously RDNA-only, Xe fell through to F16 `qwen4_mm`): propose GPU `32.7 → 31.0 ms`
+(A–B–A–B, two prompts), rounds and tokens identical (265 rounds, 3.86 tok/round) so acceptance is
+unchanged. **Rejected** (same prompt): BF16 `conv_proj`/`selector_hidden` via `Q4_OP_GEMV_BF16` on
+Xe (propose +1.4 ms), `NR = 4` for the Q4_K GEMV (propose +3.5 ms), commit fc/KV through the
+coalesced dp4a path (commit `8.1 → 2.1 ms` but activation int8 quantization drops acceptance
+`3.86 → 3.66 tok/round` → +14 rounds ≈ +2.9 s > 1.1 s saved), BF16 `conv_proj` `BM = 32` (within
+noise; a skip-probe puts all ten BF16 conv_proj GEMMs at only ~3.9 ms of propose), and the drafter
+Q4_K on the verify dp4a `gemm_kq` tile at M = 16 (69.6 ms, wrong `HAS_ASUM` scale layout).
 Prefill on Arc now runs the 64-row × 128-token XMX tile with the token-tile-major grid. Remaining
 prefill levers measured: `qwen4_mm` Q4_K F16 128×256 is 1.21–1.81× faster than `gemm_kq_xmx` on
 the wide-N `q`/`ff_gate` shapes but ~1.0× on `o`/`ff_down`; the `gemm_kq_xmx` epilogue already
