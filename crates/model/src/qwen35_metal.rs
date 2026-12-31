@@ -12,9 +12,31 @@
 use anyhow::{ensure, Result};
 use gguf::Gguf;
 use sidecar::Sidecar;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use vk::{Buf, Gpu, Item};
+
+const Q35M_KV_SNAPSHOT_MAGIC: u32 = 0x534D_3351; // "Q3MS"
+const Q35M_KV_SNAPSHOT_VERSION: u32 = 1;
+const Q35M_KV_SNAPSHOT_MAX_ANCHORS: usize = 4;
+
+fn q35m_kv_ident(path: &Path) -> [u64; 3] {
+    let mut name_hash = 0xcbf2_9ce4_8422_2325u64;
+    if let Some(n) = path.file_name().and_then(|s| s.to_str()) {
+        for &b in n.as_bytes() {
+            name_hash ^= b as u64;
+            name_hash = name_hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map_or(0, |m| m.len());
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    [name_hash, size, mtime]
+}
 
 use crate::burst_draft::{BurstProposal, ShadowBurstDrafter, SpecGovernor};
 use crate::dflash_gpu::DFlashGpu;
@@ -190,6 +212,7 @@ pub struct Qwen35MetalEngine {
     live_logits: Option<Vec<f32>>,
     // Dense causal attention can reuse any prefix still resident in the live KV buffers.
     live_prompt: Option<(Vec<u32>, Vec<f32>)>,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
     prompt_hints: prefix_cache::PromptHints,
     last_prefix_report: prefix_cache::PrefixReport,
     governor: SpecGovernor,
@@ -283,6 +306,10 @@ impl Qwen35MetalEngine {
             live_tokens: Vec::new(),
             live_logits: None,
             live_prompt: None,
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), q35m_kv_ident(&g.path))),
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
             governor: SpecGovernor::new(),
@@ -308,6 +335,373 @@ impl Qwen35MetalEngine {
         }
 
         Ok(this)
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, q35m_kv_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        let (n_df, df_row_b) = match &self.dflash {
+            Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
+            None => (0, 0),
+        };
+        let mut w = Vec::with_capacity(8 * 12);
+        for v in [
+            Q35M_KV_SNAPSHOT_MAGIC as u64 | ((Q35M_KV_SNAPSHOT_VERSION as u64) << 32),
+            ident[0],
+            ident[1],
+            ident[2],
+            self.dec.ctx as u64,
+            self.cfg.hunyuan as u64,
+            self.dec.kv_idx.len() as u64,
+            self.kv_row_bytes() as u64,
+            n_df as u64,
+            df_row_b as u64,
+            self.ssm_byte_len() as u64,
+            self.conv_byte_len() as u64,
+        ] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w
+    }
+
+    /// Dump the active conversation KV (and recurrent anchors for dense Qwen3.5) to `<path>.tmp`,
+    /// then atomically rename onto `<path>` so the next `serve` / proxy start skips cold re-prefill.
+    pub fn save_kv_snapshot(&self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = Instant::now();
+        let row_b = self.kv_row_bytes();
+        let n_attn = self.dec.kv_idx.len();
+
+        if self.cfg.hunyuan {
+            let src_tokens = self
+                .live_prompt
+                .as_ref()
+                .map(|(t, _)| t.as_slice())
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&self.live_tokens);
+            let len = src_tokens.len().min(self.dec.ctx as usize);
+            if len == 0 {
+                return Ok(false);
+            }
+            let layer_bytes = (len * row_b) as u64;
+            let stage = gpu.alloc_readback(layer_bytes.max(16))?;
+            let mut buf = vec![0u8; stage.size as usize];
+            let tmp = path.with_extension("tmp");
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            out.write_all(&(len as u64).to_le_bytes())?;
+            out.write_all(bytemuck::cast_slice(&src_tokens[..len]))?;
+            for &(ik, iv) in &self.dec.kv_idx {
+                for idx in [ik, iv] {
+                    gpu.run_items(&[Item::Copy(&self.dec.keep[idx], 0, &stage, 0, layer_bytes)], 1)?;
+                    gpu.read_buf_at(&stage, 0, &mut buf[..layer_bytes as usize])?;
+                    out.write_all(&buf[..layer_bytes as usize])?;
+                }
+            }
+            out.flush()?;
+            let written = out.into_inner()?.metadata().map(|m| m.len()).unwrap_or(0);
+            std::fs::rename(&tmp, &path)?;
+            eprintln!(
+                "Qwen35Metal(Hy-MT3): wrote kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+                path.display(),
+                written as f64 / (1u64 << 20) as f64,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+            return Ok(true);
+        }
+
+        let Some(bi) = self
+            .cache
+            .banks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN
+                    && b.kv_bufs.len() == n_attn
+                    && !b.anchors.is_empty()
+            })
+            .max_by_key(|(_, b)| (b.last_used_tick, b.tokens.len()))
+            .map(|(bi, _)| bi)
+        else {
+            eprintln!("Qwen35Metal: kv snapshot skipped: no conversation bank is populated");
+            return Ok(false);
+        };
+        let bank = &self.cache.banks[bi];
+        let len = bank.tokens.len().min(bank.cap_rows);
+        let (n_df, df_row_b) = match &self.dflash {
+            Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
+            None => (0, 0),
+        };
+        if bank.df_kv_bufs.len() != n_df {
+            return Ok(false);
+        }
+        let mut by_len: Vec<usize> = bank
+            .anchors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.len > 0 && a.len <= len)
+            .map(|(i, _)| i)
+            .collect();
+        by_len.sort_by(|&a, &b| {
+            bank.anchors[b]
+                .len
+                .cmp(&bank.anchors[a].len)
+                .then(bank.anchors[b].last_used_tick.cmp(&bank.anchors[a].last_used_tick))
+        });
+        let mut picked: Vec<usize> = Vec::with_capacity(Q35M_KV_SNAPSHOT_MAX_ANCHORS);
+        for &ai in by_len.iter().take(Q35M_KV_SNAPSHOT_MAX_ANCHORS - 1) {
+            if !picked.iter().any(|&p| bank.anchors[p].len == bank.anchors[ai].len) {
+                picked.push(ai);
+            }
+        }
+        if let Some(&base_ai) = by_len.last() {
+            if picked.len() < Q35M_KV_SNAPSHOT_MAX_ANCHORS
+                && !picked.iter().any(|&p| bank.anchors[p].len == bank.anchors[base_ai].len)
+            {
+                picked.push(base_ai);
+            }
+        }
+        if picked.is_empty() {
+            return Ok(false);
+        }
+
+        let ssm_b = self.ssm_byte_len();
+        let conv_b = self.conv_byte_len();
+        let kv_layer_b = len * row_b;
+        let df_layer_b = len * df_row_b;
+        let stage_b = kv_layer_b.max(df_layer_b).max(ssm_b).max(conv_b).max(16) as u64;
+        let stage = gpu.alloc_readback(stage_b)?;
+        let mut buf = vec![0u8; stage.size as usize];
+
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        out.write_all(&(len as u64).to_le_bytes())?;
+        out.write_all(&(picked.len() as u64).to_le_bytes())?;
+        out.write_all(bytemuck::cast_slice(&bank.tokens[..len]))?;
+        for (bk, bv) in &bank.kv_bufs {
+            for b in [bk, bv] {
+                gpu.run_items(&[Item::Copy(b, 0, &stage, 0, kv_layer_b as u64)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_b])?;
+                out.write_all(&buf[..kv_layer_b])?;
+            }
+        }
+        for (bk, bv) in &bank.df_kv_bufs {
+            for b in [bk, bv] {
+                gpu.run_items(&[Item::Copy(b, 0, &stage, 0, df_layer_b as u64)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..df_layer_b])?;
+                out.write_all(&buf[..df_layer_b])?;
+            }
+        }
+        for &ai in &picked {
+            let a = &bank.anchors[ai];
+            out.write_all(&(a.len as u64).to_le_bytes())?;
+            gpu.run_items(&[Item::Copy(&a.ssm, 0, &stage, 0, ssm_b as u64)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..ssm_b])?;
+            out.write_all(&buf[..ssm_b])?;
+            gpu.run_items(&[Item::Copy(&a.conv, 0, &stage, 0, conv_b as u64)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..conv_b])?;
+            out.write_all(&buf[..conv_b])?;
+        }
+        out.flush()?;
+        let written = out.into_inner()?.metadata().map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        eprintln!(
+            "Qwen35Metal: wrote kv snapshot {} ({len} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            picked.len(),
+            written as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a `--kv-snapshot` written by the previous process. Missing, mismatched, or corrupt
+    /// files log a warning and start cold.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Qwen35Metal: kv snapshot {} unreadable ({e}); starting cold", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = Instant::now();
+        let header = self.kv_snapshot_header(ident);
+        if bytes.len() < header.len() + 8 || bytes[..header.len()] != header[..] {
+            eprintln!(
+                "Qwen35Metal: kv snapshot {} ignored: written for a different model, context, or KV geometry",
+                path.display()
+            );
+            return Ok(false);
+        }
+        let mut off = header.len();
+        let read_u64 = |b: &[u8], o: &mut usize| -> Option<u64> {
+            let sl = b.get(*o..*o + 8)?;
+            *o += 8;
+            Some(u64::from_le_bytes(sl.try_into().ok()?))
+        };
+        let row_b = self.kv_row_bytes();
+        let n_attn = self.dec.kv_idx.len();
+
+        if self.cfg.hunyuan {
+            let Some(len_u64) = read_u64(&bytes, &mut off) else { return Ok(false); };
+            let len = len_u64 as usize;
+            if len == 0 || len > self.dec.ctx as usize {
+                return Ok(false);
+            }
+            let tok_b = len * 4;
+            let layer_b = len * row_b;
+            let expected = off + tok_b + n_attn * 2 * layer_b;
+            if bytes.len() != expected {
+                eprintln!("Qwen35Metal(Hy-MT3): kv snapshot {} size mismatch; starting cold", path.display());
+                return Ok(false);
+            }
+            let mut tokens = vec![0u32; len];
+            bytemuck::cast_slice_mut(&mut tokens).copy_from_slice(&bytes[off..off + tok_b]);
+            off += tok_b;
+            let stage = gpu.alloc_readback((layer_b as u64).max(16))?;
+            for &(ik, iv) in &self.dec.kv_idx {
+                for idx in [ik, iv] {
+                    gpu.write_buf_at(&stage, 0, &bytes[off..off + layer_b])?;
+                    gpu.run_items(&[Item::Copy(&stage, 0, &self.dec.keep[idx], 0, layer_b as u64)], 1)?;
+                    off += layer_b;
+                }
+            }
+            self.live_tokens = tokens.clone();
+            self.live_logits = None;
+            self.live_prompt = Some((tokens, Vec::new()));
+            eprintln!(
+                "Qwen35Metal(Hy-MT3): restored kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+                path.display(),
+                bytes.len() as f64 / (1u64 << 20) as f64,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+            return Ok(true);
+        }
+
+        let Some(len_u64) = read_u64(&bytes, &mut off) else { return Ok(false); };
+        let Some(n_anc_u64) = read_u64(&bytes, &mut off) else { return Ok(false); };
+        let len = len_u64 as usize;
+        let n_anc = n_anc_u64 as usize;
+        if len < prefix_cache::MIN_ANCHOR_LEN
+            || len > self.dec.ctx as usize
+            || n_anc == 0
+            || n_anc > Q35M_KV_SNAPSHOT_MAX_ANCHORS
+        {
+            eprintln!("Qwen35Metal: kv snapshot {} invalid bounds; starting cold", path.display());
+            return Ok(false);
+        }
+        let (n_df, df_row_b) = match &self.dflash {
+            Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
+            None => (0, 0),
+        };
+        let ssm_b = self.ssm_byte_len();
+        let conv_b = self.conv_byte_len();
+        let tok_b = len * 4;
+        let kv_layer_b = len * row_b;
+        let df_layer_b = len * df_row_b;
+        let expected = off + tok_b + n_attn * 2 * kv_layer_b + n_df * 2 * df_layer_b + n_anc * (8 + ssm_b + conv_b);
+        if bytes.len() != expected {
+            eprintln!("Qwen35Metal: kv snapshot {} size mismatch; starting cold", path.display());
+            return Ok(false);
+        }
+        let mut tokens = vec![0u32; len];
+        bytemuck::cast_slice_mut(&mut tokens).copy_from_slice(&bytes[off..off + tok_b]);
+        off += tok_b;
+
+        let cap_rows = len
+            .max(BANK_GROW_STRIDE)
+            .div_ceil(BANK_GROW_STRIDE)
+            .saturating_mul(BANK_GROW_STRIDE)
+            .min(self.dec.ctx as usize);
+        let stage_b = kv_layer_b.max(df_layer_b).max(ssm_b).max(conv_b).max(16) as u64;
+        let stage = gpu.alloc_readback(stage_b)?;
+
+        let mut kv_bufs = Vec::with_capacity(n_attn);
+        for _ in 0..n_attn {
+            let bk = gpu.alloc((cap_rows * row_b) as u64)?;
+            let bv = gpu.alloc((cap_rows * row_b) as u64)?;
+            for b in [&bk, &bv] {
+                gpu.write_buf_at(&stage, 0, &bytes[off..off + kv_layer_b])?;
+                gpu.run_items(&[Item::Copy(&stage, 0, b, 0, kv_layer_b as u64)], 1)?;
+                off += kv_layer_b;
+            }
+            kv_bufs.push((bk, bv));
+        }
+        let mut df_kv_bufs = Vec::with_capacity(n_df);
+        for _ in 0..n_df {
+            let bk = gpu.alloc((cap_rows * df_row_b) as u64)?;
+            let bv = gpu.alloc((cap_rows * df_row_b) as u64)?;
+            for b in [&bk, &bv] {
+                gpu.write_buf_at(&stage, 0, &bytes[off..off + df_layer_b])?;
+                gpu.run_items(&[Item::Copy(&stage, 0, b, 0, df_layer_b as u64)], 1)?;
+                off += df_layer_b;
+            }
+            df_kv_bufs.push((bk, bv));
+        }
+        self.cache.tick += 1;
+        let tick = self.cache.tick;
+        let mut anchors = Vec::with_capacity(n_anc);
+        for _ in 0..n_anc {
+            let alen = read_u64(&bytes, &mut off).unwrap_or(0) as usize;
+            if alen == 0 || alen > len {
+                eprintln!("Qwen35Metal: kv snapshot {} invalid anchor len {alen}; starting cold", path.display());
+                return Ok(false);
+            }
+            let ssm = gpu.alloc(ssm_b as u64)?;
+            gpu.write_buf_at(&stage, 0, &bytes[off..off + ssm_b])?;
+            gpu.run_items(&[Item::Copy(&stage, 0, &ssm, 0, ssm_b as u64)], 1)?;
+            off += ssm_b;
+            let conv = gpu.alloc(conv_b as u64)?;
+            gpu.write_buf_at(&stage, 0, &bytes[off..off + conv_b])?;
+            gpu.run_items(&[Item::Copy(&stage, 0, &conv, 0, conv_b as u64)], 1)?;
+            off += conv_b;
+            anchors.push(GpuRecAnchor {
+                len: alen,
+                ssm,
+                conv,
+                last_logits: None,
+                approx_bytes: ssm_b + conv_b,
+                last_used_tick: tick,
+            });
+        }
+        let kv_bytes = cap_rows * (n_attn * 2 * row_b + n_df * 2 * df_row_b);
+        self.cache.banks = vec![GpuHistoryBank {
+            tokens,
+            cap_rows,
+            kv_bufs,
+            df_kv_bufs,
+            anchors,
+            kv_bytes,
+            last_used_tick: tick,
+        }];
+        self.cache.recompute_bytes();
+        self.active_bank = None;
+        self.live_tokens.clear();
+        self.live_logits = None;
+        self.live_prompt = None;
+        eprintln!(
+            "Qwen35Metal: restored kv snapshot {} ({len} tokens, {n_anc} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
     }
 
     pub fn has_dflash(&self) -> bool {
@@ -1227,7 +1621,7 @@ impl Qwen35MetalEngine {
             self.live_logits = None;
             self.active_bank = None;
             let (prev, logits) = self.live_prompt.take().unwrap_or_default();
-            if prev == ids {
+            if prev == ids && !logits.is_empty() {
                 (logits, ids.len())
             } else {
                 let shared = prev.iter().zip(ids).take_while(|(a, b)| a == b).count();

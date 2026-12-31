@@ -540,3 +540,168 @@ fn qwen4_multislot_matches_single_slot_and_handles_slots_above_max_lanes() -> Re
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn qwen35_metal_engine_kv_snapshot_round_trip_dense_and_hunyuan() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    let tmp = std::env::temp_dir().join(format!("lunatic-q35m-kvsnap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    // 1. Dense Qwen3.5 (`Qwen35MetalEngine`) bank + anchor KV snapshot round-trip.
+    {
+        let gguf_path = tmp.join("toy-q35-metal.gguf");
+        build_qwen35_toy(&gguf_path, false)?;
+        let g = Gguf::open(&gguf_path)?;
+        let sc_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 16384)?;
+        let sc = Sidecar::open(&sc_path)?;
+        let snap = tmp.join("q35-metal.kv");
+
+        let prefix: Vec<u32> = (1..=24).collect();
+        let full: Vec<u32> = prefix.iter().copied().chain([25, 26, 27, 28]).collect();
+
+        let mut e1 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e1.set_kv_snapshot(Some(snap.clone()), &gguf_path);
+        let _ = e1.eval_logits(&gpu, &g, &prefix)?;
+        assert!(e1.save_kv_snapshot(&gpu)?, "dense qwen35 save_kv_snapshot returned false");
+        let (ref_logits, _) = e1.eval_logits(&gpu, &g, &full)?;
+        drop(e1);
+
+        let mut e2 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e2.set_kv_snapshot(Some(snap.clone()), &gguf_path);
+        assert!(e2.restore_kv_snapshot(&gpu)?, "dense qwen35 restore_kv_snapshot returned false");
+        assert_eq!(e2.reusable_prefix_len(&full), prefix.len());
+        let (got_logits, hit) = e2.eval_logits(&gpu, &g, &full)?;
+        assert_eq!(hit, prefix.len(), "expected prefix hit after restore");
+        let max_diff = ref_logits.iter().zip(&got_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "dense qwen35 kv_snapshot max_diff={max_diff}");
+        drop(e2);
+
+        // Mismatched ctx and corrupt file rejected cleanly.
+        let mut e_ctx = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 256, None, false)?;
+        e_ctx.set_kv_snapshot(Some(snap.clone()), &gguf_path);
+        assert!(!e_ctx.restore_kv_snapshot(&gpu)?);
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        let mut e_bad = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e_bad.set_kv_snapshot(Some(snap), &gguf_path);
+        assert!(!e_bad.restore_kv_snapshot(&gpu)?);
+    }
+
+    // 2. Hy-MT3 (`cfg.hunyuan = true` live-KV path on `Qwen35MetalEngine`) snapshot round-trip.
+    // (`Config::from_gguf_hunyuan` pins the full 1.8B 32L/120818-vocab geometry, so we test the
+    // `cfg.hunyuan` live-KV save/restore path on a tiny 2L all-attention GGUF with `cfg.hunyuan = true`.)
+    {
+        let gguf_path = tmp.join("toy-hunyuan-metal.gguf");
+        let n_embd = 256usize;
+        let vocab = 256usize;
+        let n_layer = 2usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let n_ff = 256usize;
+        let mut kv = Vec::new();
+        let mut n_kv_cnt = 0u64;
+        macro_rules! kv {
+            ($e:expr) => {{
+                $e;
+                n_kv_cnt += 1;
+            }};
+        }
+        kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
+        kv!(put_kv_str(&mut kv, "general.name", "Toy-Hy-MT3-Metal"));
+        kv!(put_kv_u32(&mut kv, "qwen35.block_count", n_layer as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35.embedding_length", n_embd as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35.feed_forward_length", n_ff as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count", nh as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count_kv", nkv as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35.attention.key_length", hd as u32));
+        kv!(put_kv_u32(&mut kv, "qwen35.attention.value_length", hd as u32));
+        kv!(put_kv_f32(&mut kv, "qwen35.attention.layer_norm_rms_epsilon", 1e-5));
+        kv!(put_kv_u32(&mut kv, "qwen35.full_attention_interval", 1));
+        kv!(put_kv_u32(&mut kv, "qwen35.rope.dimension_count", 64));
+        kv!(put_kv_f32(&mut kv, "qwen35.rope.freq_base", 10_000.0));
+        kv!(put_kv_u32(&mut kv, "qwen35.ssm.inner_size", 512));
+        kv!(put_kv_u32(&mut kv, "qwen35.ssm.state_size", 128));
+        kv!(put_kv_u32(&mut kv, "qwen35.ssm.conv_kernel", 4));
+        kv!(put_kv_u32(&mut kv, "qwen35.ssm.group_count", 2));
+        kv!(put_kv_u32(&mut kv, "qwen35.ssm.time_step_rank", 4));
+        kv!(put_kv_u32(&mut kv, "qwen35.context_length", 512));
+
+        let mut tensors = Vec::<TensorDef>::new();
+        let mut seed = 4100u64;
+        let push_f32 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32| {
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            *sd += 1;
+            ts.push(TensorDef { name, dims, ty: 0, bytes: f32_bytes(ne, *sd, scale, bias) });
+        };
+        let push_q8 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32| {
+            let ne: usize = dims.iter().product::<u64>() as usize;
+            *sd += 1;
+            ts.push(TensorDef { name, dims, ty: 8, bytes: q8_bytes(ne, *sd, scale) });
+        };
+        push_q8(&mut tensors, &mut seed, "token_embd.weight".into(), vec![n_embd as u64, vocab as u64], 0.5);
+        push_f32(&mut tensors, &mut seed, "output_norm.weight".into(), vec![n_embd as u64], 0.1, 1.0);
+        push_q8(&mut tensors, &mut seed, "output.weight".into(), vec![n_embd as u64, vocab as u64], 0.5);
+        for il in 0..n_layer {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            push_f32(&mut tensors, &mut seed, p("attn_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
+            push_f32(&mut tensors, &mut seed, p("post_attention_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
+            push_q8(&mut tensors, &mut seed, p("attn_q.weight"), vec![n_embd as u64, (2 * nh * hd) as u64], 0.12);
+            push_q8(&mut tensors, &mut seed, p("attn_k.weight"), vec![n_embd as u64, (nkv * hd) as u64], 0.12);
+            push_q8(&mut tensors, &mut seed, p("attn_v.weight"), vec![n_embd as u64, (nkv * hd) as u64], 0.12);
+            push_f32(&mut tensors, &mut seed, p("attn_q_norm.weight"), vec![hd as u64], 0.1, 1.0);
+            push_f32(&mut tensors, &mut seed, p("attn_k_norm.weight"), vec![hd as u64], 0.1, 1.0);
+            push_q8(&mut tensors, &mut seed, p("attn_output.weight"), vec![(nh * hd) as u64, n_embd as u64], 0.12);
+            push_q8(&mut tensors, &mut seed, p("ffn_gate.weight"), vec![n_embd as u64, n_ff as u64], 0.12);
+            push_q8(&mut tensors, &mut seed, p("ffn_up.weight"), vec![n_embd as u64, n_ff as u64], 0.12);
+            push_q8(&mut tensors, &mut seed, p("ffn_down.weight"), vec![n_ff as u64, n_embd as u64], 0.12);
+        }
+        write_gguf(&gguf_path, &kv, n_kv_cnt, &tensors)?;
+        let g = Gguf::open(&gguf_path)?;
+        let sc_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 16384)?;
+        let sc = Sidecar::open(&sc_path)?;
+        let snap = tmp.join("hy-metal.kv");
+
+        let prefix: Vec<u32> = (1..=20).collect();
+        let full: Vec<u32> = prefix.iter().copied().chain([21, 22, 23, 24]).collect();
+
+        let mut e1 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e1.cfg.hunyuan = true;
+        e1.set_kv_snapshot(Some(snap.clone()), &gguf_path);
+        let _ = e1.eval_logits(&gpu, &g, &prefix)?;
+        assert!(e1.save_kv_snapshot(&gpu)?, "hunyuan save_kv_snapshot returned false");
+        let (ref_logits, _) = e1.eval_logits(&gpu, &g, &full)?;
+        drop(e1);
+
+        let mut e2 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e2.cfg.hunyuan = true;
+        e2.set_kv_snapshot(Some(snap.clone()), &gguf_path);
+        assert!(e2.restore_kv_snapshot(&gpu)?, "hunyuan restore_kv_snapshot returned false");
+        assert_eq!(e2.reusable_prefix_len(&full), prefix.len());
+        let (got_logits, hit) = e2.eval_logits(&gpu, &g, &full)?;
+        assert_eq!(hit, prefix.len(), "hunyuan expected prefix hit after restore");
+        let max_diff = ref_logits.iter().zip(&got_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "hunyuan kv_snapshot max_diff={max_diff}");
+        drop(e2);
+
+        // Non-hunyuan engine must reject hunyuan snapshot header.
+        let mut e_wrong = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e_wrong.set_kv_snapshot(Some(snap.clone()), &gguf_path);
+        assert!(!e_wrong.restore_kv_snapshot(&gpu)?);
+
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        let mut e_bad = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        e_bad.cfg.hunyuan = true;
+        e_bad.set_kv_snapshot(Some(snap), &gguf_path);
+        assert!(!e_bad.restore_kv_snapshot(&gpu)?);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
