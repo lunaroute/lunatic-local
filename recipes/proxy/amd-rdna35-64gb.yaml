@@ -4,9 +4,14 @@
 # Radeon 890M RADV Vulkan / 60.43 GiB UMA, built with `--features vulkan`:
 #   - `audio` is UNPOOLED and eager: TinyASR runs 75-language INT4 Zipformer2 /
 #     Zapformer + `tinylid` auto-LID on Zen 5 CPU (~200 MiB RAM, 0 MiB VRAM),
-#     paired with Nemotron-3-Diarization on Radeon 890M Vulkan (~204 MiB VRAM).
-#     Because it is not in `exclusive_pool: large`, audio + diarization stays
-#     always resident and serves concurrently without ever evicting an LLM.
+#     paired with Nemotron-3-Diarization (~204 MiB VRAM) and calibrated
+#     SpeechBrain ECAPA-TDNN Voice ID (~269 MiB VRAM) on Radeon 890M Vulkan, plus
+#     standalone `voice-id` (`/v1/audio/embeddings`, `/v1/audio/voiceprints/identify`).
+#     Because it is not in `exclusive_pool: large`, audio + diarization + Voice ID
+#     stays always resident and serves concurrently without ever evicting an LLM.
+#   - `tts` is UNPOOLED and lazy: Caramel-2 1.1B 48 kHz flow-matching TTS on
+#     Radeon 890M Vulkan (~2.2 GiB VRAM), loaded on first `/v1/audio/speech` call
+#     without evicting the resident LLM.
 #   - Large GPU LLM groups share `exclusive_pool: large` so only one large LLM
 #     is resident at a time:
 #       * `coding`  (eager, default): Qwen4-35B-A3B UD-IQ4_XS, ctx 32768 (19.60 GiB)
@@ -68,17 +73,31 @@ models:
       - "--quant"
       - "q4_1"
   tinyasr:
-    name: TinyASR (75-lang CPU + Vulkan Diarizer)
+    name: TinyASR (75-lang CPU + Vulkan Diarizer + Voice ID)
     path: ../../models/tinyasr
+  voice-id:
+    name: SpeechBrain ECAPA-TDNN Voice ID (calibrated)
+    path: ../../models/ecapa-tdnn-voxceleb
+  caramel:
+    name: Caramel-2 1.1B 48 kHz TTS (Vulkan)
+    path: ../../models/caramel-2
 
 groups:
-  # Always resident: ~200 MiB CPU RAM (AVX-512 VNNI) + ~204 MiB Vulkan VRAM (diarizer).
+  # Always resident: ~200 MiB CPU RAM (AVX-512 VNNI) + ~740 MiB Vulkan VRAM (diarizer + Voice ID).
   audio:
-    models: [tinyasr]
+    models: [tinyasr, voice-id]
     startup: eager
     diarizer:
       path: ../../models/nemotron-3-diarization
       attach_to: [tinyasr]
+    speaker_model:
+      path: ../../models/ecapa-tdnn-voxceleb
+      attach_to: [tinyasr]
+
+  # Lazy unpooled TTS: ~2.2 GiB Vulkan VRAM; loads on first speech request without evicting LLMs.
+  tts:
+    models: [caramel]
+    startup: lazy
 
   # Pooled large GPU LLMs: one group resident at a time; Qwen4 keeps its KV in /dev/shm.
   coding:
