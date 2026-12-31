@@ -226,11 +226,11 @@ fn replayed_prime_restores_the_recomputed_kv() -> Result<()> {
     };
 
     // Control with identical prefill cuts (225 + 4), bypassing the cache.
-    let expected = {
+    let (score, expected) = {
         let control = open()?;
         control.dec.reset_state(&gpu)?;
         control.pf.run(&control.dec, &gpu, &g, prompt, 0)?;
-        continue_from_prompt(&control)?
+        (control.dec.read_role(&gpu, "logits")?, continue_from_prompt(&control)?)
     };
 
     // Prime in two pieces. A second conversation evicts the 197-row anchor,
@@ -245,10 +245,14 @@ fn replayed_prime_restores_the_recomputed_kv() -> Result<()> {
     assert!(e.cache.find_best(prompt, false).is_none());
 
     e.invalidate_live();
-    assert_eq!(e.eval_logits(&gpu, &g, prompt)?.1, 0);
+    let (replayed, hit) = e.eval_logits(&gpu, &g, prompt)?;
+    assert_eq!(hit, 0);
+    assert_eq!(replayed, score);
     let reported = e.last_prefix_report().restored_tokens;
     e.invalidate_live();
-    assert_eq!(e.eval_logits(&gpu, &g, prompt)?.1, 225);
+    let (restored, hit) = e.eval_logits(&gpu, &g, prompt)?;
+    assert_eq!(hit, 225);
+    assert_eq!(restored, score);
     // The cached score itself can be correct while the next row reads stale KV.
     let got = continue_from_prompt(&e)?;
     assert_eq!(got.len(), e.dec.vocab as usize);
@@ -257,6 +261,39 @@ fn replayed_prime_restores_the_recomputed_kv() -> Result<()> {
         assert!(a.is_finite() && a.to_bits() == b.to_bits(), "logit {i}: {a} vs {b}");
     }
     assert_eq!(reported, 0, "replaying the entire prompt skipped no rows");
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal and QWEN35_GGUF pointing to Qwen3.5-0.8B Q4_K_M"]
+fn scoring_an_interior_prime_keeps_both_endpoints() -> Result<()> {
+    let path = std::env::var("QWEN35_GGUF")?;
+    let g = Gguf::open(Path::new(&path))?;
+    let gpu = Gpu::new()?;
+    let sc = crate::weight_image::open(&g, &gpu, 16384, 0)?;
+    let mut e = Qwen35MetalEngine::open(&g, &sc, &gpu, 2048, None, false)?;
+    e.cache = GpuHistoryCache::new(4, 16, 1 << 30);
+    let ids = vec![15; 1554];
+    let shorter = &ids[..1553];
+
+    // Starting at 17 keeps all three 512-row chunks off stride boundaries.
+    assert_eq!(e.prime_prefix(&gpu, &g, &ids[..17])?, 0);
+    assert_eq!(e.prime_prefix(&gpu, &g, shorter)?, 17);
+    let (long, hit) = e.eval_logits(&gpu, &g, &ids)?;
+    assert_eq!(hit, 1553);
+    let (short, hit) = e.eval_logits(&gpu, &g, shorter)?;
+    assert_eq!(hit, 17);
+    assert_eq!(e.last_prefix_report().restored_tokens, hit);
+    assert_eq!(e.last_prefix_report().prompt_tokens, shorter.len());
+    assert_eq!(e.eval_logits(&gpu, &g, &[16; 128])?.1, 0);
+    for (n, expected) in [(1553, short), (1554, long)] {
+        e.invalidate_live();
+        let (out, hit) = e.eval_logits(&gpu, &g, &ids[..n])?;
+        assert_eq!(hit, n);
+        assert_eq!(out.len(), expected.len());
+        assert!(out.iter().zip(&expected).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+    }
     Ok(())
 }
 
@@ -500,19 +537,6 @@ impl Qwen35MetalEngine {
         if tokens.len() > ctx_cap {
             return Ok(());
         }
-        // Keep a longer checkpoint if this is a replay of its interior.
-        // Cold scores can still be stored in a separate bank.
-        if self.synced_rows < tokens.len() && self.active_bank.is_some_and(|bi| {
-            let bank = &self.cache.banks[bi];
-            bank.tokens.len() > tokens.len() && bank.tokens.starts_with(tokens)
-        }) {
-            return Ok(());
-        }
-        let mut bi = match self.active_bank {
-            Some(idx) if idx < self.cache.banks.len() => idx,
-            _ => self.select_or_create_cold_bank(),
-        };
-
         let ssm_b = self.ssm_byte_len();
         let conv_b = self.conv_byte_len();
         let row_b = self.kv_row_bytes();
@@ -523,17 +547,31 @@ impl Qwen35MetalEngine {
         };
         let per_row_total = n_attn * 2 * row_b + n_df * 2 * df_row_b;
 
-        let cur_cap = self.cache.banks[bi].cap_rows;
-        let need_cap = if tokens.len() > cur_cap {
-            tokens
-                .len()
-                .max(BANK_GROW_STRIDE)
-                .div_ceil(BANK_GROW_STRIDE)
-                .saturating_mul(BANK_GROW_STRIDE)
-                .min(ctx_cap)
-        } else {
-            cur_cap
+        let rows = tokens.len().div_ceil(BANK_GROW_STRIDE).saturating_mul(BANK_GROW_STRIDE).min(ctx_cap);
+        // Replayed rows can differ from the interior of a longer bank. Skip
+        // intermediate saves there. Fork the endpoint when it fits without
+        // evicting anything, otherwise use the usual branch replacement.
+        if self.synced_rows < tokens.len() && self.active_bank.is_some_and(|bi| {
+            let bank = &self.cache.banks[bi];
+            bank.tokens.len() > tokens.len() && bank.tokens.starts_with(tokens)
+        }) {
+            if self.live_tokens.is_empty() {
+                return Ok(());
+            }
+            let bytes = rows * per_row_total + ssm_b + conv_b + last_logits.as_ref().map_or(0, |v| v.len() * 4);
+            if self.cache.banks.len() < self.cache.max_banks
+                && self.cache.total_anchors() < self.cache.max_anchors
+                && self.cache.total_bytes.saturating_add(bytes) <= self.cache.max_bytes
+            {
+                self.active_bank = None;
+            }
+        }
+        let mut bi = match self.active_bank {
+            Some(idx) if idx < self.cache.banks.len() => idx,
+            _ => self.select_or_create_cold_bank(),
         };
+        let cur_cap = self.cache.banks[bi].cap_rows;
+        let need_cap = cur_cap.max(rows);
         let grow_bytes = need_cap.saturating_sub(cur_cap) * per_row_total;
         let existing_ai = self.cache.banks[bi]
             .anchors
