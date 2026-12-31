@@ -1591,15 +1591,16 @@ impl PplxDeciderGpu {
             .max()
             .unwrap_or(1);
 
+        let br = attn_br_for_hd(q.head_dim);
         let rec_key = LocateRecKey {
             n_tok: bucket_n,
             n_gather,
             isolated: batch.isolated,
-            gdn_ctx_len: batch.gdn_ctx_len,
+            gdn_ctx_blks: if batch.gdn_ctx_len > 0 { (batch.gdn_ctx_len as u32).div_ceil(GDN_NAX_BLOCK as u32) } else { 0 },
             n_gdn_segs,
-            max_gdn_seg,
+            max_gdn_seg_blks: max_gdn_seg.div_ceil(GDN_NAX_BLOCK as u32),
             n_attn_segs: attn_segs.len() as u32,
-            max_seg_q,
+            max_seg_q_tiles: max_seg_q.div_ceil(br),
         };
         let can_record = cfg!(target_os = "macos");
         if can_record {
@@ -1757,7 +1758,7 @@ impl PplxDeciderGpu {
                         let gy = if *conv_nax { (batch.gdn_ctx_len as u32).div_ceil(PF_CONV_NAX_TOKENS) } else { 1 };
                         steps.push(LStep::WsPipe(
                             *p_conv_ctx,
-                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, qkv_stride, 3 * cd, batch.gdn_ctx_len as u32, 0.0, 0.0),
+                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, qkv_stride, 3 * cd, 0, 0.0, 0.0),
                             conv_gx, gy, 1, true,
                         ));
                     }
@@ -1779,7 +1780,7 @@ impl PplxDeciderGpu {
                     match *gdn_scan {
                         GdnScanPipes::Chunk { p_ctx, p_seg } => {
                             if batch.isolated && batch.gdn_ctx_len > 0 {
-                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: batch.gdn_ctx_len as u32 };
+                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: 0 };
                                 steps.push(LStep::WsPipe(p_ctx, bytemuck::bytes_of(&pc).to_vec(), nv, Q4_GDN_CHUNK_GY, 1, true));
                             }
                             if n_gdn_segs > 0 {
@@ -1790,7 +1791,7 @@ impl PplxDeciderGpu {
                         GdnScanPipes::Nax { p_solve_ctx, p_scan_ctx, p_solve_seg, p_scan_seg } => {
                             if batch.isolated && batch.gdn_ctx_len > 0 {
                                 let cn = batch.gdn_ctx_len as u32;
-                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: cn };
+                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: 0 };
                                 let pc_b = bytemuck::bytes_of(&pc).to_vec();
                                 steps.push(LStep::WsPipe(p_solve_ctx, pc_b.clone(), nk, cn.div_ceil(GDN_NAX_BLOCK as u32), 1, true));
                                 steps.push(LStep::WsPipe(p_scan_ctx, pc_b, nv, Q4_GDN_CHUNK_GY, 1, true));
@@ -1971,11 +1972,11 @@ struct LocateRecKey {
     n_tok: usize,
     n_gather: usize,
     isolated: bool,
-    gdn_ctx_len: usize,
+    gdn_ctx_blks: u32,
     n_gdn_segs: u32,
-    max_gdn_seg: u32,
+    max_gdn_seg_blks: u32,
     n_attn_segs: u32,
-    max_seg_q: u32,
+    max_seg_q_tiles: u32,
 }
 
 #[derive(Clone, Copy)]

@@ -5,6 +5,7 @@
 // where `w` is pre-multiplied by `alpha / rank` in F16 (`[M, K]`), `x` is packed F16 (`[N, x_stride]`),
 // and `y` is F32 (`SPEC_0 == 0`) or F16 (`SPEC_0 == 1`) with stride `y_stride`.
 // - Metal 4 (M4 Apple9 & M5+ Apple10+ NAX): zero-SLM `mpp::tensor_ops::matmul2d` over arbitrary `K`
+//   (direct `multiply_accumulate` into `device half/float` without F16 saturation clamping; GDN pre-conv activations stay well below 65504)
 // - Metal 3 (M1–M3): `simdgroup_float8x8` tiled `BK = 32` fallback
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
