@@ -634,6 +634,8 @@ pub struct NemotronHCuda {
     last_head_row0: usize,
     vram_baseline_free: usize,
     tp: Option<NhTpState>,
+    model_path: std::path::PathBuf,
+    kv_snapshot: Option<(std::path::PathBuf, [u64; 3])>,
 }
 
 fn load_moe_weights(ctx: &Context, g: &Gguf, sc: &Sidecar, cfg: &NemotronHConfig, il: u32, local: NhLocal) -> Result<NhMoeWeights> {
@@ -1192,6 +1194,8 @@ impl NemotronHCuda {
             mtp_warmed: false,
             last_head_row0: 0,
             vram_baseline_free,
+            model_path: g.path.clone(),
+            kv_snapshot: crate::kv_snapshot::env_path(&g.path),
             tp: tp.map(|t| NhTpState {
                 local,
                 ep: t.ep,
@@ -1238,6 +1242,258 @@ impl NemotronHCuda {
         } else {
             total.saturating_sub(free_now)
         }
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.tok_hist
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<std::path::PathBuf>) -> Result<()> {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(&self.model_path)));
+        Ok(())
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        let kv_tok_bytes = 2 * self.cfg.n_kv as usize * self.cfg.head_dim as usize * 2;
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::NemotronH,
+            ident,
+            ctx_cap: self.ctx_cap,
+            kv_q8: false,
+            n_layers: self.cfg.n_trunk_layers as usize,
+            kv_tok_bytes,
+            mtp: self.mtp.is_some(),
+        }
+    }
+
+    /// `serve --kv-snapshot`: dump active-bank Mamba-2 conv+SSM state and attention/MTP KV `[0..len)` atomically.
+    pub fn save_kv_snapshot(&self) -> Result<bool> {
+        if self.tp.is_some() {
+            return Ok(false);
+        }
+        let Some((ref path, ident)) = self.kv_snapshot else {
+            return Ok(false);
+        };
+        let len = self.tok_hist.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.ctx.bind()?;
+        self.stream.synchronize()?;
+
+        let kv_tok_bytes = 2 * self.cfg.n_kv as usize * self.cfg.head_dim as usize * 2;
+        let row_bytes = len * kv_tok_bytes;
+        let layer_stride = self.ctx_cap * kv_tok_bytes;
+        let n_attn = self.cfg.n_attn_layers as usize;
+        let mtp_rows = if self.d_mtp_kv_cache.is_some() { self.mtp_kv_len.min(len) } else { 0 };
+        let mtp_row_bytes = mtp_rows * kv_tok_bytes;
+
+        let valid_anchors: Vec<&NhPrefixSlot> = self
+            .prefix_slots
+            .iter()
+            .filter(|ps| !ps.tokens.is_empty() && ps.tokens.len() <= len && self.gpu_kv_tokens.len() >= ps.tokens.len() && self.gpu_kv_tokens[..ps.tokens.len()] == ps.tokens[..])
+            .collect();
+
+        let mut w = crate::kv_snapshot::Writer::new(&self.kv_snapshot_header(ident));
+        w.usize(len);
+        w.usize(mtp_rows);
+        w.tokens(&self.tok_hist);
+
+        if self.conv_bank_bytes > 0 {
+            let mut buf = vec![0u8; self.conv_bank_bytes];
+            let src = self.d_conv_state.ptr() + (self.live_bank * self.conv_bank_bytes) as u64;
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, self.conv_bank_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            w.bytes(&buf);
+        }
+        if self.ssm_bank_bytes > 0 {
+            let mut buf = vec![0u8; self.ssm_bank_bytes];
+            let src = self.d_ssm_state.ptr() + (self.live_bank * self.ssm_bank_bytes) as u64;
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, self.ssm_bank_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            w.bytes(&buf);
+        }
+        if row_bytes > 0 {
+            let mut buf = vec![0u8; row_bytes];
+            for al in 0..n_attn {
+                let src = self.d_kv_cache.ptr() + (al * layer_stride) as u64;
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, row_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+        }
+        if mtp_row_bytes > 0 {
+            let mut buf = vec![0u8; mtp_row_bytes];
+            let src = self.d_mtp_kv_cache.as_ref().unwrap().ptr();
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, mtp_row_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            w.bytes(&buf);
+        }
+        w.usize(valid_anchors.len());
+        for ps in &valid_anchors {
+            w.usize(ps.tokens.len());
+            w.bool(ps.mtp_primed);
+            w.tokens(&ps.tokens);
+            if self.conv_bank_bytes > 0 {
+                let mut buf = vec![0u8; self.conv_bank_bytes];
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), ps.d_conv_copy.ptr(), self.conv_bank_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+            if self.ssm_bank_bytes > 0 {
+                let mut buf = vec![0u8; self.ssm_bank_bytes];
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), ps.d_ssm_copy.ptr(), self.ssm_bank_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+        }
+        let raw = w.finish();
+        crate::kv_snapshot::write_atomic(path, &raw)?;
+        eprintln!(
+            "NemotronH: saved kv snapshot {} ({len} tokens, mtp_rows={mtp_rows}, anchors={}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            valid_anchors.len(),
+            raw.len() as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(true)
+    }
+
+    /// `serve --kv-snapshot`: restore a matching snapshot at startup into bank 0; mismatches start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        if self.tp.is_some() {
+            return Ok(false);
+        }
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("NemotronH: kv snapshot {} unreadable: {e}", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match self.apply_kv_snapshot(&bytes, ident) {
+            Ok((len, mtp_rows, n_anchors)) => {
+                eprintln!(
+                    "NemotronH: restored kv snapshot {} ({len} tokens, mtp_rows={mtp_rows}, anchors={n_anchors}, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("NemotronH: kv snapshot {} ignored: {e}", path.display());
+                let _ = self.reset();
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], ident: [u64; 3]) -> Result<(usize, usize, usize)> {
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        self.kv_snapshot_header(ident).check(r.header())?;
+
+        let len = r.usize()?;
+        let mtp_rows = r.usize()?;
+        ensure!(len > 0 && len <= self.ctx_cap, "invalid snapshot length {len}");
+        ensure!(mtp_rows <= len, "invalid mtp_rows {mtp_rows} > {len}");
+        ensure!(mtp_rows == 0 || self.d_mtp_kv_cache.is_some(), "snapshot requires MTP KV cache");
+        let tok_hist = r.tokens(len)?;
+
+        let kv_tok_bytes = 2 * self.cfg.n_kv as usize * self.cfg.head_dim as usize * 2;
+        let row_bytes = len * kv_tok_bytes;
+        let mtp_row_bytes = mtp_rows * kv_tok_bytes;
+        let layer_stride = self.ctx_cap * kv_tok_bytes;
+        let n_attn = self.cfg.n_attn_layers as usize;
+
+        self.ctx.bind()?;
+        if self.conv_bank_bytes > 0 {
+            let s = r.bytes(self.conv_bank_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(self.d_conv_state.ptr(), s.as_ptr(), self.conv_bank_bytes, &self.stream)?;
+            }
+        }
+        if self.ssm_bank_bytes > 0 {
+            let s = r.bytes(self.ssm_bank_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(self.d_ssm_state.ptr(), s.as_ptr(), self.ssm_bank_bytes, &self.stream)?;
+            }
+        }
+        if row_bytes > 0 {
+            for al in 0..n_attn {
+                let dst = self.d_kv_cache.ptr() + (al * layer_stride) as u64;
+                let s = r.bytes(row_bytes)?;
+                unsafe {
+                    crate::runtime::copy_htod_raw_async(dst, s.as_ptr(), row_bytes, &self.stream)?;
+                }
+            }
+        }
+        if mtp_row_bytes > 0 {
+            let dst = self.d_mtp_kv_cache.as_ref().unwrap().ptr();
+            let s = r.bytes(mtp_row_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(dst, s.as_ptr(), mtp_row_bytes, &self.stream)?;
+            }
+        }
+        let n_anchors = r.usize()?;
+        for ps in &mut self.prefix_slots {
+            ps.tokens.clear();
+            ps.mtp_primed = false;
+        }
+        let mut restored_anchors = 0usize;
+        for _ in 0..n_anchors {
+            let alen = r.usize()?;
+            let amtp = r.bool()?;
+            let atoks = r.tokens(alen)?;
+            let conv_s = r.bytes(self.conv_bank_bytes)?;
+            let ssm_s = r.bytes(self.ssm_bank_bytes)?;
+            if restored_anchors < self.prefix_slots.len() {
+                let ps = &mut self.prefix_slots[restored_anchors];
+                if self.conv_bank_bytes > 0 {
+                    unsafe {
+                        crate::runtime::copy_htod_raw_async(ps.d_conv_copy.ptr(), conv_s.as_ptr(), self.conv_bank_bytes, &self.stream)?;
+                    }
+                }
+                if self.ssm_bank_bytes > 0 {
+                    unsafe {
+                        crate::runtime::copy_htod_raw_async(ps.d_ssm_copy.ptr(), ssm_s.as_ptr(), self.ssm_bank_bytes, &self.stream)?;
+                    }
+                }
+                ps.tokens = atoks;
+                ps.mtp_primed = amtp && self.d_mtp_kv_cache.is_some();
+                restored_anchors += 1;
+            }
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+
+        self.live_bank = 0;
+        self.tok_hist = tok_hist.clone();
+        self.gpu_kv_tokens = tok_hist;
+        self.mtp_kv_len = mtp_rows;
+        self.last_prefix_hit = 0;
+        if restored_anchors == 0 {
+            let _ = self.save_prefix_ckpt();
+        }
+        Ok((len, mtp_rows, restored_anchors))
     }
 
     pub fn pos(&self) -> usize {

@@ -755,6 +755,20 @@ impl NemotronHRunner {
         ack_rx.recv().context("Nemotron TP rank 1 disconnected")
     }
 
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match &mut self.inner {
+            NhInner::Tp1(nh) => nh.save_kv_snapshot(),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        match &mut self.inner {
+            NhInner::Tp1(nh) => nh.restore_kv_snapshot(),
+            _ => Ok(false),
+        }
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         match &mut self.inner {
             NhInner::Tp1(r) => r.reset(),

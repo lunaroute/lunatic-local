@@ -831,19 +831,9 @@ fn nh_moe_up_relu2_nvfp4_sm120_matches_batch_reference() {
     );
 }
 
-#[test]
-fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
-    if !cuda::runtime::has_cuda_gpu()
-        || cuda::rdma::IbvLib::load().is_err()
-        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
-    {
-        eprintln!("[skip] nemotron_h_cluster_rdma_tp2_matches_tp1: no CUDA/RoCEv2");
-        return Ok(());
-    }
-    let Some(dev) = test_device() else { return Ok(()); };
-
-    // Build a 3-layer (`mamba`, `attention`, `mlp`) + inline MTP (`nextn`) toy `nemotron_h` GGUF
-    // satisfying NemotronHCuda TP=2 constraints (`hd=128`, `d_state=128`, `d_conv=4`, `vocab%64==0`).
+/// Build a 3-layer (`mamba`, `attention`, `mlp`) + inline MTP (`nextn`) toy `nemotron_h` GGUF
+/// satisfying NemotronHCuda TP=1/2 constraints (`hd=128`, `d_state=128`, `d_conv=4`, `vocab%64==0`).
+fn write_toy_nemotron_h_gguf(gguf_path: &std::path::Path) -> anyhow::Result<()> {
     fn put_s(v: &mut Vec<u8>, s: &str) {
         v.extend_from_slice(&(s.len() as u64).to_le_bytes());
         v.extend_from_slice(s.as_bytes());
@@ -975,8 +965,6 @@ fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
     kv_u32(&mut kv, "nemotron_h.ssm.conv_kernel", 4); n_kv_ent += 1;
     kv_str_arr(&mut kv, "nemotron_h.hybrid.layer_type", &["mamba", "attention", "mlp", "nextn"]); n_kv_ent += 1;
 
-    let tmp = tempfile::tempdir()?;
-    let gguf_path = tmp.path().join("toy_nemotron_h_cluster.gguf");
     {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -1002,9 +990,69 @@ fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
             let p = data.len().next_multiple_of(align) - data.len();
             buf.resize(buf.len() + p, 0);
         }
-        std::fs::write(&gguf_path, &buf)?;
+        std::fs::write(gguf_path, &buf)?;
     }
+    Ok(())
+}
 
+#[test]
+fn nemotron_h_cuda_kv_snapshot_round_trip() -> anyhow::Result<()> {
+    let Some(dev) = test_device() else { return Ok(()); };
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_nh_snap.gguf");
+    write_toy_nemotron_h_gguf(&gguf_path)?;
+    let g = gguf::Gguf::open(&gguf_path)?;
+    let sc_path = gguf_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let snap = tmp.path().join("nh.kv");
+    let prompt: Vec<u32> = vec![3, 7, 15, 29, 41, 63, 97, 131, 17, 25, 33, 49];
+
+    let mut s1 = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 256, 64, None, true)?;
+    s1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let (_t1, _) = s1.generate_stream(&prompt, 6, None, false, &mut |_| true)?;
+    let saved_hist = s1.tok_hist().to_vec();
+    assert!(s1.save_kv_snapshot()?);
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&[5, 11, 17, 23]);
+    let (ref_t2, _) = s1.generate_stream(&turn2, 8, None, false, &mut |_| true)?;
+    drop(s1);
+
+    let mut s2 = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 256, 64, None, true)?;
+    s2.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(s2.restore_kv_snapshot()?);
+    assert_eq!(s2.tok_hist(), saved_hist.as_slice());
+
+    let (got_t2, st2) = s2.generate_stream(&turn2, 8, None, false, &mut |_| true)?;
+    assert_eq!(st2.cached_tokens, saved_hist.len());
+    assert_eq!(got_t2, ref_t2, "NemotronHCuda restored Turn-2 output must be bit-exact");
+
+    let mut s_bad = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 512, 64, None, true)?;
+    s_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!s_bad.restore_kv_snapshot()?);
+    assert!(s_bad.tok_hist().is_empty());
+
+    std::fs::write(&snap, b"QKC1short")?;
+    assert!(!s2.restore_kv_snapshot()?);
+    assert!(s2.tok_hist().is_empty());
+    eprintln!("NemotronHCuda KV snapshot round-trip (hit={}, 8/8 bit-exact) PASSED!", saved_hist.len());
+    Ok(())
+}
+
+#[test]
+fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
+    if !cuda::runtime::has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] nemotron_h_cluster_rdma_tp2_matches_tp1: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    let Some(dev) = test_device() else { return Ok(()); };
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_nemotron_h_cluster.gguf");
+    write_toy_nemotron_h_gguf(&gguf_path)?;
     let g = gguf::Gguf::open(&gguf_path)?;
     let sc_path = gguf_path.with_extension("qsc");
     sidecar::build(&g, &sc_path, 4096)?;
