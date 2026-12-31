@@ -1019,6 +1019,16 @@ pub enum Backend {
     },
 }
 
+#[cfg(feature = "vulkan")]
+fn qwen4_auto_banks_enabled(slots: usize, n_conc_slots: usize) -> bool {
+    slots == 1 || (cfg!(target_os = "macos") && n_conc_slots == 0)
+}
+
+#[cfg(feature = "vulkan")]
+fn use_qwen35_metal_dense(arch: &str, slots_est: u64) -> bool {
+    cfg!(target_os = "macos") && arch == "qwen35" && slots_est <= 1
+}
+
 /// Auto-discover a sibling `dflash` speculative drafter GGUF next to `model` (e.g. `qwen35-4b-dflash-Q4_K_M.gguf`).
 #[cfg(feature = "vulkan")]
 fn discover_dflash(model: &Path) -> Option<std::path::PathBuf> {
@@ -3286,7 +3296,7 @@ impl Engine {
                     slots,
                     #[cfg(target_os = "linux")] plan.as_ref(),
                 )?;
-                // Several slots decode together where the GPU can (`lanes.rs`); elsewhere they are only history banks.
+                // Several slots decode together via `lanes.rs` (M5+, 2..=4) or `n_conc_slots` (M1-M5+, 2..=8).
                 #[cfg(target_os = "macos")]
                 let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_lanes(
                     &g,
@@ -3299,13 +3309,13 @@ impl Engine {
                     load_mtp,
                     draft_path,
                     slots,
-                    if slots > 1 { slots.min(model::qwen4_gpu::lanes::MAX_LANES) } else { 0 },
+                    if slots > 1 && slots <= model::qwen4_gpu::lanes::MAX_LANES { slots } else { 0 },
                 )?;
                 if chunk.is_some() {
                     q4.set_prefill_chunk_cap(chunk);
                 }
-                // Banks are a cache, and each lane writes in one: Macs with room get six.
-                let auto_banks = slots == 1 || cfg!(target_os = "macos");
+                // Banks are a cache, and each lane writes in one: Macs with room get six (off in multislot mode).
+                let auto_banks = qwen4_auto_banks_enabled(slots, q4.n_conc_slots());
                 #[cfg(target_os = "linux")]
                 let auto_banks = auto_banks && plan.as_ref().is_none_or(|p| p.history);
                 if auto_banks { q4.enable_auto_history_banks(&gpu, 6)?; }
@@ -3518,7 +3528,7 @@ impl Engine {
                     }
                     (ModelGraph::Hunyuan(Box::new(hy)), stops)
                 }
-            } else if cfg!(target_os = "macos") && arch == "qwen35" {
+            } else if use_qwen35_metal_dense(arch, slots_est) {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
                     discover_dflash(model)
@@ -8737,6 +8747,22 @@ mod queue_order_tests {
         let (mut q, _rxs) = queue(&[("eval", true, false), ("img", false, true), ("chat", false, false)]);
         assert_eq!(pop_admit(&mut q, |r| r.mm.is_some()).map(|r| r.agent).as_deref(), Some("eval"));
         assert!(pop_admit(&mut q, |r| r.mm.is_some()).is_none());
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn macos_multislot_routing_and_qwen4_auto_banks() {
+        use super::{qwen4_auto_banks_enabled, use_qwen35_metal_dense};
+        // Single-slot always enables auto_banks; multislot (`n_conc_slots > 0`) disables them.
+        assert!(qwen4_auto_banks_enabled(1, 0));
+        assert!(!qwen4_auto_banks_enabled(4, 4));
+        assert!(!qwen4_auto_banks_enabled(6, 6));
+        // On macOS, lanes mode (`slots > 1, n_conc_slots == 0`) still enables auto_banks.
+        assert_eq!(qwen4_auto_banks_enabled(4, 0), cfg!(target_os = "macos"));
+        // Dense qwen35 stays on Qwen35MetalEngine only for slots <= 1 on macOS.
+        assert_eq!(use_qwen35_metal_dense("qwen35", 1), cfg!(target_os = "macos"));
+        assert!(!use_qwen35_metal_dense("qwen35", 2));
+        assert!(!use_qwen35_metal_dense("qwen35moe", 1));
     }
 
     #[test]
