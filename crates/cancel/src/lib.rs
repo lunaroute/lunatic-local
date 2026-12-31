@@ -28,7 +28,8 @@ pub struct Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        ACTIVE.set(self.prev.take());
+        // If this guard is itself in TLS, ACTIVE may already be gone at thread exit.
+        let _ = ACTIVE.try_with(|active| *active.borrow_mut() = self.prev.take());
     }
 }
 
