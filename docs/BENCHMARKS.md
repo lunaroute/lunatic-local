@@ -2683,6 +2683,28 @@ links, Metal head discovery, memory budgets, accuracy and observed greedy output
 
 Proxy round trip Qwen4 → Qwen3.8-27B → Qwen4: evicting Qwen4 (including the dump) took 0.38 s, the switch back loaded weights in 5.9 s plus a 115 ms restore, and the next turn reused the full prefix where a cold switch-back re-prefilled 7.7K tokens in 14.4 s. Restoring is as fast as the in-process warm turn (1.39 s vs 1.35 s at 8K, 1.33 s vs 1.32 s at 32K). Restoring from a snapshot twice into fresh state, or running the same cold prefill twice, differs by up to 0.25 max logit on this Vulkan backend (the kernels are not run-to-run deterministic), so the parity oracle is the byte-exact bank / pool / anchor comparison in `kv_snapshot_round_trip_is_byte_exact` (`LUNATIC_TEST_MODEL=<qwen4 gguf> cargo test --release --locked -p model --lib kv_snapshot -- --ignored --nocapture --test-threads=1`), not greedy text.
 
+### KV Cache Snapshot on Intel Arc B390 (Vulkan Xe3)
+
+Same `--kv-snapshot` / proxy `kv_cache_dir` + `kv_cache: true` path, verified on the Intel Arc B390
+iGPU (23.16 GiB heap, `/dev/shm`). Method: `python3 scripts/bench_kv_snapshot.py --port N --tokens N
+--max-tokens 16 --restart --snapshot /dev/shm/<file>.kv` against a standalone `serve --kv-snapshot`
+server (the initial server must already carry the flag so `SIGTERM` dumps it), and the same script
+with `--model qwen9b --switch-model hy-mt3` against a proxy whose two models sit in separate groups
+of one `exclusive_pool`.
+
+| Engine / checkpoint | Conversation | Cold turn 1 | Dump at `SIGTERM` | Restore at start | Next turn after restart / switch-back |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Qwen35Gpu` (banked), `Qwen3.5-9B-MTP-NVFP4`, `--ctx 16384` | 7,781 tok → 7,850 live, 4 anchors | 13.44 s | `251.7 MiB` (263,964,872 B), exit `0.22–0.31 s` | `111.8 ms` (restart→ready `2.21 s`) | `cached_tokens=7834`, `first_ms=12 ms`, 0.47 s, text MATCH |
+| Proxy `exclusive_pool` `qwen9b ↔ hy-mt3` | 7,834-tok turn 2 | 13.28–13.55 s | group stop `0.22 s` (`qwen9b.kv` 251.7 MiB) | reload `1.97 s` incl. restore (`hy-mt3` load `0.97 s`) | `cached_tokens=7834`, 2.61 s incl. reload, parity MATCH |
+| `Dory2Gpu` (`D2KS`), `Dory2.0-4B-BF16`, `--ctx 8192` | 2,858 tok, `loops=2`, 3 anchors | — | `220.1 MiB`, exit `0.26 s` | `127.1 ms` (restart→ready `6.82 s`) | `cached_tokens=2841/2843`, `first_ms=163 ms`, parity MATCH |
+
+Round-trip tests on Xe: `dory2_and_flint_kv_snapshot_round_trip`, `glimmer_gpu_kv_snapshot_round_trip`,
+`nemotron_h_kv_snapshot_round_trip`, `qwen4_q4km::kv_snapshot_round_trip_restores_prefix_and_logits`,
+`moe_nvfp4_vk::qwen35moe_kv_snapshot_round_trip_banked_and_batched` (now tolerates the Xe GDN
+chunk-boundary drift like macOS: snapshot == in-memory prefix reuse exactly; cold 45-token prefill vs
+39+6 differs at step 3 on the random-weight toy) and `hunyuan_vulkan_kv_snapshot_round_trip`
+(`HY_MT3_GGUF`, 22 tokens `1.4 MiB`, `4.8 ms` / `0.8 ms`).
+
 ### KV Cache Snapshot Across Restarts on NVIDIA DGX Spark (`--kv-snapshot`, Qwen4-35B-A3B GGUF and HF `NVFP4` on `GB10` CUDA)
 
 The CUDA Qwen4 engines persist a conversation the same way the Metal/Vulkan engine does: `serve --kv-snapshot <file>` (proxy: `kv_cache_dir` + `kv_cache: true`) dumps the live conversation at `SIGTERM` and reloads it at startup, so a restarted server or a model switched back in an `exclusive_pool` skips the cold re-prefill. GGUF `qwen4`/`qwen4exp` dumps the linear live cache (`[0..len)` trunk + MTP KV rows, index pool and tails, live GDN/conv/PLE-conv state) plus up to 3 anchors; HF `NVFP4`/`FP8` dumps slot 0's K/V/scale rows, index pool and the two prompt-cache checkpoints (chunk-aligned boundary and prompt end). Files are a CUDA-only `QKC1` container validated against the model file, `--ctx`, KV quantization, layer count, KV geometry and drafter presence; a mismatched, truncated or missing file is a cold start. Restored anchors carry no DFlash-2 KV copy, so the engine resets the drafter for that restore (lossless). Method: `python3 scripts/bench_kv_snapshot.py --port 8081 --tokens 8000 --restart --snapshot /dev/shm/q4.kv` against a standalone server (`--ctx 16384`, DFlash-2 drafter auto-discovered, snapshot on `/dev/shm`, temperature 0), turn 2 re-sent first after the restart; parity = the greedy text of turn 2 after the restart against the un-interrupted run.
