@@ -349,3 +349,39 @@ fn gemm_kq_xmx_q4k_swap_bench() {
         assert!(a == b, "swap grid changed the output at m={m} k={k} n={n}");
     }
 }
+
+/// Regression check across all `pipe_gemm_kq` backends (RDNA WMMA, Intel XMX, dp4a):
+/// `PcGemm.pad = 1` with swapped `(nt, nx)` grid must produce bit-identical output to `pad = 0`
+/// on a non-square tile grid (`nx != nt`).
+#[test]
+fn gemm_kq_swap_grid_bit_identical() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let (m, k, n) = (256usize, 256usize, 128usize); // nx = 4, nt = 2
+    let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+    let (codes, params) = q4k_rows(m, k);
+    let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+    gpu.write_buf(&bc, &codes).unwrap();
+    let bp = gpu.alloc((params.len() as u64).max(4)).unwrap();
+    gpu.write_buf(&bp, &params).unwrap();
+    let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+    let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+    gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+    let ba = gpu.alloc((n * k) as u64).unwrap();
+    let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+    let by = gpu.alloc((n * m * 4) as u64).unwrap();
+    let dummy = gpu.alloc(16).unwrap();
+    let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+    gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+    let px = pipe_gemm_kq(&gpu, quant::Canonical::Q4K, &bc, &bp, &ba, &bs, &by).unwrap();
+    let nx = (m as u32).div_ceil(64);
+    let nt = (n as u32).div_ceil(64);
+    let mut a = vec![0f32; n * m];
+    let mut b = vec![0f32; n * m];
+    let pc0 = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 0 };
+    let pc1 = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 1 };
+    gpu.run_items(&[Item::Dispatch3(&px, bytemuck::bytes_of(&pc0), nx, nt, 1, true)], 1).unwrap();
+    gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut a)).unwrap();
+    gpu.run_items(&[Item::Dispatch3(&px, bytemuck::bytes_of(&pc1), nt, nx, 1, true)], 1).unwrap();
+    gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut b)).unwrap();
+    assert_eq!(a, b, "pipe_gemm_kq swap=1 grid must be bit-identical to swap=0 on non-square grid");
+}

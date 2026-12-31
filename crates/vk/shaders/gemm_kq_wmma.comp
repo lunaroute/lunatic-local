@@ -33,7 +33,8 @@ layout(push_constant) uniform PC {
     uint n_rows;
     uint n_blocks; // k / 256
     uint n_tok;    // T
-    uint pad;
+    uint swap;     // 1: grid is (token tiles, row tiles) — token tiles of one row tile run
+                   //    consecutively and reuse its weights from L2
 } pc;
 
 const uint  ONES = 0x01010101u;
@@ -251,17 +252,24 @@ void main() {
     uint sn = sg & 1u;
     uint sm = sg >> 1u;
 
-    uint gx = gl_NumWorkGroups.x;
-    uint gy = gl_NumWorkGroups.y;
-    uint lin = gl_WorkGroupID.y * gx + gl_WorkGroupID.x;
-    const uint GRP = 2u;
-    uint tpg = GRP * gy;
-    uint gid = lin / tpg;
-    uint first_r = gid * GRP;
-    uint gsz = min(gx - first_r, GRP);
-    uint in_g = lin - gid * tpg;
-    uint row0 = (first_r + (in_g % gsz)) * 64u;
-    uint tok0 = (in_g / gsz) * 64u;
+    uint row0;
+    uint tok0;
+    if (pc.swap != 0u) {
+        row0 = gl_WorkGroupID.y * 64u;
+        tok0 = gl_WorkGroupID.x * 64u;
+    } else {
+        uint gx = gl_NumWorkGroups.x;
+        uint gy = gl_NumWorkGroups.y;
+        uint lin = gl_WorkGroupID.y * gx + gl_WorkGroupID.x;
+        const uint GRP = 2u;
+        uint tpg = GRP * gy;
+        uint gid = lin / tpg;
+        uint first_r = gid * GRP;
+        uint gsz = min(gx - first_r, GRP);
+        uint in_g = lin - gid * tpg;
+        row0 = (first_r + (in_g % gsz)) * 64u;
+        tok0 = (in_g / gsz) * 64u;
+    }
 
     uint n_rows = pc.n_rows;
     uint n_tok = pc.n_tok;

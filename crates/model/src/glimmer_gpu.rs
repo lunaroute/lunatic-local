@@ -1688,11 +1688,24 @@ const PF_MAX_SEGS: usize = 256;
 
         let m = sub_n as u32;
         let gy_m = m.div_ceil(64);
+        let swap_grid = m > 64
+            && std::env::var("LUNATIC_GLIMMER_PF_SWAP").map(|v| v != "0").unwrap_or(true);
         let pc_g = |rows: usize, k: usize| {
-            bytemuck::bytes_of(&PcGemm { n_rows: rows as u32, n_blocks: (k / 256) as u32, n_tok: m, pad: 0 }).to_vec()
+            bytemuck::bytes_of(&PcGemm {
+                n_rows: rows as u32,
+                n_blocks: (k / 256) as u32,
+                n_tok: m,
+                pad: u32::from(swap_grid),
+            })
+            .to_vec()
+        };
+        struct GlStep3(usize, Vec<u8>, u32, u32, u32, bool);
+        let mm = |pipe: usize, rows: usize, k: usize, bar: bool| -> GlStep3 {
+            let n = (rows as u32).div_ceil(64);
+            let (gx, gy) = if swap_grid { (gy_m, n) } else { (n, gy_m) };
+            GlStep3(pipe, pc_g(rows, k), gx, gy, 1, bar)
         };
 
-        struct GlStep3(usize, Vec<u8>, u32, u32, u32, bool);
         let mut steps: Vec<GlStep3> = Vec::with_capacity(self.pf_layers.len() * 14 + 2);
         steps.push(GlStep3(
             self.pf_embd_pipe,
@@ -1703,10 +1716,10 @@ const PF_MAX_SEGS: usize = 256;
         let n_layers = self.pf_layers.len();
         for (li, pl) in self.pf_layers.iter().enumerate() {
             let kv_len = if pl.is_swa { self.swa_ring_len } else { self.ctx };
-            steps.push(GlStep3(pl.mm_q, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, 1, true));
-            steps.push(GlStep3(pl.mm_k, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, 1, false));
-            steps.push(GlStep3(pl.mm_v, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, 1, false));
-            steps.push(GlStep3(pl.mm_gate, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, 1, false));
+            steps.push(mm(pl.mm_q, q_dim, h, true));
+            steps.push(mm(pl.mm_k, kv_dim, h, false));
+            steps.push(mm(pl.mm_v, kv_dim, h, false));
+            steps.push(mm(pl.mm_gate, q_dim, h, false));
 
             let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
             steps.push(GlStep3(
@@ -1729,14 +1742,14 @@ const PF_MAX_SEGS: usize = 256;
             ));
             steps.push(GlStep3(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, 1, true));
 
-            steps.push(GlStep3(pl.mm_o, pc_g(h, q_dim), (h as u32).div_ceil(64), gy_m, 1, true));
+            steps.push(mm(pl.mm_o, h, q_dim, true));
             steps.push(GlStep3(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, 1, true));
 
-            steps.push(GlStep3(pl.mm_ff_gate, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, 1, true));
-            steps.push(GlStep3(pl.mm_ff_up, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, 1, false));
+            steps.push(mm(pl.mm_ff_gate, n_ff, h, true));
+            steps.push(mm(pl.mm_ff_up, n_ff, h, false));
             steps.push(GlStep3(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, 0, 0.0, 0.0), (n_ff / 256) as u32, m, 1, true));
 
-            steps.push(GlStep3(pl.mm_ff_down, pc_g(h, n_ff), (h as u32).div_ceil(64), gy_m, 1, true));
+            steps.push(mm(pl.mm_ff_down, h, n_ff, true));
             let last_asum = if li + 1 == n_layers { u32::from(self.all_q4k) } else { 0 };
             steps.push(GlStep3(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, last_asum, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, 1, true));
         }
