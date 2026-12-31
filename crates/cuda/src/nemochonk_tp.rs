@@ -257,7 +257,7 @@ use crate::cluster::{
     ClusterPeerLost, PeerSpec, DEFAULT_SHUTDOWN_TIMEOUT,
 };
 use crate::engine::{resolve_cluster_path, ClusterPeerWatch, TpTokenGate};
-use crate::nemochonk_runner::NemoChonkCuda;
+use crate::nemochonk_runner::{NemoChonkCuda, NemoRankOverrides};
 use crate::rdma_proxy::RdmaMailbox;
 use crate::runner::{CudaOpts, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{Context as CudaContext, Device, Kernels, Sm};
@@ -286,6 +286,9 @@ struct NemoClusterOpts {
     replicate_shared: bool,
     slot_stride_elems: usize,
     syncs_per_step: i32,
+    ring_slots: usize,
+    fixed_mtp_depth: Option<usize>,
+    mtp_draft_vocab: usize,
 }
 
 impl NemoClusterOpts {
@@ -637,6 +640,27 @@ impl NemoChonkTp {
         let slot_stride_elems = (chunk.max(16) * max_hidden.max(256)).next_multiple_of(128);
         let replicate_shared =
             std::env::var("LUNATIC_NEMO_TP_REPLICATE_SHARED").ok().as_deref() == Some("1");
+        let ctx0 = CudaContext::primary(&dev0)?;
+        let free0 = ctx0
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx0.mem_info().map(|(f, _)| f).unwrap_or(0));
+        let ring_slots = if free0 >= 4 * (1usize << 30) {
+            16
+        } else if free0 >= 512 * (1usize << 20) {
+            8
+        } else {
+            4
+        };
+        let fixed_mtp_depth = std::env::var("LUNATIC_MTP_DEPTH")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&d| (1..=3).contains(&d));
+        let mtp_draft_vocab = if crate::runner::env_flag("LUNATIC_MTP_FULL_VOCAB") {
+            cfg.vocab_size
+        } else {
+            cfg.vocab_size.min(65_536)
+        };
 
         let cluster_opts = NemoClusterOpts {
             is_gguf,
@@ -651,6 +675,9 @@ impl NemoChonkTp {
             replicate_shared,
             slot_stride_elems,
             syncs_per_step,
+            ring_slots,
+            fixed_mtp_depth,
+            mtp_draft_vocab,
         };
         let abs_model = resolve_cluster_path(path)?;
         let abs_mtp = mtp.map(resolve_cluster_path).transpose()?;
@@ -665,7 +692,6 @@ impl NemoChonkTp {
             serde_json::to_string(&cluster_opts)?,
         );
         let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
-        let ctx0 = CudaContext::primary(&dev0)?;
         let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
             .peer_ip_hint()
             .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
@@ -681,10 +707,34 @@ impl NemoChonkTp {
         let ep0 = comm2.endpoints[0].clone();
 
         let shard0 = NemoTpShard::new(&cfg, 0, 2)?.with_replicate_shared(replicate_shared);
+        let overrides = NemoRankOverrides {
+            ring_slots: Some(ring_slots),
+            fixed_mtp_depth: Some(fixed_mtp_depth),
+            mtp_draft_vocab: Some(mtp_draft_vocab),
+        };
         let r0_res = if is_gguf {
-            NemoChonkCuda::open_rank_gguf(path, mtp, max_ctx, chunk, opts, dev0, shard0, Some(ep0))
+            NemoChonkCuda::open_rank_gguf_with_overrides(
+                path,
+                mtp,
+                max_ctx,
+                chunk,
+                opts,
+                dev0,
+                shard0,
+                Some(ep0),
+                overrides,
+            )
         } else {
-            NemoChonkCuda::open_rank(path, max_ctx, chunk, opts, dev0, shard0, Some(ep0))
+            NemoChonkCuda::open_rank_with_overrides(
+                path,
+                max_ctx,
+                chunk,
+                opts,
+                dev0,
+                shard0,
+                Some(ep0),
+                overrides,
+            )
         };
         let rank0 = match r0_res {
             Ok(r) => r,
@@ -1220,8 +1270,13 @@ pub(crate) fn run_nemochonk_worker(
         };
         let shard1 = NemoTpShard::new(&cfg, 1, 2)?.with_replicate_shared(opts.replicate_shared);
         let cuda_opts = opts.to_cuda_opts();
+        let overrides = NemoRankOverrides {
+            ring_slots: Some(opts.ring_slots),
+            fixed_mtp_depth: Some(opts.fixed_mtp_depth),
+            mtp_draft_vocab: Some(opts.mtp_draft_vocab),
+        };
         if opts.is_gguf {
-            NemoChonkCuda::open_rank_gguf(
+            NemoChonkCuda::open_rank_gguf_with_overrides(
                 model_path,
                 mtp_path,
                 hs.ctx_len,
@@ -1230,9 +1285,10 @@ pub(crate) fn run_nemochonk_worker(
                 dev,
                 shard1,
                 Some(comm.endpoints[1].clone()),
+                overrides,
             )
         } else {
-            NemoChonkCuda::open_rank(
+            NemoChonkCuda::open_rank_with_overrides(
                 model_path,
                 hs.ctx_len,
                 hs.chunk,
@@ -1240,6 +1296,7 @@ pub(crate) fn run_nemochonk_worker(
                 dev,
                 shard1,
                 Some(comm.endpoints[1].clone()),
+                overrides,
             )
         }
     })();

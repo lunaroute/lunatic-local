@@ -548,6 +548,16 @@ pub struct NemoChonkCuda {
     allow_pdl: bool,
 }
 
+/// Optional cluster-synced overrides for [`NemoChonkCuda::open_rank_with_overrides`] and
+/// [`NemoChonkCuda::open_rank_gguf_with_overrides`], keeping both RDMA `TP=2` nodes locked to
+/// identical prefix-ring capacity and MTP batch/vocab parameters regardless of local env or VRAM.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NemoRankOverrides {
+    pub ring_slots: Option<usize>,
+    pub fixed_mtp_depth: Option<Option<usize>>,
+    pub mtp_draft_vocab: Option<usize>,
+}
+
 impl NemoChonkCuda {
     pub fn open(dir: &Path, max_ctx: usize, chunk_size: usize, opts: CudaOpts) -> Result<Self> {
         Self::open_with_device(dir, max_ctx, chunk_size, opts, None)
@@ -606,7 +616,39 @@ impl NemoChonkCuda {
         shard: NemoTpShard,
         tp_ep: Option<TpRankEndpoints>,
     ) -> Result<Self> {
-        Self::open_rank_source(NemoWeightSource::Dir(dir), max_ctx, chunk_size, opts, dev, shard, tp_ep)
+        Self::open_rank_source(
+            NemoWeightSource::Dir(dir),
+            max_ctx,
+            chunk_size,
+            opts,
+            dev,
+            shard,
+            tp_ep,
+            NemoRankOverrides::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_rank_with_overrides(
+        dir: &Path,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        dev: Device,
+        shard: NemoTpShard,
+        tp_ep: Option<TpRankEndpoints>,
+        overrides: NemoRankOverrides,
+    ) -> Result<Self> {
+        Self::open_rank_source(
+            NemoWeightSource::Dir(dir),
+            max_ctx,
+            chunk_size,
+            opts,
+            dev,
+            shard,
+            tp_ep,
+            overrides,
+        )
     }
 
     /// Open a `nemochonk` GGUF + resident `.qsc` sidecar (all GGUF quants) on one CUDA rank.
@@ -629,9 +671,35 @@ impl NemoChonkCuda {
             dev,
             shard,
             tp_ep,
+            NemoRankOverrides::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_rank_gguf_with_overrides(
+        gguf_path: &Path,
+        mtp_path: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        dev: Device,
+        shard: NemoTpShard,
+        tp_ep: Option<TpRankEndpoints>,
+        overrides: NemoRankOverrides,
+    ) -> Result<Self> {
+        Self::open_rank_source(
+            NemoWeightSource::Gguf { path: gguf_path, mtp: mtp_path },
+            max_ctx,
+            chunk_size,
+            opts,
+            dev,
+            shard,
+            tp_ep,
+            overrides,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_rank_source(
         src: NemoWeightSource<'_>,
         max_ctx: usize,
@@ -640,6 +708,7 @@ impl NemoChonkCuda {
         dev: Device,
         shard: NemoTpShard,
         tp_ep: Option<TpRankEndpoints>,
+        overrides: NemoRankOverrides,
     ) -> Result<Self> {
         crate::runtime::init()?;
         let dev_name = dev.name().unwrap_or_else(|_| format!("CUDA:{}", dev.ordinal()));
@@ -795,13 +864,15 @@ impl NemoChonkCuda {
             .map(|g| g.state.len() + g.conv_state.len())
             .sum::<usize>()
             + cfg.dim * 2;
-        let ring_slots = if free_vram >= 4 * (1usize << 30) {
-            16
-        } else if per_ring_slot > 0 && free_vram >= 512 * (1usize << 20) {
-            8
-        } else {
-            4
-        };
+        let ring_slots = overrides.ring_slots.unwrap_or_else(|| {
+            if free_vram >= 4 * (1usize << 30) {
+                16
+            } else if per_ring_slot > 0 && free_vram >= 512 * (1usize << 20) {
+                8
+            } else {
+                4
+            }
+        });
         let prefix_ring = NemoPrefixRing::alloc(&ctx, &cfg, &gdp_slots, ring_slots)?;
         stream_main.synchronize()?;
 
@@ -810,15 +881,20 @@ impl NemoChonkCuda {
         let allow_pdl = sm.has_clusters() && !env_flag("INK_NO_PDL");
         // Tekken v15 orders BPE tokens 1000..262143 strictly by merge frequency rank; rows 0..65536
         // hold all 1000 control tokens + top 64536 BPE merges (`4x` faster MTP draft argmax!).
-        let mtp_draft_vocab = if env_flag("LUNATIC_MTP_FULL_VOCAB") {
-            cfg.vocab_size
-        } else {
-            cfg.vocab_size.min(65_536)
+        let mtp_draft_vocab = overrides.mtp_draft_vocab.unwrap_or_else(|| {
+            if env_flag("LUNATIC_MTP_FULL_VOCAB") {
+                cfg.vocab_size
+            } else {
+                cfg.vocab_size.min(65_536)
+            }
+        });
+        let fixed_mtp_depth = match overrides.fixed_mtp_depth {
+            Some(v) => v,
+            None => std::env::var("LUNATIC_MTP_DEPTH")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&d| (1..=3).contains(&d)),
         };
-        let fixed_mtp_depth = std::env::var("LUNATIC_MTP_DEPTH")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&d| (1..=3).contains(&d));
         let adaptive_mtp = opts.adaptive_spec && fixed_mtp_depth.is_none();
 
         Ok(Self {

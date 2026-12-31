@@ -326,6 +326,8 @@ struct InkClusterOpts {
     slot_stride_elems: usize,
     syncs_per_step: i32,
     per_rank_host_budget: usize,
+    pf_enabled: bool,
+    explicit_slots: Option<usize>,
 }
 
 impl InkClusterOpts {
@@ -572,6 +574,8 @@ impl TpNInkling {
             slot_stride_elems: plan.slot_stride_elems,
             syncs_per_step: plan.syncs_per_step,
             per_rank_host_budget: plan.per_rank_host_budget,
+            pf_enabled: plan.pf_enabled,
+            explicit_slots: plan.explicit_slots,
         };
         let abs_model = resolve_cluster_path(model_path)?;
         let abs_draft = if is_hf_dir {
@@ -604,6 +608,10 @@ impl TpNInkling {
         )?;
         let comm2 = Arc::new(comm2);
 
+        let prefix_overrides = crate::runner::InkPrefixOverrides {
+            pf_enabled: Some(plan.pf_enabled),
+            explicit_slots: Some(plan.explicit_slots),
+        };
         let r0_res = if let Some((g, sc, dspark_g)) = gguf_loaded {
             InklingCuda::open_single_tp_rank_gguf(
                 &g,
@@ -615,6 +623,7 @@ impl TpNInkling {
                 plan.max_rows,
                 opts,
                 plan.per_rank_host_budget,
+                prefix_overrides,
                 comm2.endpoints[0].clone(),
             )
         } else {
@@ -626,6 +635,7 @@ impl TpNInkling {
                 plan.max_rows,
                 opts,
                 plan.per_rank_host_budget,
+                prefix_overrides,
                 comm2.endpoints[0].clone(),
             )
         };
@@ -747,6 +757,11 @@ impl TpNInkling {
     }
 
     pub fn shutdown_cluster(&mut self) {
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(s) = g.take() {
+                s.abort();
+            }
+        }
         if let InkRank1Link::Remote { master, mailbox, peer_watch, .. } = &mut self.peer {
             if let Some(mut w) = peer_watch.take() {
                 w.stop_and_join();
@@ -988,6 +1003,11 @@ impl Drop for TpNInkling {
     fn drop(&mut self) {
         // See `Tp2Qwen4::drop`: a rank trapped in a coupled `tp_comm.cu` kernel requires a process
         // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(s) = g.take() {
+                s.abort();
+            }
+        }
         match &mut self.peer {
             InkRank1Link::Local(peers) => {
                 for p in peers.iter() {
@@ -2824,6 +2844,11 @@ impl Tp2Flint {
     }
 
     pub fn shutdown_cluster(&mut self) {
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(s) = g.take() {
+                s.abort();
+            }
+        }
         if let FlRank1Link::Remote { master, mailbox, peer_watch, .. } = &mut self.peer {
             if let Some(mut w) = peer_watch.take() {
                 w.stop_and_join();
@@ -3082,6 +3107,11 @@ impl Drop for Tp2Flint {
     fn drop(&mut self) {
         // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
         // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(s) = g.take() {
+                s.abort();
+            }
+        }
         match &mut self.peer {
             FlRank1Link::Local { cmd_tx, worker, worker_done, .. } => {
                 let _ = cmd_tx.send(FlRank1Cmd::Shutdown);
@@ -9914,6 +9944,10 @@ fn run_inkling_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usiz
 
     let model_path = Path::new(&hs.model_path);
     let cuda_opts = opts.to_cuda_opts();
+    let prefix_overrides = crate::runner::InkPrefixOverrides {
+        pf_enabled: Some(opts.pf_enabled),
+        explicit_slots: Some(opts.explicit_slots),
+    };
     let open_res: Result<InklingCuda> = (|| {
         if opts.is_hf_dir {
             InklingCuda::open_single_tp_rank_hf(
@@ -9924,6 +9958,7 @@ fn run_inkling_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usiz
                 opts.max_rows,
                 cuda_opts,
                 opts.per_rank_host_budget,
+                prefix_overrides,
                 comm.endpoints[1].clone(),
             )
         } else {
@@ -9954,6 +9989,7 @@ fn run_inkling_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usiz
                 opts.max_rows,
                 cuda_opts,
                 opts.per_rank_host_budget,
+                prefix_overrides,
                 comm.endpoints[1].clone(),
             )
         }

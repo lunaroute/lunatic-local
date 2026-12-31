@@ -1429,6 +1429,17 @@ pub(crate) struct InklingClusterPlan {
     pub slot_stride_elems: usize,
     pub syncs_per_step: i32,
     pub per_rank_host_budget: usize,
+    pub pf_enabled: bool,
+    pub explicit_slots: Option<usize>,
+}
+
+/// Optional cluster-synced prefix-cache overrides for [`InklingCuda::open_single_tp_rank_hf`] and
+/// [`InklingCuda::open_single_tp_rank_gguf`], keeping both RDMA `TP=2` nodes locked to identical
+/// prefix-cache layout regardless of per-node `INK_NO_PREFIX_CACHE` / `LUNATIC_HOST_PREFIX_SLOTS`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InkPrefixOverrides {
+    pub pf_enabled: Option<bool>,
+    pub explicit_slots: Option<Option<usize>>,
 }
 
 pub struct InklingCuda {
@@ -1647,6 +1658,7 @@ impl InklingCuda {
             true,
             None,
             None,
+            InkPrefixOverrides::default(),
         )
     }
 
@@ -1758,6 +1770,7 @@ impl InklingCuda {
             true,
             None,
             None,
+            InkPrefixOverrides::default(),
         )
     }
 
@@ -1898,6 +1911,7 @@ impl InklingCuda {
                 false,
                 shared_free_bytes,
                 Some(per_rank_host_budget),
+                InkPrefixOverrides::default(),
             )?);
         }
         Self::warmup_tp_ranks(&mut runners)?;
@@ -2203,12 +2217,18 @@ impl InklingCuda {
         let slot_stride_elems =
             (max_rows.max(16) * full_cfg.text.hidden_size.max(256)).next_multiple_of(128);
         let per_rank_host_budget = crate::runtime::host_prefix_cache_budget_bytes_net(1, 0);
+        let pf_enabled = !env_flag("INK_NO_PREFIX_CACHE");
+        let explicit_slots = std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
+            .ok()
+            .map(|v| v.trim().parse::<usize>().unwrap_or(1));
         Ok(InklingClusterPlan {
             eff_chunk,
             max_rows,
             slot_stride_elems,
             syncs_per_step,
             per_rank_host_budget,
+            pf_enabled,
+            explicit_slots,
         })
     }
 
@@ -2233,12 +2253,18 @@ impl InklingCuda {
         let slot_stride_elems =
             (max_rows.max(16) * full_cfg.text.hidden_size.max(256)).next_multiple_of(128);
         let per_rank_host_budget = crate::runtime::host_prefix_cache_budget_bytes_net(1, 0);
+        let pf_enabled = !env_flag("INK_NO_PREFIX_CACHE");
+        let explicit_slots = std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
+            .ok()
+            .map(|v| v.trim().parse::<usize>().unwrap_or(1));
         Ok(InklingClusterPlan {
             eff_chunk,
             max_rows,
             slot_stride_elems,
             syncs_per_step,
             per_rank_host_budget,
+            pf_enabled,
+            explicit_slots,
         })
     }
 
@@ -2254,6 +2280,7 @@ impl InklingCuda {
         max_rows: usize,
         opts: CudaOpts,
         per_rank_host_budget: usize,
+        prefix_overrides: InkPrefixOverrides,
         tp_ep: crate::tp::TpRankEndpoints,
     ) -> Result<Self> {
         let rank = tp_ep.rank;
@@ -2349,6 +2376,7 @@ impl InklingCuda {
             false,
             None,
             Some(per_rank_host_budget),
+            prefix_overrides,
         )
     }
 
@@ -2365,6 +2393,7 @@ impl InklingCuda {
         max_rows: usize,
         opts: CudaOpts,
         per_rank_host_budget: usize,
+        prefix_overrides: InkPrefixOverrides,
         tp_ep: crate::tp::TpRankEndpoints,
     ) -> Result<Self> {
         let rank = tp_ep.rank;
@@ -2441,6 +2470,7 @@ impl InklingCuda {
             false,
             None,
             Some(per_rank_host_budget),
+            prefix_overrides,
         )
     }
 
@@ -2475,6 +2505,7 @@ impl InklingCuda {
         run_warmup: bool,
         shared_free_bytes: Option<usize>,
         per_rank_host_budget: Option<usize>,
+        prefix_overrides: InkPrefixOverrides,
     ) -> Result<Self> {
         let multi_slot = n_slots > 1;
         let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp, multi_slot)?;
@@ -2527,7 +2558,9 @@ impl InklingCuda {
         } else {
             1
         };
-        let pf_enabled = !env_flag("INK_NO_PREFIX_CACHE");
+        let pf_enabled = prefix_overrides
+            .pf_enabled
+            .unwrap_or_else(|| !env_flag("INK_NO_PREFIX_CACHE"));
         let kv_dim = cfg.text.num_key_value_heads * cfg.text.head_dim;
         let m_kv_dim = cfg
             .mtp
@@ -2578,9 +2611,12 @@ impl InklingCuda {
             crate::runtime::host_prefix_cache_budget_bytes_net(tp_div, pinned_embed_bytes)
         };
         let anchor_bytes: usize = compact_anchor_bytes(&slot, &cfg, mtp.as_ref());
-        let explicit_slots = std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
-            .ok()
-            .map(|v| v.trim().parse::<usize>().unwrap_or(1));
+        let explicit_slots = match prefix_overrides.explicit_slots {
+            Some(v) => v,
+            None => std::env::var("LUNATIC_HOST_PREFIX_SLOTS")
+                .ok()
+                .map(|v| v.trim().parse::<usize>().unwrap_or(1)),
+        };
         let (n_anchors, n_conv_banks, has_base_bank, host_bank_max_tokens) =
             compute_ink_prefix_cache_layout(
                 pf_enabled,
