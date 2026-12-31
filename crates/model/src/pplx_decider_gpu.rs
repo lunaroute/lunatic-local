@@ -1197,7 +1197,8 @@ impl PplxDeciderGpu {
                     let n_grp = k / grp_sz;
                     let pc = PcQ4PfInt8 { m, n: n_eff, k, pad: 0 };
                     let pc_b = bytemuck::bytes_of(&pc).to_vec();
-                    let mut next_bar = bar;
+                    // Wait for prior matmul before overwriting shared tmp_wi8/x_i8 scratch.
+                    let mut next_bar = bar || i8.pi_repack.is_some() || i8.pi_quant_x.is_some();
                     if let Some(prep) = i8.pi_repack {
                         steps.push(Step::Dispatch(prep, pc_b.clone(), (m * n_grp).div_ceil(4), 1, 1, next_bar));
                         next_bar = false;
@@ -1584,7 +1585,8 @@ impl PplxDeciderGpu {
                     let n_grp = k / grp_sz;
                     let pc = PcQ4PfInt8 { m, n: n_eff, k, pad: 0 };
                     let pc_b = bytemuck::bytes_of(&pc).to_vec();
-                    let mut next_bar = bar;
+                    // Wait for prior matmul before overwriting shared tmp_wi8/x_i8 scratch.
+                    let mut next_bar = bar || i8.pi_repack.is_some() || i8.pi_quant_x.is_some();
                     if let Some(prep) = i8.pi_repack {
                         steps.push(LStep::WsPipe(prep, pc_b.clone(), (m * n_grp).div_ceil(4), 1, 1, next_bar));
                         next_bar = false;

@@ -407,6 +407,10 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
         !(seen.contains("--host-kv") && seen.contains("--no-host-kv")),
         "args: '--host-kv' and '--no-host-kv' cannot both be set"
     );
+    ensure!(
+        !(seen.contains("--locate") && seen.contains("--no-locate")),
+        "args: '--locate' and '--no-locate' cannot both be set"
+    );
     if let Some(peer) = peer_val.as_deref() {
         validate_peer_value(peer)?;
         ensure!(

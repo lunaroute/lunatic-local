@@ -900,6 +900,13 @@ fn build_argv(id: &str, model: &Model, ctx: Option<u32>) -> Result<Vec<String>> 
                 "{field}.args: {flag} path '{}' does not exist",
                 resolved.display()
             );
+            if flag == "--locate" {
+                ensure!(
+                    model::pplx_locate::is_locate_adapter_dir(&resolved),
+                    "{field}.args: --locate path '{}' is not a valid pplx-decider-locate-span-v1 directory",
+                    resolved.display()
+                );
+            }
         }
         args[i + 1] = resolved.to_string_lossy().into_owned();
     }

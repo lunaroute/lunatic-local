@@ -53,6 +53,10 @@ impl LocateConfig {
             .pointer("/thresholds/default")
             .and_then(Value::as_f64)
             .unwrap_or(0.5) as f32;
+        ensure!(
+            width > 0 && max_span > 0 && proposals > 0 && threshold.is_finite(),
+            "invalid locate head config width={width} max_span={max_span} proposals={proposals} threshold={threshold}"
+        );
         Ok(Self { rank, alpha, width, max_span, proposals, marker, marker_id, threshold })
     }
 
@@ -71,11 +75,7 @@ pub fn is_locate_adapter_dir(dir: &Path) -> bool {
             return false;
         }
     }
-    std::fs::read_to_string(dir.join("locate_config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("format").and_then(Value::as_str).map(|s| s == LOCATE_FORMAT))
-        .unwrap_or(false)
+    LocateConfig::from_dir(dir).is_ok()
 }
 
 /// Auto-discover a `locate-span/` directory inside an HF checkpoint directory or beside a GGUF file.
