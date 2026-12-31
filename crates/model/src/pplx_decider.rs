@@ -137,11 +137,25 @@ impl PplxDeciderConfig {
 
         let readout_tensor = g.tensors.iter().find(|t| t.name == "readout.weight");
         let has_compact_readout = readout_tensor.is_some();
-        let mut codes = canonical_pplx_codes();
+        let mut codes = if let Some(gguf::Value::Arr(arr)) = m.get("qwen35.decision.codes") {
+            let parsed: Vec<String> = arr
+                .iter()
+                .filter_map(|v| match v {
+                    gguf::Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            if parsed.is_empty() { canonical_pplx_codes() } else { parsed }
+        } else {
+            canonical_pplx_codes()
+        };
         if let Some(rt) = readout_tensor {
             let n_codes = rt.dims.get(1).copied().unwrap_or(0) as usize;
             if n_codes == 0 || n_codes > PPLX_MAX_OPTIONS {
                 bail!("invalid readout.weight rows: {n_codes}");
+            }
+            if codes.len() < n_codes {
+                bail!("qwen35.decision.codes has {} entries but readout.weight has {n_codes} rows", codes.len());
             }
             codes.truncate(n_codes);
         }

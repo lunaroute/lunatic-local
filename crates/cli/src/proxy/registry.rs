@@ -658,7 +658,7 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         ensure!(model.ctx.is_none(), "models.{id}.ctx: ASR models do not accept a context length");
         return Ok(Facts::Asr(info));
     }
-    let (meta, _tensors, _data_start) = gguf::Gguf::open_header_only(path)
+    let (meta, tensors, _data_start) = gguf::Gguf::open_header_only(path)
         .with_context(|| format!("{field}: invalid GGUF header"))?;
     let arch = meta
         .get_str("general.architecture")
@@ -671,9 +671,10 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         "qwen35"
             if meta.get_str("qwen35.decision.type") == Some("pplx-decider-v4")
                 || (meta.get_bool("qwen35.attention.causal") == Some(false)
-                    && meta
-                        .get_str("qwen35.decision.type")
-                        .is_some_and(|s| s.starts_with("pplx-decider"))) =>
+                    && (tensors.iter().any(|t| t.name == "readout.weight")
+                        || meta
+                            .get_str("qwen35.decision.type")
+                            .is_some_and(|s| s.starts_with("pplx-decider")))) =>
         {
             Ok(Facts::Decision { trained_ctx: meta.get_u32("qwen35.context_length").unwrap_or(262_144) })
         }
@@ -1794,6 +1795,39 @@ groups:
             ],
         );
 
+        // Finding #7: community non-causal qwen35 GGUF with readout.weight (no qwen35.decision.type)
+        let gguf_comm = dir.path().join("pplx-v4-comm.gguf");
+        {
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(b"GGUF");
+            hdr.extend_from_slice(&3u32.to_le_bytes());
+            hdr.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor: readout.weight
+            hdr.extend_from_slice(&3u64.to_le_bytes()); // 3 kvs
+            let put_s = |v: &mut Vec<u8>, s: &str| {
+                v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                v.extend_from_slice(s.as_bytes());
+            };
+            put_s(&mut hdr, "general.architecture");
+            hdr.extend_from_slice(&8u32.to_le_bytes());
+            put_s(&mut hdr, "qwen35");
+            put_s(&mut hdr, "qwen35.attention.causal");
+            hdr.extend_from_slice(&7u32.to_le_bytes());
+            hdr.push(0);
+            put_s(&mut hdr, "qwen35.context_length");
+            hdr.extend_from_slice(&4u32.to_le_bytes());
+            hdr.extend_from_slice(&262_144u32.to_le_bytes());
+            // tensor descriptor: readout.weight [8, 4] F32
+            put_s(&mut hdr, "readout.weight");
+            hdr.extend_from_slice(&2u32.to_le_bytes());
+            hdr.extend_from_slice(&8u64.to_le_bytes());
+            hdr.extend_from_slice(&4u64.to_le_bytes());
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            hdr.extend_from_slice(&0u64.to_le_bytes());
+            while hdr.len() % 32 != 0 { hdr.push(0); }
+            hdr.extend_from_slice(&vec![0u8; 8 * 4 * 4]);
+            std::fs::write(&gguf_comm, hdr).unwrap();
+        }
+
         let hf_dir = dir.path().join("pplx-v4-hf");
         std::fs::create_dir_all(&hf_dir).unwrap();
         std::fs::write(
@@ -1810,12 +1844,13 @@ groups:
         std::fs::write(hf_dir.join("readout.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
 
         let yaml = format!(
-            "models:\n  p_gguf: {{path: {}}}\n  p_hf: {{path: {}, args: [\"--quant\", \"q8_0\"]}}\ngroups:\n  g: {{models: [p_gguf, p_hf]}}\n",
+            "models:\n  p_gguf: {{path: {}}}\n  p_comm: {{path: {}}}\n  p_hf: {{path: {}, args: [\"--quant\", \"q8_0\"]}}\ngroups:\n  g: {{models: [p_gguf, p_comm, p_hf]}}\n",
             gguf_p.display(),
+            gguf_comm.display(),
             hf_dir.display()
         );
         let reg = inspect_yaml(dir.path(), &yaml, host(true, &[], None)).unwrap();
-        for id in ["p_gguf", "p_hf"] {
+        for id in ["p_gguf", "p_comm", "p_hf"] {
             let surfaces = reg.entries[id].cold["surfaces"].as_array().unwrap();
             assert_eq!(surfaces, &vec![serde_json::json!("decisions"), serde_json::json!("systemone")]);
         }

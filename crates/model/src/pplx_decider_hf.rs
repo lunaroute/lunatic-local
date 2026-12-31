@@ -728,6 +728,36 @@ fn write_mmproj_gguf(
     write_gguf_atomic(mm_path, &kvs, &tensors)
 }
 
+/// Map GGUF modulo V-head index (`hv % nk`) to HF grouped V-head index (`hk * (nv / nk) + r`),
+/// matching `crates/cuda/src/qwen35_hf.rs::gdn_hf_from_gguf`.
+fn gdn_hf_from_gguf(hv_gguf: usize, nk: usize, nv: usize) -> usize {
+    let rep = nv / nk;
+    let hk = hv_gguf % nk;
+    let r = hv_gguf / nk;
+    hk * rep + r
+}
+
+fn permute_rows(src: &[f32], k: usize, row_map: &[usize]) -> Vec<f32> {
+    let mut out = vec![0.0f32; row_map.len() * k];
+    for (dst_r, &src_r) in row_map.iter().enumerate() {
+        out[dst_r * k..(dst_r + 1) * k].copy_from_slice(&src[src_r * k..(src_r + 1) * k]);
+    }
+    out
+}
+
+fn permute_col_blocks(src: &[f32], rows: usize, n_blocks: usize, block_w: usize, block_map: &[usize]) -> Vec<f32> {
+    let k = n_blocks * block_w;
+    let mut out = vec![0.0f32; rows * k];
+    for r in 0..rows {
+        let srow = &src[r * k..(r + 1) * k];
+        let drow = &mut out[r * k..(r + 1) * k];
+        for (db, &sb) in block_map.iter().enumerate() {
+            drow[db * block_w..(db + 1) * block_w].copy_from_slice(&srow[sb * block_w..(sb + 1) * block_w]);
+        }
+    }
+    out
+}
+
 /// Ensure the cached `.gguf`, `.qsc`, and optional `.mmproj.gguf` exist and match `dir`.
 pub fn ensure_pplx_decider_hf_cache(
     dir: &Path,
@@ -773,6 +803,7 @@ pub fn ensure_pplx_decider_hf_cache(
     let nk = req_u32("linear_num_key_heads")?;
     let nv = req_u32("linear_num_value_heads")?;
     let ck = req_u32("linear_conv_kernel_dim")?;
+    ensure!(nk > 0 && nv >= nk && nv % nk == 0, "invalid GDN heads nk={nk}, nv={nv}");
     let full_int = tc.get("full_attention_interval").and_then(Value::as_u64).unwrap_or(4) as u32;
     let rms_eps = tc.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32;
     let rope_base = tc
@@ -800,6 +831,12 @@ pub fn ensure_pplx_decider_hf_cache(
     let min_pixels = dec.get("min_pixels").and_then(Value::as_u64).unwrap_or(PPLX_DEFAULT_MIN_PIXELS as u64) as usize;
     let marker = joint.get("marker").and_then(Value::as_str).unwrap_or(PPLX_DEFAULT_MARKER).to_string();
     let separator = joint.get("separator").and_then(Value::as_str).unwrap_or(PPLX_DEFAULT_SEPARATOR).to_string();
+    let decision_codes: Vec<String> = dec
+        .get("codes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(crate::pplx_decider::canonical_pplx_codes);
     let eos_id = tc
         .get("eos_token_id")
         .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
@@ -815,14 +852,39 @@ pub fn ensure_pplx_decider_hf_cache(
     };
 
     let mut gguf_tensors: Vec<GgufTensorRec> = Vec::new();
-    struct ScTensor {
-        name: String,
+    enum ScPlanSrc {
+        Single { hf_name: String, perm: ScPerm },
+        FusedBa { hf_b: String, hf_a: String },
+    }
+    enum ScPerm {
+        Identity,
+        GdnQkvRows,
+        GdnZRows,
+        GdnOutCols,
+    }
+    struct ScPlan {
+        gguf_name: String,
         canon: Canonical,
         dims: Vec<u64>,
-        codes: Vec<u8>,
-        params: Vec<u8>,
+        src: ScPlanSrc,
     }
-    let mut sc_tensors: Vec<ScTensor> = Vec::new();
+    let mut sc_plans: Vec<ScPlan> = Vec::new();
+
+    // Precompute GDN HF-grouped -> GGUF-modulo head permutations
+    let nk_u = nk as usize;
+    let nv_u = nv as usize;
+    let ds_u = ds as usize;
+    let kd_u = nk_u * ds_u;
+    let vd_u = nv_u * ds_u;
+    let cd_u = 2 * kd_u + vd_u;
+    let v_head_map: Vec<usize> = (0..nv_u).map(|hv| gdn_hf_from_gguf(hv, nk_u, nv_u)).collect();
+    let qkv_row_map: Vec<usize> = (0..2 * kd_u)
+        .chain(v_head_map.iter().flat_map(|&src_hv| (0..ds_u).map(move |j| 2 * kd_u + src_hv * ds_u + j)))
+        .collect();
+    let z_row_map: Vec<usize> = v_head_map
+        .iter()
+        .flat_map(|&src_hv| (0..ds_u).map(move |j| src_hv * ds_u + j))
+        .collect();
 
     // 1. Embeddings -> cached GGUF BF16
     {
@@ -882,25 +944,22 @@ pub fn ensure_pplx_decider_hf_cache(
         Ok(())
     };
 
-    let push_mat = |sc_tensors: &mut Vec<ScTensor>, gg: &str, tail: &str, c_target: Canonical| -> Result<()> {
+    let plan_mat = |sc_plans: &mut Vec<ScPlan>, gg: &str, tail: &str, c_target: Canonical, perm: ScPerm| -> Result<()> {
         let nm = find_lm(tail)?;
-        let (sh, v) = read_tensor_f32(&shards, &nm)?;
-        ensure!(sh.len() == 2, "{nm}: expected 2D tensor, got {sh:?}");
-        let (rows, k) = (sh[0], sh[1]);
+        let view = shards.view(&nm)?;
+        ensure!(view.shape.len() == 2, "{nm}: expected 2D tensor, got {:?}", view.shape);
+        let (rows, k) = (view.shape[0], view.shape[1]);
         let canon = if k % 32 == 0 { c_target } else { Canonical::Bf16 };
-        let (codes, params) = quantize_matrix_streams(&v, rows, k, canon)?;
-        sc_tensors.push(ScTensor {
-            name: gg.into(),
+        sc_plans.push(ScPlan {
+            gguf_name: gg.into(),
             canon,
             dims: vec![k as u64, rows as u64],
-            codes,
-            params,
+            src: ScPlanSrc::Single { hf_name: nm, perm },
         });
         Ok(())
     };
 
     let mat_canon = quant.canonical();
-    // Keep small recurrent beta/alpha gate projections at least Q8_0 for numerical stability.
     let ba_canon = match quant {
         PplxDeciderQuant::Bf16 => Canonical::Bf16,
         PplxDeciderQuant::Q8_0 | PplxDeciderQuant::Q4_1 => Canonical::Q8,
@@ -920,42 +979,38 @@ pub fn ensure_pplx_decider_hf_cache(
         push_norm(&mut gguf_tensors, &gg("post_attention_norm.weight"), &hf("post_attention_layernorm.weight"), true)?;
 
         if layer_types[il] {
-            push_mat(&mut sc_tensors, &gg("attn_qkv.weight"), &hf("linear_attn.in_proj_qkv.weight"), mat_canon)?;
-            push_mat(&mut sc_tensors, &gg("attn_gate.weight"), &hf("linear_attn.in_proj_z.weight"), mat_canon)?;
-            // Fuse [nv, e] in_proj_b (beta) + [nv, e] in_proj_a (alpha) -> [e, 2*nv] ssm_beta_alpha.weight
+            plan_mat(&mut sc_plans, &gg("attn_qkv.weight"), &hf("linear_attn.in_proj_qkv.weight"), mat_canon, ScPerm::GdnQkvRows)?;
+            plan_mat(&mut sc_plans, &gg("attn_gate.weight"), &hf("linear_attn.in_proj_z.weight"), mat_canon, ScPerm::GdnZRows)?;
             let nm_b = find_lm(&hf("linear_attn.in_proj_b.weight"))?;
-            let (sh_b, vb) = read_tensor_f32(&shards, &nm_b)?;
             let nm_a = find_lm(&hf("linear_attn.in_proj_a.weight"))?;
-            let (sh_a, va) = read_tensor_f32(&shards, &nm_a)?;
-            ensure!(sh_b == [nv as usize, e as usize] && sh_a == [nv as usize, e as usize], "ba shape mismatch");
-            let mut vba = Vec::with_capacity(vb.len() + va.len());
-            vba.extend_from_slice(&vb);
-            vba.extend_from_slice(&va);
-            let (codes, params) = quantize_matrix_streams(&vba, 2 * nv as usize, e as usize, ba_canon)?;
-            sc_tensors.push(ScTensor {
-                name: gg("ssm_beta_alpha.weight"),
-                canon: ba_canon,
+            let sh_b = &shards.view(&nm_b)?.shape;
+            let sh_a = &shards.view(&nm_a)?.shape;
+            ensure!(sh_b == &[nv_u, e as usize] && sh_a == &[nv_u, e as usize], "ba shape mismatch");
+            let eff_ba_canon = if (e as usize) % 32 == 0 { ba_canon } else { Canonical::Bf16 };
+            sc_plans.push(ScPlan {
+                gguf_name: gg("ssm_beta_alpha.weight"),
+                canon: eff_ba_canon,
                 dims: vec![e as u64, (2 * nv) as u64],
-                codes,
-                params,
+                src: ScPlanSrc::FusedBa { hf_b: nm_b, hf_a: nm_a },
             });
 
-            // conv1d.weight [cd, 1, ck] -> GGUF [ck, cd] F32 (contiguous per-channel kernel)
+            // conv1d.weight [cd, 1, ck] -> permute V channels from HF grouped to GGUF modulo -> GGUF [ck, cd] F32
             let nm_c = find_lm(&hf("linear_attn.conv1d.weight"))?;
             let (sh_c, vc) = read_tensor_f32(&shards, &nm_c)?;
-            let cd = 2 * (nk * ds) as usize + (nv * ds) as usize;
-            ensure!(vc.len() == cd * ck as usize, "conv1d shape {sh_c:?} len mismatch");
+            ensure!(vc.len() == cd_u * ck as usize, "conv1d shape {sh_c:?} len mismatch");
+            let vc_perm = permute_rows(&vc, ck as usize, &qkv_row_map);
             gguf_tensors.push(GgufTensorRec {
                 name: gg("ssm_conv1d.weight"),
-                dims: vec![ck as u64, cd as u64],
+                dims: vec![ck as u64, cd_u as u64],
                 ty: GgufType::F32,
-                bytes: bytemuck::cast_slice(&vc).to_vec(),
+                bytes: bytemuck::cast_slice(&vc_perm).to_vec(),
             });
 
-            // A_log -> ssm_a = -exp(A_log)
+            // A_log -> permute V heads -> ssm_a = -exp(A_log)
             let nm_al = find_lm(&hf("linear_attn.A_log"))?;
             let (_, al) = read_tensor_f32(&shards, &nm_al)?;
-            let ssm_a: Vec<f32> = al.into_iter().map(|x| -x.exp()).collect();
+            ensure!(al.len() == nv_u, "A_log len {} != nv {nv_u}", al.len());
+            let ssm_a: Vec<f32> = v_head_map.iter().map(|&src_hv| -al[src_hv].exp()).collect();
             gguf_tensors.push(GgufTensorRec {
                 name: gg("ssm_a"),
                 dims: vec![ssm_a.len() as u64],
@@ -963,22 +1018,33 @@ pub fn ensure_pplx_decider_hf_cache(
                 bytes: bytemuck::cast_slice(&ssm_a).to_vec(),
             });
 
-            push_norm(&mut gguf_tensors, &gg("ssm_dt.bias"), &hf("linear_attn.dt_bias"), false)?;
+            // dt_bias -> permute V heads
+            let nm_dt = find_lm(&hf("linear_attn.dt_bias"))?;
+            let (_, dt) = read_tensor_f32(&shards, &nm_dt)?;
+            ensure!(dt.len() == nv_u, "dt_bias len {} != nv {nv_u}", dt.len());
+            let dt_perm: Vec<f32> = v_head_map.iter().map(|&src_hv| dt[src_hv]).collect();
+            gguf_tensors.push(GgufTensorRec {
+                name: gg("ssm_dt.bias"),
+                dims: vec![dt_perm.len() as u64],
+                ty: GgufType::F32,
+                bytes: bytemuck::cast_slice(&dt_perm).to_vec(),
+            });
+
             // linear_attn.norm.weight is NOT +1.0 shifted in HF Qwen3.5!
             push_norm(&mut gguf_tensors, &gg("ssm_norm.weight"), &hf("linear_attn.norm.weight"), false)?;
-            push_mat(&mut sc_tensors, &gg("ssm_out.weight"), &hf("linear_attn.out_proj.weight"), mat_canon)?;
+            plan_mat(&mut sc_plans, &gg("ssm_out.weight"), &hf("linear_attn.out_proj.weight"), mat_canon, ScPerm::GdnOutCols)?;
         } else {
-            push_mat(&mut sc_tensors, &gg("attn_q.weight"), &hf("self_attn.q_proj.weight"), mat_canon)?;
-            push_mat(&mut sc_tensors, &gg("attn_k.weight"), &hf("self_attn.k_proj.weight"), mat_canon)?;
-            push_mat(&mut sc_tensors, &gg("attn_v.weight"), &hf("self_attn.v_proj.weight"), mat_canon)?;
+            plan_mat(&mut sc_plans, &gg("attn_q.weight"), &hf("self_attn.q_proj.weight"), mat_canon, ScPerm::Identity)?;
+            plan_mat(&mut sc_plans, &gg("attn_k.weight"), &hf("self_attn.k_proj.weight"), mat_canon, ScPerm::Identity)?;
+            plan_mat(&mut sc_plans, &gg("attn_v.weight"), &hf("self_attn.v_proj.weight"), mat_canon, ScPerm::Identity)?;
             push_norm(&mut gguf_tensors, &gg("attn_q_norm.weight"), &hf("self_attn.q_norm.weight"), true)?;
             push_norm(&mut gguf_tensors, &gg("attn_k_norm.weight"), &hf("self_attn.k_norm.weight"), true)?;
-            push_mat(&mut sc_tensors, &gg("attn_output.weight"), &hf("self_attn.o_proj.weight"), mat_canon)?;
+            plan_mat(&mut sc_plans, &gg("attn_output.weight"), &hf("self_attn.o_proj.weight"), mat_canon, ScPerm::Identity)?;
         }
 
-        push_mat(&mut sc_tensors, &gg("ffn_gate.weight"), &hf("mlp.gate_proj.weight"), mat_canon)?;
-        push_mat(&mut sc_tensors, &gg("ffn_up.weight"), &hf("mlp.up_proj.weight"), mat_canon)?;
-        push_mat(&mut sc_tensors, &gg("ffn_down.weight"), &hf("mlp.down_proj.weight"), mat_canon)?;
+        plan_mat(&mut sc_plans, &gg("ffn_gate.weight"), &hf("mlp.gate_proj.weight"), mat_canon, ScPerm::Identity)?;
+        plan_mat(&mut sc_plans, &gg("ffn_up.weight"), &hf("mlp.up_proj.weight"), mat_canon, ScPerm::Identity)?;
+        plan_mat(&mut sc_plans, &gg("ffn_down.weight"), &hf("mlp.down_proj.weight"), mat_canon, ScPerm::Identity)?;
     }
 
     let tokens = read_tokenizer_tokens_from_hf(dir)?;
@@ -1012,12 +1078,13 @@ pub fn ensure_pplx_decider_hf_cache(
         ("qwen35.decision.max_pixels".into(), Kv::U32(max_pixels as u32)),
         ("qwen35.decision.marker".into(), Kv::Str(marker)),
         ("qwen35.decision.separator".into(), Kv::Str(separator)),
+        ("qwen35.decision.codes".into(), Kv::StrArr(decision_codes)),
         ("tokenizer.ggml.tokens".into(), Kv::StrArr(tokens)),
         ("tokenizer.ggml.eos_token_id".into(), Kv::U32(eos_id)),
     ];
     write_gguf_atomic(&gguf_path, &kvs, &gguf_tensors)?;
 
-    // Write .qsc sidecar atomically
+    // Stream .qsc sidecar one matrix at a time (keeps peak import RAM ~1 tensor, not full 27B!)
     let align = (page_align as u64).max(4096);
     let mut hdr = SidecarHeader {
         magic: MAGIC,
@@ -1029,9 +1096,9 @@ pub fn ensure_pplx_decider_hf_cache(
         src_inode: 0,
         src_sha256: fp,
         hparams_fp: fp,
-        tensors: sc_tensors
+        tensors: sc_plans
             .iter()
-            .map(|t| Entry::new(t.name.clone(), t.canon, t.dims.clone()))
+            .map(|p| Entry::new(p.gguf_name.clone(), p.canon, p.dims.clone()))
             .collect(),
         bundles: Vec::new(),
     };
@@ -1054,23 +1121,47 @@ pub fn ensure_pplx_decider_hf_cache(
     let hdr_bytes = hdr.to_bytes();
 
     let tmp_sc = tmp_sibling(&qsc_path);
-    let mut sf = File::create(&tmp_sc)?;
+    let sf = File::create(&tmp_sc)?;
     sf.set_len(total_len)?;
     use std::os::unix::fs::FileExt;
     sf.write_all_at(&hdr_bytes, 0)?;
-    for (entry, st) in hdr.tensors.iter().zip(sc_tensors.iter()) {
-        ensure!(st.codes.len() as u64 == entry.codes_len, "codes len mismatch for {}", st.name);
-        ensure!(st.params.len() as u64 == entry.params_len, "params len mismatch for {}", st.name);
-        sf.write_all_at(&st.codes, entry.codes_off)?;
-        if !st.params.is_empty() {
-            sf.write_all_at(&st.params, entry.params_off)?;
+    for (entry, plan) in hdr.tensors.iter().zip(sc_plans.iter()) {
+        let k = plan.dims[0] as usize;
+        let rows = plan.dims[1] as usize;
+        let mat_f32: Vec<f32> = match &plan.src {
+            ScPlanSrc::Single { hf_name, perm } => {
+                let (_, v) = read_tensor_f32(&shards, hf_name)?;
+                match perm {
+                    ScPerm::Identity => v,
+                    ScPerm::GdnQkvRows => permute_rows(&v, k, &qkv_row_map),
+                    ScPerm::GdnZRows => permute_rows(&v, k, &z_row_map),
+                    ScPerm::GdnOutCols => permute_col_blocks(&v, rows, nv_u, ds_u, &v_head_map),
+                }
+            }
+            ScPlanSrc::FusedBa { hf_b, hf_a } => {
+                let (_, vb) = read_tensor_f32(&shards, hf_b)?;
+                let (_, va) = read_tensor_f32(&shards, hf_a)?;
+                let vb_p = permute_rows(&vb, k, &v_head_map);
+                let va_p = permute_rows(&va, k, &v_head_map);
+                let mut vba = Vec::with_capacity(vb_p.len() + va_p.len());
+                vba.extend_from_slice(&vb_p);
+                vba.extend_from_slice(&va_p);
+                vba
+            }
+        };
+        let (codes, params) = quantize_matrix_streams(&mat_f32, rows, k, plan.canon)?;
+        ensure!(codes.len() as u64 == entry.codes_len, "codes len mismatch for {}", plan.gguf_name);
+        ensure!(params.len() as u64 == entry.params_len, "params len mismatch for {}", plan.gguf_name);
+        sf.write_all_at(&codes, entry.codes_off)?;
+        if !params.is_empty() {
+            sf.write_all_at(&params, entry.params_off)?;
         }
     }
     sf.sync_all()?;
     drop(sf);
     std::fs::rename(&tmp_sc, &qsc_path)?;
 
-    // Optional vision projector extraction
+    // Optional vision projector extraction: always rewrite on cache rebuild, remove stale if absent
     let has_vis_weights = find_tensor_name(
         &shards,
         &["visual.patch_embed.proj.weight", "model.visual.patch_embed.proj.weight"],
@@ -1078,14 +1169,14 @@ pub fn ensure_pplx_decider_hf_cache(
     .is_some();
     let mmproj_path = if has_vis_weights {
         if let Some(vc) = cfg.get("vision_config") {
-            if !mmproj_candidate.is_file() {
-                write_mmproj_gguf(&mmproj_candidate, vc, &shards, min_pixels, max_pixels)?;
-            }
+            write_mmproj_gguf(&mmproj_candidate, vc, &shards, min_pixels, max_pixels)?;
             Some(mmproj_candidate)
         } else {
+            let _ = std::fs::remove_file(&mmproj_candidate);
             None
         }
     } else {
+        let _ = std::fs::remove_file(&mmproj_candidate);
         None
     };
 

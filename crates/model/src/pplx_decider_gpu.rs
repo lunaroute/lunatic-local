@@ -30,7 +30,7 @@ use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe};
 
-const MAX_SEGS: usize = 256;
+const MAX_SEGS: usize = 512;
 
 fn alloc_bytes(bufs: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
     let b = gpu.alloc(bytes.max(4).next_multiple_of(4))?;
@@ -141,9 +141,15 @@ impl DenseW {
             let r = nv as usize;
             let rb = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
             let raw = g.tensor_bytes(name)?;
+            let scale = read_weight_scale_scalar(g, name)?;
             let mut out = vec![0.0f32; r * k];
             for row in 0..r {
                 dequant_row(canon, &raw[row * rb..(row + 1) * rb], &mut out[row * k..(row + 1) * k]);
+            }
+            if (scale - 1.0).abs() > f32::EPSILON {
+                for v in &mut out {
+                    *v *= scale;
+                }
             }
             Ok(out)
         };
@@ -402,7 +408,7 @@ impl PplxDeciderGpu {
 
         Ok(Self {
             cfg: cfg.clone(),
-            max_ctx: max_ctx.max(64),
+            max_ctx: max_ctx.max(1),
             keep,
             i_dummy,
             i_tab,
@@ -699,6 +705,12 @@ impl PplxDeciderGpu {
         let n_readouts = batch.readout_positions.len();
         if n_tok == 0 || n_readouts == 0 {
             return Ok(Vec::new());
+        }
+        if n_tok > self.max_ctx {
+            bail!(
+                "pplx-decider sequence length {n_tok} exceeds configured --ctx {}",
+                self.max_ctx
+            );
         }
         if embeds_f32.len() != n_tok * e {
             bail!("embeds_f32 len {} != n_tok({n_tok}) * n_embd({e})", embeds_f32.len());

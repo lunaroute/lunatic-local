@@ -1473,6 +1473,15 @@ fn pplx_describe_val(v: &Value) -> String {
     }
 }
 
+fn json_contains_data_image_url(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains("data:image/"),
+        Value::Array(a) => a.iter().any(json_contains_data_image_url),
+        Value::Object(m) => m.values().any(json_contains_data_image_url),
+        _ => false,
+    }
+}
+
 /// Format protocol v4 text pieces (`context_text_without_separator`, `question_texts_without_marker`, `option_counts`).
 pub fn format_pplx_decider_v4_texts(
     input: &DecisionInput,
@@ -1480,11 +1489,10 @@ pub fn format_pplx_decider_v4_texts(
     codes: &[String],
     escape_tokens: &[String],
 ) -> Result<(String, Vec<String>, Vec<usize>), String> {
-    let raw_state = input
-        .raw_state
-        .as_ref()
-        .map(pplx_describe_val)
-        .unwrap_or_else(|| input.rendered_state.clone());
+    let raw_state = match &input.raw_state {
+        Some(v) if !json_contains_data_image_url(v) => pplx_describe_val(v),
+        _ => input.rendered_state.replace(crate::IMAGE_SENTINEL, "").trim().to_string(),
+    };
     let state_clean = escape_pplx_v4_text(&raw_state, escape_tokens);
     let ctx_text = format!(
         "<|im_start|>system\n{PPLX_V4_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\nState:\n{state_clean}"
@@ -1547,6 +1555,9 @@ pub fn format_pplx_decider_v4_texts(
                     .iter()
                     .map(|lv| match &lv.description {
                         Some(d) if !d.is_empty() => format!("{} — {d}", lv.label),
+                        _ if lv.raw_criterion.is_object() && lv.raw_criterion.get("label").is_some() => {
+                            lv.label.clone()
+                        }
                         _ => pplx_describe_val(&lv.raw_criterion),
                     })
                     .collect();
@@ -2621,6 +2632,45 @@ mod nemotron_decision_tests {
         let parsed = parse_systemone_request("application/json", false, &body).expect("parse 80-option choice + null state");
         assert_eq!(parsed.input.raw_state, Some(Value::Null));
         assert_eq!(parsed.questions.len(), 1);
+    }
+
+    #[test]
+    fn pplx_v4_strips_base64_images_and_formats_openai_score_labels() {
+        // Finding #3: OpenAI /v1/decisions with embedded input_image must NOT leak base64 into State:\n
+        let png_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let data_url = format!("data:image/png;base64,{png_1x1}");
+        let oai_body = serde_json::to_vec(&json!({
+            "input": [{
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "Inspect this image." },
+                    { "type": "input_image", "image_url": data_url }
+                ]
+            }],
+            "questions": [
+                {
+                    "type": "score",
+                    "name": "safety",
+                    "instructions": "Merge safety",
+                    "levels": [
+                        { "label": "risky" },
+                        { "label": "safe", "description": "All checks passing" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = parse_openai_decision(&oai_body).expect("parse openai decision with image");
+        let codes = model::pplx_decider::canonical_pplx_codes();
+        let (ctx_str, q_strs, _) = format_pplx_decider_v4_texts(&parsed.input, &parsed.questions, &codes, &[])
+            .expect("format pplx v4");
+        assert!(!ctx_str.contains("data:image/"), "base64 data URL leaked into State: {ctx_str}");
+        assert!(!ctx_str.contains(png_1x1), "raw base64 payload leaked into State: {ctx_str}");
+        assert!(ctx_str.contains("Inspect this image."));
+        // Finding #9: OpenAI score level {"label": "risky"} renders "A: risky", not raw JSON
+        assert!(q_strs[0].contains("A: risky"), "expected clean label 'A: risky', got: {}", q_strs[0]);
+        assert!(!q_strs[0].contains("\"label\""), "raw JSON wrapper leaked: {}", q_strs[0]);
+        assert!(q_strs[0].contains("B: safe — All checks passing"));
     }
 
     #[test]

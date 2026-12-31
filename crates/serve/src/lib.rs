@@ -691,7 +691,7 @@ impl CudaGraph {
 #[cfg(feature = "vulkan")]
 fn resolve_pplx_decider_tokens_and_readout(
     g: &gguf::Gguf,
-    cfg: &model::pplx_decider::PplxDeciderConfig,
+    cfg: &mut model::pplx_decider::PplxDeciderConfig,
     tok: &Tokenizer,
 ) -> Result<(u32, u32, Vec<String>, Vec<f32>)> {
     let single_tok = |s: &str| -> Result<u32> {
@@ -710,8 +710,17 @@ fn resolve_pplx_decider_tokens_and_readout(
             let ids = tok.encode_no_special(code)?;
             if ids.len() == 1 {
                 code_token_ids.push(ids[0]);
+            } else {
+                break;
             }
         }
+        if code_token_ids.len() < 2 {
+            bail!(
+                "pplx-decider-v4 GGUF without readout.weight resolved only {} single-token answer codes (need >= 2)",
+                code_token_ids.len()
+            );
+        }
+        cfg.codes.truncate(code_token_ids.len());
     }
     let readout_weights_f32 = model::pplx_decider::read_pplx_readout_weights_f32(g, cfg, &code_token_ids)?;
 
@@ -1853,9 +1862,9 @@ impl Engine {
                 let g = gguf::Gguf::open(&cache.gguf_path)?;
                 let sc = sidecar::Sidecar::open(&cache.qsc_path)?;
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
-                let cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
+                let mut cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
                 let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
-                    resolve_pplx_decider_tokens_and_readout(&g, &cfg, &tok)?;
+                    resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
                 let gpu = vk::Gpu::new()?;
                 let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
                 let resolved_mmproj = if no_mmproj {
@@ -3403,9 +3412,9 @@ impl Engine {
                     Vec::new(),
                 )
             } else if model::pplx_decider::is_pplx_decider_v4_gguf(&g) {
-                let cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
+                let mut cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
                 let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
-                    resolve_pplx_decider_tokens_and_readout(&g, &cfg, &tok)?;
+                    resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
                 let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
                 (
                     ModelGraph::PplxDecider {
@@ -4425,6 +4434,30 @@ impl Engine {
                 src_embeds.extend_from_slice(&emb);
             }
             let mode = model::pplx_decider::PplxDeciderMode::from_env();
+            if mode == model::pplx_decider::PplxDeciderMode::Separate && suffixes.len() > 1 {
+                let mut all_logits = Vec::with_capacity(suffixes.len());
+                let mut total_toks = 0usize;
+                let mut src_off = ctx_len;
+                for &slen in &suf_lens {
+                    let seq_len = ctx_len + slen;
+                    anyhow::ensure!(
+                        seq_len <= engine.max_ctx,
+                        "pplx-decider sequence length {seq_len} exceeds --ctx {}",
+                        engine.max_ctx
+                    );
+                    let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &[slen]);
+                    let mut packed = Vec::with_capacity(seq_len * e);
+                    packed.extend_from_slice(&src_embeds[..ctx_len * e]);
+                    packed.extend_from_slice(&src_embeds[src_off * e..(src_off + slen) * e]);
+                    let mut one = engine.eval_readouts(gpu, &packed, &batch, readout_weights_f32)?;
+                    if let Some(v) = one.pop() {
+                        all_logits.push(v);
+                    }
+                    total_toks += seq_len;
+                    src_off += slen;
+                }
+                return Ok((all_logits, total_toks, engine.cfg.temperature));
+            }
             let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &suf_lens);
             let mut packed_embeds = Vec::with_capacity(batch.n_tokens() * e);
             for &idx in &batch.token_indices {
