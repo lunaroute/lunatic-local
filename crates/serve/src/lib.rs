@@ -3202,7 +3202,7 @@ impl Engine {
                     let kv = if arch_peek == "qwen4exp" {
                         let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                         // Before opening the drafter, allow for an MTP layer, including fallback from DFlash.
-                        let mtp = (n_draft > 0 || draft_path.is_some()) && (cfg.nextn_layers > 0 || drafter > 0);
+                        let mtp = draft_path.is_some() || (n_draft > 0 && (cfg.nextn_layers > 0 || drafter > 0));
                         model::qwen4_gpu::kv_reservation_bytes(&gpu, &cfg, ctx, slots_est as usize, mtp)
                     } else {
                         model::weight_image::kv_bytes(&g, ctx, slots_est).unwrap_or(kv_est)
