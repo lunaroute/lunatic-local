@@ -237,10 +237,11 @@ pub fn summarize_nemotron_decision_hf(dir: &Path) -> Result<NemotronDecisionHfSu
     })
 }
 
-fn compute_fingerprint(dir: &Path, quant: NemotronDecisionQuant) -> Result<[u8; 32]> {
+fn compute_fingerprint(dir: &Path, quant: NemotronDecisionQuant, align: u64) -> Result<[u8; 32]> {
     let mut h = Sha256::new();
     h.update(b"lunatic-nemotron-decision-hf-v1:");
     h.update(quant.suffix().as_bytes());
+    h.update(align.to_le_bytes());
     for name in ["config.json", "decision.json"] {
         let p = dir.join(name);
         if p.is_file() {
@@ -258,20 +259,38 @@ fn compute_fingerprint(dir: &Path, quant: NemotronDecisionQuant) -> Result<[u8; 
 }
 
 fn resolve_cache_dir(dir: &Path) -> Result<PathBuf> {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canon.to_string_lossy().as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    let sub = &hex[..16];
+
+    if let Ok(raw) = std::env::var("LUNATIC_QSC_CACHE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let out = PathBuf::from(trimmed).join(sub);
+            std::fs::create_dir_all(&out)?;
+            return Ok(out);
+        }
+    }
     let probe = dir.join(format!(".lunatic-write-test-{}", std::process::id()));
     if std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok() {
         let _ = std::fs::remove_file(&probe);
         return Ok(dir.to_path_buf());
     }
-    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut hasher = Sha256::new();
-    hasher.update(canon.to_string_lossy().as_bytes());
-    let hex = format!("{:x}", hasher.finalize());
-    let base = std::env::var_os("LUNATIC_QSC_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|p| PathBuf::from(p).join("lunatic-local/qsc-cache")))
-        .unwrap_or_else(|| std::env::temp_dir().join("lunatic-qsc-cache"));
-    let out = base.join(&hex[..16]);
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("lunatic-local/qsc-cache"))
+        .unwrap_or_else(|| {
+            let uid = std::fs::metadata("/proc/self")
+                .or_else(|_| std::fs::metadata(dir))
+                .map(|m| m.uid())
+                .unwrap_or(0);
+            std::env::temp_dir().join(format!("lunatic-qsc-cache-{uid}"))
+        });
+    let out = base.join(sub);
     std::fs::create_dir_all(&out)?;
     Ok(out)
 }
@@ -328,7 +347,12 @@ fn pack_modelopt_nvfp4_row(w_row: &[u8], s_row: &[u8], cols: usize, dst_codes: &
 
 fn read_scalar_f32(shards: &Safetensors, name: &str) -> Result<f32> {
     let (v, raw) = shards.raw(name)?;
-    ensure!(v.dtype == Dtype::F32 && raw.len() >= 4, "{name}: expected scalar F32");
+    ensure!(
+        v.dtype == Dtype::F32 && raw.len() == 4 && v.shape.iter().product::<usize>() == 1,
+        "{name}: expected scalar F32, got {:?} {:?}",
+        v.dtype,
+        v.shape
+    );
     let val = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     ensure!(val.is_finite() && val > 0.0, "{name}: non-positive or non-finite scale {val}");
     Ok(val)
@@ -633,7 +657,8 @@ pub fn ensure_nemotron_decision_hf_cache(
     page_align: usize,
 ) -> Result<NemotronDecisionHfCache> {
     ensure!(is_nemotron_decision_hf_dir(dir), "{}: not a Nemotron-3.5-Decision HF directory", dir.display());
-    let fp = compute_fingerprint(dir, quant)?;
+    let align = (page_align as u64).max(4096);
+    let fp = compute_fingerprint(dir, quant, align)?;
     let cache_dir = resolve_cache_dir(dir)?;
     let stem = format!(".lunatic-nemotron-decision-v1-{}", quant.suffix());
     let gguf_path = cache_dir.join(format!("{stem}.gguf"));
@@ -641,7 +666,7 @@ pub fn ensure_nemotron_decision_hf_cache(
 
     if gguf_path.is_file() && qsc_path.is_file() {
         if let Ok(sc) = Sidecar::open(&qsc_path) {
-            if sc.header().src_sha256 == fp {
+            if sc.header().src_sha256 == fp && sc.header().align >= align {
                 return Ok(NemotronDecisionHfCache { gguf_path, qsc_path });
             }
         }
@@ -827,7 +852,6 @@ pub fn ensure_nemotron_decision_hf_cache(
     }
 
     // Stream `.qsc` one matrix at a time directly to its aligned offsets.
-    let align = (page_align as u64).max(4096);
     let mut hdr = SidecarHeader {
         magic: MAGIC,
         version: VERSION,
@@ -880,6 +904,9 @@ pub fn ensure_nemotron_decision_hf_cache(
             let stem = plan.hf_name.strip_suffix(".weight").unwrap_or(&plan.hf_name);
             let (sv, s_raw) = shards.raw(&format!("{stem}.weight_scale"))?;
             ensure!(sv.dtype == Dtype::F8E4M3 && sv.shape == [r, c / 16], "{stem}.weight_scale mismatch");
+            if let Some(m) = rmap {
+                ensure!(m.len() == r, "{}: row_map len {} != rows {r}", plan.hf_name, m.len());
+            }
             let bpr = c / 64;
             let mut codes = vec![0u8; r * bpr * 32];
             let mut params = vec![0u8; r * bpr * 4];

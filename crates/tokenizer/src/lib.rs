@@ -715,6 +715,23 @@ impl Tokenizer {
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| s.starts_with("qwen4")));
 
+        let is_ministral3 = matches!(model_type, "ministral3" | "mistral3")
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("architectures"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("NemotronForDecision")));
+        if is_ministral3 {
+            // Mirror `from_gguf`: keep Tekken special tokens out of `id_of`/`raw_id_of` so
+            // `encode_no_special` never matches special tokens on untrusted text.
+            for (content, &id) in &special_id_of {
+                let encoded = Self::byte_encode(content.as_bytes());
+                if id_of.get(&encoded) == Some(&id) {
+                    id_of.remove(&encoded);
+                }
+            }
+        }
+
         let parse_id = |v: &serde_json::Value| -> Option<u32> {
             v.as_u64()
                 .map(|n| n as u32)
@@ -775,6 +792,8 @@ impl Tokenizer {
                 }
             }
             (PRE_QWEN35, true, None, primary_eos)
+        } else if is_ministral3 {
+            (PRE_PIXTRAL, true, cfg_bos, cfg_eos.unwrap_or(2))
         } else {
             (PRE_QWEN35, json_ignore_merges, cfg_bos, cfg_eos.unwrap_or(2))
         };
@@ -806,7 +825,7 @@ impl Tokenizer {
             is_qwen4,
             is_qwen35,
             is_dory2: false,
-            is_tekken: false,
+            is_tekken: is_ministral3,
             is_neutrino: model_type == "neutrino2",
             is_gpt4o_pre: is_inkling || is_glimmer,
             res,

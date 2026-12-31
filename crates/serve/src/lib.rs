@@ -1876,10 +1876,10 @@ impl Engine {
                 draft_path.is_none() && mmproj_path.is_none(),
                 "Nemotron-3.5-Decision is a text-only decision model (no drafter or mmproj)"
             );
-            let quant = if bf16 {
-                model::nemotron_decision_hf::NemotronDecisionQuant::Bf16
-            } else {
-                model::nemotron_decision_hf::NemotronDecisionQuant::from_env()?
+            let quant = match std::env::var("LUNATIC_NEMOTRON_DECISION_QUANT") {
+                Ok(v) if !v.trim().is_empty() => model::nemotron_decision_hf::NemotronDecisionQuant::parse(&v)?,
+                _ if bf16 => model::nemotron_decision_hf::NemotronDecisionQuant::Bf16,
+                _ => model::nemotron_decision_hf::NemotronDecisionQuant::Native,
             };
             let page_align = if cfg!(target_os = "macos") { 16_384 } else { 4096 };
             let cache = model::nemotron_decision_hf::ensure_nemotron_decision_hf_cache(model, quant, page_align)?;
@@ -1898,11 +1898,11 @@ impl Engine {
             let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
 
             #[cfg(feature = "cuda")]
-            if !force_vulkan && cuda::cuda_available() {
+            if cuda::runtime::has_cuda_gpu() {
                 let nd = cuda::NemotronDecisionCuda::open_default(
                     &g,
                     &sc,
-                    label_token_ids,
+                    label_token_ids.clone(),
                     first_cuda_device_ordinal(devices_spec),
                 )?;
                 let max_model_len = (ctx as usize).min(nd.cfg.ctx_len as usize) as u32;
