@@ -572,6 +572,88 @@ fn lanes_run_on_while_a_newcomer_prefills() -> Result<()> {
     Ok(())
 }
 
+/// A disconnected sink can stop inside an accepted draft while another prompt is between chunks.
+/// Closing that lane must leave the live prefill state intact, including the drafter's rings.
+#[test]
+fn stopping_inside_a_draft_preserves_the_newcomers_prefill() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    if !model::qwen4_decode_ahead::decode_ahead_enabled() {
+        return Ok(());
+    }
+    let mut eng = s.engine(1024, true, 2, 2)?;
+    assert!(eng.decode_ahead_active());
+    assert!(eng.relax_think().is_none());
+    eng.set_prefill_chunk_cap(Some(64));
+    let mut r = Rng(404);
+    let (prompt, newcomer) = (r.tokens(60), r.tokens(128));
+
+    // Seed a prediction with the prompt's last two tokens and the target's own greedy continuation.
+    // This gives the lookup a matching trigram as soon as the first token is emitted.
+    let plain = LaneRequest { n_draft: 0, ..request(&prompt, 4) };
+    let greedy = serve(&s, &mut eng, &[plain], &[0], 2)?.remove(0).toks;
+    assert_eq!(greedy.len(), 4);
+    let hint = [&prompt[prompt.len() - 2..], &greedy[..]].concat();
+    let req = LaneRequest { prediction: Some(&hint), ..request(&prompt, 8) };
+
+    let mut run = |stop: bool| -> Result<(Option<u32>, State)> {
+        eng.reset_state(&s.gpu)?;
+        let (old, _, first) = s.admit(&mut eng, &req)?;
+        assert_eq!(first, greedy[0]);
+        let old_state = eng.conversation_state(&s.gpu, Some(old), prompt.len())?;
+        let mut pauses = 0;
+        let joined = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&newcomer, 8), &mut |eng| {
+            pauses += 1;
+            let report = eng.last_prefix_report().clone();
+            let before = eng.conversation_state(&s.gpu, None, 64)?;
+            let rows = eng.lane_totals().rows;
+            let mut sent = Vec::new();
+            let ended = eng.lanes_round(&s.gpu, Some(&s.toy.sc), &mut |lane, tok| {
+                assert_eq!(lane, old);
+                sent.push(tok);
+                !stop
+            })?;
+            assert!(eng.lane_totals().rows > rows + 1, "no draft was verified");
+            if stop {
+                assert_eq!(ended, [(old, LaneEnd::Stopped)]);
+                assert_eq!(sent, [greedy[1]]);
+            } else {
+                assert!(sent.len() >= 2, "the control round must accept a draft");
+                assert_eq!(sent[0], greedy[1]);
+            }
+            assert_same(&eng.conversation_state(&s.gpu, None, 64)?, &before, "live state between chunks");
+            assert_eq!(eng.last_prefix_report(), &report);
+            Ok(true)
+        })?;
+        assert_eq!(pauses, 1);
+        let Admission::Lane(lane) = joined.outcome else { panic!("newcomer was not admitted") };
+        let state = eng.conversation_state(&s.gpu, Some(lane), newcomer.len())?;
+        if stop {
+            // A retry starts at the old prompt. No row of the discarded draft may count as a hit.
+            let retry = [&prompt[..], &greedy[..2]].concat();
+            let (hit, restored) = s.resumed(&mut eng, &retry)?;
+            assert_eq!(hit, prompt.len());
+            assert_same(&restored, &old_state, "the stopped lane's prompt");
+        }
+        Ok((joined.first, state))
+    };
+    let (first, want) = run(false)?;
+    let (got_first, got) = run(true)?;
+    assert_eq!(got_first, first);
+    assert_same(&got, &want, "newcomer after the interrupted round");
+    // A callback error must also release the live slot. Outside a pause the exact rewind still runs.
+    eng.reset_state(&s.gpu)?;
+    let (old, _, _) = s.admit(&mut eng, &req)?;
+    let failed = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&newcomer, 8), &mut |_| {
+        anyhow::bail!("stop prefill")
+    });
+    assert!(matches!(failed, Err(e) if e.to_string().contains("stop prefill")));
+    let ended = eng.lanes_round(&s.gpu, Some(&s.toy.sc), &mut |_, _| false)?;
+    assert_eq!(ended, [(old, LaneEnd::Stopped)]);
+    let retry = [&prompt[..], &greedy[..2]].concat();
+    assert_eq!(eng.restore_prefix_or_reset(&s.gpu, &retry, false)?, prompt.len() + 1);
+    Ok(())
+}
+
 /// A lane outgrows its bank's storage and moves to a larger one, beside another lane: as if there had been room at once.
 /// Where memory forbids it, the lane ends alone, with everything it said in the prefix cache, and the other goes on.
 #[test]

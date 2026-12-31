@@ -245,6 +245,8 @@ pub(super) struct Lanes {
     lanes: Vec<Option<Lane>>,
     /// Greedy (`[0]`) and sampled (`[1]`) multi-lane pass cost models.
     pass_costs: [LanePassCosts; 2],
+    // The newcomer owns the live slot while other lanes run between its prefill chunks.
+    prefill_paused: bool,
     pending_draft: Option<PendingAsyncLaneDraft>,
     /// Tokens whose DFlash-2 shortlist observation was deferred while a `DecodeAhead` draft tail ran
     /// and later drained before `draft_for_lanes` could observe them (e.g. lane arrival/eviction/bank grow).
@@ -423,6 +425,7 @@ impl Lanes {
             recordings: Vec::new(),
             lanes: (0..n).map(|_| None).collect(),
             pass_costs: [LanePassCosts::m5_pro_default(), LanePassCosts::m5_pro_default()],
+            prefill_paused: false,
             pending_draft: None,
             pending_observe: Vec::new(),
             totals: LaneTotals::default(),
@@ -847,7 +850,10 @@ impl Qwen4Gpu {
         let mut rng = req.sample.map(|(_, seed)| Rng::new(seed));
         let sample = req.sample.map(|(cfg, _)| cfg);
         let mut pause = |eng: &mut Self| -> Result<bool> {
-            let go_on = between(eng)?;
+            eng.lanes.as_mut().unwrap().prefill_paused = true;
+            let result = between(eng);
+            eng.lanes.as_mut().unwrap().prefill_paused = false;
+            let go_on = result?;
             eng.flush_lanes(gpu)?; // the next chunk overwrites what pending commits read
             Ok(go_on)
         };
@@ -1840,7 +1846,8 @@ impl Qwen4Gpu {
 
     /// One round: commit what the last one accepted, draft for every lane, verify all drafts in one pass, and hand the
     /// accepted tokens to `sink(lane, token)`, which returns `false` to end that lane's reply. Returns the lanes that ended.
-    /// The turn's end of those is in the prefix cache, as after `generate_stream_spec`.
+    /// The turn's end goes to the prefix cache. If a sink stops inside an already committed draft
+    /// during another prompt's prefill, only the stopped lane's prompt is retained.
     ///
     /// After an error all lanes are gone, without a trace in the prefix cache but for their prompts.
     pub fn lanes_round(&mut self, gpu: &Gpu, sc: Option<&Sidecar>, sink: &mut dyn FnMut(usize, u32) -> bool) -> Result<Vec<(usize, LaneEnd)>> {
@@ -2940,6 +2947,11 @@ impl Qwen4Gpu {
             let bank_idx = lane.bank;
             self.attn_banks[bank_idx].tokens.truncate(lane.prompt_len);
             self.attn_banks[bank_idx].mtp_kv_len = self.attn_banks[bank_idx].mtp_kv_len.min(lane.prompt_len);
+            // Replaying even one token here would overwrite the newcomer's live state.
+            // Keep PromptEnd and let a retry compute the suffix on its own turn.
+            if l.prefill_paused {
+                return Ok(());
+            }
             self.flush_lanes(gpu)?;
             let target = lane.toks;
             let hit = self.restore_prefix_or_reset(gpu, &target, false)?;
