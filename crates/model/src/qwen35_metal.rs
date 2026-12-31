@@ -680,6 +680,23 @@ impl Qwen35MetalEngine {
                 last_used_tick: tick,
             });
         }
+        if let Some(df) = &mut self.dflash {
+            let sl_copies = df.runner.stage_shortlist_tokens(&tokens);
+            if !sl_copies.is_empty() {
+                let mut pcmds = Vec::with_capacity(sl_copies.len() * 2);
+                df.runner.append_shortlist_copies(&self.dec, &sl_copies, &mut pcmds);
+                let items: Vec<Item> = pcmds
+                    .iter()
+                    .filter_map(|c| match *c {
+                        PfCmd::Copy(src, so, dst, doff, len) => Some(Item::Copy(src, so, dst, doff, len)),
+                        PfCmd::Dispatch(..) => None,
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    let _ = gpu.run_items(&items, 1)?;
+                }
+            }
+        }
         let kv_bytes = cap_rows * (n_attn * 2 * row_b + n_df * 2 * df_row_b);
         self.cache.banks = vec![GpuHistoryBank {
             tokens,

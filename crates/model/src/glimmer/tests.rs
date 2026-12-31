@@ -6614,7 +6614,19 @@ fn glimmer_metal_kv_snapshot_round_trip() -> Result<()> {
     assert!(!m_ctx.restore_kv_snapshot(&gpu)?, "mismatched ctx must be rejected");
     drop(m_ctx);
 
-    // 4. Corrupt file rejected cleanly.
+    // 4. Out-of-range `oldest` rejected cleanly.
+    {
+        let mut bad_old = std::fs::read(&snap_path)?;
+        // Header is 11 * 8 = 88 bytes, followed by len (8 B) then oldest (8 B).
+        bad_old[96..104].copy_from_slice(&(prefix.len() as u64 + 1).to_le_bytes());
+        let old_path = tmp.join("glimmer-bad-oldest.kv");
+        std::fs::write(&old_path, &bad_old)?;
+        let mut m_old = Glimmer::new(&g, &gpu, 128)?;
+        m_old.set_kv_snapshot(Some(old_path), &gguf_path);
+        assert!(!m_old.restore_kv_snapshot(&gpu)?, "invalid oldest must be rejected");
+    }
+
+    // 5. Corrupt file rejected cleanly.
     let mut bad = std::fs::read(&snap_path)?;
     bad[0] ^= 0xff;
     std::fs::write(&snap_path, &bad)?;

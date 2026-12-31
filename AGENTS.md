@@ -49,7 +49,7 @@ What a Mac build does **not** have, so no agent claims it:
 - **CPU ASR is x86_64-only.** Whisper/Cohere CPU engines are AVX2/AVX-512; on Apple Silicon they run the scalar fallback and `catalog` lists the CPU ASR rows under `x86-cpu` only. ASR, TTS, diarisation and Voice ID all run on Metal.
 - **Vision on Metal is `mmproj*.gguf` only, F16 activations** (Q8_0-sourced weights by default, `LUNATIC_VISION_Q8=0` exact F16): the W8A8 int8 `gemm_kq_wmma` path needs AMD RDNA int8 WMMA and the `128×64` Wave32 WMMA prefill is Linux-only. A projector that does not fit the Metal 4 residency set fails once, latches off, and leaves text serving intact (`LUNATIC_METAL4=0` is the escape hatch). Image requests run on the single-sequence path (Qwen4 lanes are dropped for that request).
 - **CUDA-only build targets:** `perf_hy`, `perf_qwen35`, `perf_qwen4_cuda`, `perf_glimmer_cuda` (`perf_glimmer_xe` is Linux/Intel).
-- **`--kv-snapshot` on Metal** persists Qwen4, Qwen3.5/3.6/3.8 MoE, Inkling-2-Mini, Dory 2.0, Flint v1.1, Hy-MT3, and Nemotron-H; Metal Glimmer and Metal dense Qwen3.5 log `kv snapshot ignored`.
+- **`--kv-snapshot` on Metal** persists Qwen4, Qwen3.5/3.6/3.8 (dense & MoE), Muse Glimmer 1.5, Inkling-2-Mini, Dory 2.0, Flint v1.1, Hy-MT3, and Nemotron-H; NemoChonk and Neutrino-2 log `kv snapshot ignored`.
 
 ### Meta Muse Glimmer 1.5 30B (`NVFP4` / GGUF + block-16 `DFlash-2`)
 

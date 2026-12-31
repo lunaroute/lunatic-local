@@ -3224,12 +3224,15 @@ impl Glimmer {
         };
         let len = len_u64 as usize;
         let oldest = oldest_u64 as usize;
-        if len < GLIMMER_METAL_KV_MIN_TOKENS || len > self.ctx || oldest > len {
-            eprintln!("Glimmer: kv snapshot {} has invalid bounds (len={len}, oldest={oldest}); starting cold", path.display());
+        let min_oldest = len.saturating_sub(self.swa_ring as usize);
+        if len < GLIMMER_METAL_KV_MIN_TOKENS || len > self.ctx || oldest < min_oldest || oldest > len {
+            eprintln!("Glimmer: kv snapshot {} has invalid bounds (len={len}, oldest={oldest}, min_oldest={min_oldest}); starting cold", path.display());
             return Ok(false);
         }
-        let tok_bytes = len * 4;
-        let Some(tok_sl) = bytes.get(off..off + tok_bytes) else {
+        let Some(tok_bytes) = len.checked_mul(4) else {
+            return Ok(false);
+        };
+        let Some(tok_sl) = bytes.get(off..off.saturating_add(tok_bytes)) else {
             eprintln!("Glimmer: kv snapshot {} truncated tokens; starting cold", path.display());
             return Ok(false);
         };
@@ -3240,12 +3243,20 @@ impl Glimmer {
         let draft_specs: Vec<(usize, usize)> = self.draft.as_ref().map(|d| d.kv_specs().to_vec()).unwrap_or_default();
         let mut expected_kv = 0usize;
         for &(_, is_local, row_b) in &self.target_kv_specs {
-            expected_kv = expected_kv.saturating_add(self.kv_slice_rows(len, is_local, false) * row_b);
+            let Some(n) = self.kv_slice_rows(len, is_local, false).checked_mul(row_b) else {
+                return Ok(false);
+            };
+            let Some(sum) = expected_kv.checked_add(n) else { return Ok(false); };
+            expected_kv = sum;
         }
         for &(_, row_b) in &draft_specs {
-            expected_kv = expected_kv.saturating_add(self.kv_slice_rows(len, true, true) * row_b);
+            let Some(n) = self.kv_slice_rows(len, true, true).checked_mul(row_b) else {
+                return Ok(false);
+            };
+            let Some(sum) = expected_kv.checked_add(n) else { return Ok(false); };
+            expected_kv = sum;
         }
-        if bytes.len() != off + expected_kv {
+        if off.checked_add(expected_kv) != Some(bytes.len()) {
             eprintln!(
                 "Glimmer: kv snapshot {} size mismatch ({} vs {}); starting cold",
                 path.display(),
