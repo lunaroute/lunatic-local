@@ -66,7 +66,7 @@ pub(super) struct DiarHost {
 
 enum Facts {
     Text(TextFacts),
-    Decision { trained_ctx: u32 },
+    Decision { trained_ctx: u32, supports_vision: bool },
     Asr(lunatic_asr::ModelInfo),
     Tts(lunatic_tts::ModelInfo),
     SpeakerEmbedding(SpeakerModelInfo),
@@ -629,16 +629,22 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
             }));
         }
         if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(path) {
-            let trained_ctx = std::fs::read_to_string(path.join("config.json"))
+            let cfg_val = std::fs::read_to_string(path.join("config.json"))
                 .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let trained_ctx = cfg_val
+                .as_ref()
                 .and_then(|v| {
                     v.pointer("/text_config/max_position_embeddings")
                         .or_else(|| v.get("max_position_embeddings"))
                         .and_then(|x| x.as_u64())
                 })
                 .unwrap_or(262_144) as u32;
-            return Ok(Facts::Decision { trained_ctx });
+            let no_mm = model.args.iter().any(|a| a == "--no-mmproj");
+            let has_mm = !no_mm
+                && (model.args.iter().any(|a| a == "--mmproj")
+                    || cfg_val.as_ref().and_then(|v| v.get("vision_config")).is_some());
+            return Ok(Facts::Decision { trained_ctx, supports_vision: has_mm });
         }
         if let Some((kind, trained_ctx)) = inspect_hf_dir(path, &field)? {
             let (dialect, is_qwen4, supports_tools) = match kind {
@@ -666,7 +672,10 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         .to_string();
     match arch.as_str() {
         "mistral3" if meta.get_str("mistral3.decision.type") == Some("nvidia-nemotron-decision") => {
-            Ok(Facts::Decision { trained_ctx: meta.get_u32("mistral3.context_length").unwrap_or(131_072) })
+            Ok(Facts::Decision {
+                trained_ctx: meta.get_u32("mistral3.context_length").unwrap_or(131_072),
+                supports_vision: false,
+            })
         }
         "qwen35"
             if meta.get_str("qwen35.decision.type") == Some("pplx-decider-v4")
@@ -676,7 +685,24 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                             .get_str("qwen35.decision.type")
                             .is_some_and(|s| s.starts_with("pplx-decider")))) =>
         {
-            Ok(Facts::Decision { trained_ctx: meta.get_u32("qwen35.context_length").unwrap_or(262_144) })
+            let no_mm = model.args.iter().any(|a| a == "--no-mmproj");
+            let has_mm = !no_mm
+                && (model.args.iter().any(|a| a == "--mmproj")
+                    || path
+                        .parent()
+                        .and_then(|d| std::fs::read_dir(d).ok())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|e| {
+                            let n = e.file_name();
+                            let s = n.to_string_lossy();
+                            s.starts_with("mmproj") && s.ends_with(".gguf")
+                        }));
+            Ok(Facts::Decision {
+                trained_ctx: meta.get_u32("qwen35.context_length").unwrap_or(262_144),
+                supports_vision: has_mm,
+            })
         }
         "qwen4exp" | "qwen4" => {
             let trained_ctx = meta
@@ -899,7 +925,7 @@ fn build_cold(
             entry["status"] = json!({ "value": "unloaded" });
             entry
         }
-        Facts::Decision { trained_ctx } => {
+        Facts::Decision { trained_ctx, supports_vision } => {
             let (ctx, slots) = text_ctx(model);
             let mut entry = serve::http::format_model_entry(serve::http::ModelMetadata {
                 model_name: id,
@@ -909,7 +935,7 @@ fn build_cold(
                 num_slots: slots,
                 dialect: serve::ModelDialect::NemotronDecision,
                 is_qwen4: false,
-                supports_vision: false,
+                supports_vision: *supports_vision,
                 supports_tools: false,
                 supports_presence_penalty: false,
                 decision_only: true,

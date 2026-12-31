@@ -2,6 +2,24 @@
 
 Ready-to-adapt `lunatic-local proxy` configurations. Paths in a config resolve from the YAML file's own directory, so these recipes reference the repo-root `models/` folder as `../../models/...`. Run them from the repo root (or copy the YAML to the repo root and change the prefix to `./models/...`). Check any config before serving with `lunatic-local proxy <file> --check`; see [Section 6 of `AGENTS.md`](../../AGENTS.md#6-proxy-mode-lunatic-local-proxy) and the [README](../../README.md#serve-several-models-from-one-address) for the full schema and lifecycle rules.
 
+## Dedicated decision-only models (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+You can include pure decision-only models alongside chat and audio models in any proxy YAML — either a `pplx-decider-v4` GGUF (with optional sibling/`--mmproj` vision projector), a `pplx-decider-v4` HF safetensors directory (`args: ["--quant", "q8_0"]`), or a `Nemotron-3.5-Decision-8B` GGUF:
+
+```yaml
+models:
+  decider:
+    path: ../../models/pplx-decider-flash-v1.3-IQ4_XS.gguf
+    ctx: 8192
+    args: ["--sidecar", "memory", "--max-pixels", "262144"]
+groups:
+  decisions:
+    models: [decider]
+    startup: lazy
+```
+
+The proxy advertises `surfaces: ["decisions", "systemone"]` (and `vision: true` when a projector or HF `vision_config` is present) even before first load, rejects chat/generation calls pre-load with HTTP 400, and routes both `/v1/decisions` and `/v1/systemone` (including JSON-array batches `[req1, req2, ...]`).
+
 ## KV cache across model switches
 
 Add `kv_cache_dir: kv-cache` (relative to the YAML file; created on demand) and `kv_cache: true` to the
