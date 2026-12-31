@@ -6566,3 +6566,62 @@ fn attn_nax_kv_paged_q8_op0_op2_op3_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glimmer_metal_kv_snapshot_round_trip() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("lunatic-glimmer-kvsnap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = tmp.join("toy-glimmer.gguf");
+    let snap_path = tmp.join("glimmer.kv");
+    toy_glimmer(&gguf_path)?;
+
+    let g = gguf::Gguf::open(&gguf_path)?;
+    let gpu = device(&g, 128)?;
+    let prefix: Vec<u32> = (1..=24).collect();
+    let full: Vec<u32> = prefix.iter().copied().chain([25, 26, 27, 28]).collect();
+
+    // 1. Prefill prefix, save snapshot, then continue in-memory for the reference logits.
+    let mut m1 = Glimmer::new(&g, &gpu, 128)?;
+    m1.enable_auto_history_banks(&gpu);
+    m1.set_kv_snapshot(Some(snap_path.clone()), &gguf_path);
+    let _ = m1.eval_logits(&gpu, &prefix)?;
+    assert!(m1.save_kv_snapshot(&gpu)?, "expected glimmer save_kv_snapshot to write");
+    let (ref_logits, _) = m1.eval_logits(&gpu, &full)?;
+    drop(m1);
+
+    // 2. Open fresh Glimmer, restore snapshot, and extend with the 4-token suffix.
+    let mut m2 = Glimmer::new(&g, &gpu, 128)?;
+    m2.enable_auto_history_banks(&gpu);
+    m2.set_kv_snapshot(Some(snap_path.clone()), &gguf_path);
+    assert!(m2.restore_kv_snapshot(&gpu)?, "expected glimmer restore_kv_snapshot to succeed");
+    assert_eq!(m2.reusable_prefix_len(&full), prefix.len());
+    let (got_logits, _) = m2.eval_logits(&gpu, &full)?;
+    let max_diff = ref_logits
+        .iter()
+        .zip(&got_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-4, "glimmer kv_snapshot max_diff={max_diff}");
+    let ref_top = ref_logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    let got_top = got_logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    assert_eq!(got_top, ref_top, "glimmer kv_snapshot argmax mismatch");
+    drop(m2);
+
+    // 3. Mismatched ctx header rejected cleanly.
+    let mut m_ctx = Glimmer::new(&g, &gpu, 256)?;
+    m_ctx.set_kv_snapshot(Some(snap_path.clone()), &gguf_path);
+    assert!(!m_ctx.restore_kv_snapshot(&gpu)?, "mismatched ctx must be rejected");
+    drop(m_ctx);
+
+    // 4. Corrupt file rejected cleanly.
+    let mut bad = std::fs::read(&snap_path)?;
+    bad[0] ^= 0xff;
+    std::fs::write(&snap_path, &bad)?;
+    let mut m_bad = Glimmer::new(&g, &gpu, 128)?;
+    m_bad.set_kv_snapshot(Some(snap_path), &gguf_path);
+    assert!(!m_bad.restore_kv_snapshot(&gpu)?, "corrupt snapshot must be rejected");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
