@@ -20,6 +20,35 @@ Sampling reads 120,818 FP32 scores (483,272 bytes). In a separate 80-token greed
 
 `LUNATIC_HY_BATCH=16`, greedy, 16 × (85 prompt + 40 reserved) = 2,000 tokens before any sharing. One warmup and three timed bursts. Aggregate output tok/s includes prefill, queueing and HTTP. Mixed languages: **237.34 → 227.32** (−4.2%, within baseline variation); a second A/B/B/A was **248.34 → 248.59**. Shared French instruction: **248.21 → 248.53**. No batch gain claimed. All 16 ordered row fingerprints matched within each configuration across bursts and builds. The batch path reports zero cross-request cache hits; within-burst sharing is separate. Don't compare single-request fingerprints to batched FP16 arithmetic.
 
+## Intel XMX prefill (Q8_0 weights + 128-token tile + token-tile-major grid)
+
+`Hy-MT3-1.8B-Q4_K_M.gguf` stores attention `w_q`/`w_k`/`w_v`/`w_o` as `Q8_0`, `ffn_gate`/`ffn_up` as `Q4_K`
+and `ffn_down` as `Q6_K`. On Intel Xe (`coop_mat_i8_xmx`) the Q8_0 prefill GEMMs now run on
+`gemm_kq_xmx` FORMAT 0 instead of dp4a `gemm_q8` (same `q8`/`sa` activation layout and `Q8_0`
+codes/scale layout, output bit-identical; kernel A/B `gemm_kq_q8_xmx_vs_q8_bench`, paired runs:
+`2048×2048×512` 3.02 → 1.22 / 0.92 ms (t64 / t128, 2.48× / 3.30×, a second run 1.26 → 0.90 / 0.69 ms),
+`512×2048×512` 1.11–0.41 → 0.74–0.27 ms (1.5×), `2048×2048×128` 1.29–0.63 → 0.48–0.35 ms), and every
+K-quant / XMX-Q8 prefill GEMM uses the shared
+128-token tile above 64 tokens plus the token-tile-major grid (`LUNATIC_HY_Q8_XMX=0`,
+`LUNATIC_HY_PF_T128=0`, `LUNATIC_HY_PF_SWAP=0` opt out).
+
+Measured on the same Framework 13 Pro / Arc B390, `serve --ctx 4096 --slots 1 --no-mmproj`,
+fresh (non-cached) translation prompts, `max_tokens: 1`, medians of 3 after 1 warmup, paired server
+restarts:
+
+| Prompt tokens | Baseline (`Q8_XMX=0`, `T128=0`, `SWAP=0`) | Grid swap only | Defaults (all on) |
+|---:|---:|---:|---:|
+| 429 | 171–172 ms | 170 ms | **154 ms** (**1.11×**) |
+| 1,661 | 675–676 ms | 664 ms | **602–619 ms** (**1.10×**) |
+
+A 121-character French translation (32 greedy tokens) is byte-identical (`md5 11bdf6eb…`).
+`cargo test --release --locked --features vulkan -p serve --lib hunyuan_vulkan_translation -- --ignored`
+passes with the new path (`cos 0.999746`, top ID `628`). `LUNATIC_HY_FP16_MM=1` (all-weights
+`qwen4_mm` F16 XMX) measures the same total time (618 ms at 1,661 tokens), so the mixed int8 path
+stays the default. Remaining prefill headroom: `ffn_down` `Q6_K` (~25 % of prefill GEMM FLOPs)
+still runs dp4a `gemm_kq`; `gemm_kq_xmx` only folds per-32-block scales, while Q6_K has per-16-block
+scales (a masked-half two-mma variant is the next lever).
+
 ## Reproduce
 
 Use the [benchmark script](../../scripts/bench_hy_mt3.py) from `f28b2b0` for **both** builds. Keep the model and `.qsc` together. Verify free host memory and close other GPU workloads. From each checkout:

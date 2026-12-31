@@ -49,7 +49,7 @@ The baseline already batched decode. All 32 output fingerprints matched between 
 
 #### Hy-MT3 throughput on Intel Arc B390 (Vulkan)
 
-[Q4_K_M measurements and reproduction](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-arc-b390.md) at `--ctx 4096`: cached, seeded single-request sampling improved from 54.65 to 66.48 tok/s at 80 input tokens and from 49.31 to 58.83 tok/s at 1,785. The CPU reads a full vocabulary row for sampling, but only token IDs for greedy translation. No greedy or batch speedup claimed.
+[Q4_K_M measurements and reproduction](../recipes/hy-mt3-1.8b/hy-mt3-1.8b-arc-b390.md) at `--ctx 4096`: cached, seeded single-request sampling improved from 54.65 to 66.48 tok/s at 80 input tokens and from 49.31 to 58.83 tok/s at 1,785. The CPU reads a full vocabulary row for sampling, but only token IDs for greedy translation. No greedy or batch speedup claimed. On Intel Xe (`coop_mat_i8_xmx`) prefill also routes the `Q8_0` attention weights through `gemm_kq_xmx` FORMAT 0 (bit-identical to dp4a `gemm_q8`; kernel A/B 1.4–3.3× on `2048×2048×512` across paired runs) with the 128-token tile and token-tile-major grid: fresh 429-token prompt 171–172 → **154 ms**, 1,661-token prompt 675–676 → **602–619 ms** (~1.10×), French output byte-identical, `hunyuan_vulkan_translation` passes (`cos 0.999746`).
 
 #### Hy-MT3 throughput on AMD RDNA 3.5 (Vulkan)
 

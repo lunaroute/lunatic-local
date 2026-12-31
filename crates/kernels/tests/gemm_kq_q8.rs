@@ -499,3 +499,68 @@ fn gemm_kq_xmx_q4k_t128_bench() {
         );
     }
 }
+
+/// Q8_0 prefill GEMM A/B on Intel Xe (Hy-MT3 shapes): `gemm_q8` (dp4a, 256 threads, 64x64) vs
+/// the `gemm_kq_xmx` FORMAT 0 path (XMX 8x16x32, 64x64 t64 / 64x128 t128, token-tile-major grid).
+#[test]
+#[ignore]
+fn gemm_kq_q8_xmx_vs_q8_bench() {
+    use kernels::inkling::GEMM_KQ_XMX_T128_SPV;
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coop_mat_i8_xmx {
+        eprintln!("skipping: no Intel XMX int8 cooperative matrix (8x16x32 S8->S32)");
+        return;
+    }
+    let iters = 5u32;
+    for &(m, k, n) in &[(2048usize, 2048usize, 512usize), (512, 2048, 512), (2048, 2048, 128), (2048, 2048, 64)] {
+        let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+        let (codes, params) = q8_0_rows(&xf, n, k);
+        let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bc, &codes).unwrap();
+        let bp = gpu.alloc((params.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bp, bytemuck::cast_slice(&params)).unwrap();
+        let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let ba = gpu.alloc((n * k) as u64).unwrap();
+        let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+        let by = gpu.alloc((n * m * 4) as u64).unwrap();
+        let dummy = gpu.alloc(16).unwrap();
+        let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+        let pd = pipe_gemm_kq(&gpu, quant::Canonical::Q8, &bc, &bp, &ba, &bs, &by).unwrap();
+        let pdq = kernels::inkling::pipe_gemm_q8(&gpu, &bc, &bp, &ba, &bs, &by).unwrap();
+        let px128 = gpu
+            .new_pipe_sg(GEMM_KQ_XMX_T128_SPV, &[&bc, &bp, &ba, &bs, &by], 16, 256, &[(0, 0), (1, 32), (2, 2)], Some(16))
+            .unwrap();
+        let nr = (m as u32).div_ceil(64);
+        let mut run = |p: &vk::Pipe, pc: &PcGemm, gx: u32, gy: u32| -> (f64, Vec<f32>) {
+            let cmd = gpu.record_items(&[Item::Dispatch3(p, bytemuck::bytes_of(pc), gx, gy, 1, true)]).unwrap();
+            for _ in 0..2 { gpu.submit_recorded(&cmd).unwrap(); }
+            let t = Instant::now();
+            for _ in 0..iters { gpu.submit_recorded(&cmd).unwrap(); }
+            let secs = t.elapsed().as_secs_f64() / iters as f64;
+            let mut out = vec![0f32; n * m];
+            gpu.submit_recorded(&cmd).unwrap();
+            gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut out)).unwrap();
+            (secs, out)
+        };
+        // gemm_q8: PcGemm n_blocks = k/32, pad = 0, grid (rows/64, tok/64).
+        let q8_pc = PcGemm { n_rows: m as u32, n_blocks: (k / 32) as u32, n_tok: n as u32, pad: 0 };
+        let (sq, a) = run(&pdq, &q8_pc, nr, (n as u32).div_ceil(64));
+        // gemm_kq_xmx (FORMAT 0 = Q8_0): n_blocks = k/256, token-tile-major grid, t64 / t128.
+        let xmx_pc = |tile: u32| PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 1 };
+        let (s64, b64) = run(&pd, &xmx_pc(64), (n as u32).div_ceil(64), nr);
+        let (s128, b128) = run(&px128, &xmx_pc(128), (n as u32).div_ceil(128), nr);
+        assert!(a == b64, "xmx64 Q8 output differs from dp4a gemm_q8 at m={m} k={k} n={n}");
+        assert!(a == b128, "xmx128 Q8 output differs from dp4a gemm_q8 at m={m} k={k} n={n}");
+        let md = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        eprintln!(
+            "Q8 {m:5}x{k:5}x{n:3}: dp4a {:.2} ms ({:.2} TF/s) | xmx64 {:.2} ms ({:.2} TF/s) | xmx128 {:.2} ms ({:.2} TF/s) | {:.2}x/{:.2}x | d64={:.2e} d128={:.2e}",
+            sq * 1e3, flops / sq / 1e12, s64 * 1e3, flops / s64 / 1e12, s128 * 1e3, flops / s128 / 1e12,
+            sq / s64, sq / s128, md(&a, &b64), md(&a, &b128)
+        );
+    }
+}
