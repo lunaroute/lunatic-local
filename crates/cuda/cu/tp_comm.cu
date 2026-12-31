@@ -3,6 +3,11 @@
 #include "common.cuh"
 
 #define TP2_RING_SLOTS 4
+// Descriptor word index inside each 128B (16 x uint64_t) flag slot.
+// Word [0] holds `seq`; words [0..3] are used by 4-slice pipelined HostDmaFp8
+// (`tp2_dma_signal_sub` / `tp2_dma_wait_sub`). Word [7] (byte offset 56) sits in the
+// same 64B cacheline as word [0] while staying disjoint from [0..3].
+#define TP2_FLAG_DESC_WORD 7
 
 struct Tp2State {
     uint64_t step_gen;
@@ -104,8 +109,9 @@ LF_DEV uint64_t tp2_ld_acquire_sys_u64(const uint64_t* p) {
 #endif
 }
 
-// Writes the 64-bit RDMA proxy descriptor into `rem_flag[1]` (same 128B cacheline, unused on
-// local PeerBarPush/HostMappedPush) immediately before the system-scope release store to `rem_flag[0]`.
+// Writes the 64-bit RDMA proxy descriptor into `rem_flag[TP2_FLAG_DESC_WORD]` (word [7], byte
+// offset 56 — same 64B cacheline as `rem_flag[0]`, disjoint from `rem_flag[0..3]` used by
+// 4-slice pipelined HostDmaFp8) immediately before the system-scope release store to `rem_flag[0]`.
 // Layout: bits [63:56] = region_id (0=inbox, 1=pkt, 2=bulk, 3=flag_only),
 //         bits [55:32] = byte_off within slot (24 bits),
 //         bits [31:0]  = byte_len.
@@ -120,9 +126,9 @@ LF_DEV void tp2_release_desc(
                   | ((uint64_t)(byte_off & 0xFFFFFFu) << 32)
                   | (uint64_t)byte_len;
 #if LF_ARCH >= 700
-    asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(rem_flag + 1), "l"(desc) : "memory");
+    asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(rem_flag + TP2_FLAG_DESC_WORD), "l"(desc) : "memory");
 #else
-    *(volatile uint64_t*)(rem_flag + 1) = desc;
+    *(volatile uint64_t*)(rem_flag + TP2_FLAG_DESC_WORD) = desc;
 #endif
     tp2_st_release_sys_u64(rem_flag, seq);
 }

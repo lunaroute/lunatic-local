@@ -11,7 +11,7 @@ use cuda::rdma_proxy::{RdmaMailbox, RdmaRingHandshake};
 use cuda::runtime::{
     has_cuda_gpu, Context, Device, DeviceBuffer, Graph, Kernels, Sm, Stream,
 };
-use cuda::tp::{Tp2Comm, TpTransportMode};
+use cuda::tp::{Tp2Comm, TpBulkMode, TpTransportMode};
 use half::bf16;
 
 fn require_cuda_and_rdma(test_name: &str) -> Option<(Arc<IbvLib>, Vec<RdmaRailInfo>)> {
@@ -581,6 +581,216 @@ fn rdma_mailbox_inline_and_large_roundtrip() -> Result<()> {
         "[test] RdmaMailbox 16B inline + 512B large + abort ({:.2} ms): PASS",
         after_abort.as_secs_f64() * 1e3
     );
+    Ok(())
+}
+
+/// Regression test for Critical 1: `tp2_release_desc` writes the RDMA descriptor to word `[7]`
+/// (byte offset 56), leaving words `[1..3]` completely untouched for single-host `HostMappedPush`
+/// 4-slice pipelined `HostDmaFp8` (`tp2_dma_signal_sub` / `tp2_dma_wait_sub`).
+#[test]
+fn host_mapped_vocab_argmax_does_not_corrupt_pipelined_dma_slice_flags() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("[skip] host_mapped_vocab_argmax_does_not_corrupt_pipelined_dma_slice_flags: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+    let s0 = Stream::new(&ctx, 0)?;
+    let s1 = Stream::new(&ctx, 0)?;
+
+    let pf_rows = 128usize;
+    let pf_hidden = 2048usize;
+    let pf_total = pf_rows * pf_hidden; // 262_144 >= 131_072 -> triggers 4-slice pipelined HostDmaFp8!
+    let comm = Tp2Comm::open_host_for_test(&ctx, &ctx, pf_rows, pf_hidden, 32, TpBulkMode::HostDmaFp8)?;
+    assert_eq!(comm.mode, TpTransportMode::HostMappedPush);
+    assert_eq!(comm.bulk_mode, TpBulkMode::HostDmaFp8);
+
+    // 1) Run tp2_vocab_argmax_reduce on slot 0 (writes descriptor to rem_flag[7], MUST NOT touch [1..3])
+    let local_vocab = 128usize;
+    let mut l0 = vec![-1.0f32; 4 * local_vocab];
+    let mut l1 = vec![-1.0f32; 4 * local_vocab];
+    l0[17] = 6.0;
+    l1[local_vocab + 42] = 8.0;
+    l0[2 * local_vocab + 5] = 4.0;
+    l1[3 * local_vocab + 99] = 9.0;
+    let d_l0 = DeviceBuffer::alloc(&ctx, l0.len() * 4)?;
+    let d_l1 = DeviceBuffer::alloc(&ctx, l1.len() * 4)?;
+    d_l0.write(0, bytemuck::cast_slice(&l0))?;
+    d_l1.write(0, bytemuck::cast_slice(&l1))?;
+    let d_t0 = DeviceBuffer::alloc(&ctx, 16)?;
+    let d_t1 = DeviceBuffer::alloc(&ctx, 16)?;
+
+    std::thread::scope(|scope| -> Result<()> {
+        let h1 = scope.spawn(|| -> Result<()> {
+            comm.endpoints[1].launch_begin_step(&kernels, &s1)?;
+            comm.endpoints[1].launch_vocab_argmax(
+                &kernels, &s1, 0, d_l1.ptr(), 0, d_t1.ptr(), 4, local_vocab, local_vocab, 256, 0.0,
+            )?;
+            s1.synchronize()
+        });
+        comm.endpoints[0].launch_begin_step(&kernels, &s0)?;
+        comm.endpoints[0].launch_vocab_argmax(
+            &kernels, &s0, 0, d_l0.ptr(), 0, d_t0.ptr(), 4, local_vocab, 0, 256, 0.0,
+        )?;
+        s0.synchronize()?;
+        h1.join().unwrap()
+    })?;
+
+    // Verify flag words [1..4] on slot 0 are STILL zero (untouched by tp2_release_desc)!
+    let mut f0_words = [0u64; 16];
+    let mut f1_words = [0u64; 16];
+    unsafe {
+        cuda::runtime::copy_dtoh_raw_async(
+            f0_words.as_mut_ptr() as *mut u8,
+            comm.endpoints[0].local_flags,
+            128,
+            &s0,
+        )?;
+        cuda::runtime::copy_dtoh_raw_async(
+            f1_words.as_mut_ptr() as *mut u8,
+            comm.endpoints[1].local_flags,
+            128,
+            &s1,
+        )?;
+    }
+    s0.synchronize()?;
+    s1.synchronize()?;
+    assert_eq!(f0_words[1], 0, "loc_flag[1] corrupted by tp2_release_desc: {f0_words:?}");
+    assert_eq!(f0_words[2], 0, "loc_flag[2] corrupted by tp2_release_desc: {f0_words:?}");
+    assert_eq!(f0_words[3], 0, "loc_flag[3] corrupted by tp2_release_desc: {f0_words:?}");
+    assert_eq!(f1_words[1], 0, "rank1 loc_flag[1] corrupted by tp2_release_desc: {f1_words:?}");
+    assert_eq!(f0_words[7], (1u64 << 56) | 64u64, "expected pkt descriptor in word [7]");
+
+    // 2) Immediately run a 262,144-elem 4-slice pipelined HostDmaFp8 AllReduce reusing slot 0
+    let px0: Vec<f32> = (0..pf_total)
+        .map(|i| (((i.wrapping_mul(19).wrapping_add(5)) % 41) as f32 - 20.0) * 0.05)
+        .collect();
+    let px1: Vec<f32> = (0..pf_total)
+        .map(|i| (((i.wrapping_mul(29).wrapping_add(11)) % 37) as f32 - 18.0) * 0.05)
+        .collect();
+    let d_px0 = DeviceBuffer::alloc(&ctx, pf_total * 2)?;
+    let d_px1 = DeviceBuffer::alloc(&ctx, pf_total * 2)?;
+    let d_po0 = DeviceBuffer::alloc(&ctx, pf_total * 2)?;
+    let d_po1 = DeviceBuffer::alloc(&ctx, pf_total * 2)?;
+    d_px0.write(0, &to_bf16_bytes(&px0))?;
+    d_px1.write(0, &to_bf16_bytes(&px1))?;
+
+    std::thread::scope(|scope| -> Result<()> {
+        let h1 = scope.spawn(|| -> Result<()> {
+            comm.endpoints[1].launch_begin_step(&kernels, &s1)?;
+            comm.endpoints[1].launch_allreduce_bf16(
+                &kernels, &s1, 0, d_px1.ptr(), 0, 0, d_po1.ptr(), 0, 0, 0, pf_rows, pf_hidden, 1e-5,
+            )?;
+            s1.synchronize()
+        });
+        comm.endpoints[0].launch_begin_step(&kernels, &s0)?;
+        comm.endpoints[0].launch_allreduce_bf16(
+            &kernels, &s0, 0, d_px0.ptr(), 0, 0, d_po0.ptr(), 0, 0, 0, pf_rows, pf_hidden, 1e-5,
+        )?;
+        s0.synchronize()?;
+        h1.join().unwrap()
+    })?;
+
+    let mut po0_b = vec![0u8; pf_total * 2];
+    let mut po1_b = vec![0u8; pf_total * 2];
+    d_po0.read(0, &mut po0_b)?;
+    d_po1.read(0, &mut po1_b)?;
+    assert_eq!(po0_b, po1_b, "pipelined HostDmaFp8 rank0 != rank1");
+    let mut max_err = 0.0f32;
+    for i in 0..pf_total {
+        let g = bf16::from_bits(u16::from_le_bytes([po0_b[i * 2], po0_b[i * 2 + 1]])).to_f32();
+        let want = px0[i] + px1[i];
+        max_err = max_err.max((g - want).abs());
+    }
+    assert!(max_err < 0.15, "pipelined HostDmaFp8 max_err={max_err:.5}");
+    eprintln!(
+        "[test] HostMappedPush vocab_argmax -> 262144-elem pipelined HostDmaFp8 (max_err={max_err:.4}): PASS"
+    );
+    Ok(())
+}
+
+/// Validates peer MR size checks and `/24` subnet-aware rail matching when peer rails arrive in
+/// reversed order.
+#[test]
+fn rdma_open_validates_peer_mrs_and_matches_swapped_rails() -> Result<()> {
+    let Some((_lib, rails)) =
+        require_cuda_and_rdma("rdma_open_validates_peer_mrs_and_matches_swapped_rails")
+    else {
+        return Ok(());
+    };
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+
+    // 1) Undersized peer rx_inbox MR must be rejected before connecting QPs
+    let bad_res = Tp2Comm::open_rdma(&ctx, 0, 4096, 32, |mut hs| {
+        hs.rails[0].rx_inbox.len = 64;
+        Ok(hs)
+    });
+    assert!(bad_res.is_err(), "expected undersized peer rx_inbox MR to fail");
+
+    // 2) Reversed peer rail order on a 2-rail host must still pair matching /24 subnets cleanly
+    if rails.len() >= 2 {
+        let (tx01, rx01) = mpsc::channel::<RdmaRingHandshake>();
+        let (tx10, rx10) = mpsc::channel::<RdmaRingHandshake>();
+        let ctx0 = ctx.clone();
+        let ctx1 = ctx.clone();
+        let (comm0, mb0, comm1, mb1) = std::thread::scope(|s| -> Result<_> {
+            let h1 = s.spawn(move || {
+                Tp2Comm::open_rdma(&ctx1, 1, 32768, 32, |mut hs1| {
+                    // Simulate Rank 1 reporting rails in reverse order
+                    hs1.rails.reverse();
+                    tx10.send(hs1).map_err(|e| anyhow::anyhow!("send hs1: {e}"))?;
+                    rx01.recv().map_err(|e| anyhow::anyhow!("recv hs0: {e}"))
+                })
+            });
+            let r0 = Tp2Comm::open_rdma(&ctx0, 0, 32768, 32, |hs0| {
+                tx01.send(hs0).map_err(|e| anyhow::anyhow!("send hs0: {e}"))?;
+                rx10.recv().map_err(|e| anyhow::anyhow!("recv hs1: {e}"))
+            })?;
+            let r1 = h1.join().map_err(|_| anyhow::anyhow!("rank1 panicked"))??;
+            Ok((r0.0, r0.1, r1.0, r1.1))
+        })?;
+
+        // Dual-rail 64 KiB AllReduce + mailbox roundtrip across swapped rail handshake
+        let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+        let s0 = Stream::new(&ctx, 0)?;
+        let s1 = Stream::new(&ctx, 0)?;
+        let total = 32768usize; // 65536 B -> dual-rail
+        let x0: Vec<f32> = (0..total).map(|i| (i % 97) as f32 * 0.05).collect();
+        let x1: Vec<f32> = (0..total).map(|i| (i % 89) as f32 * 0.05).collect();
+        let d_in0 = DeviceBuffer::alloc(&ctx, total * 2)?;
+        let d_in1 = DeviceBuffer::alloc(&ctx, total * 2)?;
+        let d_out0 = DeviceBuffer::alloc(&ctx, total * 2)?;
+        let d_out1 = DeviceBuffer::alloc(&ctx, total * 2)?;
+        d_in0.write(0, &to_bf16_bytes(&x0))?;
+        d_in1.write(0, &to_bf16_bytes(&x1))?;
+
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<()> {
+                comm1.endpoints[1].launch_begin_step(&kernels, &s1)?;
+                comm1.endpoints[1].launch_allreduce_bf16(
+                    &kernels, &s1, 0, d_in1.ptr(), 0, 0, d_out1.ptr(), 0, 0, 0, 16, 2048, 1e-6,
+                )?;
+                s1.synchronize()
+            });
+            comm0.endpoints[0].launch_begin_step(&kernels, &s0)?;
+            comm0.endpoints[0].launch_allreduce_bf16(
+                &kernels, &s0, 0, d_in0.ptr(), 0, 0, d_out0.ptr(), 0, 0, 0, 16, 2048, 1e-6,
+            )?;
+            s0.synchronize()?;
+            h1.join().unwrap()
+        })?;
+        let mut o0 = vec![0u8; total * 2];
+        let mut o1 = vec![0u8; total * 2];
+        d_out0.read(0, &mut o0)?;
+        d_out1.read(0, &mut o1)?;
+        assert_eq!(o0, o1);
+
+        mb0.send_bytes(1, b"swapped-rail-ok")?;
+        assert_eq!(mb1.recv_bytes(1).as_deref(), Some(b"swapped-rail-ok".as_slice()));
+        eprintln!("[test] RDMA peer MR validation + swapped-rail /24 matching: PASS");
+    }
     Ok(())
 }
 

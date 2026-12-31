@@ -17,10 +17,14 @@ use std::time::{Duration, Instant};
 
 /// Maximum number of concurrent ConnectX-7 RoCEv2 rails supported by [`RdmaProxy`].
 pub const RDMA_MAX_RAILS: usize = 2;
-/// Maximum number of data regions addressable by `rem_flag[1]` (`0=inbox, 1=pkt, 2=bulk`; `3=flag_only`).
+/// Maximum number of data regions addressable by `rem_flag[7]` (`0=inbox, 1=pkt, 2=bulk`; `3=flag_only`).
 pub const RDMA_MAX_REGIONS: usize = 3;
 /// Maximum number of ring slots supported by [`RdmaProxy`].
 pub const RDMA_MAX_SLOTS: usize = 4;
+/// Byte offset of the 64-bit RDMA descriptor inside each 128B flag slot (`word [7]`, byte 56 —
+/// same 64B cacheline as `seq` at offset 0, disjoint from words `[0..3]` used by 4-slice
+/// pipelined `HostDmaFp8`).
+pub const RDMA_FLAG_DESC_BYTE_OFF: u64 = 56;
 /// Default payload byte threshold at or above which 2-rail striping activates (`32 KiB`).
 pub const RDMA_DEFAULT_DUAL_MIN_BYTES: usize = 32 * 1024;
 /// Region ID sentinel meaning "flag-only synchronization, zero payload bytes".
@@ -87,10 +91,10 @@ pub struct RdmaSlotRegion {
     pub capacity: usize,
 }
 
-/// Per-slot flag addresses (all 128B cacheline-aligned: `[0] = seq`, `[1] = descriptor`).
+/// Per-slot flag addresses (all 128B cacheline-aligned: `[0] = seq`, `[7]` (`+56 B`) = descriptor).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RdmaSlotFlags {
-    /// Local host address of `tx_flag[0]` (`*const AtomicU64`; `tx_flag[1]` is at `+8`).
+    /// Local host address of `tx_flag[0]` (`*const AtomicU64`; descriptor is at `+RDMA_FLAG_DESC_BYTE_OFF`).
     pub tx_flag_host: u64,
     /// Local host address of `rx_flag[0]` (`*const AtomicU64`, polled by local GPU).
     pub rx_flag_host: u64,
@@ -352,7 +356,7 @@ fn ensure_sq_space(
 
 fn proxy_thread_main(
     rails: Vec<RdmaRail>,
-    qps: Vec<RdmaQp>,
+    mut qps: Vec<RdmaQp>,
     layout: RdmaRingLayout,
     shared: Arc<ProxyShared>,
 ) {
@@ -382,13 +386,13 @@ fn proxy_thread_main(
         shared.poison_rx_flags();
     };
 
-    loop {
+    'active: loop {
         if shared.stop.load(Ordering::Acquire) {
-            break;
+            break 'active;
         }
         if shared.is_aborted() {
             shared.poison_rx_flags();
-            break;
+            break 'active;
         }
 
         let mut active = false;
@@ -403,8 +407,9 @@ fn proxy_thread_main(
                 continue;
             }
             std::sync::atomic::fence(Ordering::Acquire);
-            let tx_flag1 = unsafe { &*((f.tx_flag_host + 8) as *const AtomicU64) };
-            let desc = tx_flag1.load(Ordering::Relaxed);
+            let tx_flag_desc =
+                unsafe { &*((f.tx_flag_host + RDMA_FLAG_DESC_BYTE_OFF) as *const AtomicU64) };
+            let desc = tx_flag_desc.load(Ordering::Relaxed);
             last_tx_seq[slot] = seq;
             active = true;
 
@@ -426,11 +431,11 @@ fn proxy_thread_main(
                     Ok(true) => {}
                     Ok(false) => {
                         shared.poison_rx_flags();
-                        return;
+                        break 'active;
                     }
                     Err(e) => {
                         fail_and_poison(format!("{e:#}"), &shared);
-                        return;
+                        break 'active;
                     }
                 }
                 let next_tail = sq_tail[0] + 1;
@@ -449,7 +454,7 @@ fn proxy_thread_main(
                     signaled,
                 ) {
                     fail_and_poison(format!("{e:#}"), &shared);
-                    return;
+                    break 'active;
                 }
                 sq_tail[0] = next_tail;
                 if signaled {
@@ -467,7 +472,7 @@ fn proxy_thread_main(
                     format!("invalid RDMA descriptor region_id={region_id} slot={slot} desc=0x{desc:016x}"),
                     &shared,
                 );
-                return;
+                break 'active;
             };
             if byte_off.saturating_add(byte_len) > reg.capacity {
                 fail_and_poison(
@@ -477,7 +482,7 @@ fn proxy_thread_main(
                     ),
                     &shared,
                 );
-                return;
+                break 'active;
             }
 
             if n_rails >= 2 && byte_len >= dual_threshold {
@@ -497,11 +502,11 @@ fn proxy_thread_main(
                         Ok(true) => {}
                         Ok(false) => {
                             shared.poison_rx_flags();
-                            return;
+                            break 'active;
                         }
                         Err(e) => {
                             fail_and_poison(format!("{e:#}"), &shared);
-                            return;
+                            break 'active;
                         }
                     }
                 }
@@ -523,7 +528,7 @@ fn proxy_thread_main(
                     true,
                 ) {
                     fail_and_poison(format!("rail0 dual-rail write failed: {e:#}"), &shared);
-                    return;
+                    break 'active;
                 }
                 sq_tail[0] = next0;
                 last_sig_tail[0] = next0;
@@ -542,7 +547,7 @@ fn proxy_thread_main(
                     true,
                 ) {
                     fail_and_poison(format!("rail1 dual-rail write failed: {e:#}"), &shared);
-                    return;
+                    break 'active;
                 }
                 sq_tail[1] = next1;
                 last_sig_tail[1] = next1;
@@ -560,11 +565,11 @@ fn proxy_thread_main(
                     Ok(true) => {}
                     Ok(false) => {
                         shared.poison_rx_flags();
-                        return;
+                        break 'active;
                     }
                     Err(e) => {
                         fail_and_poison(format!("{e:#}"), &shared);
-                        return;
+                        break 'active;
                     }
                 }
                 let next_tail = sq_tail[0] + 2;
@@ -584,7 +589,7 @@ fn proxy_thread_main(
                     signaled,
                 ) {
                     fail_and_poison(format!("rail0 single-rail write failed: {e:#}"), &shared);
-                    return;
+                    break 'active;
                 }
                 sq_tail[0] = next_tail;
                 if signaled {
@@ -616,10 +621,16 @@ fn proxy_thread_main(
             }
         }
 
-        // 3. Reap CQs on every active rail when signaled WRs are pending (avoid polling CQ on
-        // every tight spin when only unsignaled WRs are in flight).
+        // 3. Reap CQs on every active rail:
+        //    - Active hot path: poll only when signaled WRs are pending (`last_sig_tail > sq_head`).
+        //    - Idle path: also poll when any WR (including unsignaled) is in flight (`sq_tail > sq_head`)
+        //      so error WCs such as `IBV_WC_RETRY_EXC_ERR` are reaped promptly.
         for r in 0..n_rails {
-            if last_sig_tail[r] > sq_head[r] && (active || (idle_spins & 63) == 0) {
+            let should_poll = (active && last_sig_tail[r] > sq_head[r])
+                || (!active
+                    && sq_tail[r] > sq_head[r]
+                    && (idle_since.is_some() || (idle_spins & 63) == 0));
+            if should_poll {
                 match drain_cq_rail(&rails[r], &qps[r], &mut sq_head[r], &mut wcs) {
                     Ok(n) => {
                         if n > 0 {
@@ -628,7 +639,7 @@ fn proxy_thread_main(
                     }
                     Err(e) => {
                         fail_and_poison(format!("{e:#}"), &shared);
-                        return;
+                        break 'active;
                     }
                 }
             }
@@ -639,8 +650,8 @@ fn proxy_thread_main(
             idle_spins = 0;
             idle_since = None;
         } else {
-            idle_spins = idle_spins.saturating_add(1);
-            if idle_spins < IDLE_SPIN_BEFORE_CHECK {
+            idle_spins = idle_spins.wrapping_add(1);
+            if idle_since.is_none() && idle_spins < IDLE_SPIN_BEFORE_CHECK {
                 std::hint::spin_loop();
             } else {
                 let since = *idle_since.get_or_insert_with(Instant::now);
@@ -652,6 +663,17 @@ fn proxy_thread_main(
             }
         }
     }
+
+    // Destroy all QPs immediately on abort/error so the HCA rejects any further peer RDMA_WRITEs
+    // into `rx_flags`, then hold `rx_flags` poisoned until `Drop`/`join_and_drop` sets `stop`.
+    qps.clear();
+    if !shared.stop.load(Ordering::Acquire) {
+        while !shared.stop.load(Ordering::Acquire) {
+            shared.poison_rx_flags();
+            thread::park_timeout(IDLE_PARK_TIMEOUT);
+        }
+    }
+    shared.poison_rx_flags();
 }
 
 // ============================================================================
