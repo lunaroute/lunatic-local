@@ -197,6 +197,7 @@ impl CudaGraph {
             Self::NemoChonk(r) => r.shutdown_cluster(),
             Self::Glimmer(r) => r.shutdown_cluster(),
             Self::NemotronH { runner, .. } => runner.shutdown_cluster(),
+            Self::Neutrino(r) => r.shutdown_cluster(),
             _ => {}
         }
     }
@@ -1857,13 +1858,24 @@ impl Engine {
                     if let Some(dp) = draft_path {
                         anyhow::ensure!(dp.is_file(), "Neutrino-2 draft checkpoint not found: {}", dp.display());
                     }
-                    let devs = cuda::tp::resolve_tp_devices(tp_size, devices_spec)?;
-                    let eng = cuda::neutrino::NeutrinoCuda::open_tp(
-                        &devs,
-                        &neutrino_w,
-                        ctx as usize,
-                        draft,
-                    )?;
+                    let eng = if let Some(ref spec) = peer_spec {
+                        let dev0 = cuda::tp::resolve_tp_devices(1, devices_spec)?[0];
+                        cuda::neutrino::NeutrinoCuda::open_cluster_on_device(
+                            dev0,
+                            &neutrino_w,
+                            draft,
+                            ctx as usize,
+                            spec,
+                        )?
+                    } else {
+                        let devs = cuda::tp::resolve_tp_devices(tp_size, devices_spec)?;
+                        cuda::neutrino::NeutrinoCuda::open_tp(
+                            &devs,
+                            &neutrino_w,
+                            ctx as usize,
+                            draft,
+                        )?
+                    };
                     let max_model_len = eng.slot_ctx_cap() as u32;
                     let extra_stops = tok.extra_stops().to_vec();
                     return Ok(Self {

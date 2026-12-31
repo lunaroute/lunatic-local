@@ -10333,8 +10333,9 @@ fn run_inkling_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usiz
 }
 
 /// Runs the `lunatic-local worker` TCP server, dispatching validated sessions to the concrete
-/// Rank 1 engine handler (`Qwen4Gguf`, `Qwen4Hf`, `Qwen35Gguf`, `Qwen35Hf`, `Flint`, `Inkling`,
-/// `NemoChonk` wired; remaining families return a clear not-yet-wired error until Tasks 7–8).
+/// Rank 1 engine handler across all `TP=2`-capable CUDA model families (`Qwen4Gguf`, `Qwen4Hf`,
+/// `Qwen35Gguf`, `Qwen35Hf`, `Flint`, `Inkling`, `NemoChonk`, `GlimmerQ4k`, `GlimmerGeneral`,
+/// `NemotronH`, `Neutrino`).
 pub fn run_cluster_worker(listen: &str, oneshot: bool, device: usize) -> Result<()> {
     crate::cluster::run_worker(listen, oneshot, device, move |hs, conn| {
         dispatch_cluster_worker(hs, conn, device)
@@ -10370,7 +10371,7 @@ fn dispatch_cluster_worker(
         ClusterEngineKind::GlimmerQ4k => crate::glimmer_q4k::run_glimmer_q4k_worker(hs, conn, device),
         ClusterEngineKind::GlimmerGeneral => crate::glimmer::run_glimmer_general_worker(hs, conn, device),
         ClusterEngineKind::NemotronH => crate::nemotron_h_runner::run_nemotron_h_worker(hs, conn, device),
-        _ => crate::cluster::unwired_worker_dispatch(hs, &mut conn),
+        ClusterEngineKind::Neutrino => crate::neutrino::run_neutrino_worker(hs, conn, device),
     }
 }
 

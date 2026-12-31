@@ -2328,6 +2328,8 @@ struct NeuXchgState {
 };
 static_assert(sizeof(NeuXchgState) == 64, "NeuXchgState size");
 
+#define NEU_FLAG_DESC_WORD 7
+
 LF_DEV void neu_st_release_sys_u64(uint64_t* p, uint64_t v) {
 #if LF_ARCH >= 700
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
@@ -2335,6 +2337,20 @@ LF_DEV void neu_st_release_sys_u64(uint64_t* p, uint64_t v) {
     __threadfence_system();
     *(volatile uint64_t*)p = v;
 #endif
+}
+// Writes the 64-bit RDMA proxy descriptor into `rem_flag[NEU_FLAG_DESC_WORD]` (word [7], byte
+// offset 56 — same 64B cacheline as `seq` at word [0], matching `RDMA_FLAG_DESC_BYTE_OFF`)
+// immediately before the system-scope release store to `rem_flag[0]`.
+// Layout: region_id = 0 (inbox), byte_off = 0, byte_len = payload bytes.
+LF_DEV void neu_release_desc(uint64_t* rem_flag, uint64_t seq, uint32_t byte_len) {
+    uint64_t desc = (uint64_t)byte_len;
+#if LF_ARCH >= 700
+    asm volatile("st.global.wt.u64 [%0], %1;"
+                 :: "l"(rem_flag + NEU_FLAG_DESC_WORD), "l"(desc) : "memory");
+#else
+    *(volatile uint64_t*)(rem_flag + NEU_FLAG_DESC_WORD) = desc;
+#endif
+    neu_st_release_sys_u64(rem_flag, seq);
 }
 LF_DEV uint64_t neu_ld_acquire_sys_u64(const uint64_t* p) {
 #if LF_ARCH >= 700
@@ -2396,6 +2412,7 @@ LF_KERNEL(neu_xchg_begin, NeuXchgArgs) {
 // add_local=1: symmetric partial sum (`dst[dst_off..] = src[src_off..] + peer`).
 // add_local=0: asymmetric half exchange (`peer` written into `dst[dst_off..]`, no add).
 LF_KERNEL(neu_xchg_fast, NeuXchgArgs) {
+    __shared__ uint32_t s_aborted;
     NeuXchgState* st = reinterpret_cast<NeuXchgState*>(a.state);
     const int slot = a.sync_idx & 3;
     const uint64_t seq = st->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
@@ -2423,10 +2440,13 @@ LF_KERNEL(neu_xchg_fast, NeuXchgArgs) {
     }
     __syncthreads();
     if (tid == 0) {
-        neu_st_release_sys_u64(rem_flag, seq);
-        while (neu_ld_acquire_sys_u64(loc_flag) < seq) {}
+        neu_release_desc(rem_flag, seq, (uint32_t)a.d * 4u);
+        uint64_t f;
+        while ((f = neu_ld_acquire_sys_u64(loc_flag)) < seq) {}
+        s_aborted = (f == UINT64_MAX) ? 1u : 0u;
     }
     __syncthreads();
+    if (s_aborted) return;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         if (has[k]) {
@@ -2460,19 +2480,25 @@ LF_KERNEL(neu_xchg_pack, NeuXchgArgs) {
 
 // Multi-row DMA sum (also releases the peer flag after the stream-ordered DtoH copy).
 LF_KERNEL(neu_xchg_sum, NeuXchgArgs) {
+    __shared__ uint32_t s_aborted;
     NeuXchgState* st = reinterpret_cast<NeuXchgState*>(a.state);
     const int slot = a.sync_idx & 3;
     const uint64_t seq = st->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
     const uint64_t* loc_flag = reinterpret_cast<const uint64_t*>(a.local_flag) + slot * 16;
     uint64_t* rem_flag = reinterpret_cast<uint64_t*>(a.remote_flag) + slot * 16;
     if (threadIdx.x == 0 && blockIdx.x == 0) {
-        neu_st_release_sys_u64(rem_flag, seq);
-        while (neu_ld_acquire_sys_u64(loc_flag) < seq) {}
-        neu_st_release_gpu_u64(&st->cta_done_seq[slot], seq);
+        neu_release_desc(rem_flag, seq, (uint32_t)a.elems * 4u);
+        uint64_t f;
+        while ((f = neu_ld_acquire_sys_u64(loc_flag)) < seq) {}
+        neu_st_release_gpu_u64(&st->cta_done_seq[slot], f);
+        s_aborted = (f == UINT64_MAX) ? 1u : 0u;
     } else if (threadIdx.x == 0) {
-        while (neu_ld_acquire_gpu_u64(&st->cta_done_seq[slot]) < seq) {}
+        uint64_t f;
+        while ((f = neu_ld_acquire_gpu_u64(&st->cta_done_seq[slot])) < seq) {}
+        s_aborted = (f == UINT64_MAX) ? 1u : 0u;
     }
     __syncthreads();
+    if (s_aborted) return;
     const int n4 = a.elems / 4;
     const int n4_row = a.d / 4;
     const int idx = blockIdx.x * 512 + threadIdx.x;

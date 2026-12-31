@@ -7,20 +7,34 @@
 //!
 //! Spec: `docs/superpowers/specs/2026-12-28-neutrino-cuda-rtx3090-design.md`.
 
+use crate::cluster::{
+    ClusterAck, ClusterCmd, ClusterConn, ClusterEngineKind, ClusterHandshake, ClusterMaster,
+    ClusterPeerLost, PeerSpec, DEFAULT_SHUTDOWN_TIMEOUT,
+};
+use crate::engine::{resolve_cluster_path, ClusterPeerWatch};
 use crate::params::*;
+use crate::rdma::{discover_roce_rails, IbvLib, RdmaHostBuffer, RdmaMr, RdmaRail};
+use crate::rdma_proxy::{
+    rdma_dual_rail_threshold, RdmaMailbox, RdmaProxy, RdmaRailExchange, RdmaRingHandshake,
+    RdmaRingLayout, RdmaSlotFlags, RdmaSlotRegion, RDMA_MAILBOX_BUF_BYTES, RDMA_MAX_RAILS,
+    RDMA_MAX_REGIONS, RDMA_MAX_SLOTS,
+};
+use crate::runner::{CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     Context, Device, DeviceBuffer, Graph, GraphExec, HostMappedBuffer, Kernels, LaunchConfig,
     PinnedStaging, Sm, Stream,
 };
-use crate::runner::{CudaSampleCfg, CudaSpecStats};
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use model::neutrino::host::{
     route_groups, validate_perm, Embeddings, Loader, BATCH, CHECKPOINT_ROWS, CONV_ROWS, D,
     PICKS, PROMPT_CHECKPOINTS, ROUTES, STRIDE, VOCAB, WIDTH, WIDTHS, WINNERS,
 };
 use prefix_cache::{MissReason, PrefixReport};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const HIST: usize = 48 * (2 * D + 2048) * 3;
@@ -1367,7 +1381,516 @@ struct XchgKeep {
     _flags: Vec<HostMappedBuffer>,
 }
 
-/// Native CUDA Neutrino-2 engine (`TP = 1` or `TP = 2`, expert-parallel + head-sharded attention).
+/// Dual-rail RoCEv2 RDMA ring transport for Neutrino-2's 4-slot f32 exchange ring.
+///
+/// Field drop order is safety-critical: `proxy` joins and stops before `_mrs` are deregistered
+/// and before the backing `RdmaHostBuffer`s are unmapped.
+struct NeutrinoRdmaComm {
+    proxy: RdmaProxy,
+    _mrs: Vec<RdmaMr>,
+    _tx_inbox: RdmaHostBuffer,
+    _rx_inbox: RdmaHostBuffer,
+    _tx_flags: RdmaHostBuffer,
+    _rx_flags: RdmaHostBuffer,
+    _rx_rail_flags: RdmaHostBuffer,
+    _state: DeviceBuffer,
+    n_rails: usize,
+}
+
+impl NeutrinoRdmaComm {
+    fn open_rdma(
+        ctx: &Context,
+        rank: usize,
+        peer_ip_hint: Option<std::net::Ipv4Addr>,
+        exchange: impl FnOnce(RdmaRingHandshake) -> Result<RdmaRingHandshake>,
+    ) -> Result<(Arc<Self>, XchgBuild, Arc<RdmaMailbox>)> {
+        ensure!(rank < 2, "NeutrinoRdmaComm rank must be 0 or 1 (got {rank})");
+        let lib = IbvLib::load()?;
+        let rail_infos = discover_roce_rails(peer_ip_hint)?;
+        ensure!(
+            !rail_infos.is_empty(),
+            "NeutrinoRdmaComm::open_rdma: no active RoCEv2 RDMA rails discovered"
+        );
+        let n_local_rails = rail_infos.len().min(RDMA_MAX_RAILS);
+        let mut rails = Vec::with_capacity(n_local_rails);
+        for info in &rail_infos[..n_local_rails] {
+            rails.push(RdmaRail::open(&lib, info)?);
+        }
+
+        const SLOTS: usize = 4;
+        let slot_stride = BATCH * 3072;
+        let slot_bytes = slot_stride * 4;
+        let inbox_bytes = SLOTS * slot_bytes;
+        let flag_bytes = SLOTS * 16 * 8;
+        let rail_flag_bytes = RDMA_MAX_RAILS * SLOTS * 128;
+
+        let tx_inbox = RdmaHostBuffer::alloc_zeroed(ctx, inbox_bytes)?;
+        let rx_inbox = RdmaHostBuffer::alloc_zeroed(ctx, inbox_bytes)?;
+        let tx_flags = RdmaHostBuffer::alloc_zeroed(ctx, flag_bytes)?;
+        let rx_flags = RdmaHostBuffer::alloc_zeroed(ctx, flag_bytes)?;
+        let rx_rail_flags = RdmaHostBuffer::alloc_zeroed(ctx, rail_flag_bytes)?;
+
+        let mb_tx_buf = RdmaHostBuffer::alloc_zeroed(ctx, RDMA_MAILBOX_BUF_BYTES)?;
+        let mb_rx_buf = RdmaHostBuffer::alloc_zeroed(ctx, RDMA_MAILBOX_BUF_BYTES)?;
+        let mut mb_tx_mrs = Vec::with_capacity(n_local_rails);
+        let mut mb_rx_mrs = Vec::with_capacity(n_local_rails);
+        let mut mb_qps = Vec::with_capacity(n_local_rails);
+
+        let mut data_qps = Vec::with_capacity(n_local_rails);
+        let mut tx_inbox_lkey = [0u32; RDMA_MAX_RAILS];
+        let mut mrs: Vec<RdmaMr> = Vec::with_capacity(n_local_rails * 5);
+        let mut local_rail_exchanges = Vec::with_capacity(n_local_rails);
+
+        for (ri, rail) in rails.iter().enumerate() {
+            let m_tx_inbox = rail.reg_mr(&tx_inbox)?;
+            let m_rx_inbox = rail.reg_mr(&rx_inbox)?;
+            let m_tx_flags = rail.reg_mr(&tx_flags)?;
+            let m_rx_flags = rail.reg_mr(&rx_flags)?;
+            let m_rail_flags = rail.reg_mr(&rx_rail_flags)?;
+            let qp = rail.create_qp(128, 256)?;
+
+            let m_mb_tx = rail.reg_mr(&mb_tx_buf)?;
+            let m_mb_rx = rail.reg_mr(&mb_rx_buf)?;
+            let mb_qp = rail.create_qp(128, 256)?;
+
+            tx_inbox_lkey[ri] = m_tx_inbox.lkey();
+
+            local_rail_exchanges.push(RdmaRailExchange {
+                dev_name: rail.info().dev_name.clone(),
+                data_qp: qp.local_info(),
+                mailbox_qp: Some(mb_qp.local_info()),
+                rx_inbox: m_rx_inbox.remote_info(),
+                rx_pkt: None,
+                rx_bulk: None,
+                rx_flags: m_rx_flags.remote_info(),
+                rx_rail_flags: m_rail_flags.remote_info(),
+                mailbox_rx: Some(m_mb_rx.remote_info()),
+            });
+
+            data_qps.push(qp);
+            mb_tx_mrs.push(m_mb_tx);
+            mb_rx_mrs.push(m_mb_rx);
+            mb_qps.push(mb_qp);
+            mrs.push(m_tx_inbox);
+            mrs.push(m_rx_inbox);
+            mrs.push(m_tx_flags);
+            mrs.push(m_rx_flags);
+            mrs.push(m_rail_flags);
+        }
+
+        let local_gids: Vec<[u8; 16]> = local_rail_exchanges
+            .iter()
+            .map(|r| r.data_qp.gid)
+            .collect();
+        let peer_hs = exchange(RdmaRingHandshake {
+            rails: local_rail_exchanges,
+        })?;
+        ensure!(
+            !peer_hs.rails.is_empty(),
+            "NeutrinoRdmaComm::open_rdma: peer handshake reported 0 RDMA rails"
+        );
+        let peer_gids: Vec<[u8; 16]> = peer_hs.rails.iter().map(|r| r.data_qp.gid).collect();
+        let rail_pairs = crate::tp::match_peer_rail_pairs(&local_gids, &peer_gids);
+        let n_rails = rail_pairs.len();
+        ensure!(
+            n_rails >= 1,
+            "NeutrinoRdmaComm::open_rdma: no matching RDMA rails between peers"
+        );
+
+        let mut rails_opt: Vec<Option<_>> = rails.into_iter().map(Some).collect();
+        let mut qps_opt: Vec<Option<_>> = data_qps.into_iter().map(Some).collect();
+        let mut mb_tx_opt: Vec<Option<_>> = mb_tx_mrs.into_iter().map(Some).collect();
+        let mut mb_rx_opt: Vec<Option<_>> = mb_rx_mrs.into_iter().map(Some).collect();
+        let mut mb_qp_opt: Vec<Option<_>> = mb_qps.into_iter().map(Some).collect();
+
+        let mut rails = Vec::with_capacity(n_rails);
+        let mut data_qps = Vec::with_capacity(n_rails);
+        let mut mb_tx_mrs = Vec::with_capacity(n_rails);
+        let mut mb_rx_mrs = Vec::with_capacity(n_rails);
+        let mut mb_qps = Vec::with_capacity(n_rails);
+        let mut sel_local_gids = Vec::with_capacity(n_rails);
+        let mut sel_tx_inbox_lkey = [0u32; RDMA_MAX_RAILS];
+        let mut peer_idx = Vec::with_capacity(n_rails);
+
+        for (ri, &(li, pi)) in rail_pairs.iter().enumerate() {
+            ensure!(
+                pi < RDMA_MAX_RAILS && pi < peer_hs.rails.len(),
+                "NeutrinoRdmaComm::open_rdma: matched peer rail index {pi} out of bounds (max={RDMA_MAX_RAILS}, peer_rails={})",
+                peer_hs.rails.len()
+            );
+            rails.push(rails_opt[li].take().context("duplicate matched local rail")?);
+            data_qps.push(qps_opt[li].take().context("duplicate matched local QP")?);
+            mb_tx_mrs.push(mb_tx_opt[li].take().context("duplicate matched mailbox TX MR")?);
+            mb_rx_mrs.push(mb_rx_opt[li].take().context("duplicate matched mailbox RX MR")?);
+            mb_qps.push(mb_qp_opt[li].take().context("duplicate matched mailbox QP")?);
+            sel_local_gids.push(local_gids[li]);
+            sel_tx_inbox_lkey[ri] = tx_inbox_lkey[li];
+            peer_idx.push(pi);
+        }
+        drop(mb_qp_opt);
+        drop(mb_tx_opt);
+        drop(mb_rx_opt);
+        drop(qps_opt);
+        drop(rails_opt);
+        let tx_inbox_lkey = sel_tx_inbox_lkey;
+        let local_gids = sel_local_gids;
+
+        let mut peer_inbox_rkey = [0u32; RDMA_MAX_RAILS];
+        let mut peer_flags_rkey = [0u32; RDMA_MAX_RAILS];
+        let mut peer_rail_flags_rkey = [0u32; RDMA_MAX_RAILS];
+
+        let p0 = &peer_hs.rails[peer_idx[0]];
+        let peer_inbox_base = p0.rx_inbox.addr;
+        let peer_flags_base = p0.rx_flags.addr;
+        let peer_rail_flags_base = p0.rx_rail_flags.addr;
+
+        for ri in 0..n_rails {
+            let pi = peer_idx[ri];
+            let pr = &peer_hs.rails[pi];
+            let need_rail_flag_bytes = rail_flag_bytes.max((pi + 1) * SLOTS * 128);
+
+            ensure!(
+                pr.rx_inbox.addr != 0 && pr.rx_inbox.len as usize >= inbox_bytes,
+                "peer RDMA rail {} rx_inbox MR invalid (addr=0x{:x}, len={}, need>={inbox_bytes})",
+                pr.dev_name,
+                pr.rx_inbox.addr,
+                pr.rx_inbox.len
+            );
+            ensure!(
+                pr.rx_flags.addr != 0 && pr.rx_flags.len as usize >= flag_bytes,
+                "peer RDMA rail {} rx_flags MR invalid (addr=0x{:x}, len={}, need>={flag_bytes})",
+                pr.dev_name,
+                pr.rx_flags.addr,
+                pr.rx_flags.len
+            );
+            ensure!(
+                pr.rx_rail_flags.addr != 0 && pr.rx_rail_flags.len as usize >= need_rail_flag_bytes,
+                "peer RDMA rail {} rx_rail_flags MR invalid (addr=0x{:x}, len={}, need>={need_rail_flag_bytes})",
+                pr.dev_name,
+                pr.rx_rail_flags.addr,
+                pr.rx_rail_flags.len
+            );
+            ensure!(
+                pr.rx_inbox.addr == peer_inbox_base,
+                "peer RDMA rail {} rx_inbox base mismatch (0x{:x} != 0x{:x})",
+                pr.dev_name,
+                pr.rx_inbox.addr,
+                peer_inbox_base
+            );
+            ensure!(
+                pr.rx_flags.addr == peer_flags_base,
+                "peer RDMA rail {} rx_flags base mismatch (0x{:x} != 0x{:x})",
+                pr.dev_name,
+                pr.rx_flags.addr,
+                peer_flags_base
+            );
+            ensure!(
+                pr.rx_rail_flags.addr == peer_rail_flags_base,
+                "peer RDMA rail {} rx_rail_flags base mismatch (0x{:x} != 0x{:x})",
+                pr.dev_name,
+                pr.rx_rail_flags.addr,
+                peer_rail_flags_base
+            );
+
+            peer_inbox_rkey[ri] = pr.rx_inbox.rkey;
+            peer_flags_rkey[ri] = pr.rx_flags.rkey;
+            peer_rail_flags_rkey[ri] = pr.rx_rail_flags.rkey;
+        }
+
+        for ri in 0..n_rails {
+            rails[ri].connect_qp(&data_qps[ri], &peer_hs.rails[peer_idx[ri]].data_qp)?;
+        }
+
+        let mb_local_ri = (0..n_rails)
+            .filter(|&ri| {
+                let pr = &peer_hs.rails[peer_idx[ri]];
+                pr.mailbox_qp.is_some() && pr.mailbox_rx.is_some()
+            })
+            .min_by_key(|&ri| {
+                let lg = local_gids[ri];
+                let pg = peer_hs.rails[peer_idx[ri]].data_qp.gid;
+                lg.min(pg)
+            })
+            .context("peer Neutrino RDMA handshake missing mailbox_qp/mailbox_rx on any matched rail")?;
+        let pr_mb = &peer_hs.rails[peer_idx[mb_local_ri]];
+        let peer_mb_qp = pr_mb
+            .mailbox_qp
+            .as_ref()
+            .context("peer Neutrino RDMA handshake missing mailbox_qp")?;
+        let peer_mb_rx = pr_mb
+            .mailbox_rx
+            .context("peer Neutrino RDMA handshake missing mailbox_rx")?;
+        ensure!(
+            peer_mb_rx.addr != 0 && peer_mb_rx.len as usize >= RDMA_MAILBOX_BUF_BYTES,
+            "peer RDMA mailbox_rx MR invalid (addr=0x{:x}, len={}, need>={RDMA_MAILBOX_BUF_BYTES})",
+            peer_mb_rx.addr,
+            peer_mb_rx.len
+        );
+
+        let mb_qp = mb_qps.swap_remove(mb_local_ri);
+        let mb_tx_mr = mb_tx_mrs.swap_remove(mb_local_ri);
+        let mb_rx_mr = mb_rx_mrs.swap_remove(mb_local_ri);
+        drop(mb_qps);
+        drop(mb_tx_mrs);
+        drop(mb_rx_mrs);
+        rails[mb_local_ri].connect_qp(&mb_qp, peer_mb_qp)?;
+
+        let mut slot_flags = [RdmaSlotFlags::default(); RDMA_MAX_SLOTS];
+        let mut regions: [[Option<RdmaSlotRegion>; RDMA_MAX_SLOTS]; RDMA_MAX_REGIONS] =
+            [[None; RDMA_MAX_SLOTS]; RDMA_MAX_REGIONS];
+
+        for slot in 0..SLOTS {
+            let flag_off = (slot * 128) as u64;
+            let mut rf_host = [0u64; RDMA_MAX_RAILS];
+            let mut rf_rem = [0u64; RDMA_MAX_RAILS];
+            for ri in 0..n_rails {
+                let off_loc = ((ri * SLOTS + slot) * 128) as u64;
+                let off_rem = ((peer_idx[ri] * SLOTS + slot) * 128) as u64;
+                rf_host[ri] = rx_rail_flags.host_ptr() as u64 + off_loc;
+                rf_rem[ri] = peer_rail_flags_base + off_rem;
+            }
+            slot_flags[slot] = RdmaSlotFlags {
+                tx_flag_host: tx_flags.host_ptr() as u64 + flag_off,
+                rx_flag_host: rx_flags.host_ptr() as u64 + flag_off,
+                rx_flag_remote: peer_flags_base + flag_off,
+                rx_flag_rkey: peer_flags_rkey,
+                rx_rail_flag_host: rf_host,
+                rx_rail_flag_remote: rf_rem,
+                rx_rail_flag_rkey: peer_rail_flags_rkey,
+            };
+
+            let inbox_off = (slot * slot_bytes) as u64;
+            regions[0][slot] = Some(RdmaSlotRegion {
+                tx_host_base: tx_inbox.host_ptr() as u64 + inbox_off,
+                tx_lkey: tx_inbox_lkey,
+                rx_remote_base: peer_inbox_base + inbox_off,
+                rx_rkey: peer_inbox_rkey,
+                capacity: slot_bytes,
+            });
+        }
+
+        let ncpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        let pin_cpu = if ncpus >= 4 {
+            Some((ncpus as usize) - 1 - (rank & 1))
+        } else {
+            None
+        };
+        let shared_abort = Arc::new(AtomicBool::new(false));
+        let layout = RdmaRingLayout {
+            n_slots: SLOTS,
+            flags: slot_flags,
+            regions,
+            dual_rail_threshold: rdma_dual_rail_threshold(),
+            pin_cpu,
+            external_abort: Some(Arc::clone(&shared_abort)),
+        };
+
+        let mb_rail = rails[mb_local_ri].clone();
+        let proxy = RdmaProxy::start(rails, data_qps, layout)?;
+        let mailbox = Arc::new(RdmaMailbox::new(
+            mb_rail,
+            mb_qp,
+            mb_tx_buf,
+            mb_rx_buf,
+            mb_tx_mr,
+            mb_rx_mr,
+            peer_mb_rx,
+            shared_abort,
+        )?);
+
+        let state = DeviceBuffer::alloc(ctx, 512)?;
+        state.zero()?;
+        let xchg = XchgBuild {
+            state: state.ptr(),
+            peer_inbox: tx_inbox.dev_ptr(),
+            local_inbox: rx_inbox.dev_ptr(),
+            remote_flag: tx_flags.dev_ptr(),
+            local_flag: rx_flags.dev_ptr(),
+            pack: 0,
+            peer_inbox_host: tx_inbox.host_ptr() as u64,
+            slot_stride: slot_stride as i32,
+        };
+
+        let comm = Arc::new(Self {
+            proxy,
+            _mrs: mrs,
+            _tx_inbox: tx_inbox,
+            _rx_inbox: rx_inbox,
+            _tx_flags: tx_flags,
+            _rx_flags: rx_flags,
+            _rx_rail_flags: rx_rail_flags,
+            _state: state,
+            n_rails,
+        });
+        Ok((comm, xchg, mailbox))
+    }
+
+    #[inline]
+    fn wake_rdma(&self) {
+        self.proxy.wake();
+    }
+
+    #[inline]
+    fn abort_rdma(&self) {
+        self.proxy.abort();
+    }
+
+    #[inline]
+    fn is_rdma_aborted(&self) -> bool {
+        self.proxy.is_aborted()
+    }
+
+    #[inline]
+    fn rdma_last_error(&self) -> Option<String> {
+        self.proxy.last_error()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NeuClusterOpts {
+    has_draft: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum NeuRpcReq {
+    Reset,
+    Prompt {
+        ids: Vec<u32>,
+        cached: usize,
+        base_end: Option<usize>,
+    },
+    Step {
+        id: u32,
+        pos: usize,
+    },
+    DecodeLoop {
+        start_seq: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum NeuRpcResp {
+    Ok,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NeuInitReady {
+    dev_name: String,
+}
+
+const NEU_MB_FORWARD: u32 = 1;
+const NEU_MB_VERIFY: u32 = 2;
+const NEU_MB_RESTORE: u32 = 3;
+const NEU_MB_DONE: u32 = 4;
+
+enum NeuMailboxMsg {
+    Forward { tok: u32, pos: u32 },
+    Verify { choice: u32, width: u32, pos: u32, ids: [u32; WIDTH] },
+    Restore { used: u32 },
+    Done { final_pos: u32 },
+}
+
+fn encode_neu_mb(msg: &NeuMailboxMsg) -> Vec<u8> {
+    match *msg {
+        NeuMailboxMsg::Forward { tok, pos } => {
+            let mut b = Vec::with_capacity(12);
+            b.extend_from_slice(&NEU_MB_FORWARD.to_le_bytes());
+            b.extend_from_slice(&tok.to_le_bytes());
+            b.extend_from_slice(&pos.to_le_bytes());
+            b
+        }
+        NeuMailboxMsg::Verify { choice, width, pos, ids } => {
+            let mut b = Vec::with_capacity((4 + WIDTH) * 4);
+            b.extend_from_slice(&NEU_MB_VERIFY.to_le_bytes());
+            b.extend_from_slice(&choice.to_le_bytes());
+            b.extend_from_slice(&width.to_le_bytes());
+            b.extend_from_slice(&pos.to_le_bytes());
+            for id in ids {
+                b.extend_from_slice(&id.to_le_bytes());
+            }
+            b
+        }
+        NeuMailboxMsg::Restore { used } => {
+            let mut b = Vec::with_capacity(8);
+            b.extend_from_slice(&NEU_MB_RESTORE.to_le_bytes());
+            b.extend_from_slice(&used.to_le_bytes());
+            b
+        }
+        NeuMailboxMsg::Done { final_pos } => {
+            let mut b = Vec::with_capacity(8);
+            b.extend_from_slice(&NEU_MB_DONE.to_le_bytes());
+            b.extend_from_slice(&final_pos.to_le_bytes());
+            b
+        }
+    }
+}
+
+fn decode_neu_mb(bytes: &[u8]) -> Result<NeuMailboxMsg> {
+    let u32_at = |off: usize| -> Result<u32> {
+        let sl: [u8; 4] = bytes
+            .get(off..off + 4)
+            .context("truncated Neutrino mailbox message")?
+            .try_into()?;
+        Ok(u32::from_le_bytes(sl))
+    };
+    let tag = u32_at(0)?;
+    match tag {
+        NEU_MB_FORWARD => {
+            ensure!(bytes.len() == 12, "bad Neutrino Forward mailbox len {}", bytes.len());
+            Ok(NeuMailboxMsg::Forward {
+                tok: u32_at(4)?,
+                pos: u32_at(8)?,
+            })
+        }
+        NEU_MB_VERIFY => {
+            ensure!(
+                bytes.len() == (4 + WIDTH) * 4,
+                "bad Neutrino Verify mailbox len {}",
+                bytes.len()
+            );
+            let mut ids = [0u32; WIDTH];
+            for (i, slot) in ids.iter_mut().enumerate() {
+                *slot = u32_at(16 + i * 4)?;
+            }
+            Ok(NeuMailboxMsg::Verify {
+                choice: u32_at(4)?,
+                width: u32_at(8)?,
+                pos: u32_at(12)?,
+                ids,
+            })
+        }
+        NEU_MB_RESTORE => {
+            ensure!(bytes.len() == 8, "bad Neutrino Restore mailbox len {}", bytes.len());
+            Ok(NeuMailboxMsg::Restore { used: u32_at(4)? })
+        }
+        NEU_MB_DONE => {
+            ensure!(bytes.len() == 8, "bad Neutrino Done mailbox len {}", bytes.len());
+            Ok(NeuMailboxMsg::Done { final_pos: u32_at(4)? })
+        }
+        other => bail!("unknown Neutrino mailbox tag {other}"),
+    }
+}
+
+struct NeuClusterMaster {
+    master: Mutex<ClusterMaster>,
+    mailbox: Arc<RdmaMailbox>,
+    mb_seq: u64,
+    peer_watch: Option<ClusterPeerWatch>,
+    comm: Arc<NeutrinoRdmaComm>,
+    local_dev_name: String,
+    peer_dev_name: String,
+    shut_down: bool,
+}
+
+impl NeuClusterMaster {
+    #[inline]
+    fn next_mb_seq(&mut self) -> u64 {
+        self.mb_seq += 1;
+        self.mb_seq
+    }
+}
+
+/// Native CUDA Neutrino-2 engine (`TP = 1`, local `TP = 2`, or 2-node RDMA `TP = 2`).
 pub struct NeutrinoCuda {
     tp: usize,
     ranks: Vec<Rank>,
@@ -1381,6 +1904,7 @@ pub struct NeutrinoCuda {
     pub next_base: Option<usize>,
     pub last_prefix: PrefixReport,
     _xchg: Option<XchgKeep>,
+    cluster: Option<NeuClusterMaster>,
 }
 
 fn n_splits_for(ctx: usize, global: bool) -> i32 {
@@ -2039,12 +2563,17 @@ impl NeutrinoCuda {
         for r in &self.ranks {
             r.stream.synchronize()?;
         }
+        if let Some(cl) = &self.cluster {
+            if cl.comm.is_rdma_aborted() {
+                return Err(Self::cluster_rdma_lost(&cl.comm));
+            }
+        }
         Ok(())
     }
     fn launch_ops_all(&self, rows: usize, interval: u32, path: Exec) -> Result<()> {
         let dbg = std::env::var_os("LUNATIC_NEUTRINO_DEBUG").is_some();
         if dbg {
-            for r in 0..self.tp {
+            for r in 0..self.ranks.len() {
                 let rk = &self.ranks[r];
                 rk.ctx.bind()?;
                 for op in &rk.body_ops {
@@ -2062,7 +2591,7 @@ impl NeutrinoCuda {
         }
         let nops = self.ranks[0].body_ops.len();
         for i in 0..nops {
-            for r in 0..self.tp {
+            for r in 0..self.ranks.len() {
                 let rk = &self.ranks[r];
                 rk.ctx.bind()?;
                 rk.body_ops[i].launch(&rk.kernels, &rk.stream, rows, interval, path)?;
@@ -2075,9 +2604,9 @@ impl NeutrinoCuda {
         self.buf(0, key)?.read(off, as_bytes_mut(dst))
     }
     fn write_u32s(&mut self, key: &str, off: usize, vals: &[u32]) -> Result<()> {
-        for r in 0..self.tp {
+        self.sync_all()?;
+        for r in 0..self.ranks.len() {
             let rk = &mut self.ranks[r];
-            rk.stream.synchronize()?;
             rk.ctx.bind()?;
             let s = rk.small_stage.as_mut_slice();
             let b = as_bytes(vals);
@@ -2092,6 +2621,211 @@ impl NeutrinoCuda {
             }
         }
         Ok(())
+    }
+    fn cluster_rdma_lost(comm: &Arc<NeutrinoRdmaComm>) -> anyhow::Error {
+        let msg = comm
+            .rdma_last_error()
+            .unwrap_or_else(|| "Neutrino-2 RDMA proxy aborted".to_string());
+        anyhow::Error::new(ClusterPeerLost(msg))
+    }
+    fn cluster_send_inner(
+        master: &Mutex<ClusterMaster>,
+        comm: &Arc<NeutrinoRdmaComm>,
+        req: &NeuRpcReq,
+    ) -> Result<()> {
+        if comm.is_rdma_aborted() {
+            return Err(Self::cluster_rdma_lost(comm));
+        }
+        comm.wake_rdma();
+        let payload_json = serde_json::to_string(req)?;
+        let mut m = master
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Neutrino-2 cluster master mutex poisoned"))?;
+        m.conn_mut()
+            .send_frame(&ClusterCmd::Rpc { op: "neutrino".into(), payload_json }, &[])
+    }
+    fn cluster_recv_inner(
+        master: &Mutex<ClusterMaster>,
+        comm: &Arc<NeutrinoRdmaComm>,
+    ) -> Result<NeuRpcResp> {
+        let mut m = master
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Neutrino-2 cluster master mutex poisoned"))?;
+        let (ack, _): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+        if comm.is_rdma_aborted() {
+            return Err(Self::cluster_rdma_lost(comm));
+        }
+        match ack {
+            ClusterAck::Ok { payload_json } => Ok(serde_json::from_str(&payload_json)?),
+            ClusterAck::Err { message } => bail!("Neutrino-2 cluster rank 1 error: {message}"),
+            other => bail!("unexpected Neutrino-2 cluster ack: {other:?}"),
+        }
+    }
+    fn cluster_finish_inner<T>(
+        master: &Mutex<ClusterMaster>,
+        comm: &Arc<NeutrinoRdmaComm>,
+        r0: Result<T>,
+    ) -> Result<T> {
+        let ack = Self::cluster_recv_inner(master, comm);
+        if comm.is_rdma_aborted() {
+            return Err(Self::cluster_rdma_lost(comm));
+        }
+        let val = r0?;
+        let _ = ack?;
+        Ok(val)
+    }
+    /// Open a 2-node RoCEv2 RDMA `TP = 2` Neutrino-2 engine (Rank 0 local on device 0 /
+    /// `LUNATIC_CUDA_DEVICE`, Rank 1 on `peer`). Accepts either a Neutrino-2 model directory
+    /// or a direct `neutrino-2-mac.weights` file path.
+    pub fn open_cluster(
+        dir_or_weights: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        crate::runtime::init()?;
+        let dev0 = crate::tp::resolve_tp_devices(1, None)?[0];
+        Self::open_cluster_on_device(dev0, dir_or_weights, draft_path, ctx_len, peer)
+    }
+    /// Open a 2-node RoCEv2 RDMA `TP = 2` Neutrino-2 engine on an explicit local `device`.
+    pub fn open_cluster_on_device(
+        device: Device,
+        dir_or_weights: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        ensure!((1..=131_072).contains(&ctx_len), "invalid Neutrino-2 context {ctx_len}");
+        let weights_path = if dir_or_weights.is_dir() {
+            dir_or_weights.join("neutrino-2-mac.weights")
+        } else {
+            dir_or_weights.to_path_buf()
+        };
+        ensure!(
+            weights_path.is_file(),
+            "Neutrino-2 weights not found: {}",
+            weights_path.display()
+        );
+        if let Some(dp) = draft_path {
+            ensure!(dp.is_file(), "Neutrino-2 draft checkpoint not found: {}", dp.display());
+        }
+        crate::runtime::init()?;
+        let abs_model = resolve_cluster_path(&weights_path)?;
+        let abs_draft = draft_path.map(resolve_cluster_path).transpose()?;
+        let opts = NeuClusterOpts {
+            has_draft: abs_draft.is_some(),
+        };
+        let hs = ClusterHandshake::new(
+            ClusterEngineKind::Neutrino,
+            abs_model.to_string_lossy(),
+            abs_draft.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            None,
+            ctx_len,
+            BATCH,
+            usize::from(abs_draft.is_some()),
+            serde_json::to_string(&opts)?,
+        );
+        let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
+        let ctx0 = Context::primary(&device)?;
+        let local_dev_name = device.name()?;
+        let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let (comm, xchg, mailbox) =
+            NeutrinoRdmaComm::open_rdma(&ctx0, 0, peer_ip_hint, |local_hs| {
+                master.exchange_rdma(local_hs)
+            })?;
+
+        let r0_res = build_rank(device, &weights_path, ctx_len, draft_path, Some(0), Some(xchg));
+        let init_ack: Result<(ClusterAck, Vec<u8>)> = master.conn_mut().recv_frame();
+        let (rank0, embed, peer_dev_name) = match (r0_res, init_ack) {
+            (Ok((r0, emb)), Ok((ClusterAck::Ok { payload_json }, _))) => {
+                let ready: NeuInitReady = serde_json::from_str(&payload_json)
+                    .context("parse Neutrino-2 cluster init ack")?;
+                (r0, emb, ready.dev_name)
+            }
+            (Err(e), _) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e);
+            }
+            (Ok(_), Ok((ClusterAck::Err { message }, _))) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("Neutrino-2 cluster rank 1 init failed: {message}");
+            }
+            (Ok(_), Err(e)) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e);
+            }
+            (Ok(_), Ok((other, _))) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("unexpected Neutrino-2 cluster init ack: {other:?}");
+            }
+        };
+
+        let watch_stream = master.conn_mut().try_clone_stream()?;
+        let comm_w = Arc::clone(&comm);
+        let mb_w = Arc::clone(&mailbox);
+        let peer_watch = ClusterPeerWatch::start_with_abort(
+            watch_stream,
+            move || {
+                mb_w.abort();
+                comm_w.abort_rdma();
+            },
+            "neutrino-r0",
+        )?;
+
+        Ok(Self {
+            tp: 2,
+            ranks: vec![rank0],
+            embed,
+            ctx_len,
+            pos: 0,
+            processed: Vec::new(),
+            base: None,
+            checkpoints: Vec::new(),
+            history_zero: vec![0u8; HIST * 4],
+            next_base: None,
+            last_prefix: PrefixReport::default(),
+            _xchg: None,
+            cluster: Some(NeuClusterMaster {
+                master: Mutex::new(master),
+                mailbox,
+                mb_seq: 0,
+                peer_watch: Some(peer_watch),
+                comm,
+                local_dev_name,
+                peer_dev_name,
+                shut_down: false,
+            }),
+        })
+    }
+    pub fn is_cluster(&self) -> bool {
+        self.cluster.is_some()
+    }
+    /// Synchronously shuts down the remote Rank 1 cluster worker (up to 5 s) and aborts RDMA.
+    pub fn shutdown_cluster(&mut self) {
+        if let Some(cl) = self.cluster.as_mut() {
+            if cl.shut_down {
+                return;
+            }
+            cl.shut_down = true;
+            if let Some(mut w) = cl.peer_watch.take() {
+                w.stop_and_join();
+            }
+            if let Ok(mut m) = cl.master.lock() {
+                m.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            }
+            cl.mailbox.abort();
+            cl.comm.abort_rdma();
+        }
     }
     /// Open a `TP = 1` Neutrino-2 engine on `device`.
     pub fn open(
@@ -2183,6 +2917,7 @@ impl NeutrinoCuda {
             next_base: None,
             last_prefix: PrefixReport::default(),
             _xchg: keep,
+            cluster: None,
         })
     }
     /// Test/diagnostic helper: read a float buffer (first `n` floats of row 0) from `rank`.
@@ -2209,7 +2944,17 @@ impl NeutrinoCuda {
     }
     pub fn backend_summary(&self) -> String {
         let mode = if self.has_draft() { "EAGLE3" } else { "plain" };
-        format!("cuda neutrino-2 (TP={}, {mode}, Powered by Neutrino, Fermion Research)", self.tp)
+        if let Some(cl) = &self.cluster {
+            format!(
+                "cuda neutrino-2 (TP=2 RDMA {} rails, {} + {}, {mode}, Powered by Neutrino, Fermion Research)",
+                cl.comm.n_rails, cl.local_dev_name, cl.peer_dev_name
+            )
+        } else {
+            format!(
+                "cuda neutrino-2 (TP={}, {mode}, Powered by Neutrino, Fermion Research)",
+                self.tp
+            )
+        }
     }
     pub fn last_prefix_hit(&self) -> usize {
         self.last_prefix.restored_tokens
@@ -2226,17 +2971,26 @@ impl NeutrinoCuda {
     pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
         self.reusable_prefix(ids)
     }
-    pub fn reset(&mut self) -> Result<()> {
+    fn reset_local(&mut self) -> Result<()> {
         self.processed.clear();
         self.pos = 0;
         self.base = None;
         self.checkpoints.clear();
-        for r in 0..self.tp {
+        for r in 0..self.ranks.len() {
             let rk = &self.ranks[r];
             rk.ctx.bind()?;
             self.buf(r, "history")?.zero_async(&rk.stream)?;
         }
         self.sync_all()
+    }
+    pub fn reset(&mut self) -> Result<()> {
+        if let Some(cl) = &self.cluster {
+            Self::cluster_send_inner(&cl.master, &cl.comm, &NeuRpcReq::Reset)?;
+            let r0 = self.reset_local();
+            let cl = self.cluster.as_ref().unwrap();
+            return Self::cluster_finish_inner(&cl.master, &cl.comm, r0);
+        }
+        self.reset_local()
     }
     fn before_write(&mut self, end: usize) {
         if end > 1024 + BATCH {
@@ -2268,23 +3022,23 @@ impl NeutrinoCuda {
         self.checkpoint(common).map_or(0, |c| c.end)
     }
     fn read_histories(&self) -> Result<Vec<Vec<u8>>> {
-        let mut out = Vec::with_capacity(self.tp);
-        for r in 0..self.tp {
+        self.sync_all()?;
+        let mut out = Vec::with_capacity(self.ranks.len());
+        for r in 0..self.ranks.len() {
             let mut h = vec![0u8; self.history_zero.len()];
-            self.ranks[r].stream.synchronize()?;
             self.buf(r, "history")?.read(0, &mut h)?;
             out.push(h);
         }
         Ok(out)
     }
     fn save_chunk(&mut self, end: usize, slot: usize) -> Result<()> {
+        self.sync_all()?;
         let mut histories = if self.checkpoints.len() == PROMPT_CHECKPOINTS {
             self.checkpoints.remove(0).histories
         } else {
-            vec![vec![0u8; self.history_zero.len()]; self.tp]
+            vec![vec![0u8; self.history_zero.len()]; self.ranks.len()]
         };
-        for r in 0..self.tp {
-            self.ranks[r].stream.synchronize()?;
+        for r in 0..self.ranks.len() {
             self.buf(r, "history")?.read(slot * self.history_zero.len(), &mut histories[r])?;
         }
         self.checkpoints.push(Checkpoint { end, histories });
@@ -2296,10 +3050,10 @@ impl NeutrinoCuda {
         for &id in ids {
             embs.push(self.embed.get(id)?.to_vec());
         }
-        for r in 0..self.tp {
+        self.sync_all()?;
+        for r in 0..self.ranks.len() {
             {
                 let rk = &mut self.ranks[r];
-                rk.stream.synchronize()?;
                 rk.ctx.bind()?;
                 let stage = rk.embed_stage.as_mut_slice();
                 for (row, emb) in embs.iter().enumerate() {
@@ -2322,12 +3076,49 @@ impl NeutrinoCuda {
         }
         Ok(())
     }
+    fn prompt_with_plan(
+        &mut self,
+        ids: &[u32],
+        cached: usize,
+        base_end: Option<usize>,
+    ) -> Result<()> {
+        if cached == 0 {
+            self.reset_local()?;
+        } else if cached < self.pos {
+            let saved = self.checkpoint(cached).context("missing prompt history")?;
+            let hist = saved.histories.clone();
+            self.sync_all()?;
+            for r in 0..self.ranks.len() {
+                self.buf(r, "history")?.write(0, &hist[r])?;
+            }
+            self.checkpoints.retain(|c| c.end <= cached);
+            if self.base.as_ref().is_some_and(|c| c.end > cached) {
+                self.base = None;
+            }
+            self.pos = cached;
+        }
+        self.processed.clear();
+        if let Some(n) = base_end {
+            let part = ids[cached..n].to_vec();
+            self.prefill(&part, false)?;
+            let histories = self.read_histories()?;
+            self.base = Some(Checkpoint { end: n, histories });
+        }
+        let tail = ids[self.pos..ids.len() - 1].to_vec();
+        self.prefill(&tail, true)?;
+        self.processed.extend_from_slice(&ids[..ids.len() - 1]);
+        let last = *ids.last().unwrap();
+        self.forward_local(last)
+    }
     fn prompt(&mut self, ids: &[u32]) -> Result<()> {
         ensure!(
             !ids.is_empty() && ids.len() <= self.ctx_len,
             "invalid Neutrino-2 prompt length {}",
             ids.len()
         );
+        for &id in ids {
+            ensure!((id as usize) < VOCAB, "invalid Neutrino-2 token {id}");
+        }
         cancel::check()?;
         let lcp = self
             .processed
@@ -2361,33 +3152,29 @@ impl NeutrinoCuda {
             .next_base
             .take()
             .filter(|&n| n > cached && n < ids.len() && n <= 1024 + BATCH);
-        if cached == 0 {
-            self.reset()?;
-        } else if cached < self.pos {
-            let saved = self.checkpoint(cached).context("missing prompt history")?;
-            let hist = saved.histories.clone();
-            for r in 0..self.tp {
-                self.ranks[r].stream.synchronize()?;
-                self.buf(r, "history")?.write(0, &hist[r])?;
-            }
-            self.checkpoints.retain(|c| c.end <= cached);
-            if self.base.as_ref().is_some_and(|c| c.end > cached) {
+        if let Some(cl) = &self.cluster {
+            Self::cluster_send_inner(
+                &cl.master,
+                &cl.comm,
+                &NeuRpcReq::Prompt {
+                    ids: ids.to_vec(),
+                    cached,
+                    base_end,
+                },
+            )?;
+            let r0 = self
+                .prompt_with_plan(ids, cached, base_end)
+                .and_then(|()| self.sync_all());
+            let cl = self.cluster.as_ref().unwrap();
+            let res = Self::cluster_finish_inner(&cl.master, &cl.comm, r0);
+            if res.is_err() {
+                self.processed.clear();
                 self.base = None;
+                self.checkpoints.clear();
             }
-            self.pos = cached;
+            return res;
         }
-        self.processed.clear();
-        if let Some(n) = base_end {
-            let part = ids[cached..n].to_vec();
-            self.prefill(&part, false)?;
-            let histories = self.read_histories()?;
-            self.base = Some(Checkpoint { end: n, histories });
-        }
-        let tail = ids[self.pos..ids.len() - 1].to_vec();
-        self.prefill(&tail, true)?;
-        self.processed.extend_from_slice(&ids[..ids.len() - 1]);
-        let last = *ids.last().unwrap();
-        self.forward(last)
+        self.prompt_with_plan(ids, cached, base_end)
     }
     fn prefill(&mut self, ids: &[u32], save: bool) -> Result<()> {
         if ids.is_empty() {
@@ -2395,7 +3182,7 @@ impl NeutrinoCuda {
         }
         let end = self.pos + ids.len();
         for chunk in ids.chunks(BATCH) {
-            cancel::check()?;
+            cancel::check_single_rank(self.cluster.is_some())?;
             self.write_embeds_replicated(chunk)?;
             self.write_u32s("pos", 0, &[self.pos as u32])?;
             let n = chunk.len();
@@ -2419,13 +3206,13 @@ impl NeutrinoCuda {
         }
         Ok(())
     }
-    fn forward(&mut self, id: u32) -> Result<()> {
+    fn forward_local(&mut self, id: u32) -> Result<()> {
         ensure!(self.pos < self.ctx_len, "Neutrino-2 context exhausted");
         let emb = self.embed.get(id)?.to_vec();
-        for r in 0..self.tp {
+        self.sync_all()?;
+        for r in 0..self.ranks.len() {
             {
                 let rk = &mut self.ranks[r];
-                rk.stream.synchronize()?;
                 rk.ctx.bind()?;
                 let stage = rk.embed_stage.as_mut_slice();
                 let b = as_bytes(emb.as_slice());
@@ -2439,7 +3226,7 @@ impl NeutrinoCuda {
         }
         self.write_u32s("pos", 0, &[self.pos as u32])?;
         self.before_write(self.pos + 1);
-        for r in 0..self.tp {
+        for r in 0..self.ranks.len() {
             let rk = &self.ranks[r];
             rk.ctx.bind()?;
             rk.decode_graph.launch(&rk.stream)?;
@@ -2448,13 +3235,69 @@ impl NeutrinoCuda {
         self.pos += 1;
         Ok(())
     }
+    fn verify_local(&mut self, choice: usize, cur_ids: &[u32]) -> Result<()> {
+        let width = cur_ids.len();
+        self.write_embeds_replicated(cur_ids)?;
+        self.write_u32s("pos", 0, &[self.pos as u32])?;
+        self.before_write(self.pos + width);
+        for r in 0..self.ranks.len() {
+            let rk = &self.ranks[r];
+            rk.ctx.bind()?;
+            rk.draft.as_ref().unwrap().verify[choice].launch(&rk.stream)?;
+        }
+        Ok(())
+    }
+    fn restore_local(&mut self, used: usize) -> Result<()> {
+        self.write_u32s("step", 0, &[used as u32, 0])?;
+        for r in 0..self.ranks.len() {
+            let rk = &self.ranks[r];
+            rk.ctx.bind()?;
+            rk.draft.as_ref().unwrap().restore.launch(&rk.stream)?;
+        }
+        Ok(())
+    }
+    fn forward_in_decode_loop(&mut self, id: u32) -> Result<()> {
+        ensure!(self.pos < self.ctx_len, "Neutrino-2 context exhausted");
+        ensure!((id as usize) < VOCAB, "invalid Neutrino-2 token {id}");
+        if let Some(cl) = self.cluster.as_mut() {
+            if cl.comm.is_rdma_aborted() {
+                return Err(Self::cluster_rdma_lost(&cl.comm));
+            }
+            cl.comm.wake_rdma();
+            let seq = cl.next_mb_seq();
+            let msg = encode_neu_mb(&NeuMailboxMsg::Forward {
+                tok: id,
+                pos: self.pos as u32,
+            });
+            cl.mailbox.send_bytes(seq, &msg).map_err(|e| {
+                if cl.comm.is_rdma_aborted() {
+                    Self::cluster_rdma_lost(&cl.comm)
+                } else {
+                    e
+                }
+            })?;
+        }
+        self.forward_local(id)
+    }
     fn scores(&self) -> Result<Vec<f32>> {
         let mut out = vec![0f32; VOCAB];
         self.sync_read("result", 0, &mut out)?;
         Ok(out)
     }
     pub fn step_logits(&mut self, id: u32) -> Result<Vec<f32>> {
-        self.forward(id)?;
+        ensure!(self.pos < self.ctx_len, "Neutrino-2 context exhausted");
+        ensure!((id as usize) < VOCAB, "invalid Neutrino-2 token {id}");
+        if let Some(cl) = &self.cluster {
+            Self::cluster_send_inner(
+                &cl.master,
+                &cl.comm,
+                &NeuRpcReq::Step { id, pos: self.pos },
+            )?;
+            let r0 = self.forward_local(id).and_then(|()| self.scores());
+            let cl = self.cluster.as_ref().unwrap();
+            return Self::cluster_finish_inner(&cl.master, &cl.comm, r0);
+        }
+        self.forward_local(id)?;
         self.scores()
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -2495,43 +3338,94 @@ impl NeutrinoCuda {
             prefill_secs: t0.elapsed().as_secs_f64(),
             ..Default::default()
         };
-        if self.has_draft() && !sample.is_some_and(|(c, _)| c.temp > 0.0) {
-            let res = self.speculate(max_new, sink, &mut stats);
-            if res.is_err() {
+        if max_new == 0 {
+            return Ok(stats);
+        }
+        let enter_loop = self.cluster.is_some() && max_new > 1;
+        if enter_loop {
+            let cl = self.cluster.as_ref().unwrap();
+            let start_seq = cl.mb_seq + 1;
+            Self::cluster_send_inner(
+                &cl.master,
+                &cl.comm,
+                &NeuRpcReq::DecodeLoop { start_seq },
+            )?;
+        }
+        let use_spec = self.has_draft() && !sample.is_some_and(|(c, _)| c.temp > 0.0);
+        let loop_res = if use_spec {
+            self.speculate(max_new, sink, &mut stats)
+        } else {
+            let mut rng = sample.map_or(1u64, |(_, seed)| seed);
+            let mut winners = vec![[0u32; 2]; WINNERS];
+            let mut r = Ok(());
+            for n in 0..max_new {
+                let tok = match sample {
+                    Some((cfg, _)) if cfg.temp > 0.0 => match self.scores() {
+                        Ok(logits) => crate::runner::sample_host_logits(&logits, cfg, &mut rng),
+                        Err(e) => {
+                            r = Err(e);
+                            break;
+                        }
+                    },
+                    _ => match self.sync_read("candidates", 0, &mut winners) {
+                        Ok(()) => best_winners(&winners),
+                        Err(e) => {
+                            r = Err(e);
+                            break;
+                        }
+                    },
+                };
+                let go_on = sink(tok);
+                if !go_on || self.pos == self.ctx_len || n + 1 == max_new {
+                    break;
+                }
+                if let Err(e) = self.forward_in_decode_loop(tok) {
+                    r = Err(e);
+                    break;
+                }
+            }
+            r
+        };
+        if enter_loop {
+            let cl = self.cluster.as_mut().unwrap();
+            let seq = cl.next_mb_seq();
+            let done_msg = encode_neu_mb(&NeuMailboxMsg::Done {
+                final_pos: self.pos as u32,
+            });
+            if !cl.comm.is_rdma_aborted() {
+                let _ = cl.mailbox.send_bytes(seq, &done_msg);
+            }
+            let ack = Self::cluster_recv_inner(&cl.master, &cl.comm);
+            let aborted = cl.comm.is_rdma_aborted();
+            if aborted {
+                self.processed.clear();
+                self.base = None;
+                self.checkpoints.clear();
+                return Err(Self::cluster_rdma_lost(&self.cluster.as_ref().unwrap().comm));
+            }
+            if loop_res.is_err() {
                 self.processed.clear();
                 self.base = None;
                 self.checkpoints.clear();
             }
-            res?;
+            loop_res?;
+            ack?;
             return Ok(stats);
         }
-        let mut rng = sample.map_or(1u64, |(_, seed)| seed);
-        let mut winners = vec![[0u32; 2]; WINNERS];
-        for n in 0..max_new {
-            let tok = match sample {
-                Some((cfg, _)) if cfg.temp > 0.0 => {
-                    let logits = self.scores()?;
-                    crate::runner::sample_host_logits(&logits, cfg, &mut rng)
-                }
-                _ => {
-                    self.sync_read("candidates", 0, &mut winners)?;
-                    best_winners(&winners)
-                }
-            };
-            let go_on = sink(tok);
-            if !go_on || self.pos == self.ctx_len || n + 1 == max_new {
-                break;
-            }
-            self.forward(tok)?;
+        if loop_res.is_err() {
+            self.processed.clear();
+            self.base = None;
+            self.checkpoints.clear();
         }
+        loop_res?;
         Ok(stats)
     }
     fn propose(&mut self, anchor: u32, step: usize) -> Result<(u32, f32)> {
         let emb = self.embed.get(anchor)?.to_vec();
-        for r in 0..self.tp {
+        self.sync_all()?;
+        for r in 0..self.ranks.len() {
             {
                 let rk = &mut self.ranks[r];
-                rk.stream.synchronize()?;
                 rk.ctx.bind()?;
                 let stage = rk.embed_stage.as_mut_slice();
                 let b = as_bytes(emb.as_slice());
@@ -2544,7 +3438,7 @@ impl NeutrinoCuda {
             }
         }
         self.write_u32s("step", 0, &[self.pos as u32, step as u32])?;
-        for r in 0..self.tp {
+        for r in 0..self.ranks.len() {
             let rk = &self.ranks[r];
             if let Some(propose) = rk.draft.as_ref().and_then(|d| d.propose.as_ref()) {
                 rk.ctx.bind()?;
@@ -2591,7 +3485,7 @@ impl NeutrinoCuda {
         let mut avg = 0.5f32;
         while generated < limit && self.pos < self.ctx_len {
             if self.pos + WIDTHS[0] > self.ctx_len || generated + 2 >= limit {
-                self.forward(anchor)?;
+                self.forward_in_decode_loop(anchor)?;
                 self.sync_read("candidates", 0, &mut scores[..WINNERS])?;
                 anchor = best_winners(&scores[..WINNERS]);
                 generated += 1;
@@ -2622,15 +3516,28 @@ impl NeutrinoCuda {
             }
             let width = WIDTHS[choice];
             let cur_ids = ids[..width].to_vec();
-            self.write_embeds_replicated(&cur_ids)?;
-            self.write_u32s("pos", 0, &[self.pos as u32])?;
-            self.before_write(self.pos + width);
             let t1 = Instant::now();
-            for r in 0..self.tp {
-                let rk = &self.ranks[r];
-                rk.ctx.bind()?;
-                rk.draft.as_ref().unwrap().verify[choice].launch(&rk.stream)?;
+            if let Some(cl) = self.cluster.as_mut() {
+                if cl.comm.is_rdma_aborted() {
+                    return Err(Self::cluster_rdma_lost(&cl.comm));
+                }
+                cl.comm.wake_rdma();
+                let seq = cl.next_mb_seq();
+                let msg = encode_neu_mb(&NeuMailboxMsg::Verify {
+                    choice: choice as u32,
+                    width: width as u32,
+                    pos: self.pos as u32,
+                    ids,
+                });
+                cl.mailbox.send_bytes(seq, &msg).map_err(|e| {
+                    if cl.comm.is_rdma_aborted() {
+                        Self::cluster_rdma_lost(&cl.comm)
+                    } else {
+                        e
+                    }
+                })?;
             }
+            self.verify_local(choice, &cur_ids)?;
             self.sync_read("candidates", 0, &mut scores[..WINNERS * width])?;
             stats.verify_secs += t1.elapsed().as_secs_f64();
             stats.rounds += 1;
@@ -2654,12 +3561,21 @@ impl NeutrinoCuda {
                 streak = 0;
             }
             if used != width {
-                self.write_u32s("step", 0, &[used as u32, 0])?;
-                for r in 0..self.tp {
-                    let rk = &self.ranks[r];
-                    rk.ctx.bind()?;
-                    rk.draft.as_ref().unwrap().restore.launch(&rk.stream)?;
+                if let Some(cl) = self.cluster.as_mut() {
+                    if cl.comm.is_rdma_aborted() {
+                        return Err(Self::cluster_rdma_lost(&cl.comm));
+                    }
+                    let seq = cl.next_mb_seq();
+                    let msg = encode_neu_mb(&NeuMailboxMsg::Restore { used: used as u32 });
+                    cl.mailbox.send_bytes(seq, &msg).map_err(|e| {
+                        if cl.comm.is_rdma_aborted() {
+                            Self::cluster_rdma_lost(&cl.comm)
+                        } else {
+                            e
+                        }
+                    })?;
                 }
+                self.restore_local(used)?;
             }
             self.pos += used;
             self.processed.extend_from_slice(&ids[..used]);
@@ -2667,6 +3583,287 @@ impl NeutrinoCuda {
                 break;
             }
         }
+        Ok(())
+    }
+}
+
+impl Drop for NeutrinoCuda {
+    fn drop(&mut self) {
+        self.shutdown_cluster();
+    }
+}
+
+/// Rank 1 worker event loop for [`ClusterEngineKind::Neutrino`] (Neutrino-2 over RDMA `TP=2`).
+pub(crate) fn run_neutrino_worker(
+    hs: ClusterHandshake,
+    mut conn: ClusterConn,
+    device: usize,
+) -> Result<()> {
+    let opts: NeuClusterOpts =
+        serde_json::from_str(&hs.opts_json).context("parse Neutrino-2 cluster opts")?;
+    ensure!(
+        (1..=131_072).contains(&hs.ctx_len),
+        "invalid Neutrino-2 worker ctx_len {}",
+        hs.ctx_len
+    );
+    let peer_ip = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    });
+
+    crate::runtime::init()?;
+    let dev = Device::get(device)?;
+    let local_dev_name = dev.name()?;
+    let ctx = Context::primary(&dev)?;
+
+    let (comm, xchg, mailbox) = NeutrinoRdmaComm::open_rdma(&ctx, 1, peer_ip, |local_hs| {
+        let (cmd, _): (ClusterCmd, Vec<u8>) = conn.recv_frame()?;
+        match cmd {
+            ClusterCmd::RdmaExchange(peer_hs) => {
+                conn.send_frame(&ClusterAck::RdmaExchange(local_hs), &[])?;
+                Ok(peer_hs)
+            }
+            other => bail!("Neutrino-2 worker expected RdmaExchange, got {other:?}"),
+        }
+    })?;
+
+    let weights_path = Path::new(&hs.model_path);
+    let draft_path = hs.draft_path.as_deref().map(Path::new);
+    if opts.has_draft != draft_path.is_some() {
+        let msg = format!(
+            "Neutrino-2 worker draft mismatch (opts.has_draft={}, draft_path={:?})",
+            opts.has_draft, draft_path
+        );
+        let _ = conn.send_frame(&ClusterAck::Err { message: msg.clone() }, &[]);
+        mailbox.abort();
+        comm.abort_rdma();
+        bail!("{msg}");
+    }
+
+    let (rank1, embed) = match build_rank(dev, weights_path, hs.ctx_len, draft_path, Some(1), Some(xchg)) {
+        Ok(pair) => {
+            let payload_json = serde_json::to_string(&NeuInitReady {
+                dev_name: local_dev_name,
+            })?;
+            conn.send_frame(&ClusterAck::Ok { payload_json }, &[])?;
+            pair
+        }
+        Err(e) => {
+            let _ = conn.send_frame(&ClusterAck::Err { message: format!("{e:#}") }, &[]);
+            mailbox.abort();
+            comm.abort_rdma();
+            return Err(e);
+        }
+    };
+
+    let watch_stream = conn.try_clone_stream()?;
+    let comm_w = Arc::clone(&comm);
+    let mb_w = Arc::clone(&mailbox);
+    let mut peer_watch = ClusterPeerWatch::start_with_abort(
+        watch_stream,
+        move || {
+            mb_w.abort();
+            comm_w.abort_rdma();
+        },
+        "neutrino-r1",
+    )?;
+
+    let mut worker = NeutrinoCuda {
+        tp: 2,
+        ranks: vec![rank1],
+        embed,
+        ctx_len: hs.ctx_len,
+        pos: 0,
+        processed: Vec::new(),
+        base: None,
+        checkpoints: Vec::new(),
+        history_zero: vec![0u8; HIST * 4],
+        next_base: None,
+        last_prefix: PrefixReport::default(),
+        _xchg: None,
+        cluster: None,
+    };
+
+    let loop_res: Result<()> = loop {
+        let (cmd, _): (ClusterCmd, Vec<u8>) = match conn.recv_frame() {
+            Ok(v) => v,
+            Err(e) => {
+                if crate::cluster::is_cluster_peer_lost(&e) || comm.is_rdma_aborted() {
+                    break Ok(());
+                }
+                break Err(e);
+            }
+        };
+        match cmd {
+            ClusterCmd::Ping => {
+                conn.send_frame(&ClusterAck::Pong, &[])?;
+            }
+            ClusterCmd::Shutdown => {
+                peer_watch.stop_and_join();
+                let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                break Ok(());
+            }
+            ClusterCmd::Rpc { op, payload_json } if op == "neutrino" => {
+                comm.wake_rdma();
+                let req: NeuRpcReq = match serde_json::from_str(&payload_json) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = conn.send_frame(
+                            &ClusterAck::Err { message: format!("bad Neutrino RPC: {e:#}") },
+                            &[],
+                        );
+                        continue;
+                    }
+                };
+                let uses_rdma = !matches!(req, NeuRpcReq::Reset);
+                let res: Result<()> = match req {
+                    NeuRpcReq::Reset => worker.reset_local(),
+                    NeuRpcReq::Prompt { ids, cached, base_end } => {
+                        let r = worker
+                            .prompt_with_plan(&ids, cached, base_end)
+                            .and_then(|()| worker.sync_all());
+                        if r.is_err() {
+                            worker.processed.clear();
+                            worker.base = None;
+                            worker.checkpoints.clear();
+                        }
+                        r
+                    }
+                    NeuRpcReq::Step { id, pos } => (|| {
+                        ensure!(
+                            worker.pos == pos,
+                            "Neutrino-2 rank 1 pos mismatch (local={} peer={pos})",
+                            worker.pos
+                        );
+                        worker.forward_local(id)?;
+                        worker.sync_all()
+                    })(),
+                    NeuRpcReq::DecodeLoop { start_seq } => (|| {
+                        let mut seq = start_seq;
+                        loop {
+                            let Some(bytes) = mailbox.recv_bytes(seq) else {
+                                bail!("Neutrino-2 rank 1 mailbox aborted at seq {seq}");
+                            };
+                            seq += 1;
+                            match decode_neu_mb(&bytes)? {
+                                NeuMailboxMsg::Forward { tok, pos } => {
+                                    worker.pos = pos as usize;
+                                    worker.forward_local(tok)?;
+                                }
+                                NeuMailboxMsg::Verify { choice, width, pos, ids } => {
+                                    ensure!(
+                                        (choice as usize) < WIDTHS.len()
+                                            && width as usize == WIDTHS[choice as usize],
+                                        "invalid Neutrino-2 verify choice={choice} width={width}"
+                                    );
+                                    worker.pos = pos as usize;
+                                    worker.verify_local(choice as usize, &ids[..width as usize])?;
+                                }
+                                NeuMailboxMsg::Restore { used } => {
+                                    worker.restore_local(used as usize)?;
+                                }
+                                NeuMailboxMsg::Done { final_pos } => {
+                                    worker.pos = final_pos as usize;
+                                    worker.sync_all()?;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })(),
+                };
+                if comm.is_rdma_aborted() || mailbox.is_aborted() {
+                    break Ok(());
+                }
+                match res {
+                    Ok(()) => {
+                        let payload_json = serde_json::to_string(&NeuRpcResp::Ok)?;
+                        conn.send_frame(&ClusterAck::Ok { payload_json }, &[])?;
+                    }
+                    Err(e) => {
+                        if uses_rdma {
+                            mailbox.abort();
+                            comm.abort_rdma();
+                        }
+                        let _ = conn.send_frame(
+                            &ClusterAck::Err { message: format!("{e:#}") },
+                            &[],
+                        );
+                        if uses_rdma {
+                            break Err(e);
+                        }
+                    }
+                }
+            }
+            other => {
+                let _ = conn.send_frame(
+                    &ClusterAck::Err {
+                        message: format!("unexpected Neutrino-2 worker cmd: {other:?}"),
+                    },
+                    &[],
+                );
+            }
+        }
+    };
+
+    peer_watch.stop_and_join();
+    mailbox.abort();
+    comm.abort_rdma();
+    loop_res
+}
+
+#[cfg(test)]
+mod cluster_tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_codec_round_trips_all_variants_and_rejects_bad_frames() -> Result<()> {
+        let f = encode_neu_mb(&NeuMailboxMsg::Forward { tok: 42, pos: 123 });
+        assert_eq!(f.len(), 12);
+        match decode_neu_mb(&f)? {
+            NeuMailboxMsg::Forward { tok, pos } => {
+                assert_eq!(tok, 42);
+                assert_eq!(pos, 123);
+            }
+            _ => bail!("expected Forward"),
+        }
+
+        let mut ids = [0u32; WIDTH];
+        for (i, v) in ids.iter_mut().enumerate() {
+            *v = 100 + i as u32;
+        }
+        let v = encode_neu_mb(&NeuMailboxMsg::Verify {
+            choice: 2,
+            width: WIDTH as u32,
+            pos: 77,
+            ids,
+        });
+        assert_eq!(v.len(), (4 + WIDTH) * 4);
+        match decode_neu_mb(&v)? {
+            NeuMailboxMsg::Verify { choice, width, pos, ids: got } => {
+                assert_eq!(choice, 2);
+                assert_eq!(width, WIDTH as u32);
+                assert_eq!(pos, 77);
+                assert_eq!(got, ids);
+            }
+            _ => bail!("expected Verify"),
+        }
+
+        let r = encode_neu_mb(&NeuMailboxMsg::Restore { used: 3 });
+        match decode_neu_mb(&r)? {
+            NeuMailboxMsg::Restore { used } => assert_eq!(used, 3),
+            _ => bail!("expected Restore"),
+        }
+
+        let d = encode_neu_mb(&NeuMailboxMsg::Done { final_pos: 999 });
+        match decode_neu_mb(&d)? {
+            NeuMailboxMsg::Done { final_pos } => assert_eq!(final_pos, 999),
+            _ => bail!("expected Done"),
+        }
+
+        assert!(decode_neu_mb(&[]).is_err());
+        assert!(decode_neu_mb(&[1, 0, 0, 0]).is_err());
+        assert!(decode_neu_mb(&[99, 0, 0, 0, 0, 0, 0, 0]).is_err());
         Ok(())
     }
 }

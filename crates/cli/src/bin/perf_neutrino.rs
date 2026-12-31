@@ -2,7 +2,7 @@
 //! stdin carries one JSON [prompt_ids, continuation_ids] pair per line.
 //!
 //! CUDA (`--features cuda`): `perf_neutrino --weights <neutrino-2-mac.weights> [--draft FILE]
-//! [--ctx N] [--tp 1|2] [--devices a,b]`
+//! [--ctx N] [--tp 1|2] [--devices a,b] [--peer host[:port]]`
 //! Metal (macOS): `perf_neutrino <neutrino-2-mac.weights>`
 #[cfg(feature = "cuda")]
 fn main() -> anyhow::Result<()> {
@@ -16,8 +16,9 @@ fn main() -> anyhow::Result<()> {
     let mut weights: Option<PathBuf> = None;
     let mut draft: Option<PathBuf> = None;
     let mut ctx: usize = 2048;
-    let mut tp: usize = 1;
+    let mut tp_opt: Option<usize> = None;
     let mut devices: Option<String> = None;
+    let mut peer_raw: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -35,11 +36,15 @@ fn main() -> anyhow::Result<()> {
             }
             "--tp" => {
                 i += 1;
-                tp = args.get(i).context("missing --tp value")?.parse()?;
+                tp_opt = Some(args.get(i).context("missing --tp value")?.parse()?);
             }
             "--devices" => {
                 i += 1;
                 devices = Some(args.get(i).context("missing --devices value")?.clone());
+            }
+            "--peer" => {
+                i += 1;
+                peer_raw = Some(args.get(i).context("missing --peer value")?.clone());
             }
             other => {
                 if weights.is_none() && !other.starts_with('-') {
@@ -52,14 +57,53 @@ fn main() -> anyhow::Result<()> {
         i += 1;
     }
     let path = weights.context(
-        "usage: perf_neutrino --weights <neutrino-2-mac.weights> [--draft FILE] [--ctx N] [--tp 1|2] [--devices a,b]",
+        "usage: perf_neutrino --weights <neutrino-2-mac.weights> [--draft FILE] [--ctx N] [--tp 1|2] [--devices a,b] [--peer host[:port]]",
     )?;
+    if peer_raw.is_none() {
+        peer_raw = std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+    let tp = if peer_raw.is_some() {
+        let t = tp_opt.unwrap_or(2);
+        ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        tp_opt.unwrap_or(1)
+    };
     ensure!(tp == 1 || tp == 2, "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp})");
     ensure!((1..=131_072).contains(&ctx), "invalid Neutrino-2 context {ctx}");
+    let peer_spec = peer_raw
+        .as_deref()
+        .map(cuda::cluster::PeerSpec::parse)
+        .transpose()?;
+    if peer_spec.is_some()
+        && std::env::var("LUNATIC_PEER_BIN")
+            .ok()
+            .map_or(true, |v| v.trim().is_empty())
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let sib = exe.with_file_name("lunatic-local");
+            if sib.is_file() {
+                unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+            }
+        }
+    }
     cuda::runtime::init()?;
-    let devs = cuda::tp::resolve_tp_devices(tp, devices.as_deref())?;
     let t = Instant::now();
-    let mut engine = cuda::neutrino::NeutrinoCuda::open_tp(&devs, &path, ctx, draft.as_deref())?;
+    let mut engine = if let Some(ref spec) = peer_spec {
+        let dev0 = cuda::tp::resolve_tp_devices(1, devices.as_deref())?[0];
+        cuda::neutrino::NeutrinoCuda::open_cluster_on_device(
+            dev0,
+            &path,
+            draft.as_deref(),
+            ctx,
+            spec,
+        )?
+    } else {
+        let devs = cuda::tp::resolve_tp_devices(tp, devices.as_deref())?;
+        cuda::neutrino::NeutrinoCuda::open_tp(&devs, &path, ctx, draft.as_deref())?
+    };
     eprintln!(
         "Powered by Neutrino, Fermion Research. Loaded in {:.2}s ({})",
         t.elapsed().as_secs_f64(),
@@ -106,6 +150,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(total > 0, "empty replay");
     eprintln!("{correct} / {total} greedy decisions match");
+    engine.shutdown_cluster();
     Ok(())
 }
 
@@ -118,6 +163,13 @@ fn main() -> anyhow::Result<()> {
         path::PathBuf,
         time::Instant,
     };
+    if std::env::args().any(|a| a == "--peer" || a.starts_with("--peer="))
+        || std::env::var("LUNATIC_PEER")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        anyhow::bail!("--peer cluster TP=2 requires a CUDA build (--features cuda)");
+    }
     let path = PathBuf::from(
         std::env::args_os()
             .nth(1)
