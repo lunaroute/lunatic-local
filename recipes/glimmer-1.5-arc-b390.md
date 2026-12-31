@@ -109,6 +109,9 @@ For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-
 
 ## DFlash-2 speculative decoding on `serve` (verified 2026-12-30)
 
+Design, measurements, rejected tuning attempts and remaining headroom:
+[`docs/superpowers/specs/2026-12-31-glimmer-dflash2-vulkan-arc-serve.md`](../docs/superpowers/specs/2026-12-31-glimmer-dflash2-vulkan-arc-serve.md).
+
 `serve` on Linux Vulkan auto-discovers a sibling `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
 (or `dflash/…`, or `--draft <path>`; `--no-draft` turns it off) and loads it beside the trunk on
 Intel Arc. The drafter is the same `Qwen4DFlash2Gpu` engine as CUDA/AMD Vulkan; on Xe its
