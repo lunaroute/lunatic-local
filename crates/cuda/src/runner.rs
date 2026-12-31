@@ -8027,7 +8027,8 @@ impl InklingCuda {
 }
 
 fn xorshift_f64(state: &mut u64) -> f64 {
-    let mut x = *state;
+    // Zero is an absorbing state. Match model::sample::Rng::new on the first draw.
+    let mut x = (*state).max(1);
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
@@ -9046,6 +9047,36 @@ mod host_unit_tests {
                 max_pinned >> 20
             );
         }
+    }
+
+    #[test]
+    fn host_sampling_zero_seed_follows_model_rng() {
+        // Each of the five IDs has probability 0.2. An absorbing zero state
+        // would repeatedly select ID 0 and accept every in-support draft.
+        let logits = [0.0; 5];
+        let cfg = CudaSampleCfg { temp: 0.7, top_k: 5, ..Default::default() };
+        let reference = model::sample::SampleCfg { temp: 0.7, top_k: 5, top_p: 1.0, ..Default::default() };
+        for seed in [0, 1, 42, u64::MAX] {
+            let mut expected = model::sample::Rng::new(seed);
+            let mut actual = seed;
+            for _ in 0..17 {
+                let token = model::sample::sample(&logits, &reference, &mut expected);
+                assert_eq!(sample_host_logits(&logits, &cfg, &mut actual), token);
+                assert_eq!(actual, expected.state());
+            }
+        }
+
+        let mut zero = 0;
+        let mut one = 1;
+        let greedy = CudaSampleCfg::default();
+        assert_eq!(sample_host_logits(&logits, &greedy, &mut zero), 0);
+        assert_eq!(accept_or_resample_host(&logits, 0, &greedy, &mut zero), (true, 0));
+        assert_eq!(zero, 0, "greedy decoding must not advance the RNG");
+
+        let result = accept_or_resample_host(&logits, 0, &cfg, &mut zero);
+        assert_eq!(result, accept_or_resample_host(&logits, 0, &cfg, &mut one));
+        assert!(!result.0);
+        assert_eq!(zero, one);
     }
 
     #[test]
