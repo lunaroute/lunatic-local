@@ -312,12 +312,17 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
-                // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; Qwen4 GGUF batches `--slots 1..64`
-                // on CUDA `TP = 1|2|4`. Other targets keep their own slot accounting.
+                // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`, and `--slots 1..8` greedy on
+                // Apple Silicon Metal; Qwen4 GGUF batches `--slots 1..64` on CUDA `TP = 1|2|4` and
+                // `--slots 1..8` on Apple Silicon Metal.
                 let batches_here = model.batches_slots_on(target_id, 1);
+                let mac_multislot = target_id == "apple-silicon"
+                    && matches!(model.arch, "qwen35" | "qwen35moe" | "qwen4exp")
+                    && opts.slots <= 8;
                 if opts.slots > 1
-                    && (matches!(model.arch, "qwen35" | "qwen35moe") || (model.arch == "qwen4exp" && batches_here))
+                    && (matches!(model.arch, "qwen35" | "qwen35moe") || (model.arch == "qwen4exp" && (batches_here || target_id == "apple-silicon")))
                     && !(opts.slots as usize <= QWEN35_MAX_SLOTS && batches_here)
+                    && !mac_multislot
                 {
                     continue;
                 }
@@ -527,8 +532,14 @@ fn build_hint(
     if model.arch == "qwen4exp" && tp == 1 && matches!(target_id, "amd-rdna-apu" | "amd-rdna-dgpu") {
         parts.push("Linux Vulkan --slots N > 1 runs N concurrent greedy decode slots (M=B rows; sampled/multimodal use c=1)".into());
     }
+    if model.arch == "qwen4exp" && tp == 1 && target_id == "apple-silicon" {
+        parts.push("Apple Silicon Metal --slots 2..8 concurrent greedy decode (M5+ --slots 2..4 sampled lanes)".into());
+    }
     if matches!(model.arch, "qwen35" | "qwen35moe") && tp == 1 && matches!(target_id, "amd-rdna-apu" | "amd-rdna-dgpu") {
         parts.push("Linux Vulkan --slots N > 1 runs N concurrent greedy decode slots (up to 8 rows; sampled/multimodal use c=1)".into());
+    }
+    if matches!(model.arch, "qwen35" | "qwen35moe") && tp == 1 && target_id == "apple-silicon" {
+        parts.push("Apple Silicon Metal --slots 2..8 concurrent greedy decode (sampled/multimodal use c=1)".into());
     }
     // Native TP=4 + hybrid PP x TP scaling hints for Qwen4 / Qwen3.8 when 4+ cards are present.
     if model.arch == "qwen4exp" && tp == 2 && n_gpus >= 4 {
@@ -567,7 +578,7 @@ fn build_hint(
             parts.push(format!(
                 "CUDA TP={tp} --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
             ));
-        } else {
+        } else if target_id != "apple-silicon" {
             parts.push("single slot only".into());
         }
     }
@@ -2535,7 +2546,7 @@ mod tests {
         for m in MODELS.iter().filter(|m| matches!(m.arch, "qwen35" | "qwen35moe")) {
             assert!(m.features.contains("--slots 1..64"), "{}: {}", m.id, m.features);
         }
-        // Batched slots are CUDA TP=1 only: more than 64 slots, Apple Silicon and TP>1 are single-slot.
+        // Batched slots: CUDA TP=1 up to 64, Apple Silicon Metal up to 8, TP>1 single-slot.
         let over = ProbeOptions {
             ctx: 32_768,
             slots: (QWEN35_MAX_SLOTS + 1) as u32,
@@ -2551,9 +2562,17 @@ mod tests {
             ..Default::default()
         };
         let mac = mock_mac(128.0, 107.5);
-        assert!(!evaluate_fit(&mac, &two)
+        for slots in [2u32, 4, 8] {
+            let mac_opts = ProbeOptions { ctx: 8192, slots, show_all: true, ..Default::default() };
+            let rows = evaluate_fit(&mac, &mac_opts);
+            assert!(rows.iter().any(|e| e.model.arch == "qwen35"), "mac qwen35 missing at slots={slots}");
+            assert!(rows.iter().any(|e| e.model.arch == "qwen35moe"), "mac qwen35moe missing at slots={slots}");
+            assert!(rows.iter().any(|e| e.model.arch == "qwen4exp"), "mac qwen4exp missing at slots={slots}");
+        }
+        let mac_nine = ProbeOptions { ctx: 8192, slots: 9, show_all: true, ..Default::default() };
+        assert!(!evaluate_fit(&mac, &mac_nine)
             .iter()
-            .any(|e| matches!(e.model.arch, "qwen35" | "qwen35moe")));
+            .any(|e| matches!(e.model.arch, "qwen35" | "qwen35moe" | "qwen4exp")));
         let pair = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
         assert!(evaluate_fit(&pair, &two)
             .iter()

@@ -548,7 +548,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, DFlash2, mmap PLE, Apple M5+ --slots 2..4 concurrent text decode, Linux Vulkan --slots N concurrent greedy decode (M=B rows; sampled/multimodal use c=1)",
+        features: "vision, DFlash2, mmap PLE, Apple Silicon Metal --slots 2..8 concurrent greedy decode (M5+ --slots 2..4 sampled lanes), Linux Vulkan --slots N concurrent greedy decode (M=B rows; sampled/multimodal use c=1)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -693,7 +693,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal/TP=2)",
+        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (Metal & Linux Vulkan --slots 2..8 concurrent greedy decode; single slot on TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -757,7 +757,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal/TP=2)",
+        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (Metal & Linux Vulkan --slots 2..8 concurrent greedy decode; single slot on TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -829,7 +829,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal/TP=2)",
+        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..64 (Metal & Linux Vulkan --slots 2..8 concurrent greedy decode; single slot on TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -901,7 +901,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal)",
+        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..64 (Metal & Linux Vulkan --slots 2..8 concurrent greedy decode)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -957,7 +957,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.12,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal)",
+        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..64 (Metal & Linux Vulkan --slots 2..8 concurrent greedy decode)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",

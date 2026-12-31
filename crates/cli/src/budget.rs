@@ -475,9 +475,14 @@ pub fn report_gguf_tp_backend_with_family(
             * 4.0
             * 3.0; // ring slots
         let weights_gib = (sharded_weights as f64 / tp_f + replicated_weights as f64 + ple_vram_bytes as f64) / GIB;
-        // Linux Vulkan Qwen4 `--slots N` (N > 1) runs N concurrent decode slots and keeps the
-        // single-sequence scratch at region/state slot 0, so it allocates `slots + 1` of each.
-        let kv_mul = if !is_cuda && !cfg!(target_os = "macos") && slots > 1 { slots + 1 } else { slots } as f64;
+        // Vulkan & macOS Metal (non-lanes) Qwen4 `--slots N` (N > 1) runs `min(N, 8)` concurrent decode slots
+        // and keeps the single-sequence scratch at region/state slot 0 (`conc + 1` regions).
+        #[cfg(target_os = "macos")]
+        let metal_q4_lanes = !is_cuda && apple_family >= Some(10) && (2..=4).contains(&slots);
+        #[cfg(not(target_os = "macos"))]
+        let metal_q4_lanes = false;
+        let vk_batched = !is_cuda && slots > 1 && !metal_q4_lanes;
+        let kv_mul = if vk_batched { slots.min(8) + 1 } else { slots } as f64;
         // CUDA `--slots N` (GGUF batched arena): batched slots carry trunk KV and their own indexer
         // pool + raw ring; the MTP KV bank belongs to the single-slot arena only.
         let cuda_batched = is_cuda && tp == 1 && slots > 1;
@@ -509,12 +514,11 @@ pub fn report_gguf_tp_backend_with_family(
             let mtp_eh = format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer());
             let has_inline_mtp = cfg.nextn_layers > 0 && g.tensors.iter().any(|t| t.name == mtp_eh);
             let n_qsa_budget = cfg.n_qsa_layers() + u32::from(has_inline_mtp);
-            let extra_banks = if slots > 1 { slots } else { 0 };
+            let extra_banks = if vk_batched { slots.min(8) } else if slots > 1 { slots } else { 0 };
             metal_history_bytes(ctx, extra_banks, n_qsa_budget, cfg.head_count_kv, head_bytes, cfg.idx_head_dim) as f64 / GIB
         } else {
             kv_gib
         };
-        let vk_batched = !is_cuda && !cfg!(target_os = "macos") && slots > 1;
         let state_gib = if cuda_batched {
             // Single-slot FP32 ring + per batched slot: one FP16 GDN bank, conv state, PLE conv history,
             // plus an equal-sized per-slot prefix snapshot copy (+ 3-row `idx_raw` tail per QSA layer;
@@ -704,8 +708,8 @@ pub fn report_gguf_tp_backend_with_family(
             b.total_gib = b.weights_gib + b.ple_vram_gib + b.kv_gib + b.state_gib + b.fixed_gib;
             b.warn = b.total_gib > limit_gib * MARGIN;
         }
-        if (arch == "qwen35" || arch == "qwen35moe") && !is_cuda && !cfg!(target_os = "macos") && slots > 1 {
-            // Linux Vulkan `--slots N` (N > 1) decodes `min(N, 8)` concurrent rows and keeps the
+        if (arch == "qwen35" || arch == "qwen35moe") && !is_cuda && slots > 1 {
+            // Vulkan & macOS Metal `--slots N` (N > 1) decodes `min(N, 8)` concurrent rows and keeps the
             // single-sequence scratch at region/state slot 0 (`conc + 1` regions), plus one per-slot
             // prefix snapshot copy per concurrent slot (`LUNATIC_NO_BATCH_PREFIX=1` disables the copy).
             let conc = slots.min(8) as f64;
@@ -1181,14 +1185,11 @@ fn qwen35_budget_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
         b8.state_gib,
         (5.0 * state_bank + 8.0 * state_bank) / GIB
     );
-    // Linux Vulkan `Qwen35Gpu` decodes `min(N, 8)` concurrent rows plus the single-sequence scratch
-    // region (`9` KV regions) and one per-slot prefix snapshot copy (`17` state banks); macOS Metal
-    // keeps the generic `slots` accounting.
+    // Vulkan & macOS Metal `Qwen35Gpu` decode `min(N, 8)` concurrent rows plus the single-sequence
+    // scratch region (`9` KV regions) and one per-slot prefix snapshot copy (`17` state banks).
     let mp8 = report_gguf_tp_backend(&g, 1024, 8, 1, 100.0, false).unwrap();
-    let mp8_kv_regions = if cfg!(target_os = "macos") { 8.0 } else { 9.0 };
-    let mp8_state_banks = if cfg!(target_os = "macos") { 8.0 } else { 17.0 };
-    assert!((mp8.kv_gib - mp8_kv_regions * kv_slot / GIB).abs() < 1e-9, "{}", mp8.kv_gib);
-    assert!((mp8.state_gib - mp8_state_banks * state_bank / GIB).abs() < 1e-9, "{}", mp8.state_gib);
+    assert!((mp8.kv_gib - 9.0 * kv_slot / GIB).abs() < 1e-9, "{}", mp8.kv_gib);
+    assert!((mp8.state_gib - 17.0 * state_bank / GIB).abs() < 1e-9, "{}", mp8.state_gib);
     // `TP = 2` ignores `LUNATIC_SLOTS`: generic per-card `slots / tp` accounting.
     let tp2 = report_gguf_tp_backend(&g, 1024, 8, 2, 100.0, true).unwrap();
     assert!((tp2.kv_gib - 4.0 * kv_slot / GIB).abs() < 1e-9);
