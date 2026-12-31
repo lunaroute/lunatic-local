@@ -4906,7 +4906,7 @@ impl Qwen35Cuda {
         };
         self.last_batch_prefix_hit = off;
         while off < ids.len() {
-            cancel::check_single_rank(false)?;
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let m = (ids.len() - off).min(self.chunk);
             let is_last = off + m == ids.len();
             let slice = &ids[off..off + m];

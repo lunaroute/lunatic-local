@@ -1,42 +1,40 @@
-//! Process-wide cancellation token for the engine's active request.
+//! Cancellation for the request running on this compute thread.
 //!
-//! The engine mutex serializes client requests, so at most one request is ever inside
-//! engine compute. Cancellation therefore has one owner: the active token installed by
-//! `scope` for the duration of that request. Engine chunked-prefill loops call `check()`
-//! to abort promptly after a client disconnect instead of running the whole prefill while
-//! holding the lock.
+//! Different engines can run at the same time. Keep each active scope on its
+//! synchronous worker. The HTTP handler can still signal a disconnect from any
+//! thread through the shared flag.
 
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-static ACTIVE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-
-/// Installs `flag` as the active cancellation token until the returned guard drops,
-/// restoring the previous token (supports nesting).
-pub fn scope(flag: Arc<AtomicBool>) -> Scope {
-    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = active.replace(flag);
-    Scope { prev }
+thread_local! {
+    static ACTIVE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
+/// Install a request on this thread. Drop nested scopes in reverse order.
+/// A worker that takes over a request must install its own scope with the same flag.
+pub fn scope(flag: Arc<AtomicBool>) -> Scope {
+    Scope { prev: ACTIVE.replace(Some(flag)), _thread: PhantomData }
+}
+
+#[must_use = "keep the guard alive for the duration of the request"]
 pub struct Scope {
     prev: Option<Arc<AtomicBool>>,
+    // Dropping this guard restores thread-local state, so it must not move to another thread.
+    _thread: PhantomData<*mut ()>,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        *active = self.prev.take();
+        ACTIVE.set(self.prev.take());
     }
 }
 
-/// True when the active request has been cancelled (no active token → false).
+/// True when this thread's active request has been cancelled.
 pub fn is_cancelled() -> bool {
-    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    match active.as_ref() {
-        Some(flag) => flag.load(Ordering::Acquire),
-        None => false,
-    }
+    ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)))
 }
 
 /// Returns `Err("generation cancelled")` when the active request has been cancelled.
@@ -62,8 +60,6 @@ pub fn check_single_rank(distributed: bool) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    // One test covers the whole surface: the token is process-wide, so parallel tests
-    // would race on the static.
     #[test]
     fn scope_installs_observes_and_restores() {
         assert!(!is_cancelled());
@@ -95,5 +91,33 @@ mod tests {
 
         assert!(!is_cancelled(), "no active token after outermost drop");
         assert!(check().is_ok());
+    }
+
+    #[test]
+    fn overlapping_workers_keep_their_own_requests() {
+        use std::sync::Barrier;
+
+        let sync = Barrier::new(2);
+        let flag = Arc::new(AtomicBool::new(false));
+        let outer = scope(flag.clone());
+        let observed = std::thread::scope(|threads| {
+            let other = threads.spawn(|| {
+                let before = is_cancelled();
+                let inner = scope(Arc::new(AtomicBool::new(false)));
+                flag.store(true, Ordering::Release); // disconnect from a different thread
+                sync.wait();
+                sync.wait();
+                let during = is_cancelled();
+                drop(inner);
+                (before, during, is_cancelled())
+            });
+            sync.wait();
+            let cancelled = is_cancelled();
+            drop(outer);
+            sync.wait();
+            (cancelled, other.join().unwrap())
+        });
+        assert_eq!(observed, (true, (false, false, false)));
+        assert!(!is_cancelled());
     }
 }

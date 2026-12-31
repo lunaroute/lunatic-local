@@ -12044,7 +12044,7 @@ impl Qwen4Cuda {
         let mut last_pred = 0u32;
         let res = (|| -> Result<()> {
             while off < ids.len() {
-                cancel::check_single_rank(false)?;
+                cancel::check_single_rank(self.tp_ep.is_some())?;
                 let take = next_prefill_chunk_take(pos, ids.len() - off, self.chunk, &[], 0);
                 let slice = &ids[off..off + take];
                 let is_last = off + take == ids.len();
