@@ -43,10 +43,36 @@ pub(super) struct View {
     pub(super) live: BTreeMap<String, Live>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BankedStatus {
+    pub(super) submitted: u64,
+    pub(super) completed: u64,
+    pub(super) cancelled: u64,
+    pub(super) failed: u64,
+    pub(super) decode_tokens: u64,
+    pub(super) decode_wall_ms: u64,
+}
+
+impl BankedStatus {
+    pub(super) fn add_json(&mut self, cs: &Value) {
+        if let Some(req) = cs.get("requests") {
+            self.submitted += req["submitted"].as_u64().unwrap_or(0);
+            self.completed += req["completed"].as_u64().unwrap_or(0);
+            self.cancelled += req["cancelled"].as_u64().unwrap_or(0);
+            self.failed += req["failed"].as_u64().unwrap_or(0);
+        }
+        if let Some(met) = cs.get("metrics") {
+            self.decode_tokens += met["decode_tokens"].as_u64().unwrap_or(0);
+            self.decode_wall_ms += met["decode_wall_ms"].as_u64().unwrap_or(0);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Views {
     pub(super) groups: BTreeMap<String, View>,
     pub(super) starting: BTreeSet<String>,
+    pub(super) banked: BankedStatus,
 }
 
 fn not_found(message: &str) -> Problem {
@@ -174,18 +200,15 @@ pub(super) fn live_status_targets(r: &Registry, views: &Views) -> Vec<(String, S
         .collect()
 }
 
-/// Build proxy `GET /status` (`GET /v1/status`) from cold/live views plus any live child `/status`
-/// snapshots. Unloaded groups are never woken.
-/// shortcut: totals sum currently live children and reset when a pooled child is
-/// evicted; upgrade by banking child `/status` snapshots on graceful group stop if needed.
+/// Build proxy `GET /status` (`GET /v1/status`) from cold/live views, counters banked from
+/// gracefully evicted groups, and any live child `/status` snapshots. Unloaded groups are never woken.
 pub(super) fn status(
     r: &Registry,
     views: &Views,
     started_ms: u128,
     child_status: &BTreeMap<String, Value>,
 ) -> Value {
-    let (mut submitted, mut completed, mut cancelled, mut failed) = (0u64, 0u64, 0u64, 0u64);
-    let (mut decode_tokens, mut decode_wall_ms) = (0u64, 0u64);
+    let mut totals = views.banked;
     let mut models = serde_json::Map::new();
     for entry in r.entries.values() {
         let phase = views
@@ -202,17 +225,12 @@ pub(super) fn status(
                     m.insert("started_ms".to_string(), ms.clone());
                 }
                 if let Some(req) = cs.get("requests") {
-                    submitted += req["submitted"].as_u64().unwrap_or(0);
-                    completed += req["completed"].as_u64().unwrap_or(0);
-                    cancelled += req["cancelled"].as_u64().unwrap_or(0);
-                    failed += req["failed"].as_u64().unwrap_or(0);
                     m.insert("requests".to_string(), req.clone());
                 }
                 if let Some(met) = cs.get("metrics") {
-                    decode_tokens += met["decode_tokens"].as_u64().unwrap_or(0);
-                    decode_wall_ms += met["decode_wall_ms"].as_u64().unwrap_or(0);
                     m.insert("metrics".to_string(), met.clone());
                 }
+                totals.add_json(cs);
             }
         }
         models.insert(entry.id.clone(), Value::Object(m));
@@ -221,14 +239,14 @@ pub(super) fn status(
         "status": health_status(views),
         "started_ms": started_ms,
         "requests": {
-            "submitted": submitted,
-            "completed": completed,
-            "cancelled": cancelled,
-            "failed": failed,
+            "submitted": totals.submitted,
+            "completed": totals.completed,
+            "cancelled": totals.cancelled,
+            "failed": totals.failed,
         },
         "metrics": {
-            "decode_tokens": decode_tokens,
-            "decode_wall_ms": decode_wall_ms,
+            "decode_tokens": totals.decode_tokens,
+            "decode_wall_ms": totals.decode_wall_ms,
         },
         "models": models,
     })

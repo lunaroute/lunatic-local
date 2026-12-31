@@ -1047,8 +1047,8 @@ models:
   st-text: {path: ./models/qwen4-hf}
   st-flint: {path: ./models/flint-Q4_K_M.gguf}
 groups:
-  st-primary: {models: [st-text], startup: lazy}
-  st-alt: {models: [st-flint], startup: lazy}
+  st-primary: {models: [st-text], startup: lazy, exclusive_pool: st-pool}
+  st-alt: {models: [st-flint], startup: lazy, exclusive_pool: st-pool}
 "#;
 
 #[tokio::test]
@@ -1098,6 +1098,28 @@ async fn status_aggregates_live_children() {
     assert_eq!(v["models"]["st-flint"]["status"], "unloaded");
     assert!(v["models"]["st-flint"].get("requests").is_none());
     assert!(fx.start_pids("st-flint").is_empty());
+
+    // Switch exclusive_pool from st-text -> st-flint; banked counters from st-text must persist.
+    let (code, _, _) = call(
+        proxy.addr,
+        post(
+            proxy.addr,
+            "/v1/chat/completions",
+            &[("content-type", "application/json")],
+            br#"{"model":"st-flint"}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, StatusCode::OK);
+
+    let (code, _, body) = call(proxy.addr, get(proxy.addr, "/status")).await.unwrap();
+    assert_eq!(code, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["requests"], serde_json::json!({"submitted": 4, "completed": 2, "cancelled": 2, "failed": 0}));
+    assert_eq!(v["metrics"], serde_json::json!({"decode_tokens": 84, "decode_wall_ms": 200}));
+    assert_eq!(v["models"]["st-text"]["status"], "unloaded");
+    assert_eq!(v["models"]["st-flint"]["status"], "loaded");
 
     proxy.stop().await;
     assert_eq!(fixtures::remaining_children(fx.path()), 0);

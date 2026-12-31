@@ -553,8 +553,49 @@ impl Owner {
 
     fn begin_stop_from_loaded(&mut self, resident: Resident, outcome: StopOutcome) {
         eprintln!("proxy: group '{}' stopping ({})", resident.group, outcome.label());
-        for stop in resident.stops {
-            let _ = stop.send(());
+        if outcome == StopOutcome::Switch && !resident.live.is_empty() {
+            // Bank each live child's final `/status` counters before terminating it so proxy-level
+            // totals stay monotonic across exclusive-pool switches.
+            let views = self.views.clone();
+            let group = resident.group.clone();
+            let addrs: Vec<SocketAddr> = resident.live.values().map(|l| l.addr).collect();
+            let stops = resident.stops;
+            tokio::spawn(async move {
+                let mut fetches = tokio::task::JoinSet::new();
+                for addr in addrs {
+                    fetches.spawn(async move {
+                        tokio::time::timeout(
+                            Duration::from_millis(500),
+                            upstream::get_json(addr, "/status", 64 * 1024),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    });
+                }
+                let mut snaps = Vec::new();
+                while let Some(joined) = fetches.join_next().await {
+                    if let Ok(Some(v)) = joined {
+                        snaps.push(v);
+                    }
+                }
+                {
+                    let mut v = views.write().unwrap_or_else(|e| e.into_inner());
+                    for snap in &snaps {
+                        v.banked.add_json(snap);
+                    }
+                    if let Some(gv) = v.groups.get_mut(&group) {
+                        gv.live.clear();
+                    }
+                }
+                for stop in stops {
+                    let _ = stop.send(());
+                }
+            });
+        } else {
+            for stop in resident.stops {
+                let _ = stop.send(());
+            }
         }
         let stopping = Stopping {
             group: resident.group,
