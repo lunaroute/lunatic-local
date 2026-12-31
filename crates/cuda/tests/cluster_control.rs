@@ -470,6 +470,46 @@ fn cluster_peer_lost_error_classified_for_serve_exit() {
         "expected is_cluster_peer_lost=true, got false for: {err:#}"
     );
 
+    // Verify Task 2's RdmaMailbox and RDMA CQ failure strings are classified as peer-lost.
+    for msg in [
+        "RdmaMailbox aborted while waiting for seq 42",
+        "RDMA proxy CQ error on rail 0: status=12",
+        "RDMA completion error: wr_id=7 status=12",
+        "RDMA WC error: transport retry counter exceeded",
+        "RDMA CQ wait timed out after 5000ms",
+    ] {
+        let e = anyhow::anyhow!("{msg}");
+        assert!(
+            is_cluster_peer_lost(&e),
+            "expected is_cluster_peer_lost=true for RDMA error: {msg}"
+        );
+    }
+
+    // Verify Linux SO_RCVTIMEO (EAGAIN / ErrorKind::WouldBlock) on a stalled peer is classified as peer-lost.
+    {
+        let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
+        let stall_addr = stall_listener.local_addr().expect("stall local_addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stall_srv = thread::spawn(move || {
+            let (_s, _) = stall_listener.accept().expect("accept stall");
+            // Keep socket open without writing until client times out.
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+        let stream = TcpStream::connect(stall_addr).expect("connect stall");
+        let mut conn = ClusterConn::new(stream).expect("ClusterConn::new");
+        conn.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set_read_timeout");
+        let err = conn
+            .recv_frame::<ClusterAck>()
+            .expect_err("expected read timeout error on stalled peer");
+        assert!(
+            is_cluster_peer_lost(&err),
+            "expected is_cluster_peer_lost=true on SO_RCVTIMEO (WouldBlock/TimedOut), got: {err:#}"
+        );
+        let _ = done_tx.send(());
+        let _ = stall_srv.join();
+    }
+
     // Unrelated errors must NOT be classified as peer-lost.
     let other_err = anyhow::anyhow!("invalid prompt token id 999999");
     assert!(!is_cluster_peer_lost(&other_err));

@@ -56,13 +56,18 @@ pub fn is_cluster_peer_lost(err: &anyhow::Error) -> bool {
         || msg.contains("rdma peer lost")
         || msg.contains("rdma proxy aborted")
         || msg.contains("rdma aborted")
+        || msg.contains("rdmamailbox aborted")
+        || msg.contains("rdma proxy cq error")
+        || msg.contains("rdma completion error")
+        || msg.contains("rdma wc error")
+        || msg.contains("rdma cq wait timed out")
 }
 
 fn map_conn_io_err(ctx: &str, e: std::io::Error) -> anyhow::Error {
     use std::io::ErrorKind::*;
     match e.kind() {
         UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
-        | TimedOut => anyhow::Error::new(ClusterPeerLost(format!("{ctx}: {e}"))),
+        | TimedOut | WouldBlock => anyhow::Error::new(ClusterPeerLost(format!("{ctx}: {e}"))),
         _ => anyhow::anyhow!("{ctx}: {e}"),
     }
 }
