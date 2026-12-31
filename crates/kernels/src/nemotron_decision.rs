@@ -5,6 +5,7 @@ use vk::{Buf, Gpu, Pipe};
 
 pub const ND_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_ops.spv"));
 pub const ND_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_attn.spv"));
+pub const PPLX_LORA_B_ADD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pplx_lora_b_add.spv"));
 
 pub const ND_OP_RMSNORM_F16: u32 = 0;
 pub const ND_OP_RES_ADD_RMSNORM_F16: u32 = 1;
@@ -95,4 +96,40 @@ pub fn pipe_nd_attn(
     } else {
         gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs)
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcLoraBAdd {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub x_stride: u32,
+    pub x_col_off: u32,
+    pub y_stride: u32,
+    pub y_col_off: u32,
+    pub pad: u32,
+}
+
+pub fn pipe_pplx_lora_b_add(
+    gpu: &Gpu,
+    out_f16: bool,
+    bm: u32,
+    bn: u32,
+    w_f16: &Buf,
+    x_f16: &Buf,
+    y_out: &Buf,
+) -> Result<(Pipe, u32, u32)> {
+    let (eff_bm, eff_bn, wg) = if cfg!(target_os = "macos") {
+        (bm, bn, 128u32)
+    } else {
+        (32u32, 32u32, 256u32)
+    };
+    let specs = [(0, u32::from(out_f16)), (1, eff_bm), (2, eff_bn)];
+    let pipe = if cfg!(target_os = "macos") {
+        gpu.new_pipe_sg(PPLX_LORA_B_ADD_SPV, &[w_f16, x_f16, y_out], 32, wg, &specs, 32)?
+    } else {
+        gpu.new_pipe(PPLX_LORA_B_ADD_SPV, &[w_f16, x_f16, y_out], 32, wg, &specs)?
+    };
+    Ok((pipe, eff_bm, eff_bn))
 }

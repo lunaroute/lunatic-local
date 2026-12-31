@@ -565,3 +565,123 @@ fn pplx_locate_gpu_matches_cpu_split_and_fused_gdn() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(any(feature = "metal", feature = "vulkan"))]
+#[test]
+fn pplx_lora_b_add_f32_and_f16_strided_matches_cpu() -> Result<()> {
+    use half::f16;
+    use kernels::nemotron_decision::{pipe_pplx_lora_b_add, PcLoraBAdd};
+    use vk::{Gpu, Item};
+
+    let gpu = Gpu::new()?;
+    let k = 64usize;
+    let x_stride = 256usize;
+    let x_col_off = 128usize;
+
+    for (m, n, bm, bn, out_f16, y_stride, y_col_off) in [
+        (70usize, 37usize, 64u32, 64u32, false, 96usize, 12usize),
+        (24usize, 19usize, 32u32, 32u32, false, 64usize, 32usize),
+        (68usize, 41usize, 64u32, 64u32, true, 128usize, 32usize),
+        (32usize, 13usize, 32u32, 32u32, true, 96usize, 64usize),
+    ] {
+        let w_f32: Vec<f32> = (0..m * k).map(|i| f16::from_f32(((i % 29) as f32 - 14.0) * 0.03).to_f32()).collect();
+        let x_f32: Vec<f32> = (0..n * x_stride).map(|i| f16::from_f32(((i % 23) as f32 - 11.0) * 0.04).to_f32()).collect();
+        let base_y: Vec<f32> = (0..n * y_stride).map(|i| f16::from_f32(((i % 19) as f32 - 9.0) * 0.05).to_f32()).collect();
+
+        let mut expected = base_y.clone();
+        for t in 0..n {
+            for r in 0..m {
+                let mut acc = 0.0f64;
+                for j in 0..k {
+                    acc += w_f32[r * k + j] as f64 * x_f32[t * x_stride + x_col_off + j] as f64;
+                }
+                expected[t * y_stride + y_col_off + r] += acc as f32;
+            }
+        }
+
+        let w_u16: Vec<u16> = w_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let x_u16: Vec<u16> = x_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let bw = gpu.alloc((w_u16.len() * 2) as u64)?;
+        gpu.write_buf(&bw, bytemuck::cast_slice(&w_u16))?;
+        let bx = gpu.alloc((x_u16.len() * 2) as u64)?;
+        gpu.write_buf(&bx, bytemuck::cast_slice(&x_u16))?;
+
+        let by = if out_f16 {
+            let yu: Vec<u16> = base_y.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            let b = gpu.alloc((yu.len() * 2) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&yu))?;
+            b
+        } else {
+            let b = gpu.alloc((base_y.len() * 4) as u64)?;
+            gpu.write_buf(&b, bytemuck::cast_slice(&base_y))?;
+            b
+        };
+
+        let (pipe, ebm, ebn) = pipe_pplx_lora_b_add(&gpu, out_f16, bm, bn, &bw, &bx, &by)?;
+        let pc = PcLoraBAdd {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            x_stride: x_stride as u32,
+            x_col_off: x_col_off as u32,
+            y_stride: y_stride as u32,
+            y_col_off: y_col_off as u32,
+            pad: 0,
+        };
+        gpu.run_items(
+            &[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), (m as u32).div_ceil(ebm), (n as u32).div_ceil(ebn), 1, true)],
+            1,
+        )?;
+
+        let tol = if out_f16 { 5e-3 } else { 1e-3 };
+        if out_f16 {
+            let mut raw = vec![0u8; base_y.len() * 2];
+            gpu.read_buf(&by, &mut raw)?;
+            let got: &[u16] = bytemuck::cast_slice(&raw);
+            for (i, (&gb, &ex)) in got.iter().zip(expected.iter()).enumerate() {
+                let g = f16::from_bits(gb).to_f32();
+                assert!((g - ex).abs() < tol, "out_f16 m={m} n={n} i={i}: got {g} exp {ex}");
+            }
+        } else {
+            let mut raw = vec![0u8; base_y.len() * 4];
+            gpu.read_buf(&by, &mut raw)?;
+            let got: &[f32] = bytemuck::cast_slice(&raw);
+            for (i, (&g, &ex)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!((g - ex).abs() < tol, "out_f32 m={m} n={n} i={i}: got {g} exp {ex}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "metal", feature = "vulkan"))]
+#[test]
+#[ignore]
+fn bench_pplx_lora_b_add_tiles() -> Result<()> {
+    use kernels::nemotron_decision::{pipe_pplx_lora_b_add, PcLoraBAdd};
+    use vk::{Gpu, Item};
+
+    let gpu = Gpu::new()?;
+    let k = 64u32;
+    for (m, n, out_f16) in [(9216u32, 210u32, false), (9216, 885, false), (8192, 885, true)] {
+        let bw = gpu.alloc((m * k * 2) as u64)?;
+        let bx = gpu.alloc((n * 256 * 2) as u64)?;
+        let by = gpu.alloc((n * m * if out_f16 { 2 } else { 4 }) as u64)?;
+        let pc = PcLoraBAdd { m, n, k, x_stride: 256, x_col_off: 0, y_stride: m, y_col_off: 0, pad: 0 };
+        let pc_b = bytemuck::bytes_of(&pc).to_vec();
+        for (bm, bn) in [(32u32, 32u32), (64, 64), (64, 128), (128, 64)] {
+            let (pipe, ebm, ebn) = pipe_pplx_lora_b_add(&gpu, out_f16, bm, bn, &bw, &bx, &by)?;
+            let it = Item::Dispatch3(&pipe, &pc_b, m.div_ceil(ebm), n.div_ceil(ebn), 1, true);
+            let items: Vec<Item> = (0..16).map(|_| Item::Dispatch3(&pipe, &pc_b, m.div_ceil(ebm), n.div_ceil(ebn), 1, true)).collect();
+            let cmd = gpu.record_items(&items)?;
+            let _ = it;
+            gpu.submit_recorded(&cmd)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..4 { gpu.submit_recorded(&cmd)?; }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 64.0;
+            let tflops = (2.0 * m as f64 * n as f64 * k as f64) / (us * 1e6);
+            eprintln!("m={m:4} n={n:3} f16={out_f16:5} tile={bm:3}x{bn:3}: {us:7.1} us ({tflops:.2} TFLOPS)");
+        }
+    }
+    Ok(())
+}

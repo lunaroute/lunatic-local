@@ -1,0 +1,108 @@
+#version 450
+// Vulkan GLSL fused LoRA B projection + residual accumulate:
+//   y[tok, y_col_off + row] += dot(x[tok, x_col_off .. x_col_off + K], w[row, 0 .. K])
+// WG = 16x16 = 256 threads covering BM=32 rows x BN=32 tokens (2x2 outputs/thread, BK=32).
+// Thread (tx, ty) owns adjacent rows (2*ty, 2*ty+1) so packed F16 pair updates are race-free.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const uint OUT_F16 = 0u;
+layout(constant_id = 1) const uint BM = 32u;
+layout(constant_id = 2) const uint BN = 32u;
+
+layout(binding = 0) readonly buffer BW { uint u[]; } b_w;
+layout(binding = 1) readonly buffer BX { uint u[]; } b_x;
+layout(binding = 2) buffer BYf { float f[]; } b_yf;
+layout(binding = 2) buffer BYu { uint  u[]; } b_yu;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint x_stride;
+    uint x_col_off;
+    uint y_stride;
+    uint y_col_off;
+    uint pad;
+} pc;
+
+shared float sh_w[32][33];
+shared float sh_x[32][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x; // 0..15 -> 2 tokens
+    uint ty = gl_LocalInvocationID.y; // 0..15 -> 2 rows (even pair)
+    uint tid = ty * 16u + tx;
+    uint r_base = gl_WorkGroupID.x * 32u;
+    uint n_base = gl_WorkGroupID.y * 32u;
+    if (r_base >= pc.M || n_base >= pc.N) { return; }
+
+    float a00 = 0.0, a01 = 0.0, a10 = 0.0, a11 = 0.0;
+    uint k2 = pc.K >> 1u;
+    uint xs2 = pc.x_stride >> 1u;
+    uint xoff2 = pc.x_col_off >> 1u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        // Load 32x32 halfs (512 uint pairs) using 256 threads (2 pairs/thread)
+        for (uint p = tid; p < 512u; p += 256u) {
+            uint lr = p >> 4u;
+            uint lp = p & 15u;
+            uint gr = r_base + lr;
+            uint kp = (k0 >> 1u) + lp;
+            vec2 wv = (gr < pc.M && kp < k2) ? unpackHalf2x16(b_w.u[gr * k2 + kp]) : vec2(0.0);
+            sh_w[lr][lp * 2u + 0u] = wv.x;
+            sh_w[lr][lp * 2u + 1u] = wv.y;
+
+            uint gn = n_base + lr;
+            vec2 xv = (gn < pc.N && kp < k2) ? unpackHalf2x16(b_x.u[gn * xs2 + xoff2 + kp]) : vec2(0.0);
+            sh_x[lr][lp * 2u + 0u] = xv.x;
+            sh_x[lr][lp * 2u + 1u] = xv.y;
+        }
+        barrier();
+
+        uint r0 = ty * 2u;
+        uint t0 = tx * 2u;
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            float w0 = sh_w[r0 + 0u][kk];
+            float w1 = sh_w[r0 + 1u][kk];
+            float x0 = sh_x[t0 + 0u][kk];
+            float x1 = sh_x[t0 + 1u][kk];
+            a00 += w0 * x0;
+            a01 += w0 * x1;
+            a10 += w1 * x0;
+            a11 += w1 * x1;
+        }
+        barrier();
+    }
+
+    uint gr0 = r_base + ty * 2u;
+    uint gt0 = n_base + tx * 2u;
+    if (OUT_F16 == 1u) {
+        uint ys2 = pc.y_stride >> 1u;
+        uint yoff2 = pc.y_col_off >> 1u;
+        uint rp = gr0 >> 1u;
+        if (gr0 + 1u < pc.M) {
+            if (gt0 < pc.N) {
+                uint idx = gt0 * ys2 + yoff2 + rp;
+                vec2 cur = unpackHalf2x16(b_yu.u[idx]);
+                b_yu.u[idx] = packHalf2x16(clamp(cur + vec2(a00, a10), vec2(-65504.0), vec2(65504.0)));
+            }
+            if (gt0 + 1u < pc.N) {
+                uint idx = (gt0 + 1u) * ys2 + yoff2 + rp;
+                vec2 cur = unpackHalf2x16(b_yu.u[idx]);
+                b_yu.u[idx] = packHalf2x16(clamp(cur + vec2(a01, a11), vec2(-65504.0), vec2(65504.0)));
+            }
+        }
+    } else {
+        if (gt0 < pc.N) {
+            uint base = gt0 * pc.y_stride + pc.y_col_off;
+            if (gr0 < pc.M)      { b_yf.f[base + gr0]      += a00; }
+            if (gr0 + 1u < pc.M) { b_yf.f[base + gr0 + 1u] += a10; }
+        }
+        if (gt0 + 1u < pc.N) {
+            uint base = (gt0 + 1u) * pc.y_stride + pc.y_col_off;
+            if (gr0 < pc.M)      { b_yf.f[base + gr0]      += a01; }
+            if (gr0 + 1u < pc.M) { b_yf.f[base + gr0 + 1u] += a11; }
+        }
+    }
+}
