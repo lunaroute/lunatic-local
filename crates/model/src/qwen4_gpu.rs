@@ -88,12 +88,11 @@ fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
 
 // ---------------------------------------------------------------------------------------------
 // KV snapshot file (`serve --kv-snapshot`): one conversation bank plus up to
-// `KV_SNAPSHOT_MAX_ANCHORS` recurrent anchors, dumped at shutdown and reloaded at startup.
-// shortcut: Qwen4 GPU banks only, no DFlash2 KV and no exact-prompt logits (such runs start cold); upgrade when a
-// second engine needs it.
+// `KV_SNAPSHOT_MAX_ANCHORS` recurrent anchors (including per-anchor DFlash-2 KV ring when loaded),
+// dumped at shutdown and reloaded at startup.
 
 const KV_SNAPSHOT_MAGIC: u32 = 0x3152_4B51; // "QKR1"
-const KV_SNAPSHOT_VERSION: u32 = 1;
+const KV_SNAPSHOT_VERSION: u32 = 2;
 const KV_SNAPSHOT_MAX_ANCHORS: usize = 3;
 
 /// `(model file name hash, size, mtime)`: rejects a snapshot written for a different model file.
@@ -152,11 +151,12 @@ struct SnapshotAnchor {
     kind: prefix_cache::AnchorKind,
     tokens: Vec<u32>,
     has_mtp: bool,
-    session: u64,
+    df2_from: usize,
     tick: u64,
     tail_base: u64,
     /// `[gdn state | gdn conv | ple conv | raw index tail | mtp hidden if has_mtp]`.
     bufs: Vec<Vec<u8>>,
+    df2_kv: Vec<u8>,
 }
 
 struct KvSnapshot {
@@ -202,6 +202,7 @@ fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvS
     let n_anchors = field!();
     ensure!(n_anchors <= KV_SNAPSHOT_MAX_ANCHORS, "{n_anchors} anchors");
     let mut anchors = Vec::with_capacity(n_anchors);
+    let df2_snap_bytes = q4.dflash2.as_ref().map_or(0usize, |d| d.kv_snapshot_bytes() as usize);
     for _ in 0..n_anchors {
         let kind = match c.u64()? {
             0 => AnchorKind::GenEnd,
@@ -212,7 +213,7 @@ fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvS
             k => bail!("anchor kind {k}"),
         };
         let has_mtp = c.u64()? == 1;
-        let session = c.u64()?;
+        let df2_from = field!();
         let tick = c.u64()?;
         let tail_base = c.u64()?;
         let tok_len = field!();
@@ -225,8 +226,10 @@ fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvS
             if has_mtp { q4.cfg.hc_dim() as usize * 4 } else { 0 },
         ];
         let bufs = sizes.iter().map(|&n| Ok(c.bytes(n)?.to_vec())).collect::<Result<_>>()?;
+        let df2_kv = if df2_snap_bytes > 0 { c.bytes(df2_snap_bytes)?.to_vec() } else { Vec::new() };
         ensure!(tok_len >= prefix_cache::MIN_ANCHOR_LEN && tok_len <= len, "anchor holds {tok_len} of {len} tokens");
-        anchors.push(SnapshotAnchor { kind, tokens, has_mtp, session, tick, tail_base, bufs });
+        ensure!(df2_from <= tok_len, "anchor df2_from {df2_from} > {tok_len}");
+        anchors.push(SnapshotAnchor { kind, tokens, has_mtp, df2_from, tick, tail_base, bufs, df2_kv });
     }
     ensure!(c.pos == bytes.len(), "{} trailing bytes", bytes.len() - c.pos);
     Ok(KvSnapshot { len, mtp_kv_len, last_prompt_len, tick, tokens, layers, anchors })
@@ -2037,20 +2040,27 @@ fn kv_snapshot_round_trip_is_byte_exact() -> Result<()> {
             .find(|ps| ps.bank == AnchorBank::Bank(bi) && ps.tokens.len() == len)
             .context("no anchor on bank 0")?;
         let idx_tail_bytes = (q4.n_qsa_total * 4 * q4.cfg.idx_head_dim as usize * 2) as u64;
+        let df2_bytes = q4.dflash2.as_ref().map_or(0u64, |d| d.kv_snapshot_bytes());
         let sizes = [
             (ps.i_gdn, q4.gdn_state_bytes as u64),
             (ps.i_gconv, q4.gdn_conv_bytes as u64),
             (ps.i_pconv, q4.ple_conv_bytes as u64),
             (ps.i_idx_tail, idx_tail_bytes),
             (ps.i_mtp_h, if ps.has_mtp { q4.cfg.hc_dim() as u64 * 4 } else { 0 }),
+            (ps.i_df2_kv.unwrap_or(ps.i_gdn), if ps.i_df2_kv.is_some() { df2_bytes } else { 0 }),
         ];
         let mut anchor = Vec::new();
         for (i, n) in sizes {
             let mut v = vec![0u8; n as usize];
-            gpu.read_buf_at(&q4.keep[i], 0, &mut v)?;
+            if n > 0 {
+                gpu.read_buf_at(&q4.keep[i], 0, &mut v)?;
+            }
             anchor.push(v);
         }
-        ensure!(len == prompt.len() && anchor.last().unwrap().len() > 0, "prompt-end anchor lacks MTP state");
+        ensure!(
+            len == prompt.len() && (anchor[4].len() > 0 || (anchor[5].len() > 0 && ps.df2_from < len)),
+            "prompt-end anchor lacks MTP/DFlash-2 state"
+        );
         Ok((bank, anchor))
     };
     let (live_bank, live_anchor) = grab(&q4)?;
@@ -7938,9 +7948,14 @@ impl Qwen4Gpu {
             for (buf, dst) in a.bufs.iter().zip(dsts) {
                 gpu.write_buf_at(&self.keep[dst], 0, buf)?;
             }
+            if !a.df2_kv.is_empty() {
+                if let Some(i_df2) = ps.i_df2_kv {
+                    gpu.write_buf_at(&self.keep[i_df2], 0, &a.df2_kv)?;
+                }
+            }
             let ps = &mut self.prefix_slots[si];
             ps.bank = AnchorBank::Bank(bi);
-            ps.df2_from = a.tokens.len();
+            ps.df2_from = if !a.df2_kv.is_empty() { a.df2_from } else { a.tokens.len() };
             ps.tokens = a.tokens;
             ps.has_mtp = a.has_mtp;
             ps.kind = a.kind;
@@ -8008,7 +8023,11 @@ impl Qwen4Gpu {
         let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
         let hc_bytes = self.cfg.hc_dim() as u64 * 4;
         let idx_tail_bytes = self.n_qsa_total as u64 * 4 * idx_bytes;
-        let anchor_bytes = (self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes) as u64 + idx_tail_bytes + hc_bytes;
+        let df2_snap_bytes = self.dflash2.as_ref().map_or(0u64, |d| d.kv_snapshot_bytes());
+        let anchor_bytes = (self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes) as u64
+            + idx_tail_bytes
+            + hc_bytes
+            + df2_snap_bytes;
         let kv_layer = self.attn_banks[bi].tokens.len() as u64 * self.kv_token_bytes;
         let pool_layer = (self.attn_banks[bi].tokens.len() / 4) as u64 * idx_bytes;
         let stage_bytes = (kv_layer + pool_layer).max(anchor_bytes);
@@ -8053,7 +8072,7 @@ impl Qwen4Gpu {
             for v in [
                 ps.kind as u64,
                 ps.has_mtp as u64,
-                0u64,
+                ps.df2_from as u64,
                 ps.last_used_tick,
                 ps.tail_base_slot as u64,
                 ps.tokens.len() as u64,
@@ -8068,6 +8087,10 @@ impl Qwen4Gpu {
                 (&self.keep[ps.i_pconv], self.ple_conv_bytes as u64),
                 (&self.keep[ps.i_idx_tail], idx_tail_bytes),
                 (&self.keep[ps.i_mtp_h], if ps.has_mtp { hc_bytes } else { 0 }),
+                (
+                    &self.keep[ps.i_df2_kv.unwrap_or(ps.i_gdn)],
+                    if ps.i_df2_kv.is_some() { df2_snap_bytes } else { 0 },
+                ),
             ];
             let mut items = Vec::new();
             let (mut off, mut total) = (0u64, 0u64);
@@ -8152,7 +8175,7 @@ impl Qwen4Gpu {
             self.ple_conv_bytes as u64,
             self.cfg.hc_dim() as u64,
             self.has_mtp as u64,
-            self.dflash2.is_some() as u64,
+            self.dflash2.as_ref().map_or(0u64, |d| d.kv_snapshot_bytes()),
         ]) {
             put_u64(&mut w, v);
         }
