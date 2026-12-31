@@ -1136,6 +1136,7 @@ pub struct VisionEncoder {
     layers: Vec<VitLayer>,
     p_pre_ln: Option<usize>,
     p_attn: usize,
+    use_cohere_attn: bool,
     p_post_ln: Option<usize>,
     p_merge: Option<usize>,
     pi_mm0: usize,
@@ -1164,10 +1165,6 @@ impl VisionEncoder {
         let g = Gguf::open(mmproj_path).with_context(|| format!("open mmproj {}", mmproj_path.display()))?;
         let cfg = VisionConfig::from_gguf(&g)?;
         let is_glimmer = cfg.arch == VisionArch::MuseGlimmer;
-        if is_glimmer {
-            // Windowed attention: Wave32 WMMA `encoderAttention` (pc.a4) on RDNA, or the generic
-            // `vit_ops` op 2 (`pc.a3` + `b4` bounds) elsewhere (Metal, XMX).
-        }
         let e = cfg.n_embd;
         let nh = cfg.n_head;
         let dh = cfg.d_head;
@@ -1342,7 +1339,9 @@ impl VisionEncoder {
 
         // Coopmat bidirectional attention (Cohere encoder op, 64/96/160 head dims, optional window
         // bounds in b4): AMD RDNA Wave32 WMMA, and Intel Arc XMX for Muse Glimmer (d_head = 96).
-        let use_cohere_attn = use_vit_wmma(gpu) || (is_glimmer && gpu.coopmat.f16_m == 8);
+        // Metal also reports 8-row tiles, but uses vit_ops for Glimmer RoPE and attention.
+        let use_cohere_attn = use_vit_wmma(gpu)
+            || (!cfg!(target_os = "macos") && is_glimmer && gpu.coopmat.f16_m == 8);
         let p_attn = push_p(
             &mut pipes,
             if use_cohere_attn {
@@ -1665,7 +1664,7 @@ impl VisionEncoder {
         g.advise_dontneed();
         Ok(Self {
             cfg, max_pos, k_patch_pad, has_patch_bias, pos_embd, pos_side, cls_embd,
-            keep, pipes, pi_patch, p_patch_add, layers, p_pre_ln, p_attn, p_post_ln, p_merge,
+            keep, pipes, pi_patch, p_patch_add, layers, p_pre_ln, p_attn, use_cohere_attn, p_post_ln, p_merge,
             pi_mm0, p_mm0_gelu, pi_mm1, p_mm1_bias,
             i_h, i_xn_f16, i_pos_2d, i_mm_out,
             mm_tiles: (mm_bm, mm_bn), swap_grid,
@@ -1786,8 +1785,7 @@ impl VisionEncoder {
             let windowed = self.glimmer.as_ref().filter(|_| {
                 !self.cfg.is_full_layer.get(il).copied().unwrap_or((il + 1) % 4 == 0 || il + 1 == self.layers.len())
             });
-            let use_cohere_attn = use_vit_wmma(gpu) || (self.glimmer.is_some() && gpu.coopmat.f16_m == 8);
-            let (attn_pipe, attn_pc, rows) = if use_cohere_attn {
+            let (attn_pipe, attn_pc, rows) = if self.use_cohere_attn {
                 let dbg_nowin = std::env::var_os("VIT_DBG_NOWIN").is_some();
                 let win = if dbg_nowin { 0 } else { u32::from(windowed.is_some()) };
                 (if win != 0 { windowed.map_or(self.p_attn, |gl| gl.p_attn_win) } else { self.p_attn },
