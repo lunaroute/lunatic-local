@@ -30,6 +30,7 @@ constant uint ND_OP_Q35_Q_NORM_MROPE_F16  = 5u;
 constant uint ND_OP_Q35_KV_NORM_MROPE_F16 = 6u;
 constant uint ND_OP_Q35_ATTN_GATE_F16     = 7u;
 constant uint ND_OP_GATHER_PAIR_U32       = 8u;
+constant uint ND_OP_LORA_ADD              = 9u;
 
 inline float warp_sum(float v) {
     v += simd_shuffle_xor(v, 16u);
@@ -379,6 +380,26 @@ kernel void main0(
         uint i = wg_id.x * 256u + t;
         if (i < pc.a0) { b1u[r * pc.a0 + i] = b0u[tok * pc.a0 + i]; }
         if (i < pc.a1) { b3u[r * pc.a1 + i] = b2u[tok * pc.a1 + i]; }
+        return;
+    }
+
+    // 9: Scaled LoRA residual add (`out[tok, col_off..col_off+cols] += scale * delta[tok, 0..cols]`).
+    // Dispatch: (ceil(a0 / 256), n_tok, 1). b0=out (rw, f32 if a3==0 else packed f16 pairs), b1=delta (ro, f32).
+    // Push: a0=delta_cols (or pairs if a3==1), a1=out_stride (or pairs), a2=col_off (or pairs), a3=is_f16, f0=scale.
+    if (op == ND_OP_LORA_ADD) {
+        uint c = wg_id.x * 256u + t;
+        if (c >= pc.a0) { return; }
+        uint tok = wg_id.y;
+        uint oidx = tok * pc.a1 + pc.a2 + c;
+        if (pc.a3 == 0u) {
+            b0f[oidx] += pc.f0 * b1f[tok * pc.a0 + c];
+        } else {
+            uint didx = (tok * pc.a0 + c) * 2u;
+            float2 y = float2(as_type<half2>(b0u[oidx]));
+            y.x += pc.f0 * b1f[didx];
+            y.y += pc.f0 * b1f[didx + 1u];
+            b0u[oidx] = pack_f16x2(y.x, y.y);
+        }
         return;
     }
 }

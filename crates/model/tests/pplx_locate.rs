@@ -179,3 +179,69 @@ fn span_head_predict_matches_exact_v3_formula() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(any(feature = "metal", feature = "vulkan"))]
+#[test]
+fn nd_op_lora_add_f32_and_f16_with_col_offset_matches_cpu() -> Result<()> {
+    use half::f16;
+    use kernels::nemotron_decision::{nd_op_push, pipe_nd_op, ND_OP_LORA_ADD};
+    use vk::{Gpu, Item};
+
+    let gpu = Gpu::new()?;
+    let n_tok = 3usize;
+    let out_stride = 10usize;
+    let delta_cols = 4usize;
+    let col_off = 4usize;
+    let scale = 1.25f32;
+
+    // 1. F32 mode (a3 = 0)
+    let mut base_f32: Vec<f32> = (0..n_tok * out_stride).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let delta_f32: Vec<f32> = (0..n_tok * delta_cols).map(|i| ((i as f32) - 5.0) * 0.25).collect();
+    let mut expected_f32 = base_f32.clone();
+    for t in 0..n_tok {
+        for c in 0..delta_cols {
+            expected_f32[t * out_stride + col_off + c] += scale * delta_f32[t * delta_cols + c];
+        }
+    }
+
+    let b_out = gpu.alloc((base_f32.len() * 4) as u64)?;
+    gpu.write_buf(&b_out, bytemuck::cast_slice(&base_f32))?;
+    let b_delta = gpu.alloc((delta_f32.len() * 4) as u64)?;
+    gpu.write_buf(&b_delta, bytemuck::cast_slice(&delta_f32))?;
+    let dummy = gpu.alloc(16)?;
+    let pipe = pipe_nd_op(&gpu, ND_OP_LORA_ADD, &b_out, &b_delta, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)?;
+    let pc = nd_op_push(ND_OP_LORA_ADD, delta_cols as u32, out_stride as u32, col_off as u32, 0, n_tok as u32, scale, 0.0);
+    gpu.run_items(&[Item::Dispatch3(&pipe, &pc, (delta_cols as u32).div_ceil(256), n_tok as u32, 1, true)], 1)?;
+    let mut got_bytes = vec![0u8; base_f32.len() * 4];
+    gpu.read_buf(&b_out, &mut got_bytes)?;
+    let got_f32: &[f32] = bytemuck::cast_slice(&got_bytes);
+    for (i, (&g, &e)) in got_f32.iter().zip(expected_f32.iter()).enumerate() {
+        assert!((g - e).abs() < 1e-5, "f32 mismatch at {i}: got {g} expected {e}");
+    }
+
+    // 2. Packed F16 mode (a3 = 1; stride/cols/off in u32 pairs)
+    for v in &mut base_f32 { *v = f16::from_f32(*v).to_f32(); }
+    let base_u16: Vec<u16> = base_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+    let b_out_f16 = gpu.alloc((base_u16.len() * 2) as u64)?;
+    gpu.write_buf(&b_out_f16, bytemuck::cast_slice(&base_u16))?;
+    let pipe_f16 = pipe_nd_op(&gpu, ND_OP_LORA_ADD, &b_out_f16, &b_delta, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy)?;
+    let pc_f16 = nd_op_push(
+        ND_OP_LORA_ADD,
+        (delta_cols / 2) as u32,
+        (out_stride / 2) as u32,
+        (col_off / 2) as u32,
+        1,
+        n_tok as u32,
+        scale,
+        0.0,
+    );
+    gpu.run_items(&[Item::Dispatch3(&pipe_f16, &pc_f16, ((delta_cols / 2) as u32).div_ceil(256), n_tok as u32, 1, true)], 1)?;
+    let mut got_f16_bytes = vec![0u8; base_u16.len() * 2];
+    gpu.read_buf(&b_out_f16, &mut got_f16_bytes)?;
+    let got_u16: &[u16] = bytemuck::cast_slice(&got_f16_bytes);
+    for (i, (&gb, &e)) in got_u16.iter().zip(expected_f32.iter()).enumerate() {
+        let g = f16::from_bits(gb).to_f32();
+        assert!((g - e).abs() < 2e-3, "f16 mismatch at {i}: got {g} expected {e}");
+    }
+    Ok(())
+}

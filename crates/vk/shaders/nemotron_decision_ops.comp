@@ -40,6 +40,7 @@ const uint ND_OP_Q35_Q_NORM_MROPE_F16  = 5u;
 const uint ND_OP_Q35_KV_NORM_MROPE_F16 = 6u;
 const uint ND_OP_Q35_ATTN_GATE_F16     = 7u;
 const uint ND_OP_GATHER_PAIR_U32       = 8u;
+const uint ND_OP_LORA_ADD              = 9u;
 
 shared float sm0[8];
 shared float sm_rope[256];
@@ -298,6 +299,23 @@ void main() {
         uint i = gl_WorkGroupID.x * 256u + t;
         if (i < pc.a0) { b1u.u[r * pc.a0 + i] = b0u.u[tok * pc.a0 + i]; }
         if (i < pc.a1) { b3u.u[r * pc.a1 + i] = b2u.u[tok * pc.a1 + i]; }
+        return;
+    }
+
+    if (op == ND_OP_LORA_ADD) {
+        uint c = gl_WorkGroupID.x * 256u + t;
+        if (c >= pc.a0) { return; }
+        uint tok = gl_WorkGroupID.y;
+        uint oidx = tok * pc.a1 + pc.a2 + c;
+        if (pc.a3 == 0u) {
+            b0f.f[oidx] += pc.f0 * b1f.f[tok * pc.a0 + c];
+        } else {
+            uint didx = (tok * pc.a0 + c) * 2u;
+            vec2 y = unpackHalf2x16(b0u.u[oidx]);
+            y.x += pc.f0 * b1f.f[didx];
+            y.y += pc.f0 * b1f.f[didx + 1u];
+            b0u.u[oidx] = packHalf2x16(y);
+        }
         return;
     }
 }
