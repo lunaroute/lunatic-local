@@ -564,7 +564,7 @@ pub fn reasoning_effort_levels_for(dialect: ModelDialect, is_qwen4: bool, decisi
         ModelDialect::Mistral => &["none", "low", "high", "max"],
         ModelDialect::Glimmer => &["none", "low", "medium", "high", "xhigh", "max"],
         ModelDialect::Qwen | ModelDialect::Flint => &["none", "medium", "high"],
-        ModelDialect::Hunyuan | ModelDialect::NemotronDecision => &[],
+        ModelDialect::Hunyuan | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => &[],
         // `none` turns thinking off; `low`/`medium` set the template's `medium_effort` flag.
         ModelDialect::Dory2 => &["none", "low", "medium", "high"],
     }
@@ -2131,7 +2131,7 @@ pub fn prepare_prompt(
         }),
         _ => false,
     };
-    if dialect != ModelDialect::NemotronDecision && tool_forced && !qwen35_tool_family {
+    if !matches!(dialect, ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4) && tool_forced && !qwen35_tool_family {
         return Err((
             StatusCode::BAD_REQUEST,
             "forced tool_choice is not supported for this model architecture; use a Qwen3.5/3.6/3.8, Qwen4, Inkling, or Mistral model for tool calling".to_string(),
@@ -2155,7 +2155,7 @@ pub fn prepare_prompt(
         );
     let prompt = match dialect {
         ModelDialect::Inkling | ModelDialect::Mistral | ModelDialect::Dory2 | ModelDialect::Glimmer => unreachable!(),
-        ModelDialect::NemotronDecision => {
+        ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "this model is a decision-only model; use /v1/decisions or /v1/systemone".into(),
