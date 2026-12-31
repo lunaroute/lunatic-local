@@ -1272,7 +1272,14 @@ impl Qwen4DFlash2Gpu {
         // `LUNATIC_DFLASH2_VOCAB=0` or `248320` selects the full 248K vocabulary).
         // Match Qwen's narrow draft-vocabulary subset (~96k low ids + trailing specials) on every
         // supported Mac; the ordered shortlist below keeps all common BPE tokens permanently draftable.
-        let default_sl = 65_536usize;
+        // Shortlist rows are copies of the target LM-head rows: 98,304 raises draft acceptance
+        // (Arc B390, 5-prompt A-B-A-B: 73 → 69 rounds, 4.53 → 4.80 tokens/round, +4–5 % decode at
+        // ~+1 ms propose) for ~0.14 GiB more when the device-local heap has >= 2 GiB of spare room
+        // beyond the extra rows; otherwise keep 65,536.
+        let sl_row_bytes = ((lm_ent.codes_len + lm_ent.params_len) / lm_ent.rows.max(1)) as u64;
+        let sl_extra = 98_304u64.saturating_sub(65_536) * sl_row_bytes;
+        let headroom = gpu.device_local_heap_bytes().saturating_sub(gpu.allocated.load(std::sync::atomic::Ordering::Relaxed));
+        let default_sl = if headroom > sl_extra + (2u64 << 30) { 98_304usize } else { 65_536usize };
         let req_sl: usize = match std::env::var("LUNATIC_DFLASH2_VOCAB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())

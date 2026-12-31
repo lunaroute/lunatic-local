@@ -130,33 +130,40 @@ clocks):
 
 | Prompt (completion tokens) | `--no-draft` decode | Default DFlash-2 (tree w=8) | Speedup |
 |---|---:|---:|---:|
-| Count 1–40 then done (120) | 6.3 tok/s | **38.9 tok/s** | 6.2× |
-| Python reverse-list + 2 sentences (111 / 120) | 6.3 tok/s | **16.4 tok/s** | 2.6× |
-| Why the sky is blue (43) | 6.1 tok/s | **13.5 tok/s** | 2.2× |
-| Capital of France + longest river (19) | 5.9 tok/s | **17.1 tok/s** | 2.9× |
-| Months of the year (23) | 5.9 tok/s | **34.6 tok/s** | 5.8× |
+| Count 1–40 then done (120) | 6.5 tok/s | **40.6 tok/s** | 6.2× |
+| Python reverse-list + 2 sentences (111 / 120) | 6.5 tok/s | **18.2 tok/s** | 2.8× |
+| Why the sky is blue (43) | 6.3 tok/s | **14.6 tok/s** | 2.3× |
+| Capital of France + longest river (19) | 6.1 tok/s | **22.5 tok/s** | 3.7× |
+| Months of the year (23) | 6.1 tok/s | **36.3 tok/s** | 6.0× |
 
-Five-prompt wall time **52.43 s (`--no-draft`) → 19.81 s (default) = 2.65×** aggregate.
-Round economics (default tree, 73 rounds / 331 tokens incl. the warm-up reply): **4.53 tokens per
-round**, propose `28.3 ms` + verify `169.6 ms` + tap commit `~7 ms` ≈ `205 ms` per round. The M=8
-verify reads the 15.7 GiB trunk once at `~94 GB/s` (the DRAM ceiling); the drafter propose reads
+Five-prompt wall time **49.99 s (`--no-draft`) → 18.51 s (default) = 2.70×** aggregate.
+Round economics (default tree, 69 rounds / 331 tokens incl. the warm-up reply): **4.80 tokens per
+round**, propose `29.6 ms` + verify `165.4 ms` + tap commit `~7 ms` ≈ `202 ms` per round. The M=8
+verify reads the 15.7 GiB trunk once at `~95 GB/s` (the DRAM ceiling); the drafter propose reads
 the 1.8 GiB drafter + LM-head shortlist at `~79 GB/s`.
 
 `LUNATIC_GLIMMER_TREE` variants on the same five prompts:
 
 | Mode | 5-prompt wall | Tokens/round | Propose / verify | Decode tok/s (count / code / prose / capital / months) |
 |---|---:|---:|---|---|
-| default (tree w=8) | **19.81 s** | 4.53 (73 rounds) | 28.3 / 169.6 ms | 38.9 / 16.4 / 13.5 / 17.1 / 34.6 |
-| `LUNATIC_GLIMMER_TREE=16` | 20.64 s | 5.34 (62 rounds) | 29.7 / 222.0 ms | 31.3 / 16.2 / 14.4 / 16.5 / 27.3 |
-| `LUNATIC_GLIMMER_TREE=0` (linear 8-block) | 23.27 s | — | — | 50.9 / 13.0 / 8.1 / 10.7 / 22.5 |
+| default (tree w=8) | **18.51 s** | 4.80 (69 rounds) | 29.6 / 165.4 ms | 40.6 / 18.2 / 14.6 / 22.5 / 36.3 |
+| `LUNATIC_GLIMMER_TREE=16` | 23.57 s | 5.53 (58 rounds) | 29.4 / 235.2 ms | 29.9 / 16.5 / 13.8 / 16.7 / 27.5 |
+| `LUNATIC_GLIMMER_TREE=0` (linear 8-block) | 24.55 s | — | — | 52.7 / 13.8 / 8.5 / 13.6 / 23.1 |
 
 - **Kernel paths tuned for Xe:** the drafter's 16-token `propose` block runs canonical Q4_K through
   the batched dp4a `gemm_kq` kernels (`Q4_OP_F16_TO_Q8` + `gemm_kq`, `nr = 2`) instead of `qwen4_mm`
-  fmt-24 (`Q4_MM_Q4K_UNIFORM`, kept for Metal): propose `44–53 → 28 ms` (Arc B390 ~38 → ~79 GB/s).
-  `LUNATIC_GLIMMER_NR` now defaults to `1` on Xe for the 8-token verify (`167` vs `188 ms` at
-  `nr = 2`) and stays `2` for the 16-token verify (`230` vs `313 ms` at `nr = 1`). The draft/tap
-  `commit` (K/V projections only, ~7 ms) and the 1.8 GiB drafter + 65,536-row LM-head shortlist are
+  fmt-24 (`Q4_MM_Q4K_UNIFORM`, kept for Metal): propose `44–53 → 29 ms` (Arc B390 ~38 → ~79 GB/s).
+  `LUNATIC_GLIMMER_NR` defaults to `1` on Xe for the 8-token verify (`167` vs `188 ms` at `nr = 2`)
+  and stays `2` for the 16-token verify. The draft/tap `commit` (K/V projections only, ~7 ms) is
   the remaining non-trunk cost.
+- **LM-head shortlist default is heap-aware** (`LUNATIC_DFLASH2_VOCAB` overrides): 98,304 rows when
+  the device-local heap has ≥ 2 GiB spare beyond the extra ~0.14 GiB, else 65,536. On Arc B390
+  (A–B–A–B, 5 prompts) 98,304 gives **73 → 69 rounds**, `4.53 → 4.80` tokens/round (+6 %) at about
+  the same propose time (`29.9–30.1` vs `27.9–30.1 ms`): **+4–5 % decode**.
+- **Tried and rejected on Arc B390:** `gemm_kq_xmx` as the verify GEMM (`442`/`395 ms` at M=8/16
+  vs `166`/`211` dp4a: its 64-token tile wastes lanes and sustains only ~35 GB/s at small M);
+  `LUNATIC_DFLASH2_BS=8` (propose 24 ms but yield −4 %, net slower); `LUNATIC_GLIMMER_TREE=16` as
+  the default (verify `235 ms` vs `165 ms` for +0.7 tokens/round, net slower on 4/5 prompts).
 - **Image prompts:** the drafter also runs for fresh image prompts (`serve` passes it when the
   prompt is not mostly cached; see the vision section): 96-token answer on the NYT page decodes
   at **19.4 tok/s** vs 7.0 plain, same text, and the repeated image keeps its `449/450`
@@ -169,8 +176,8 @@ the 1.8 GiB drafter + LM-head shortlist at `~79 GB/s`.
   `M = 8/16` (the `gemm_kq` Xe GEMM reduction order) instead of the `M = 1` loop, the CUDA `sm_86`
   caveat. The counting prompt matched all 120 tokens, and the five generated texts are identical
   to the pre-tuning build (the int8 drafter activations change no proposal in practice).
-- **Sampled `temperature: 0.6`:** **23.1 tok/s** with the drafter on the code prompt (64 tokens,
-  seed 1234) vs 6.4 plain; with a fixed seed the same reply is produced twice (and a different
+- **Sampled `temperature: 0.6`:** **23.8 tok/s** with the drafter on the code prompt (64 tokens,
+  seed 1234) vs 6.7 plain; with a fixed seed the same reply is produced twice (and a different
   seed differs).
 - **Prefill with the drafter attached:** fresh prompts cost the ordinary target prefill plus
   ~0.15 s of drafter work — `df.reset_state` 4–9 ms, prompt shortlist observe 4 ms warm / 29–38 ms
