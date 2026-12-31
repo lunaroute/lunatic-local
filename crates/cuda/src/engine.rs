@@ -1559,10 +1559,9 @@ pub(crate) struct ClusterPeerWatch {
 }
 
 impl ClusterPeerWatch {
-    pub(crate) fn start(
+    pub(crate) fn start_with_abort(
         stream: std::net::TcpStream,
-        comm: Arc<Tp2Comm>,
-        mailbox: Arc<RdmaMailbox>,
+        on_abort: impl FnOnce() + Send + 'static,
         label: &'static str,
     ) -> Result<Self> {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1590,8 +1589,7 @@ impl ClusterPeerWatch {
                             "[cluster-watch:{label}] peer TCP closed/reset (revents=0x{:x}); poisoning RDMA flags",
                             pfd.revents
                         );
-                        mailbox.abort();
-                        comm.abort_rdma();
+                        on_abort();
                         break;
                     }
                 }
@@ -1601,6 +1599,38 @@ impl ClusterPeerWatch {
             stop,
             handle: Some(handle),
         })
+    }
+
+    pub(crate) fn start(
+        stream: std::net::TcpStream,
+        comm: Arc<Tp2Comm>,
+        mailbox: Arc<RdmaMailbox>,
+        label: &'static str,
+    ) -> Result<Self> {
+        Self::start_with_abort(
+            stream,
+            move || {
+                mailbox.abort();
+                comm.abort_rdma();
+            },
+            label,
+        )
+    }
+
+    pub(crate) fn start_glimmer(
+        stream: std::net::TcpStream,
+        comm: Arc<crate::glimmer_q4k::GlimmerTpComm>,
+        mailbox: Arc<RdmaMailbox>,
+        label: &'static str,
+    ) -> Result<Self> {
+        Self::start_with_abort(
+            stream,
+            move || {
+                mailbox.abort();
+                comm.abort_rdma();
+            },
+            label,
+        )
     }
 
     pub(crate) fn stop_and_join(&mut self) {
@@ -4919,6 +4949,42 @@ impl CudaEngine {
         }
     }
 
+    /// Open a 2-node RoCEv2 RDMA `TP=2` Muse Glimmer Q4_K / canonical GGUF engine (`TpNGlimmer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_glimmer_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx_len: usize,
+        chunk: usize,
+        devices_spec: Option<&str>,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let g = std::sync::Arc::new(gguf::Gguf::open(model_path)?);
+        let sc_path = model_path.with_extension("qsc");
+        let sc = match sidecar::Sidecar::open(&sc_path) {
+            Ok(s) if !s.needs_rebuild(&g) && s.header().align >= 4096 => s,
+            _ => {
+                sidecar::build(&g, &sc_path, 4096)?;
+                sidecar::Sidecar::open(&sc_path)?
+            }
+        };
+        drop(sc);
+        let devs = resolve_tp_devices(1, devices_spec)?;
+        let eff_chunk = chunk.clamp(16, 1024);
+        let mut eng = TpNGlimmer::open_cluster(
+            devs[0],
+            g,
+            &sc_path,
+            ctx_len,
+            eff_chunk,
+            draft_path,
+            peer,
+        )?;
+        crate::glimmer_q4k::limit_proposals(&mut eng.dflash, n_draft);
+        Ok(Self::GlimmerTpN(Box::new(eng)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_qwen4_cluster(
         model_path: &Path,
@@ -5348,6 +5414,55 @@ impl CudaEngine {
         Ok(Self::Glimmer(Box::new(runner)))
     }
 
+    /// Open a 2-node RoCEv2 RDMA `TP=2` Muse Glimmer HF safetensors directory (`GlimmerCuda`, text-only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_glimmer_hf_cluster(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        kv_bf16: bool,
+        bf16: bool,
+        n_draft: usize,
+        devices_spec: Option<&str>,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let (g, sc) = crate::glimmer_hf::open_or_build_glimmer_hf_cache(dir, bf16)?;
+        let df_loaded = if n_draft > 0 {
+            if let Some(df_p) = crate::glimmer_hf::discover_glimmer_drafter_any(dir, draft_path) {
+                match crate::glimmer_hf::open_glimmer_drafter_any(&df_p, bf16) {
+                    Ok(pair) => Some(pair),
+                    Err(e) if draft_path.is_some() => return Err(e),
+                    Err(e) => {
+                        eprintln!("lunatic-local CUDA: skipping Glimmer DFlash-2 {}: {e:#}", df_p.display());
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ord = devices_spec
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let runner = GlimmerCuda::open_cluster(
+            peer,
+            dir,
+            bf16,
+            &g,
+            &sc,
+            ctx_len,
+            chunk,
+            kv_bf16,
+            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+            n_draft,
+            ord,
+        )?;
+        Ok(Self::Glimmer(Box::new(runner)))
+    }
+
     /// Open a two-node RoCEv2 RDMA `TP=2` Qwen 3.5 / 3.6 / 3.8 GGUF engine.
     #[allow(clippy::too_many_arguments)]
     pub fn open_qwen35_cluster(
@@ -5474,8 +5589,16 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(_) | Self::Qwen4Tp1 { .. } | Self::FlintTp1(_) | Self::Qwen35Tp1 { .. }
             | Self::GlimmerTp1(_) => None,
-            Self::Glimmer(r) => (r.tp_size() > 1).then_some(TpTransportMode::HostMappedPush),
-            Self::GlimmerTpN(_) => Some(TpTransportMode::HostMappedPush),
+            Self::Glimmer(r) => (r.tp_size() > 1).then_some(if r.is_cluster() {
+                TpTransportMode::RdmaProxy
+            } else {
+                TpTransportMode::HostMappedPush
+            }),
+            Self::GlimmerTpN(g) => Some(if g.is_cluster() {
+                TpTransportMode::RdmaProxy
+            } else {
+                TpTransportMode::HostMappedPush
+            }),
             Self::InklingTpN(tp) => Some(tp.comm.mode()),
             Self::Qwen4Tp2(tp) => Some(tp.comm.mode()),
             Self::Qwen4Pp(pp) => pp._tp_comms.first().map(|c| c.mode),
@@ -8026,6 +8149,8 @@ impl CudaEngine {
             Self::Qwen35Tp2(tp) => tp.shutdown_cluster(),
             Self::FlintTp2(tp) => tp.shutdown_cluster(),
             Self::InklingTpN(tp) => tp.shutdown_cluster(),
+            Self::Glimmer(g) => g.shutdown_cluster(),
+            Self::GlimmerTpN(g) => g.shutdown_cluster(),
             _ => {}
         }
     }
@@ -10211,8 +10336,8 @@ fn run_inkling_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usiz
 /// Rank 1 engine handler (`Qwen4Gguf`, `Qwen4Hf`, `Qwen35Gguf`, `Qwen35Hf`, `Flint`, `Inkling`,
 /// `NemoChonk` wired; remaining families return a clear not-yet-wired error until Tasks 7–8).
 pub fn run_cluster_worker(listen: &str, oneshot: bool, device: usize) -> Result<()> {
-    crate::cluster::run_worker(listen, oneshot, device, move |hs, mut conn| {
-        dispatch_cluster_worker(hs, &mut conn, device)
+    crate::cluster::run_worker(listen, oneshot, device, move |hs, conn| {
+        dispatch_cluster_worker(hs, conn, device)
     })
 }
 
@@ -10223,26 +10348,29 @@ pub fn run_cluster_worker_with_listener(
     oneshot: bool,
     device: usize,
 ) -> Result<()> {
-    crate::cluster::run_worker_with_listener(listener, oneshot, device, move |hs, mut conn| {
-        dispatch_cluster_worker(hs, &mut conn, device)
+    crate::cluster::run_worker_with_listener(listener, oneshot, device, move |hs, conn| {
+        dispatch_cluster_worker(hs, conn, device)
     })
 }
 
 fn dispatch_cluster_worker(
     hs: ClusterHandshake,
-    conn: &mut ClusterConn,
+    mut conn: ClusterConn,
     device: usize,
 ) -> Result<()> {
     match hs.engine_kind {
-        ClusterEngineKind::Qwen4Gguf => run_qwen4_gguf_worker(hs, conn, device),
-        ClusterEngineKind::Qwen4Hf => run_qwen4_hf_worker(hs, conn, device),
+        ClusterEngineKind::Qwen4Gguf => run_qwen4_gguf_worker(hs, &mut conn, device),
+        ClusterEngineKind::Qwen4Hf => run_qwen4_hf_worker(hs, &mut conn, device),
         ClusterEngineKind::Qwen35Gguf | ClusterEngineKind::Qwen35Hf => {
-            run_qwen35_worker(hs, conn, device)
+            run_qwen35_worker(hs, &mut conn, device)
         }
-        ClusterEngineKind::Flint => run_flint_worker(hs, conn, device),
-        ClusterEngineKind::Inkling => run_inkling_worker(hs, conn, device),
-        ClusterEngineKind::NemoChonk => crate::nemochonk_tp::run_nemochonk_worker(hs, conn, device),
-        _ => crate::cluster::unwired_worker_dispatch(hs, conn),
+        ClusterEngineKind::Flint => run_flint_worker(hs, &mut conn, device),
+        ClusterEngineKind::Inkling => run_inkling_worker(hs, &mut conn, device),
+        ClusterEngineKind::NemoChonk => crate::nemochonk_tp::run_nemochonk_worker(hs, &mut conn, device),
+        ClusterEngineKind::GlimmerQ4k => crate::glimmer_q4k::run_glimmer_q4k_worker(hs, conn, device),
+        ClusterEngineKind::GlimmerGeneral => crate::glimmer::run_glimmer_general_worker(hs, conn, device),
+        ClusterEngineKind::NemotronH => crate::nemotron_h_runner::run_nemotron_h_worker(hs, conn, device),
+        _ => crate::cluster::unwired_worker_dispatch(hs, &mut conn),
     }
 }
 

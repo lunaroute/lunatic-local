@@ -6,6 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
+use cuda::glimmer_q4k::GlimmerTpComm;
 use cuda::rdma::{discover_roce_rails, IbvLib, RdmaRailInfo};
 use cuda::rdma_proxy::{RdmaMailbox, RdmaRingHandshake};
 use cuda::runtime::{
@@ -1081,5 +1082,238 @@ fn rdma_two_node_spark_bench() -> Result<()> {
         eprintln!("[bench] 2-Spark RdmaMailbox 16B one-way latency: {:.2} us", mb_oneway_us);
     }
 
+    Ok(())
+}
+
+#[test]
+fn glimmer_tp_rdma() -> Result<()> {
+    let Some((_lib, rails)) = require_cuda_and_rdma("glimmer_tp_rdma") else {
+        return Ok(());
+    };
+    eprintln!(
+        "[test] glimmer_tp_rdma over {} rail(s): {:?}",
+        rails.len(),
+        rails.iter().map(|r| &r.dev_name).collect::<Vec<_>>()
+    );
+
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+
+    let small_slot_elems = 16 * 4096; // 65_536 f32 elems (256 KiB per slot)
+    let bulk_slot_elems = 1024 * 4096; // 4_194_304 bf16 elems (8 MiB per slot)
+    let syncs_per_step = 64;
+
+    let (tx01, rx01) = mpsc::channel::<RdmaRingHandshake>();
+    let (tx10, rx10) = mpsc::channel::<RdmaRingHandshake>();
+    let ctx0 = ctx.clone();
+    let ctx1 = ctx.clone();
+    let (comm0, mb0, comm1, mb1) = std::thread::scope(|s| -> Result<_> {
+        let h1 = s.spawn(move || {
+            GlimmerTpComm::open_rdma(&ctx1, 1, small_slot_elems, bulk_slot_elems, syncs_per_step, |hs1| {
+                tx10.send(hs1).map_err(|e| anyhow::anyhow!("send hs1: {e}"))?;
+                rx01.recv().map_err(|e| anyhow::anyhow!("recv hs0: {e}"))
+            })
+        });
+        let r0 = GlimmerTpComm::open_rdma(&ctx0, 0, small_slot_elems, bulk_slot_elems, syncs_per_step, |hs0| {
+            tx01.send(hs0).map_err(|e| anyhow::anyhow!("send hs0: {e}"))?;
+            rx10.recv().map_err(|e| anyhow::anyhow!("recv hs1: {e}"))
+        })?;
+        let r1 = h1.join().map_err(|_| anyhow::anyhow!("rank1 open_rdma panicked"))??;
+        Ok((r0.0, r0.1, r1.0, r1.1))
+    })?;
+    assert!(comm0.is_rdma && comm1.is_rdma);
+
+    let s0 = Stream::new(&ctx, 0)?;
+    let s1 = Stream::new(&ctx, 0)?;
+    let ep0 = &comm0.endpoints[0];
+    let ep1 = &comm1.endpoints[1];
+
+    // 1) tpn_push_sum_f32 (small single-rail + >32KiB dual-rail + odd dual-rail byte length)
+    let f32_shapes: &[(usize, usize)] = &[(1, 1024), (4, 4096), (3, 2731)];
+    for (idx, &(rows, hidden)) in f32_shapes.iter().enumerate() {
+        let n = rows * hidden;
+        let x0: Vec<f32> = (0..n).map(|i| ((i * 13 + idx * 7) % 199) as f32 * 0.01 - 1.0).collect();
+        let x1: Vec<f32> = (0..n).map(|i| ((i * 29 + idx * 5) % 193) as f32 * 0.01 - 1.0).collect();
+        let d_in0 = DeviceBuffer::alloc(&ctx, n * 4)?;
+        let d_in1 = DeviceBuffer::alloc(&ctx, n * 4)?;
+        let d_out0 = DeviceBuffer::alloc(&ctx, n * 4)?;
+        let d_out1 = DeviceBuffer::alloc(&ctx, n * 4)?;
+        d_in0.write(0, bytemuck::cast_slice(&x0))?;
+        d_in1.write(0, bytemuck::cast_slice(&x1))?;
+        comm0.wake_rdma();
+        comm1.wake_rdma();
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<()> {
+                ep1.begin_step(&kernels, &s1)?;
+                ep1.allreduce_f32(&kernels, &s1, (idx as i32) & 3, d_in1.ptr(), d_out1.ptr(), rows, hidden)?;
+                s1.synchronize()
+            });
+            ep0.begin_step(&kernels, &s0)?;
+            ep0.allreduce_f32(&kernels, &s0, (idx as i32) & 3, d_in0.ptr(), d_out0.ptr(), rows, hidden)?;
+            s0.synchronize()?;
+            h1.join().unwrap()
+        })?;
+        let mut o0 = vec![0f32; n];
+        let mut o1 = vec![0f32; n];
+        d_out0.read(0, bytemuck::cast_slice_mut(&mut o0))?;
+        d_out1.read(0, bytemuck::cast_slice_mut(&mut o1))?;
+        for i in 0..n {
+            let exp = x0[i] + x1[i];
+            assert!((o0[i] - exp).abs() < 1e-5, "f32 r0 mismatch at {i}: {} vs {exp}", o0[i]);
+            assert!((o1[i] - exp).abs() < 1e-5, "f32 r1 mismatch at {i}: {} vs {exp}", o1[i]);
+        }
+    }
+
+    // 2) tpn_push_sum_bf16 (small single-rail, odd dual-rail) + bulk FP8 DMA (tpn_bulk_release_wait, >96 KiB)
+    let bf16_shapes: &[(usize, usize, bool)] = &[
+        (1, 4096, false),   // 8 KiB single-rail push_sum_bf16
+        (5, 3277, false),   // 32770 B odd dual-rail push_sum_bf16 (not %32 -> stays push_sum_bf16)
+        (64, 4096, true),   // 512 KiB bf16 -> 272 KiB packed FP8 dual-rail tpn_bulk_release_wait
+        (97, 1024, true),   // odd-row 97*1024 = 99328 elems -> 105536 B FP8 packed dual-rail
+    ];
+    for (idx, &(rows, hidden, is_fp8)) in bf16_shapes.iter().enumerate() {
+        let n = rows * hidden;
+        let x0: Vec<f32> = (0..n).map(|i| (((i * 17 + idx) % 211) as f32 - 105.0) * 0.02).collect();
+        let x1: Vec<f32> = (0..n).map(|i| (((i * 23 + idx) % 223) as f32 - 111.0) * 0.02).collect();
+        let d_in0 = DeviceBuffer::alloc(&ctx, n * 2)?;
+        let d_in1 = DeviceBuffer::alloc(&ctx, n * 2)?;
+        let d_out0 = DeviceBuffer::alloc(&ctx, n * 4)?;
+        let d_out1 = DeviceBuffer::alloc(&ctx, n * 4)?;
+        d_in0.write(0, &to_bf16_bytes(&x0))?;
+        d_in1.write(0, &to_bf16_bytes(&x1))?;
+        comm0.wake_rdma();
+        comm1.wake_rdma();
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<()> {
+                ep1.begin_step(&kernels, &s1)?;
+                ep1.allreduce_bf16(&kernels, &s1, (idx as i32) & 3, d_in1.ptr(), d_out1.ptr(), rows, hidden)?;
+                s1.synchronize()
+            });
+            ep0.begin_step(&kernels, &s0)?;
+            ep0.allreduce_bf16(&kernels, &s0, (idx as i32) & 3, d_in0.ptr(), d_out0.ptr(), rows, hidden)?;
+            s0.synchronize()?;
+            h1.join().unwrap()
+        })?;
+        let mut o0 = vec![0f32; n];
+        let mut o1 = vec![0f32; n];
+        d_out0.read(0, bytemuck::cast_slice_mut(&mut o0))?;
+        d_out1.read(0, bytemuck::cast_slice_mut(&mut o1))?;
+        let tol = if is_fp8 { 0.25 } else { 1e-4 };
+        for i in 0..n {
+            let exp = bf16::from_f32(x0[i]).to_f32() + bf16::from_f32(x1[i]).to_f32();
+            assert!((o0[i] - exp).abs() <= tol, "bf16(fp8={is_fp8}) r0 mismatch at {i}: {} vs {exp}", o0[i]);
+            assert!((o1[i] - exp).abs() <= tol, "bf16(fp8={is_fp8}) r1 mismatch at {i}: {} vs {exp}", o1[i]);
+        }
+    }
+
+    // 3) tpn_vocab_argmax (region_id = 1)
+    let rows = 16usize;
+    let local_vocab = 2048usize;
+    let full_vocab = local_vocab * 2;
+    let mut logits0 = vec![-10.0f32; rows * local_vocab];
+    let mut logits1 = vec![-10.0f32; rows * local_vocab];
+    let mut expected_toks = vec![0i32; rows];
+    for r in 0..rows {
+        if r % 2 == 0 {
+            let c = (r * 73 + 11) % local_vocab;
+            logits0[r * local_vocab + c] = 5.0;
+            logits1[r * local_vocab + ((c + 5) % local_vocab)] = 2.0;
+            expected_toks[r] = c as i32;
+        } else {
+            let c = (r * 97 + 19) % local_vocab;
+            logits0[r * local_vocab + ((c + 3) % local_vocab)] = 2.0;
+            logits1[r * local_vocab + c] = 7.5;
+            expected_toks[r] = (local_vocab + c) as i32;
+        }
+    }
+    let d_l0 = DeviceBuffer::alloc(&ctx, logits0.len() * 4)?;
+    let d_l1 = DeviceBuffer::alloc(&ctx, logits1.len() * 4)?;
+    let d_t0 = DeviceBuffer::alloc(&ctx, rows * 4)?;
+    let d_t1 = DeviceBuffer::alloc(&ctx, rows * 4)?;
+    d_l0.write(0, bytemuck::cast_slice(&logits0))?;
+    d_l1.write(0, bytemuck::cast_slice(&logits1))?;
+    std::thread::scope(|scope| -> Result<()> {
+        let h1 = scope.spawn(|| -> Result<()> {
+            ep1.begin_step(&kernels, &s1)?;
+            ep1.vocab_argmax(&kernels, &s1, 0, d_l1.ptr(), d_t1.ptr(), rows, local_vocab, local_vocab, full_vocab)?;
+            s1.synchronize()
+        });
+        ep0.begin_step(&kernels, &s0)?;
+        ep0.vocab_argmax(&kernels, &s0, 0, d_l0.ptr(), d_t0.ptr(), rows, local_vocab, 0, full_vocab)?;
+        s0.synchronize()?;
+        h1.join().unwrap()
+    })?;
+    let mut got0 = vec![0i32; rows];
+    let mut got1 = vec![0i32; rows];
+    d_t0.read(0, bytemuck::cast_slice_mut(&mut got0))?;
+    d_t1.read(0, bytemuck::cast_slice_mut(&mut got1))?;
+    assert_eq!(got0, expected_toks, "tpn_vocab_argmax rank0 mismatch");
+    assert_eq!(got1, expected_toks, "tpn_vocab_argmax rank1 mismatch");
+
+    // 3b) tpn_vocab_argmax_parts (region_id = 1, 64 partials/row)
+    let np = 64usize;
+    let mut pv0 = vec![-10.0f32; rows * np];
+    let mut pi0 = vec![0i32; rows * np];
+    let mut pv1 = vec![-10.0f32; rows * np];
+    let mut pi1 = vec![0i32; rows * np];
+    for r in 0..rows {
+        let p = r % np;
+        if r % 2 == 0 {
+            pv0[r * np + p] = 6.0;
+            pi0[r * np + p] = expected_toks[r];
+            pv1[r * np + p] = 1.0;
+            pi1[r * np + p] = 3;
+        } else {
+            pv0[r * np + p] = 1.0;
+            pi0[r * np + p] = 5;
+            pv1[r * np + p] = 8.0;
+            pi1[r * np + p] = expected_toks[r] - local_vocab as i32;
+        }
+    }
+    let d_pv0 = DeviceBuffer::alloc(&ctx, pv0.len() * 4)?;
+    let d_pi0 = DeviceBuffer::alloc(&ctx, pi0.len() * 4)?;
+    let d_pv1 = DeviceBuffer::alloc(&ctx, pv1.len() * 4)?;
+    let d_pi1 = DeviceBuffer::alloc(&ctx, pi1.len() * 4)?;
+    d_pv0.write(0, bytemuck::cast_slice(&pv0))?;
+    d_pi0.write(0, bytemuck::cast_slice(&pi0))?;
+    d_pv1.write(0, bytemuck::cast_slice(&pv1))?;
+    d_pi1.write(0, bytemuck::cast_slice(&pi1))?;
+    std::thread::scope(|scope| -> Result<()> {
+        let h1 = scope.spawn(|| -> Result<()> {
+            ep1.begin_step(&kernels, &s1)?;
+            ep1.vocab_argmax_parts(&kernels, &s1, 1, d_pv1.ptr(), d_pi1.ptr(), d_t1.ptr(), rows, np, local_vocab, local_vocab, full_vocab)?;
+            s1.synchronize()
+        });
+        ep0.begin_step(&kernels, &s0)?;
+        ep0.vocab_argmax_parts(&kernels, &s0, 1, d_pv0.ptr(), d_pi0.ptr(), d_t0.ptr(), rows, np, local_vocab, 0, full_vocab)?;
+        s0.synchronize()?;
+        h1.join().unwrap()
+    })?;
+    d_t0.read(0, bytemuck::cast_slice_mut(&mut got0))?;
+    d_t1.read(0, bytemuck::cast_slice_mut(&mut got1))?;
+    assert_eq!(got0, expected_toks, "tpn_vocab_argmax_parts rank0 mismatch");
+    assert_eq!(got1, expected_toks, "tpn_vocab_argmax_parts rank1 mismatch");
+
+    // 4) RdmaMailbox ping-pong sanity
+    mb0.send_bytes(1, b"glimmer-ok")?;
+    assert_eq!(mb1.recv_bytes(1).context("mb1 recv failed")?, b"glimmer-ok");
+
+    // 5) UINT64_MAX abort unblocks a spinning tpn_push_sum_bf16 on Rank 0 within < 50 ms
+    let n_ab = 4096usize;
+    let d_ab_in = DeviceBuffer::alloc(&ctx, n_ab * 2)?;
+    let d_ab_out = DeviceBuffer::alloc(&ctx, n_ab * 4)?;
+    d_ab_in.zero()?;
+    d_ab_out.zero()?;
+    ep0.begin_step(&kernels, &s0)?;
+    ep0.allreduce_bf16(&kernels, &s0, 1, d_ab_in.ptr(), d_ab_out.ptr(), 1, n_ab)?;
+    std::thread::sleep(Duration::from_millis(5));
+    let t0 = Instant::now();
+    comm0.abort_rdma();
+    s0.synchronize()?;
+    let abort_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(abort_ms < 50.0, "GlimmerTpComm RDMA abort took {abort_ms:.2} ms (limit 50 ms)");
+    assert!(comm0.is_rdma_aborted());
+    eprintln!("[test] glimmer_tp_rdma PASSED (abort unblocked in {abort_ms:.2} ms)");
     Ok(())
 }

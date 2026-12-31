@@ -52,7 +52,7 @@ fn open_sidecar(g: &Gguf, path: &Path) -> Result<Sidecar> {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: perf_nemotron --model <MODEL.gguf> [--mtp <MTP.gguf> | --no-mtp] [--ctx 8192] [--chunk 512] [--tp 1|2] [--devices 0,1] [--pp 512] [--n-gen 128] [--device N] [--vulkan] [--prompt TEXT] [--check-cpu-parity] [--verify-mtp-parity] [--ppl FILE] [--max-ppl-tokens 512]"
+        "Usage: perf_nemotron --model <MODEL.gguf> [--mtp <MTP.gguf> | --no-mtp] [--ctx 8192] [--chunk 512] [--tp 1|2] [--devices 0,1] [--peer host[:port]] [--pp 512] [--n-gen 128] [--device N] [--vulkan] [--prompt TEXT] [--check-cpu-parity] [--verify-mtp-parity] [--ppl FILE] [--max-ppl-tokens 512]"
     );
     std::process::exit(2);
 }
@@ -74,6 +74,7 @@ fn run_cuda(
     device_ord: Option<usize>,
     tp_size: usize,
     devices_spec: Option<&str>,
+    peer_spec: Option<&cuda::cluster::PeerSpec>,
     prompt_arg: Option<&str>,
     ppl_file: Option<&str>,
     max_ppl: usize,
@@ -81,7 +82,19 @@ fn run_cuda(
     verify_mtp: bool,
     t_load: Instant,
 ) -> Result<()> {
-    let mut rt = if tp_size > 1 {
+    let mut rt = if let Some(peer) = peer_spec {
+        let dev0 = cuda::runtime::Device::get(device_ord.unwrap_or(0))?;
+        cuda::NemotronHRunner::open_cluster(
+            dev0,
+            g,
+            sc,
+            ctx as usize,
+            chunk,
+            ext_mtp.map(|(mg, msc)| (mg, msc)),
+            use_spec,
+            peer,
+        )?
+    } else if tp_size > 1 {
         anyhow::ensure!(tp_size == 2, "perf_nemotron supports --tp 1 or --tp 2");
         let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
         let devs: [cuda::runtime::Device; 2] = devs.try_into().map_err(|_| anyhow::anyhow!("--tp 2 requires 2 CUDA devices"))?;
@@ -309,7 +322,18 @@ fn main() -> Result<()> {
     let max_ppl = flag_u("--max-ppl-tokens", 512);
     let check_cpu = has("--check-cpu-parity");
     let verify_mtp = has("--verify-mtp-parity");
-    let tp_size: usize = flag_s("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let peer_raw = flag_s("--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let tp_size: usize = if peer_raw.is_some() {
+        let t = flag_s("--tp").and_then(|s| s.parse().ok()).unwrap_or(2);
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        flag_s("--tp").and_then(|s| s.parse().ok()).unwrap_or(1)
+    };
     let devices_spec = flag_s("--devices");
 
     let t_load = Instant::now();
@@ -338,8 +362,25 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "cuda")]
     if !force_vulkan && (!cfg!(feature = "vulkan") || cuda::runtime::has_cuda_gpu()) {
+        let peer_spec = peer_raw
+            .as_deref()
+            .map(cuda::cluster::PeerSpec::parse)
+            .transpose()?;
+        if peer_spec.is_some()
+            && std::env::var("LUNATIC_PEER_BIN")
+                .ok()
+                .map_or(true, |v| v.trim().is_empty())
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                let sib = exe.with_file_name("lunatic-local");
+                if sib.is_file() {
+                    unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+                }
+            }
+        }
+        let local_tp = if peer_spec.is_some() { 1 } else { tp_size.max(1) };
         let cuda_chunk = chunk_opt.unwrap_or_else(|| {
-            let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec.as_deref());
+            let vram0 = cuda::runtime::min_device_total_vram_bytes(local_tp, devices_spec.as_deref());
             if vram0 >= 40 * (1usize << 30) { 2048 } else { 512 }
         });
         return run_cuda(
@@ -357,6 +398,7 @@ fn main() -> Result<()> {
             device_ord,
             tp_size,
             devices_spec.as_deref(),
+            peer_spec.as_ref(),
             prompt_arg.as_deref(),
             ppl_file.as_deref(),
             max_ppl,

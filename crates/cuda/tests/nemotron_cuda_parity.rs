@@ -830,3 +830,246 @@ fn nh_moe_up_relu2_nvfp4_sm120_matches_batch_reference() {
         &sm_out[..8]
     );
 }
+
+#[test]
+fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
+    if !cuda::runtime::has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] nemotron_h_cluster_rdma_tp2_matches_tp1: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    let Some(dev) = test_device() else { return Ok(()); };
+
+    // Build a 3-layer (`mamba`, `attention`, `mlp`) + inline MTP (`nextn`) toy `nemotron_h` GGUF
+    // satisfying NemotronHCuda TP=2 constraints (`hd=128`, `d_state=128`, `d_conv=4`, `vocab%64==0`).
+    fn put_s(v: &mut Vec<u8>, s: &str) {
+        v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        v.extend_from_slice(s.as_bytes());
+    }
+    fn kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
+        put_s(v, k);
+        v.extend_from_slice(&8u32.to_le_bytes());
+        put_s(v, val);
+    }
+    fn kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
+        put_s(v, k);
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&val.to_le_bytes());
+    }
+    fn kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
+        put_s(v, k);
+        v.extend_from_slice(&6u32.to_le_bytes());
+        v.extend_from_slice(&val.to_le_bytes());
+    }
+    fn kv_str_arr(v: &mut Vec<u8>, k: &str, vals: &[&str]) {
+        put_s(v, k);
+        v.extend_from_slice(&9u32.to_le_bytes());
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            put_s(v, s);
+        }
+    }
+    fn f32_b(xs: &[f32]) -> Vec<u8> {
+        bytemuck::cast_slice(xs).to_vec()
+    }
+    fn q8_mat(ne: usize, seed: u64, scale: f32) -> Vec<u8> {
+        assert_eq!(ne % 32, 0);
+        let xs = det_f32(seed, ne, scale);
+        let mut out = Vec::with_capacity((ne / 32) * 34);
+        for blk in xs.chunks_exact(32) {
+            let amax = blk.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for &x in blk {
+                out.push((x * id).round().clamp(-127.0, 127.0) as i8 as u8);
+            }
+        }
+        out
+    }
+
+    let e = 256u64;
+    let vocab = 512u64;
+    let n_ff = 512u64;
+    let n_head = 4u64;
+    let n_kv = 2u64;
+    let hd = 128u64;
+    let n_head_ssm = 8u64;
+    let hd_ssm = 64u64;
+    let d_inner = n_head_ssm * hd_ssm; // 512
+    let d_state = 128u64;
+    let n_grp = 2u64;
+    let d_xbc = d_inner + 2 * n_grp * d_state; // 1024
+    let d_in = d_inner + d_xbc + n_head_ssm;   // 1544
+    let norm_vec = |seed: u64, n: usize| -> Vec<u8> {
+        let v: Vec<f32> = det_f32(seed, n, 0.1).into_iter().map(|x| x + 1.0).collect();
+        f32_b(&v)
+    };
+
+    // (name, dims, ggml_ty: 0=F32, 8=Q8_0, bytes)
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    tensors.push(("token_embd.weight".into(), vec![e, vocab], 0, f32_b(&det_f32(100, (e * vocab) as usize, 0.4))));
+
+    // Layer 0: Mamba-2
+    tensors.push(("blk.0.attn_norm.weight".into(), vec![e], 0, norm_vec(201, e as usize)));
+    tensors.push(("blk.0.ssm_in.weight".into(), vec![e, d_in], 8, q8_mat((e * d_in) as usize, 202, 0.08)));
+    tensors.push(("blk.0.ssm_conv1d.weight".into(), vec![4, d_xbc], 0, f32_b(&det_f32(203, (4 * d_xbc) as usize, 0.2))));
+    tensors.push(("blk.0.ssm_conv1d.bias".into(), vec![d_xbc], 0, f32_b(&det_f32(204, d_xbc as usize, 0.05))));
+    tensors.push(("blk.0.ssm_dt.bias".into(), vec![n_head_ssm], 0, f32_b(&vec![-0.5f32; n_head_ssm as usize])));
+    tensors.push(("blk.0.ssm_a".into(), vec![n_head_ssm], 0, f32_b(&vec![-1.2f32; n_head_ssm as usize])));
+    tensors.push(("blk.0.ssm_d".into(), vec![n_head_ssm], 0, f32_b(&vec![0.5f32; n_head_ssm as usize])));
+    tensors.push(("blk.0.ssm_norm.weight".into(), vec![d_inner], 0, norm_vec(208, d_inner as usize)));
+    tensors.push(("blk.0.ssm_out.weight".into(), vec![d_inner, e], 8, q8_mat((d_inner * e) as usize, 209, 0.08)));
+
+    // Layer 1: Attention
+    tensors.push(("blk.1.attn_norm.weight".into(), vec![e], 0, norm_vec(301, e as usize)));
+    tensors.push(("blk.1.attn_q.weight".into(), vec![e, n_head * hd], 8, q8_mat((e * n_head * hd) as usize, 302, 0.08)));
+    tensors.push(("blk.1.attn_k.weight".into(), vec![e, n_kv * hd], 8, q8_mat((e * n_kv * hd) as usize, 303, 0.08)));
+    tensors.push(("blk.1.attn_v.weight".into(), vec![e, n_kv * hd], 8, q8_mat((e * n_kv * hd) as usize, 304, 0.08)));
+    tensors.push(("blk.1.attn_output.weight".into(), vec![n_head * hd, e], 8, q8_mat((n_head * hd * e) as usize, 305, 0.08)));
+
+    // Layer 2: Dense MLP
+    tensors.push(("blk.2.attn_norm.weight".into(), vec![e], 0, norm_vec(401, e as usize)));
+    tensors.push(("blk.2.ffn_up.weight".into(), vec![e, n_ff], 8, q8_mat((e * n_ff) as usize, 402, 0.08)));
+    tensors.push(("blk.2.ffn_down.weight".into(), vec![n_ff, e], 8, q8_mat((n_ff * e) as usize, 403, 0.08)));
+
+    // Layer 3: Inline MTP (nextn)
+    tensors.push(("blk.3.nextn.enorm.weight".into(), vec![e], 0, norm_vec(501, e as usize)));
+    tensors.push(("blk.3.nextn.hnorm.weight".into(), vec![e], 0, norm_vec(502, e as usize)));
+    tensors.push(("blk.3.nextn.eh_proj.weight".into(), vec![2 * e, e], 8, q8_mat((2 * e * e) as usize, 503, 0.08)));
+    tensors.push(("blk.3.attn_norm.weight".into(), vec![e], 0, norm_vec(504, e as usize)));
+    tensors.push(("blk.3.attn_q.weight".into(), vec![e, n_head * hd], 8, q8_mat((e * n_head * hd) as usize, 505, 0.08)));
+    tensors.push(("blk.3.attn_k.weight".into(), vec![e, n_kv * hd], 8, q8_mat((e * n_kv * hd) as usize, 506, 0.08)));
+    tensors.push(("blk.3.attn_v.weight".into(), vec![e, n_kv * hd], 8, q8_mat((e * n_kv * hd) as usize, 507, 0.08)));
+    tensors.push(("blk.3.attn_output.weight".into(), vec![n_head * hd, e], 8, q8_mat((n_head * hd * e) as usize, 508, 0.08)));
+    tensors.push(("blk.3.post_attention_norm.weight".into(), vec![e], 0, norm_vec(509, e as usize)));
+    tensors.push(("blk.3.ffn_up.weight".into(), vec![e, n_ff], 8, q8_mat((e * n_ff) as usize, 510, 0.08)));
+    tensors.push(("blk.3.ffn_down.weight".into(), vec![n_ff, e], 8, q8_mat((n_ff * e) as usize, 511, 0.08)));
+    tensors.push(("blk.3.nextn.shared_head_norm.weight".into(), vec![e], 0, norm_vec(512, e as usize)));
+
+    tensors.push(("output_norm.weight".into(), vec![e], 0, norm_vec(601, e as usize)));
+    tensors.push(("output.weight".into(), vec![e, vocab], 8, q8_mat((e * vocab) as usize, 602, 0.12)));
+
+    let mut kv = Vec::new();
+    let mut n_kv_ent = 0u64;
+    let align = 32usize;
+    kv_u32(&mut kv, "general.alignment", align as u32); n_kv_ent += 1;
+    kv_str(&mut kv, "general.architecture", "nemotron_h"); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.block_count", 4); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.embedding_length", e as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.vocab_size", vocab as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.context_length", 1024); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.attention.head_count", n_head as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.attention.head_count_kv", n_kv as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.attention.key_length", hd as u32); n_kv_ent += 1;
+    kv_f32(&mut kv, "nemotron_h.attention.layer_norm_rms_epsilon", 1e-5); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.feed_forward_length", n_ff as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.ssm.inner_size", d_inner as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.ssm.state_size", d_state as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.ssm.group_count", n_grp as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.ssm.time_step_rank", n_head_ssm as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.ssm.head_dim", hd_ssm as u32); n_kv_ent += 1;
+    kv_u32(&mut kv, "nemotron_h.ssm.conv_kernel", 4); n_kv_ent += 1;
+    kv_str_arr(&mut kv, "nemotron_h.hybrid.layer_type", &["mamba", "attention", "mlp", "nextn"]); n_kv_ent += 1;
+
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_nemotron_h_cluster.gguf");
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&n_kv_ent.to_le_bytes());
+        buf.extend_from_slice(&kv);
+        let mut rel_off = 0u64;
+        for (name, dims, ty, data) in &tensors {
+            put_s(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&rel_off.to_le_bytes());
+            rel_off += data.len().next_multiple_of(align) as u64;
+        }
+        let pad = buf.len().next_multiple_of(align) - buf.len();
+        buf.resize(buf.len() + pad, 0);
+        for (_, _, _, data) in &tensors {
+            buf.extend_from_slice(data);
+            let p = data.len().next_multiple_of(align) - data.len();
+            buf.resize(buf.len() + p, 0);
+        }
+        std::fs::write(&gguf_path, &buf)?;
+    }
+
+    let g = gguf::Gguf::open(&gguf_path)?;
+    let sc_path = gguf_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let prompt: Vec<u32> = vec![3, 7, 15, 29, 41, 63, 97, 131];
+    let mut tp1 = cuda::NemotronHRunner::open_default(&g, &sc, 256, 64, None, true, Some(dev.ordinal()))?;
+    let (l1, _) = tp1.eval_logits(&prompt)?;
+    let (bat1, _) = tp1.eval_logits_batch(&prompt[..4], &[&prompt[4..6], &prompt[6..8]])?;
+    tp1.reset()?;
+    let (ref_gen, _) = tp1.generate_stream(&prompt, 12, None, true, &mut |_| true)?;
+    drop(tp1);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let worker = std::thread::spawn(move || {
+        cuda::engine::run_cluster_worker_with_listener(listener, true, dev.ordinal())
+    });
+    let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+    let mut eng = cuda::NemotronHRunner::open_cluster(dev, &g, &sc, 256, 64, None, true, &peer)?;
+    assert!(eng.is_cluster());
+    assert!(eng.has_mtp);
+
+    let (l2, _) = eng.eval_logits(&prompt)?;
+    let cos = cosine(&l1, &l2);
+    assert!(cos > 0.999, "Nemotron-H cluster eval_logits cos={cos:.6}");
+
+    let (bat2, _) = eng.eval_logits_batch(&prompt[..4], &[&prompt[4..6], &prompt[6..8]])?;
+    assert_eq!(bat2.len(), 2);
+    for q in 0..2 {
+        let c = cosine(&bat1[q], &bat2[q]);
+        assert!(c > 0.999, "Nemotron-H cluster eval_logits_batch[{q}] cos={c:.6}");
+    }
+
+    // Greedy MTP generation over RDMA TP=2 vs plain M=1 and TP=1
+    eng.reset()?;
+    let (mtp_gen, _) = eng.generate_stream(&prompt, 12, None, true, &mut |_| true)?;
+    eng.reset()?;
+    let (plain_gen, _) = eng.generate_stream(&prompt, 12, None, false, &mut |_| true)?;
+    assert_eq!(mtp_gen, plain_gen, "Nemotron-H cluster MTP vs plain mismatch");
+    assert_eq!(plain_gen, ref_gen, "Nemotron-H cluster greedy vs TP=1 mismatch");
+
+    // Sampled replay determinism + SharedVocabGather::ClusterMaster/Worker
+    let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 32, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+    eng.reset()?;
+    let (sa, _) = eng.generate_stream(&prompt, 8, Some((&scfg, 42)), false, &mut |_| true)?;
+    eng.reset()?;
+    let (sb, _) = eng.generate_stream(&prompt, 8, Some((&scfg, 42)), false, &mut |_| true)?;
+    assert_eq!(sa, sb, "Nemotron-H cluster sampled replay diverged");
+
+    // Early client cancel must unblock Rank 1 via TpTokenGate without desync
+    eng.reset()?;
+    let mut seen = 0usize;
+    let (short_out, _) = eng.generate_stream(&prompt, 12, None, true, &mut |_| {
+        seen += 1;
+        seen < 4
+    })?;
+    assert_eq!(short_out, ref_gen[..4]);
+
+    eng.reset()?;
+    let (after_cancel, _) = eng.generate_stream(&prompt, 6, None, true, &mut |_| true)?;
+    assert_eq!(after_cancel, ref_gen[..6]);
+
+    eng.shutdown_cluster();
+    drop(eng);
+    worker.join().expect("nemotron-h worker join")?;
+    Ok(())
+}

@@ -90,7 +90,34 @@ fn main() -> anyhow::Result<()> {
             ctx = ctx.max(max_dc + n_gen.max(64) + 512);
         }
     }
-    let tp = get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1);
+    let peer_raw = get("--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let peer_spec = peer_raw
+        .as_deref()
+        .map(cuda::cluster::PeerSpec::parse)
+        .transpose()?;
+    if peer_spec.is_some()
+        && std::env::var("LUNATIC_PEER_BIN")
+            .ok()
+            .map_or(true, |v| v.trim().is_empty())
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let sib = exe.with_file_name("lunatic-local");
+            if sib.is_file() {
+                unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+            }
+        }
+    }
+    let tp = if peer_spec.is_some() {
+        let t = get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(2);
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1)
+    };
 
     let sample_cfg = CudaSampleCfg {
         temp: 0.6,
@@ -157,20 +184,41 @@ fn main() -> anyhow::Result<()> {
     };
 
     let init_n_draft = if verify_spec && n_draft == 0 { 15 } else { n_draft };
-    let mut eng = GlimmerCuda::open_with_tp(
-        &g,
-        &sc,
-        ctx,
-        chunk,
-        kv_bf16,
-        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
-        init_n_draft,
-        tp,
-        get("--devices").as_deref(),
-    )?;
-    if is_hf_dir {
-        eng.load_hf_input_scales(&model_path);
-    }
+    let mut eng = if let Some(ref peer) = peer_spec {
+        let ord = get("--devices")
+            .as_deref()
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        GlimmerCuda::open_cluster(
+            peer,
+            &model_path,
+            bf16,
+            &g,
+            &sc,
+            ctx,
+            chunk,
+            kv_bf16,
+            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+            init_n_draft,
+            ord,
+        )?
+    } else {
+        let mut e = GlimmerCuda::open_with_tp(
+            &g,
+            &sc,
+            ctx,
+            chunk,
+            kv_bf16,
+            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+            init_n_draft,
+            tp,
+            get("--devices").as_deref(),
+        )?;
+        if is_hf_dir {
+            e.load_hf_input_scales(&model_path);
+        }
+        e
+    };
     eprintln!(
         "Loaded {} in {:.2}s | ctx={} chunk={} VRAM={:.2} GiB",
         eng.backend_summary(),

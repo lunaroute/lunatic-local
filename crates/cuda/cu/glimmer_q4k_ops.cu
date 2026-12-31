@@ -100,6 +100,9 @@ static_assert(sizeof(GlimmerPostArgs) == 96, "GlimmerPostArgs ABI mismatch");
 static_assert(sizeof(GlimmerTpArgs) == 104, "GlimmerTpArgs ABI mismatch");
 
 #define GLIMMER_TP_SLOTS 4
+// Descriptor word index inside each 128B (16 x uint64_t) flag slot (byte offset 56, matching
+// `RDMA_FLAG_DESC_BYTE_OFF` in `rdma_proxy.rs` and `TP2_FLAG_DESC_WORD` in `tp_comm.cu`).
+#define GL_TP_FLAG_DESC_WORD 7
 static const float GL_LOG2E = 1.4426950408889634074f;
 
 struct GlimmerTpState {
@@ -1043,6 +1046,29 @@ LF_DEV void gl_tp_st_release_sys_u64(uint64_t* p, uint64_t v) {
 #endif
 }
 
+// Writes the 64-bit RDMA proxy descriptor into `own_flag[GL_TP_FLAG_DESC_WORD]` (word [7],
+// byte offset 56) immediately before releasing `own_flag[0] = seq` when `n_ranks == 2`.
+// Layout: bits [63:56] = region_id (0=inbox, 1=pkt, 2=bulk, 3=flag_only),
+//         bits [55:32] = byte_off (0), bits [31:0] = byte_len.
+LF_DEV void gl_tp_release_desc(
+    uint64_t* own_flag,
+    uint64_t seq,
+    int n_ranks,
+    uint32_t region_id,
+    uint32_t byte_len
+) {
+    if (n_ranks == 2) {
+        uint64_t desc = ((uint64_t)(region_id & 0xFFu) << 56) | (uint64_t)byte_len;
+#if LF_ARCH >= 700
+        asm volatile("st.global.wt.u64 [%0], %1;"
+                     :: "l"(own_flag + GL_TP_FLAG_DESC_WORD), "l"(desc) : "memory");
+#else
+        *(volatile uint64_t*)(own_flag + GL_TP_FLAG_DESC_WORD) = desc;
+#endif
+    }
+    gl_tp_st_release_sys_u64(own_flag, seq);
+}
+
 LF_DEV void gl_tp_st_release_gpu(uint64_t* p, uint64_t v) {
 #if LF_ARCH >= 700
     asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
@@ -1088,6 +1114,7 @@ LF_DEV uint4* gl_tp_pkt_ptr(const GlimmerTpArgs& a, int slot, int rank, int row)
 
 // 6: N-rank (N in {2,4}) posted-write F32 AllReduce. grid = [ctas (<=16), 1, 1], block = [256, 1, 1].
 LF_KERNEL(tpn_push_sum_f32, GlimmerTpArgs) {
+    __shared__ uint32_t s_aborted;
     lf_pdl_wait();
     GlimmerTpState* st = (GlimmerTpState*)a.state;
     int total = a.rows * a.hidden;
@@ -1115,10 +1142,11 @@ LF_KERNEL(tpn_push_sum_f32, GlimmerTpArgs) {
     }
 
     __syncthreads();
+    uint32_t byte_len = (uint32_t)total * 4u;
     if (gridDim.x == 1) {
         __threadfence_system();
         if (tid == 0) {
-            gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+            gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 0u, byte_len);
         }
     } else {
         __threadfence_system();
@@ -1127,26 +1155,33 @@ LF_KERNEL(tpn_push_sum_f32, GlimmerTpArgs) {
             if (prev + 1u == gridDim.x) {
                 st->cta_arrive[slot] = 0u;
                 __threadfence_system();
-                gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+                gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 0u, byte_len);
             }
         }
     }
 
     if (tid == 0) {
+        uint64_t f = seq;
         if (gridDim.x == 1 || blockIdx.x == 0) {
+            uint32_t ab = 0u;
             for (int src = 0; src < a.n_ranks; ++src) {
                 if (src == a.rank) continue;
                 const uint64_t* fl = gl_tp_flag_ptr(a, slot, src);
-                while (gl_tp_ld_acquire_sys_u64(fl) < seq) {}
+                uint64_t v;
+                while ((v = gl_tp_ld_acquire_sys_u64(fl)) < seq) {}
+                if (v == UINT64_MAX) { ab = 1u; break; }
             }
+            f = ab ? UINT64_MAX : seq;
             if (gridDim.x > 1) {
-                gl_tp_st_release_gpu(&st->cta_done_seq[slot], seq);
+                gl_tp_st_release_gpu(&st->cta_done_seq[slot], f);
             }
         } else {
-            while (gl_tp_ld_acquire_gpu(&st->cta_done_seq[slot]) < seq) {}
+            while ((f = gl_tp_ld_acquire_gpu(&st->cta_done_seq[slot])) < seq) {}
         }
+        s_aborted = (f == UINT64_MAX) ? 1u : 0u;
     }
     __syncthreads();
+    if (s_aborted) { lf_pdl_launch(); return; }
 
     float4* out4 = (float4*)a.sum_out;
     for (int i4 = gtid; i4 < n4; i4 += gstride) {
@@ -1175,6 +1210,7 @@ LF_KERNEL(tpn_push_sum_f32, GlimmerTpArgs) {
 // 6b: N-rank posted-write BF16-partial AllReduce (bulk prefill path, 2 B/elem payload, F32 sum output).
 // grid = [ctas (<=16), 1, 1], block = [256, 1, 1].
 LF_KERNEL(tpn_push_sum_bf16, GlimmerTpArgs) {
+    __shared__ uint32_t s_aborted;
     lf_pdl_wait();
     GlimmerTpState* st = (GlimmerTpState*)a.state;
     int total = a.rows * a.hidden;
@@ -1203,10 +1239,11 @@ LF_KERNEL(tpn_push_sum_bf16, GlimmerTpArgs) {
     }
 
     __syncthreads();
+    uint32_t byte_len = (uint32_t)total * 2u;
     if (gridDim.x == 1) {
         __threadfence_system();
         if (tid == 0) {
-            gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+            gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 0u, byte_len);
         }
     } else {
         __threadfence_system();
@@ -1215,26 +1252,33 @@ LF_KERNEL(tpn_push_sum_bf16, GlimmerTpArgs) {
             if (prev + 1u == gridDim.x) {
                 st->cta_arrive[slot] = 0u;
                 __threadfence_system();
-                gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+                gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 0u, byte_len);
             }
         }
     }
 
     if (tid == 0) {
+        uint64_t f = seq;
         if (gridDim.x == 1 || blockIdx.x == 0) {
+            uint32_t ab = 0u;
             for (int src = 0; src < a.n_ranks; ++src) {
                 if (src == a.rank) continue;
                 const uint64_t* fl = gl_tp_flag_ptr(a, slot, src);
-                while (gl_tp_ld_acquire_sys_u64(fl) < seq) {}
+                uint64_t v;
+                while ((v = gl_tp_ld_acquire_sys_u64(fl)) < seq) {}
+                if (v == UINT64_MAX) { ab = 1u; break; }
             }
+            f = ab ? UINT64_MAX : seq;
             if (gridDim.x > 1) {
-                gl_tp_st_release_gpu(&st->cta_done_seq[slot], seq);
+                gl_tp_st_release_gpu(&st->cta_done_seq[slot], f);
             }
         } else {
-            while (gl_tp_ld_acquire_gpu(&st->cta_done_seq[slot]) < seq) {}
+            while ((f = gl_tp_ld_acquire_gpu(&st->cta_done_seq[slot])) < seq) {}
         }
+        s_aborted = (f == UINT64_MAX) ? 1u : 0u;
     }
     __syncthreads();
+    if (s_aborted) { lf_pdl_launch(); return; }
 
     // 2. Sum local + all peer BF16 partials in F32 (deterministic ascending source-rank order).
     float4* out4 = (float4*)a.sum_out;
@@ -1276,6 +1320,7 @@ LF_KERNEL(tpn_vocab_argmax, GlimmerTpArgs) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
     __shared__ GlimmerPkt my_pkts[64];
+    __shared__ uint32_t s_aborted;
     GlimmerTpState* st = (GlimmerTpState*)a.state;
 
     int tid = (int)threadIdx.x;
@@ -1330,14 +1375,19 @@ LF_KERNEL(tpn_vocab_argmax, GlimmerTpArgs) {
 
     if (tid == 0) {
         __threadfence_system();
-        gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+        gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 1u, (uint32_t)rows * 16u);
+        uint32_t ab = 0u;
         for (int src = 0; src < a.n_ranks; ++src) {
             if (src == a.rank) continue;
             const uint64_t* fl = gl_tp_flag_ptr(a, slot, src);
-            while (gl_tp_ld_acquire_sys_u64(fl) < seq) {}
+            uint64_t v;
+            while ((v = gl_tp_ld_acquire_sys_u64(fl)) < seq) {}
+            if (v == UINT64_MAX) { ab = 1u; break; }
         }
+        s_aborted = ab;
     }
     __syncthreads();
+    if (s_aborted) return;
 
     if (tid == 0) {
         for (int r = 0; r < rows; ++r) {
@@ -1364,6 +1414,7 @@ LF_KERNEL(tpn_vocab_argmax_parts, GlimmerTpArgs) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
     __shared__ GlimmerPkt my_pkts[64];
+    __shared__ uint32_t s_aborted;
     GlimmerTpState* st = (GlimmerTpState*)a.state;
 
     int tid = (int)threadIdx.x;
@@ -1420,14 +1471,19 @@ LF_KERNEL(tpn_vocab_argmax_parts, GlimmerTpArgs) {
 
     if (tid == 0) {
         __threadfence_system();
-        gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+        gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 1u, (uint32_t)rows * 16u);
+        uint32_t ab = 0u;
         for (int src = 0; src < a.n_ranks; ++src) {
             if (src == a.rank) continue;
             const uint64_t* fl = gl_tp_flag_ptr(a, slot, src);
-            while (gl_tp_ld_acquire_sys_u64(fl) < seq) {}
+            uint64_t v;
+            while ((v = gl_tp_ld_acquire_sys_u64(fl)) < seq) {}
+            if (v == UINT64_MAX) { ab = 1u; break; }
         }
+        s_aborted = ab;
     }
     __syncthreads();
+    if (s_aborted) return;
 
     if (tid == 0) {
         for (int r = 0; r < rows; ++r) {
@@ -1455,8 +1511,11 @@ LF_KERNEL(tpn_bulk_release, GlimmerTpArgs) {
         GlimmerTpState* st = (GlimmerTpState*)a.state;
         int slot = a.sync_idx & (GLIMMER_TP_SLOTS - 1);
         uint64_t seq = st->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
+        uint32_t byte_len = (a.local_vocab > 0)
+            ? (uint32_t)a.local_vocab
+            : (uint32_t)((int64_t)a.rows * a.hidden * 2);
         __threadfence_system();
-        gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+        gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 2u, byte_len);
     }
 }
 
@@ -1465,15 +1524,20 @@ LF_KERNEL(tpn_bulk_release_wait, GlimmerTpArgs) {
     int slot = a.sync_idx & (GLIMMER_TP_SLOTS - 1);
     uint64_t seq = st->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
     if (threadIdx.x == 0) {
+        uint32_t byte_len = (a.local_vocab > 0)
+            ? (uint32_t)a.local_vocab
+            : (uint32_t)((int64_t)a.rows * a.hidden * 2);
         __threadfence_system();
-        gl_tp_st_release_sys_u64(gl_tp_flag_ptr(a, slot, a.rank), seq);
+        gl_tp_release_desc(gl_tp_flag_ptr(a, slot, a.rank), seq, a.n_ranks, 2u, byte_len);
     }
     // Publish before polling, then issue all peer flag loads in parallel.
     __syncthreads();
     int src = (int)threadIdx.x;
     if (src < a.n_ranks && src != a.rank) {
         const uint64_t* fl = gl_tp_flag_ptr(a, slot, src);
-        while (gl_tp_ld_acquire_sys_u64(fl) < seq) {}
+        uint64_t v;
+        while ((v = gl_tp_ld_acquire_sys_u64(fl)) < seq) {}
+        (void)v;
     }
 }
 
@@ -1485,7 +1549,9 @@ LF_KERNEL(tpn_bulk_wait, GlimmerTpArgs) {
         for (int src = 0; src < a.n_ranks; ++src) {
             if (src == a.rank) continue;
             const uint64_t* fl = gl_tp_flag_ptr(a, slot, src);
-            while (gl_tp_ld_acquire_sys_u64(fl) < seq) {}
+            uint64_t v;
+            while ((v = gl_tp_ld_acquire_sys_u64(fl)) < seq) {}
+            if (v == UINT64_MAX) break;
         }
     }
 }

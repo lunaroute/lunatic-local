@@ -94,7 +94,34 @@ pub fn run() -> Result<()> {
     let iters = get("--iters").and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).max(1);
     let prompt = get("--prompt").unwrap_or_else(|| "Write a fast Rust quicksort function.".into());
     let devices_spec = get("--devices");
-    let tp: usize = get("--tp").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let peer_raw = get("--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let peer_spec = peer_raw
+        .as_deref()
+        .map(cuda::cluster::PeerSpec::parse)
+        .transpose()?;
+    if peer_spec.is_some()
+        && std::env::var("LUNATIC_PEER_BIN")
+            .ok()
+            .map_or(true, |v| v.trim().is_empty())
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let sib = exe.with_file_name("lunatic-local");
+            if sib.is_file() {
+                unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+            }
+        }
+    }
+    let tp: usize = if peer_spec.is_some() {
+        let t = get("--tp").and_then(|s| s.parse().ok()).unwrap_or(2);
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        get("--tp").and_then(|s| s.parse().ok()).unwrap_or(1)
+    };
     let n_draft = if has("--no-draft") { 0 } else {
         get("--n-draft").map(|s| s.parse::<usize>()).transpose()?.unwrap_or(15)
     };
@@ -136,21 +163,35 @@ pub fn run() -> Result<()> {
         eprintln!("DFlash-2 drafter: {}", dp.display());
     }
     if tp != 1 {
-        let devs = cuda::tp::resolve_tp_devices(tp, devices_spec.as_deref())?;
-        let mut names = Vec::new();
-        for d in &devs {
-            names.push(format!("{}#{}", d.name()?, d.ordinal()));
-        }
-        eprintln!("Devices (TP={tp}): {}", names.join(", "));
         let sc_path = model_path.with_extension("qsc");
-        let mut eng = cuda::glimmer_q4k::TpNGlimmer::open(
-            devs,
-            g.clone(),
-            &sc_path,
-            ctx as usize,
-            chunk,
-            draft.as_deref(),
-        )?;
+        let mut eng = if let Some(ref peer) = peer_spec {
+            let dev0 = cuda::tp::resolve_tp_devices(1, devices_spec.as_deref())?[0];
+            eprintln!("Cluster TP=2 RDMA: {}#{} + peer {:?}", dev0.name()?, dev0.ordinal(), peer);
+            cuda::glimmer_q4k::TpNGlimmer::open_cluster(
+                dev0,
+                g.clone(),
+                &sc_path,
+                ctx as usize,
+                chunk,
+                draft.as_deref(),
+                peer,
+            )?
+        } else {
+            let devs = cuda::tp::resolve_tp_devices(tp, devices_spec.as_deref())?;
+            let mut names = Vec::new();
+            for d in &devs {
+                names.push(format!("{}#{}", d.name()?, d.ordinal()));
+            }
+            eprintln!("Devices (TP={tp}): {}", names.join(", "));
+            cuda::glimmer_q4k::TpNGlimmer::open(
+                devs,
+                g.clone(),
+                &sc_path,
+                ctx as usize,
+                chunk,
+                draft.as_deref(),
+            )?
+        };
         cuda::glimmer_q4k::limit_proposals(&mut eng.dflash, n_draft);
         eprintln!(
             "Loaded Glimmer CUDA {} in {:.2}s | ctx={} chunk={} | dflash={}",

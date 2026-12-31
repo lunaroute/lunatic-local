@@ -195,6 +195,8 @@ impl CudaGraph {
             Self::Engine(r) => r.shutdown_cluster(),
             Self::Qwen4HfTp2(r) => r.shutdown_cluster(),
             Self::NemoChonk(r) => r.shutdown_cluster(),
+            Self::Glimmer(r) => r.shutdown_cluster(),
+            Self::NemotronH { runner, .. } => runner.shutdown_cluster(),
             _ => {}
         }
     }
@@ -1727,17 +1729,21 @@ impl Engine {
                                 | "inkling2"
                                 | "inkling2_loop"
                                 | "nemochonk"
+                                | "muse-glimmer"
+                                | "nemotron_h"
+                                | "nemotron_h_moe"
                         )
                     });
             let is_supported_cluster_dir = model.is_dir()
                 && (cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model)
                     || cuda::qwen35_hf::is_qwen35_hf_dir(model)
                     || cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model)
+                    || cuda::glimmer_hf::is_glimmer_hf_dir(model)
                     || cuda::config::Inkling2Config::load(model).is_ok());
             if !is_supported_cluster_gguf && !is_supported_cluster_dir {
-                // Tasks 7–8 hook the remaining CUDA TP=2 families here.
+                // Task 8 hooks Neutrino-2 here.
                 anyhow::bail!(
-                    "--peer {spec:?} cluster TP=2 engine open is not yet wired for {} (Tasks 7-8)",
+                    "--peer {spec:?} cluster TP=2 engine open is not yet wired for {} (Task 8)",
                     model.display()
                 );
             }
@@ -2111,25 +2117,48 @@ impl Engine {
                         .and_then(|dev| cuda::runtime::Context::primary(&dev).ok())
                         .and_then(|c| c.memory_for_slots().ok())
                         .unwrap_or(0);
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, tp_size.max(1), devices_spec);
+                    let local_tp = if peer_spec.is_some() { 1 } else { tp_size.max(1) };
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, local_tp, devices_spec);
                     let def_chunk = if slot_mem.max(vram0) >= 30 * (1usize << 30) {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let mut gl = cuda::GlimmerCuda::open_with_tp_and_slots(
-                        &g,
-                        &sc,
-                        ctx_usize,
-                        chunk.unwrap_or(def_chunk),
-                        kv_bf16,
-                        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
-                        n_draft,
-                        tp_size,
-                        devices_spec,
-                        slots,
-                    )?;
-                    gl.load_hf_input_scales(model);
+                    let mut gl = if let Some(ref spec) = peer_spec {
+                        anyhow::ensure!(
+                            slots == 1,
+                            "--peer cluster TP=2 requires --slots 1 (got --slots {slots})"
+                        );
+                        cuda::GlimmerCuda::open_cluster(
+                            spec,
+                            model,
+                            bf16,
+                            &g,
+                            &sc,
+                            ctx_usize,
+                            chunk.unwrap_or(def_chunk),
+                            kv_bf16,
+                            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                            n_draft,
+                            first_cuda_device_ordinal(devices_spec),
+                        )?
+                    } else {
+                        cuda::GlimmerCuda::open_with_tp_and_slots(
+                            &g,
+                            &sc,
+                            ctx_usize,
+                            chunk.unwrap_or(def_chunk),
+                            kv_bf16,
+                            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                            n_draft,
+                            tp_size,
+                            devices_spec,
+                            slots,
+                        )?
+                    };
+                    if peer_spec.is_none() {
+                        gl.load_hf_input_scales(model);
+                    }
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
                         .filter_map(|s| tok.special_id(s))
@@ -2540,9 +2569,22 @@ impl Engine {
                     } else {
                         None
                     };
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size.max(1), devices_spec);
+                    let local_tp = if peer_spec.is_some() { 1 } else { tp_size.max(1) };
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(local_tp, devices_spec);
                     let eff_chunk = chunk.unwrap_or(if vram0 >= 40 * (1usize << 30) { 2048 } else { 512 });
-                    let nh = if tp_size > 1 {
+                    let nh = if let Some(ref spec) = peer_spec {
+                        let dev0 = cuda::tp::resolve_tp_devices(1, devices_spec)?[0];
+                        cuda::NemotronHRunner::open_cluster(
+                            dev0,
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                            spec,
+                        )?
+                    } else if tp_size > 1 {
                         anyhow::ensure!(tp_size == 2, "Nemotron-H CUDA supports --tp 1 or --tp 2, got --tp {tp_size}");
                         let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
                         let devs: [cuda::runtime::Device; 2] = devs.try_into().map_err(|_| anyhow::anyhow!("--tp 2 requires 2 CUDA devices"))?;
@@ -2657,24 +2699,45 @@ impl Engine {
                         .and_then(|dev| cuda::runtime::Context::primary(&dev).ok())
                         .and_then(|c| c.memory_for_slots().ok())
                         .unwrap_or(0);
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, tp_size.max(1), devices_spec);
+                    let local_tp = if peer_spec.is_some() { 1 } else { tp_size.max(1) };
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, local_tp, devices_spec);
                     let def_chunk = if slot_mem.max(vram0) >= 30 * (1usize << 30) {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_with_tp_and_slots(
-                        &g,
-                        &sc,
-                        ctx as usize,
-                        chunk.unwrap_or(def_chunk),
-                        kv_bf16,
-                        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
-                        n_draft,
-                        tp_size,
-                        devices_spec,
-                        glimmer_slots,
-                    )?;
+                    let gl = if let Some(ref spec) = peer_spec {
+                        anyhow::ensure!(
+                            glimmer_slots == 1,
+                            "--peer cluster TP=2 requires --slots 1 (got --slots {glimmer_slots})"
+                        );
+                        cuda::GlimmerCuda::open_cluster(
+                            spec,
+                            model,
+                            bf16,
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            chunk.unwrap_or(def_chunk),
+                            kv_bf16,
+                            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                            n_draft,
+                            first_cuda_device_ordinal(devices_spec),
+                        )?
+                    } else {
+                        cuda::GlimmerCuda::open_with_tp_and_slots(
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            chunk.unwrap_or(def_chunk),
+                            kv_bf16,
+                            df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                            n_draft,
+                            tp_size,
+                            devices_spec,
+                            glimmer_slots,
+                        )?
+                    };
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
                         .filter_map(|s| tok.special_id(s))
@@ -2875,15 +2938,27 @@ impl Engine {
                         } else {
                             None
                         };
-                        cuda::CudaEngine::open_glimmer(
-                            model,
-                            draft.as_deref(),
-                            n_draft,
-                            ctx_usize,
-                            eff_chunk,
-                            tp_size,
-                            devices_spec,
-                        )?
+                        if let Some(ref spec) = peer_spec {
+                            cuda::CudaEngine::open_glimmer_cluster(
+                                model,
+                                draft.as_deref(),
+                                n_draft,
+                                ctx_usize,
+                                eff_chunk,
+                                devices_spec,
+                                spec,
+                            )?
+                        } else {
+                            cuda::CudaEngine::open_glimmer(
+                                model,
+                                draft.as_deref(),
+                                n_draft,
+                                ctx_usize,
+                                eff_chunk,
+                                tp_size,
+                                devices_spec,
+                            )?
+                        }
                     } else {
                         let auto_fp8_kv = cuda::runner::should_auto_fp8_kv(vram0, tp_size, ctx_usize);
                         let def_ink_chunk = if auto_fp8_kv {

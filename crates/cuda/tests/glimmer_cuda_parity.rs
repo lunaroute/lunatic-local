@@ -7052,3 +7052,206 @@ fn selector_tree_exhaustion_yields_fewer_valid_nodes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glimmer_cluster_rdma_tp2_general_and_q4k_parity() -> Result<()> {
+    if !has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] glimmer_cluster_rdma_tp2_general_and_q4k_parity: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let n_layer = 4u32;
+    let n_embd = 256u32;
+    let n_ff = 512u32;
+    let n_head = 32u32;
+    let n_kv = 2u32;
+    let head_dim = 128u32;
+    let n_swa = 32u32;
+    let vocab = 512u32;
+    let prompt: Vec<u32> = vec![5, 11, 23, 37, 53, 71, 89, 101];
+
+    // 1. General GlimmerCuda (NVFP4 + DFlash-2 Tree + sampled + eval_logits_batch) over RDMA TP=2.
+    {
+        let gguf_path = tmp.path().join("toy_glimmer_nvfp4_cluster.gguf");
+        let df_path = tmp.path().join("toy_glimmer_dflash2_cluster.gguf");
+        write_glimmer_gguf(
+            &gguf_path, n_layer, n_embd, n_ff, n_head, n_kv, head_dim, n_swa, vocab, Canonical::Nvfp4, false,
+        )?;
+        write_glimmer_dflash2_gguf(
+            &df_path, 2, n_embd, n_ff, n_head, 8, head_dim, n_swa, vocab, &[0, 2], Canonical::Q8,
+        )?;
+        let g = Gguf::open(&gguf_path)?;
+        let sc_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = Sidecar::open(&sc_path)?;
+        let dg = Gguf::open(&df_path)?;
+        let dsc_path = df_path.with_extension("qsc");
+        sidecar::build(&dg, &dsc_path, 4096)?;
+        let dsc = Sidecar::open(&dsc_path)?;
+
+        let mut tp1 = GlimmerCuda::open_with_tp(&g, &sc, 256, 64, true, None, 0, 1, Some("0"))?;
+        let (l1, _) = tp1.eval_logits(&prompt)?;
+        let bat1 = tp1.eval_logits_batch(&prompt[..4], &[&prompt[4..6], &prompt[6..8]])?;
+        tp1.reset()?;
+        let (ref_gen, _) = tp1.generate_stream(&prompt, 12, None, &mut |_| true)?;
+        drop(tp1);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            cuda::engine::run_cluster_worker_with_listener(listener, true, 0)
+        });
+        let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+        let mut eng = GlimmerCuda::open_cluster(
+            &peer,
+            &gguf_path,
+            false,
+            &g,
+            &sc,
+            256,
+            64,
+            true,
+            Some((&dg, &dsc)),
+            15,
+            Some(0),
+        )?;
+        assert!(eng.is_cluster());
+
+        let (l2, _) = eng.eval_logits(&prompt)?;
+        let cos = {
+            let dot: f64 = l1.iter().zip(&l2).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let n1: f64 = l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+            let n2: f64 = l2.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (n1 * n2)
+        };
+        assert!(cos > 0.999, "GlimmerCuda cluster eval_logits cos={cos:.6}");
+
+        let bat2 = eng.eval_logits_batch(&prompt[..4], &[&prompt[4..6], &prompt[6..8]])?;
+        assert_eq!(bat2.len(), 2);
+        for q in 0..2 {
+            let c: f64 = {
+                let dot: f64 = bat1[q].iter().zip(&bat2[q]).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                let n1: f64 = bat1[q].iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+                let n2: f64 = bat2[q].iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+                dot / (n1 * n2)
+            };
+            assert!(c > 0.999, "GlimmerCuda cluster eval_logits_batch[{q}] cos={c:.6}");
+        }
+
+        // Greedy DFlash-2 Tree decode over RDMA TP=2
+        eng.reset()?;
+        let (df_gen, st_df) = eng.generate_stream(&prompt, 12, None, &mut |_| true)?;
+        assert_eq!(df_gen.len(), 12);
+        assert!(st_df.drafted > 0, "GlimmerCuda cluster DFlash-2 must draft tokens");
+        // Verify plain M=1 greedy matches DFlash-2 tree greedy on the same cluster engine!
+        eng.set_n_draft(0);
+        eng.reset()?;
+        let (plain_gen, _) = eng.generate_stream(&prompt, 12, None, &mut |_| true)?;
+        assert_eq!(df_gen, plain_gen, "GlimmerCuda cluster DFlash-2 tree vs plain M=1 mismatch");
+        assert_eq!(plain_gen[0], ref_gen[0], "GlimmerCuda cluster first token mismatch vs TP=1");
+
+        // Sampled replay determinism over RDMA TP=2 (exercises GlVocabGather::ClusterMaster/Worker)
+        let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 32, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        eng.reset()?;
+        let (sa, _) = eng.generate_stream(&prompt, 8, Some((&scfg, 42)), &mut |_| true)?;
+        eng.reset()?;
+        let (sb, _) = eng.generate_stream(&prompt, 8, Some((&scfg, 42)), &mut |_| true)?;
+        assert_eq!(sa, sb, "GlimmerCuda cluster sampled replay diverged");
+
+        eng.shutdown_cluster();
+        drop(eng);
+        worker.join().expect("glimmer general worker join")?;
+    }
+
+    // 2. TpNGlimmer (Q4_K + multimodal PrefillChunkMm forwarding + eval_logits_batch) over RDMA TP=2.
+    {
+        let gguf_path = tmp.path().join("toy_glimmer_q4k_cluster.gguf");
+        write_glimmer_gguf(
+            &gguf_path, n_layer, n_embd, n_ff, n_head, n_kv, head_dim, n_swa, vocab, Canonical::Q4K, false,
+        )?;
+        let g = std::sync::Arc::new(Gguf::open(&gguf_path)?);
+        let sc_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = Sidecar::open(&sc_path)?;
+
+        let mut tp1 = cuda::glimmer_q4k::GlimmerQ4kCuda::open(
+            Device::get(0)?, std::sync::Arc::clone(&g), &sc, 256, 64, None,
+        )?;
+        let (l1, _) = tp1.eval_logits(&prompt)?;
+        let mm_emb: Vec<f32> = (0..2 * n_embd as usize)
+            .map(|i| ((i * 19 + 3) % 131) as f32 * 0.01 - 0.6)
+            .collect();
+        let img = model::vision::EncodedImage {
+            n_tokens: 2,
+            nx: 2,
+            ny: 1,
+            is_mrope: false,
+            encode_ms: 0.0,
+            embds: mm_emb.clone(),
+        };
+        let segs = [
+            model::vision::InputSegment::Text(&prompt[..3]),
+            model::vision::InputSegment::Image(&img),
+            model::vision::InputSegment::Text(&prompt[3..6]),
+        ];
+        tp1.reset()?;
+        let (mm_l1, _) = tp1.eval_logits_mm(&segs)?;
+        drop(tp1);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            cuda::engine::run_cluster_worker_with_listener(listener, true, 0)
+        });
+        let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+        let mut eng = cuda::glimmer_q4k::TpNGlimmer::open_cluster(
+            Device::get(0)?,
+            std::sync::Arc::clone(&g),
+            &sc_path,
+            256,
+            64,
+            None,
+            &peer,
+        )?;
+        assert!(eng.is_cluster());
+
+        let (l2, _) = eng.eval_logits(&prompt)?;
+        let cos = {
+            let dot: f64 = l1.iter().zip(&l2).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let n1: f64 = l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+            let n2: f64 = l2.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (n1 * n2)
+        };
+        assert!(cos > 0.999, "TpNGlimmer cluster eval_logits cos={cos:.6}");
+
+        // Multimodal PrefillChunkMm embedding blob forwarding over ClusterConn!
+        eng.reset()?;
+        let (mm_l2, _) = eng.eval_logits_mm(&segs)?;
+        let mm_cos = {
+            let dot: f64 = mm_l1.iter().zip(&mm_l2).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let n1: f64 = mm_l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+            let n2: f64 = mm_l2.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (n1 * n2)
+        };
+        assert!(mm_cos > 0.999, "TpNGlimmer cluster eval_logits_mm cos={mm_cos:.6}");
+
+        // Sampled replay determinism on TpNGlimmer cluster
+        let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 32, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        eng.reset()?;
+        let mut sa = Vec::new();
+        let _ = eng.generate_stream(&prompt, 8, Some((&scfg, 42)), &mut |t| { sa.push(t); true })?;
+        eng.reset()?;
+        let mut sb = Vec::new();
+        let _ = eng.generate_stream(&prompt, 8, Some((&scfg, 42)), &mut |t| { sb.push(t); true })?;
+        assert_eq!(sa, sb, "TpNGlimmer cluster sampled replay diverged");
+
+        eng.shutdown_cluster();
+        drop(eng);
+        worker.join().expect("glimmer q4k worker join")?;
+    }
+
+    Ok(())
+}
