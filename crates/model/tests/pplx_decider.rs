@@ -874,6 +874,92 @@ fn pplx_decider_gpu_matches_cpu_separate_and_isolated() -> Result<()> {
     }
     assert!(max_err_mm < 5e-3, "GPU vs CPU 3D M-RoPE multimodal max_err={max_err_mm}");
 
+    // 4. Fused `attn_qkv_gate.weight` + `ssm_beta_alpha.weight` (real llama.cpp / strangelab GGUF layout)
+    let fused_path = dir.join("dec_fused.gguf");
+    let fused_sc = dir.join("dec_fused.qsc");
+    {
+        let e = 256usize;
+        let ff = 256usize;
+        let n_layer = 4usize;
+        let (n_head, n_kv, hd, ds, nk, nv, ck) = (2usize, 1usize, 256usize, 128usize, 1usize, 2usize, 4usize);
+        let (kd, vd) = (nk * ds, nv * ds);
+        let cd = 2 * kd + vd;
+        let (vocab, n_codes) = (64usize, 8usize);
+        let mut kvs = Vec::new();
+        let mut n_kv_cnt = 0u64;
+        macro_rules! kv { ($f:ident, $k:expr, $v:expr) => {{ $f(&mut kvs, $k, $v); n_kv_cnt += 1; }}; }
+        kv!(put_kv_str, "general.architecture", "qwen35");
+        kv!(put_kv_u32, "qwen35.block_count", n_layer as u32);
+        kv!(put_kv_u32, "qwen35.embedding_length", e as u32);
+        kv!(put_kv_u32, "qwen35.feed_forward_length", ff as u32);
+        kv!(put_kv_u32, "qwen35.attention.head_count", n_head as u32);
+        kv!(put_kv_u32, "qwen35.attention.head_count_kv", n_kv as u32);
+        kv!(put_kv_u32, "qwen35.attention.key_length", hd as u32);
+        kv!(put_kv_u32, "qwen35.attention.value_length", hd as u32);
+        kv!(put_kv_f32, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+        kv!(put_kv_u32, "qwen35.rope.dimension_count", 64);
+        kv!(put_kv_f32, "qwen35.rope.freq_base", 10_000_000.0);
+        kv!(put_kv_i32_arr, "qwen35.rope.dimension_sections", &[11, 11, 10, 0]);
+        kv!(put_kv_u32, "qwen35.full_attention_interval", 4);
+        kv!(put_kv_u32, "qwen35.ssm.conv_kernel", ck as u32);
+        kv!(put_kv_u32, "qwen35.ssm.state_size", ds as u32);
+        kv!(put_kv_u32, "qwen35.ssm.group_count", nk as u32);
+        kv!(put_kv_u32, "qwen35.ssm.time_step_rank", nv as u32);
+        kv!(put_kv_u32, "qwen35.ssm.inner_size", vd as u32);
+        kv!(put_kv_u32, "qwen35.context_length", 1024);
+        kv!(put_kv_str, "qwen35.decision.type", "pplx-decider");
+        kv!(put_kv_bool, "qwen35.attention.causal", false);
+        let bf16_ty = ggml_type_id(Canonical::Bf16);
+        let f32_ty = ggml_type_id(Canonical::F32);
+        let mut ts = Vec::new();
+        let mut s = 300u64;
+        let mut ns = || { s += 13; s };
+        ts.push(TensorDef { name: "token_embd.weight".into(), dims: vec![e as u64, vocab as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * vocab, ns(), 0.25) });
+        for il in 0..n_layer {
+            let p = |x: &str| format!("blk.{il}.{x}");
+            ts.push(TensorDef { name: p("attn_norm.weight"), dims: vec![e as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(e, ns(), 1.0, 0.2)) });
+            if (il + 1) % 4 != 0 {
+                ts.push(TensorDef { name: p("attn_qkv_gate.weight"), dims: vec![e as u64, (cd + vd) as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * (cd + vd), ns(), 0.08) });
+                ts.push(TensorDef { name: p("ssm_beta_alpha.weight"), dims: vec![e as u64, (2 * nv) as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * 2 * nv, ns(), 0.08) });
+                ts.push(TensorDef { name: p("ssm_dt.bias"), dims: vec![nv as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(nv, ns(), -0.5, 0.4)) });
+                ts.push(TensorDef { name: p("ssm_a"), dims: vec![nv as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(nv, ns(), -0.8, 0.4)) });
+                ts.push(TensorDef { name: p("ssm_conv1d.weight"), dims: vec![ck as u64, cd as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(ck * cd, ns(), 0.0, 0.2)) });
+                ts.push(TensorDef { name: p("ssm_norm.weight"), dims: vec![ds as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(ds, ns(), 1.0, 0.2)) });
+                ts.push(TensorDef { name: p("ssm_out.weight"), dims: vec![vd as u64, e as u64], ty: bf16_ty, bytes: synth_bf16_bytes(vd * e, ns(), 0.08) });
+            } else {
+                ts.push(TensorDef { name: p("attn_q.weight"), dims: vec![e as u64, (2 * n_head * hd) as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * 2 * n_head * hd, ns(), 0.08) });
+                ts.push(TensorDef { name: p("attn_k.weight"), dims: vec![e as u64, (n_kv * hd) as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * n_kv * hd, ns(), 0.08) });
+                ts.push(TensorDef { name: p("attn_v.weight"), dims: vec![e as u64, (n_kv * hd) as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * n_kv * hd, ns(), 0.08) });
+                ts.push(TensorDef { name: p("attn_q_norm.weight"), dims: vec![hd as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(hd, ns(), 1.0, 0.2)) });
+                ts.push(TensorDef { name: p("attn_k_norm.weight"), dims: vec![hd as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(hd, ns(), 1.0, 0.2)) });
+                ts.push(TensorDef { name: p("attn_output.weight"), dims: vec![(n_head * hd) as u64, e as u64], ty: bf16_ty, bytes: synth_bf16_bytes(n_head * hd * e, ns(), 0.08) });
+            }
+            ts.push(TensorDef { name: p("post_attention_norm.weight"), dims: vec![e as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(e, ns(), 1.0, 0.2)) });
+            ts.push(TensorDef { name: p("ffn_gate.weight"), dims: vec![e as u64, ff as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * ff, ns(), 0.08) });
+            ts.push(TensorDef { name: p("ffn_up.weight"), dims: vec![e as u64, ff as u64], ty: bf16_ty, bytes: synth_bf16_bytes(e * ff, ns(), 0.08) });
+            ts.push(TensorDef { name: p("ffn_down.weight"), dims: vec![ff as u64, e as u64], ty: bf16_ty, bytes: synth_bf16_bytes(ff * e, ns(), 0.08) });
+        }
+        ts.push(TensorDef { name: "output_norm.weight".into(), dims: vec![e as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(e, ns(), 1.0, 0.2)) });
+        ts.push(TensorDef { name: "readout.weight".into(), dims: vec![e as u64, n_codes as u64], ty: f32_ty, bytes: f32_bytes(&gen_f32_vec(e * n_codes, ns(), 0.0, 0.2)) });
+        write_gguf(&fused_path, &kvs, n_kv_cnt, &ts)?;
+    }
+    let g_f = Gguf::open(&fused_path)?;
+    sidecar::build(&g_f, &fused_sc, 4096)?;
+    let sc_f = Sidecar::open(&fused_sc)?;
+    let cfg_f = PplxDeciderConfig::from_gguf(&g_f)?;
+    let rw_f = read_pplx_readout_weights_f32(&g_f, &cfg_f, &[])?;
+    let mut eng_f = PplxDeciderGpu::new(&g_f, &cfg_f, &sc_f, &gpu, 256)?;
+    let cpu_f = PplxDeciderCpu::new(cfg_f);
+    let f_emb = eng_f.embed_tokens(&g_f, &mm_ids)?;
+    let b_f = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s0.len()]);
+    let c_f = cpu_f.eval_readouts(&g_f, &f_emb, &b_f, &rw_f)?;
+    let g_out_f = eng_f.eval_readouts(&gpu, &f_emb, &b_f, &rw_f)?;
+    let mut max_err_f = 0.0f32;
+    for c in 0..8 {
+        max_err_f = max_err_f.max((c_f[0][c] - g_out_f[0][c]).abs());
+    }
+    assert!(max_err_f < 5e-3, "GPU vs CPU fused attn_qkv_gate max_err={max_err_f}");
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

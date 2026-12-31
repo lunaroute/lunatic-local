@@ -206,7 +206,7 @@ impl DenseW {
 enum MixerW {
     Gdn {
         w_qkv: DenseW,
-        w_gate: DenseW,
+        w_gate: Option<DenseW>,
         w_ba: DenseW,
         i_ssm_conv: usize,
         i_ssm_dt: usize,
@@ -237,7 +237,7 @@ enum LayerPipes {
     Gdn {
         p_an: usize,
         p_qkv: (usize, u32, u32),
-        p_z: (usize, u32, u32),
+        p_z: Option<(usize, u32, u32)>,
         p_ba: (usize, u32, u32),
         p_conv_ctx: usize,
         p_conv_seg: usize,
@@ -376,8 +376,14 @@ impl PplxDeciderGpu {
             let i_attn_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("attn_norm.weight"))?)?;
             let i_post_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("post_attention_norm.weight"))?)?;
             let mixer = if q.is_recr[il] {
-                let w_qkv = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv.weight"))?;
-                let w_gate = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_gate.weight"))?;
+                let (w_qkv, w_gate) = if sc.tensor(&pfx("attn_qkv_gate.weight")).is_some() {
+                    (DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv_gate.weight"))?, None)
+                } else {
+                    (
+                        DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv.weight"))?,
+                        Some(DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_gate.weight"))?),
+                    )
+                };
                 let w_ba = if sc.tensor(&pfx("ssm_beta_alpha.weight")).is_some() {
                     DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ssm_beta_alpha.weight"))?
                 } else {
@@ -476,7 +482,7 @@ impl PplxDeciderGpu {
         let i_xn_f16 = alloc_u32(&mut bufs, gpu, cap_n * (e / 2))?;
         let i_sub = alloc_f32(&mut bufs, gpu, cap_n * e)?;
 
-        let i_qkv_f16 = alloc_u32(&mut bufs, gpu, cap_n * (cd / 2))?;
+        let i_qkv_f16 = alloc_u32(&mut bufs, gpu, cap_n * ((cd + vd) / 2))?;
         let i_qkv_silu_f16 = alloc_u32(&mut bufs, gpu, cap_n * (cd / 2))?;
         let i_z_f16 = alloc_u32(&mut bufs, gpu, cap_n * (vd / 2))?;
         let i_ba = alloc_f32(&mut bufs, gpu, cap_n * 2 * nv)?;
@@ -545,7 +551,10 @@ impl PplxDeciderGpu {
             match &lw.mixer {
                 MixerW::Gdn { w_qkv, w_gate, w_ba, i_ssm_conv, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out } => {
                     let p_qkv = w_qkv.pipe(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_qkv_f16], true)?;
-                    let p_z = w_gate.pipe(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_z_f16], true)?;
+                    let p_z = match w_gate {
+                        Some(wg) => Some(wg.pipe(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_z_f16], true)?),
+                        None => None,
+                    };
                     let p_ba = w_ba.pipe(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_ba], false)?;
 
                     let p = pipe_q4_pf_op(gpu, PF_OP_GDN_CONV_SILU, &bufs[i_qkv_f16], &self.keep[*i_ssm_conv], &bufs[i_gdn_conv], &bufs[i_qkv_silu_f16], dummy, &bufs[i_fr_ctx])?;
@@ -568,7 +577,8 @@ impl PplxDeciderGpu {
                     pipes.push(p);
                     let p_gdn_seg = pipes.len() - 1;
 
-                    let p = pipe_q4_pf_op(gpu, PF_OP_GDN_NORM_GATE_F16, &bufs[i_gdn_out], &bufs[i_z_f16], &self.keep[*i_ssm_norm], &bufs[i_gdn_norm_f16], dummy, dummy)?;
+                    let z_buf = if w_gate.is_some() { &bufs[i_z_f16] } else { &bufs[i_qkv_f16] };
+                    let p = pipe_q4_pf_op(gpu, PF_OP_GDN_NORM_GATE_F16, &bufs[i_gdn_out], z_buf, &self.keep[*i_ssm_norm], &bufs[i_gdn_norm_f16], dummy, dummy)?;
                     pipes.push(p);
                     let p_ng = pipes.len() - 1;
 
@@ -817,8 +827,12 @@ impl PplxDeciderGpu {
                     p_pn, p_ff_g, p_ff_u, p_ff_d,
                 } => {
                     steps.push(Step::Dispatch(*p_an, an_push, 1, n32, 1, il > 0));
-                    push_mm(&mut steps, *p_qkv, cd, e32, true);
-                    push_mm(&mut steps, *p_z, vd, e32, false);
+                    let fused_qz = p_z.is_none();
+                    let qkv_stride = if fused_qz { cd + vd } else { cd };
+                    push_mm(&mut steps, *p_qkv, qkv_stride, e32, true);
+                    if let Some(pz) = p_z {
+                        push_mm(&mut steps, *pz, vd, e32, false);
+                    }
                     push_mm(&mut steps, *p_ba, 2 * nv, e32, false);
 
                     // Reset transient 1-layer GDN conv + state buffers to zero.
@@ -829,14 +843,14 @@ impl PplxDeciderGpu {
                     if batch.isolated && batch.gdn_ctx_len > 0 {
                         steps.push(Step::Dispatch(
                             *p_conv_ctx,
-                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, cd, 3 * cd, batch.gdn_ctx_len as u32, 0.0, 0.0),
+                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, qkv_stride, 3 * cd, batch.gdn_ctx_len as u32, 0.0, 0.0),
                             conv_gx, 1, 1, true,
                         ));
                     }
                     if n_gdn_segs > 0 {
                         steps.push(Step::Dispatch(
                             *p_conv_seg,
-                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, cd, 3 * cd, 0, 0.0, 0.0),
+                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, qkv_stride, 3 * cd, 0, 0.0, 0.0),
                             conv_gx, 1, n_gdn_segs, true,
                         ));
                     }
@@ -878,9 +892,10 @@ impl PplxDeciderGpu {
                         ));
                     }
 
+                    let (z_off, z_stride) = if fused_qz { (cd, cd + vd) } else { (0, vd) };
                     steps.push(Step::Dispatch(
                         *p_ng,
-                        q4_op_push(PF_OP_GDN_NORM_GATE_F16, ds, nv, 0, vd, 1, eps, 0.0),
+                        q4_op_push(PF_OP_GDN_NORM_GATE_F16, ds, nv, z_off, z_stride, 1, eps, 0.0),
                         nv, n32, 1, true,
                     ));
                     push_mm(&mut steps, *p_out, e32, vd, true);
