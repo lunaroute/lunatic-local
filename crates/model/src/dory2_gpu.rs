@@ -117,7 +117,11 @@ pub(crate) struct GdpFrame {
     pub l2_eps: f32,
     pub proj_stride: u32,
     pub write_f16: u32,
+    pub tok_off: u32,
+    pub readonly_state: u32,
 }
+
+const D2_MAX_SEGS: usize = 64;
 
 pub(crate) fn gdp_proj_stride(cfg: &Dory2Config) -> usize {
     let vd = cfg.gdp_val_heads * cfg.gdp_val_dim;
@@ -139,6 +143,8 @@ impl GdpFrame {
             l2_eps: L2_EPS,
             proj_stride: gdp_proj_stride(cfg) as u32,
             write_f16: write_f16 as u32,
+            tok_off: 0,
+            readonly_state: 0,
         }
     }
 
@@ -967,7 +973,7 @@ impl Scratch {
             att32: alloc_f32(gpu, qd)?,
             part_o: alloc_f32(gpu, ATTN_SPLIT_K as usize * qd)?,
             part_ml: alloc_f32(gpu, ATTN_SPLIT_K as usize * c.n_head * 2)?,
-            segs: alloc_f32(gpu, 8)?,
+            segs: alloc_f32(gpu, D2_MAX_SEGS * 8)?,
             frame: alloc_f32(gpu, 4)?,
             gproj: f(gdp_proj_stride(c))?,
             conv: f(c.conv_dim())?,
@@ -2682,8 +2688,10 @@ impl Dory2Gpu {
     /// Logits after `prefix ++ s` for each suffix `s`: the prefix is primed
     /// once (an exact anchor match is allowed) and each suffix starts from
     /// its anchor, so every suffix takes the same batches wherever it is in
-    /// the list. Returns `(logits per suffix, prompt tokens reused)`, where a
-    /// suffix after the first reuses the whole prefix.
+    /// Single-pass read-only segmented evaluation of `suffixes` sharing `prefix`.
+    /// Dense GEMMs, norms, adapters, and residuals run once across all packed suffix tokens, while
+    /// attention (`p_attn_pf` with `sc.segs`) and DeltaProduct (`OP 1`/`OP 3` with `readonly_state=1`)
+    /// isolate every segment and keep the primed prefix state untouched.
     pub fn eval_logits_batch(&mut self, gpu: &Gpu, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
         if suffixes.is_empty() {
             return Ok((Vec::new(), 0));
@@ -2694,8 +2702,8 @@ impl Dory2Gpu {
         for s in suffixes {
             self.check_vocab(s)?;
         }
-        let mut out = Vec::with_capacity(suffixes.len());
         if prefix.is_empty() {
+            let mut out = Vec::with_capacity(suffixes.len());
             for s in suffixes {
                 self.clear_states(gpu)?;
                 out.push(self.prefill_from(gpu, s, 0, false, true)?.context("prefill produced no logits")?);
@@ -2704,12 +2712,158 @@ impl Dory2Gpu {
         }
         let reused = self.prime(gpu, prefix)?;
         let slot = self.anchor_slot_of(prefix).context("primed prefix has no anchor")?;
-        for s in suffixes {
-            self.restore(gpu, slot)?;
-            let ids = [prefix, s].concat();
-            out.push(self.prefill_from(gpu, &ids, prefix.len(), false, true)?.context("prefill produced no logits")?);
+        let total_reused = reused + (suffixes.len() - 1) * prefix.len();
+
+        let pos0 = prefix.len();
+        let avail = self.opts.ctx.saturating_sub(pos0);
+        let eff_cap = self.cap.min(avail);
+        // Sequential fallback when only 1 question, key_dim > 64 (in-place state fallback), or cap too small.
+        if suffixes.len() < 2 || self.cfg.gdp_key_dim > 64 || eff_cap < 2 {
+            let mut out = Vec::with_capacity(suffixes.len());
+            for s in suffixes {
+                self.restore(gpu, slot)?;
+                let ids = [prefix, s].concat();
+                out.push(self.prefill_from(gpu, &ids, pos0, false, true)?.context("prefill produced no logits")?);
+            }
+            return Ok((out, total_reused));
         }
-        Ok((out, reused + (suffixes.len() - 1) * prefix.len()))
+
+        // Pack suffixes into sub-batches bounded by `eff_cap` tokens and `D2_MAX_SEGS` segments.
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut cur_toks = 0usize;
+        for (i, suf) in suffixes.iter().enumerate() {
+            if suf.len() > eff_cap {
+                seq_indices.push(i);
+                continue;
+            }
+            if !cur.is_empty() && (cur_toks + suf.len() > eff_cap || cur.len() >= D2_MAX_SEGS) {
+                batches.push(std::mem::take(&mut cur));
+                cur_toks = 0;
+            }
+            cur.push(i);
+            cur_toks += suf.len();
+        }
+        if !cur.is_empty() {
+            batches.push(cur);
+        }
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let multi_batches: Vec<Vec<usize>> = batches
+            .into_iter()
+            .filter_map(|b| {
+                if b.len() == 1 {
+                    seq_indices.extend(b);
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+
+        if !multi_batches.is_empty() {
+            self.restore(gpu, slot)?;
+            self.drop_anchors_beyond(pos0);
+            let d = self.cfg.n_embd;
+            let n_vocab = self.cfg.n_vocab;
+            let head_chunk = self.cap.min(MAX_VERIFY).max(1);
+            let row_bytes = (d * 4) as u64;
+
+            for batch in multi_batches {
+                let mut packed_ids: Vec<u32> = Vec::new();
+                let mut seg_ranges: Vec<(u32, u32)> = Vec::with_capacity(batch.len());
+                let mut seg_desc: Vec<[u32; 8]> = Vec::with_capacity(batch.len());
+                let mut seg_last: Vec<(usize, usize)> = Vec::with_capacity(batch.len());
+                for &qi in &batch {
+                    let suf = suffixes[qi];
+                    let off = packed_ids.len() as u32;
+                    let len = suf.len() as u32;
+                    packed_ids.extend_from_slice(suf);
+                    seg_ranges.push((off, len));
+                    let p0 = pos0 as u32;
+                    seg_desc.push([off, off + len, 0, p0, p0 + off, p0 + off + len, p0 + off, 0]);
+                    seg_last.push((qi, (off + len - 1) as usize));
+                }
+                let sub_n = packed_ids.len();
+                gpu.write_buf(&self.sc.x, bytemuck::cast_slice(&self.embed(&packed_ids)))?;
+                gpu.write_buf(&self.sc.frame, bytemuck::cast_slice(&[pos0 as u32, 0, 0, 0]))?;
+                gpu.write_buf(&self.sc.segs, bytemuck::cast_slice(&seg_desc))?;
+
+                let mut cmds = Vec::with_capacity(16 * self.schedule.len() + batch.len() * self.schedule.len());
+                self.encode_rows_seg(&mut cmds, sub_n, 0, false, Some(&seg_ranges))?;
+                let frame = GdpFrame::new(&self.cfg, sub_n, true);
+                let items: Vec<Item> = cmds
+                    .iter()
+                    .map(|c| match c {
+                        Cmd::D(p, pc, gx, gy, gz, bar) => Item::Dispatch3(p, pc, *gx, *gy, *gz, *bar),
+                        Cmd::Gdp(op) => op.item(&frame),
+                        Cmd::Copy(src, dst, len) => Item::Copy(src, 0, dst, 0, *len),
+                    })
+                    .collect();
+                run_batch(gpu, &items, sub_n)?;
+
+                // Project final token of each segment in chunks of `head_chunk` (up to `MAX_VERIFY` = 8).
+                let mut host_logits = vec![0f32; head_chunk * n_vocab];
+                for chunk in seg_last.chunks(head_chunk) {
+                    let k = chunk.len();
+                    let mut head_cmds = Vec::with_capacity(4);
+                    let push = D2Push {
+                        row0: 0,
+                        eps: self.cfg.rms_eps,
+                        ..D2Push::new(k, d, if k > 1 { D2_CLAMP } else { 0 })
+                    };
+                    Self::row_op(&mut head_cmds, &self.p_head_norm, push);
+                    self.mat(&mut head_cmds, &self.head, k, 0, 0);
+
+                    let mut head_items: Vec<Item> = Vec::with_capacity(k + head_cmds.len());
+                    for (j, &(_, last_tok)) in chunk.iter().enumerate() {
+                        if last_tok != j {
+                            head_items.push(Item::Copy(
+                                &self.sc.x,
+                                last_tok as u64 * row_bytes,
+                                &self.sc.x,
+                                j as u64 * row_bytes,
+                                row_bytes,
+                            ));
+                        }
+                    }
+                    for c in &head_cmds {
+                        match c {
+                            Cmd::D(p, pc, gx, gy, gz, bar) => {
+                                head_items.push(Item::Dispatch3(p, pc, *gx, *gy, *gz, *bar));
+                            }
+                            Cmd::Gdp(op) => head_items.push(op.item(&frame)),
+                            Cmd::Copy(src, dst, len) => head_items.push(Item::Copy(src, 0, dst, 0, *len)),
+                        }
+                    }
+                    run_batch(gpu, &head_items, k)?;
+                    gpu.read_buf_at(
+                        &self.sc.logits,
+                        0,
+                        bytemuck::cast_slice_mut(&mut host_logits[..k * n_vocab]),
+                    )?;
+                    for (j, &(qi, _)) in chunk.iter().enumerate() {
+                        results[qi] = Some(host_logits[j * n_vocab..(j + 1) * n_vocab].to_vec());
+                    }
+                }
+            }
+        }
+
+        for qi in seq_indices {
+            self.restore(gpu, slot)?;
+            let ids = [prefix, suffixes[qi]].concat();
+            let logits = self
+                .prefill_from(gpu, &ids, pos0, false, true)?
+                .context("prefill produced no logits")?;
+            results[qi] = Some(logits);
+        }
+
+        let out = results
+            .into_iter()
+            .map(|r| r.expect("eval_logits_batch result populated"))
+            .collect();
+        Ok((out, total_reused))
     }
 
     // -- lane bookkeeping ---------------------------------------------------
@@ -3176,6 +3330,17 @@ impl Dory2Gpu {
     }
 
     fn encode_rows<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, logit_rows: usize, record_hist: bool) -> Result<()> {
+        self.encode_rows_seg(cmds, n, logit_rows, record_hist, None)
+    }
+
+    fn encode_rows_seg<'a>(
+        &'a self,
+        cmds: &mut Vec<Cmd<'a>>,
+        n: usize,
+        logit_rows: usize,
+        record_hist: bool,
+        segs: Option<&[(u32, u32)]>,
+    ) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
         // Outputs feeding the batched multiply are clamped to the f16 range;
@@ -3186,7 +3351,7 @@ impl Dory2Gpu {
         let bytes = (n * d * 4) as u64;
 
         for _ in 0..c.n_input {
-            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp, record_hist)?;
+            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp, record_hist, segs)?;
         }
         cmds.push(Cmd::Copy(&self.sc.x, &self.sc.h_in, bytes));
         cmds.push(Cmd::Copy(&self.sc.x, &self.sc.s, bytes));
@@ -3207,7 +3372,7 @@ impl Dory2Gpu {
             };
             Self::row_op(cmds, &self.p_entry, push);
             for lc in &lo.layers {
-                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp, record_hist)?;
+                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp, record_hist, segs)?;
             }
             self.mat(cmds, &self.state_update, n, 0, 0);
             let prior = if k == 0 { 1.0 } else { 0.0 };
@@ -3215,7 +3380,7 @@ impl Dory2Gpu {
         }
         cmds.push(Cmd::Copy(&self.sc.s, &self.sc.x, bytes));
         for lc in &ck.output {
-            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp, record_hist)?;
+            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp, record_hist, segs)?;
         }
         debug_assert!(visits.next().is_none());
         if logit_rows == 1 {
@@ -3241,6 +3406,7 @@ impl Dory2Gpu {
         n: usize,
         clamp: u32,
         record_hist: bool,
+        segs: Option<&[(u32, u32)]>,
     ) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
@@ -3271,21 +3437,28 @@ impl Dory2Gpu {
                 let (slot, nkv, nh) = (visit.slot as u32, c.n_head_kv as u32, c.n_head as u32);
                 let kvw = nh_op_push(NH_OP_KV_WRITE, slot, self.opts.ctx as u32, nkv, c.head_dim as u32, 0, 0.0, 0.0);
                 cmds.push(Cmd::D(&self.p_kvw, bytemuck::cast_slice(&kvw).to_vec(), nkv, n as u32, 1, true));
+                let (n_segs, gx_pf) = match segs {
+                    Some(s) => {
+                        let max_seg = s.iter().map(|&(_, l)| l).max().unwrap_or(1);
+                        (s.len() as u32, max_seg.div_ceil(ATTN_PF_ROWS))
+                    }
+                    None => (1u32, (n as u32).div_ceil(ATTN_PF_ROWS)),
+                };
                 let pc = PcNhAttn {
                     layer_slot: slot,
                     kv_len: self.opts.ctx as u32,
                     n_head: nh,
                     n_kv: nkv,
-                    n_segs_or_m: 1,
-                    split_k: if n == 1 { ATTN_SPLIT_K } else { 1 },
+                    n_segs_or_m: n_segs,
+                    split_k: if n == 1 && segs.is_none() { ATTN_SPLIT_K } else { 1 },
                     scale: 1.0 / (c.head_dim as f32).sqrt(),
                 };
                 let pcb = bytemuck::bytes_of(&pc).to_vec();
-                if n == 1 {
+                if n == 1 && segs.is_none() {
                     cmds.push(Cmd::D(&self.p_attn_d0, pcb.clone(), ATTN_SPLIT_K, nkv, 1, true));
                     cmds.push(Cmd::D(&self.p_attn_d1, pcb, nh, 1, 1, true));
                 } else {
-                    cmds.push(Cmd::D(&self.p_attn_pf, pcb, (n as u32).div_ceil(ATTN_PF_ROWS), nh, 1, true));
+                    cmds.push(Cmd::D(&self.p_attn_pf, pcb, gx_pf, nh, n_segs, true));
                 }
                 self.mat(cmds, o, n, off.gate, resid_flags);
             }
@@ -3300,10 +3473,29 @@ impl Dory2Gpu {
                     let (slot, layer) = (visit.slot, visit.layer);
                     format!("DeltaProduct visit {slot} (layer {layer}) has no bound ops at {} loops", self.loops)
                 })?;
-                cmds.push(Cmd::Gdp(&vg.conv));
-                cmds.push(Cmd::Gdp(&w.prep));
-                cmds.push(Cmd::Gdp(&vg.recur));
-                cmds.push(Cmd::Gdp(&w.gate_norm));
+                if let Some(segs) = segs {
+                    for (si, &(seg_off, seg_len)) in segs.iter().enumerate() {
+                        let mut sf = GdpFrame::new(c, seg_len as usize, n > 1);
+                        sf.tok_off = seg_off;
+                        sf.readonly_state = 1;
+                        let (gx, gy) = sf.grid(GdpOp::Conv);
+                        cmds.push(Cmd::D(&vg.conv.pipe, bytemuck::bytes_of(&sf).to_vec(), gx, gy, 1, si == 0));
+                    }
+                    cmds.push(Cmd::Gdp(&w.prep));
+                    for (si, &(seg_off, seg_len)) in segs.iter().enumerate() {
+                        let mut sf = GdpFrame::new(c, seg_len as usize, n > 1);
+                        sf.tok_off = seg_off;
+                        sf.readonly_state = 1;
+                        let (gx, gy) = sf.grid(GdpOp::Recur);
+                        cmds.push(Cmd::D(&vg.recur.pipe, bytemuck::bytes_of(&sf).to_vec(), gx, gy, 1, si == 0));
+                    }
+                    cmds.push(Cmd::Gdp(&w.gate_norm));
+                } else {
+                    cmds.push(Cmd::Gdp(&vg.conv));
+                    cmds.push(Cmd::Gdp(&w.prep));
+                    cmds.push(Cmd::Gdp(&vg.recur));
+                    cmds.push(Cmd::Gdp(&w.gate_norm));
+                }
                 self.mat(cmds, &w.out, n, off.gate, resid_flags);
             }
         }

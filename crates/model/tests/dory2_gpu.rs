@@ -1130,3 +1130,55 @@ fn loop_spec_early_stops_loop_switch_and_sampling() {
     assert_eq!(got_pp, want_pp, "presence_penalty must fall back to generate_stream identically");
 }
 
+#[test]
+fn eval_logits_batch_segmented_parity_and_invariance() {
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let prefix = toks(20, 17);
+    let s0 = toks(1, 31);
+    let s1 = toks(5, 41);
+    let s2 = toks(11, 53);
+    let s3 = toks(3, 67);
+    let suffixes: [&[u32]; 4] = [&s0, &s1, &s2, &s3];
+
+    // Cold sequential reference for every suffix.
+    let mut seq_ref = Vec::with_capacity(suffixes.len());
+    for s in suffixes {
+        let mut e = engine(&gpu, &t, opts(2, 4, 64));
+        let full = [prefix.as_slice(), s].concat();
+        seq_ref.push(e.eval_logits(&gpu, &full).unwrap().0);
+    }
+
+    // Single-pass segmented eval_logits_batch (forward & reversed order).
+    let mut e = engine(&gpu, &t, opts(2, 4, 64));
+    let (fwd, _) = e.eval_logits_batch(&gpu, &prefix, &suffixes).unwrap();
+    let rev_sufs: [&[u32]; 4] = [&s3, &s2, &s1, &s0];
+    let (rev, _) = e.eval_logits_batch(&gpu, &prefix, &rev_sufs).unwrap();
+
+    for i in 0..suffixes.len() {
+        let ri = suffixes.len() - 1 - i;
+        let max_seq = fwd[i]
+            .iter()
+            .zip(&seq_ref[i])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_ord = fwd[i]
+            .iter()
+            .zip(&rev[ri])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_seq < 5e-3, "suffix {i} sequential parity max_diff={max_seq}");
+        assert_eq!(max_ord, 0.0, "suffix {i} order invariance max_diff={max_ord}");
+    }
+
+    // Prefix state stays untouched: a follow-up eval_logits extending `prefix` matches cold baseline.
+    let follow = [prefix.as_slice(), &s2].concat();
+    let (after, _) = e.eval_logits(&gpu, &follow).unwrap();
+    let max_after = after
+        .iter()
+        .zip(&seq_ref[2])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_after < 5e-3, "follow-up eval_logits after batch max_diff={max_after}");
+}
+

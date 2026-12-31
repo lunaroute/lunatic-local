@@ -64,6 +64,8 @@ layout(push_constant) uniform GdpFrame {
     float l2_eps;
     uint proj_stride;
     uint write_f16;
+    uint tok_off;
+    uint readonly_state;
 } f;
 #endif
 
@@ -89,9 +91,10 @@ void main() {
         float h1 = tail.v[1u * cd + c];
         float h2 = tail.v[2u * cd + c];
         for (uint t = 0u; t < f.num_tokens; ++t) {
-            float x = gproj.v[t * ps + c];
+            uint tt = f.tok_off + t;
+            float x = gproj.v[tt * ps + c];
             float acc = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
-            outb.v[t * cd + c] = d2_silu(acc);
+            outb.v[tt * cd + c] = d2_silu(acc);
             h0 = h1; h1 = h2; h2 = x;
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
@@ -102,32 +105,36 @@ void main() {
             }
 #endif
         }
-        tail.v[0u * cd + c] = h0;
-        tail.v[1u * cd + c] = h1;
-        tail.v[2u * cd + c] = h2;
+        if (f.readonly_state == 0u) {
+            tail.v[0u * cd + c] = h0;
+            tail.v[1u * cd + c] = h1;
+            tail.v[2u * cd + c] = h2;
+        }
     } else {
         uint hist = f.conv_kernel - 1u;
         for (uint t = 0u; t < f.num_tokens; ++t) {
             float acc = 0.0;
             for (uint i = 0u; i < f.conv_kernel; ++i) {
                 uint p = t + i;
-                float s = p < hist ? tail.v[p * cd + c] : gproj.v[(p - hist) * ps + c];
+                float s = p < hist ? tail.v[p * cd + c] : gproj.v[(f.tok_off + p - hist) * ps + c];
                 acc += conv_w.v[c * f.conv_kernel + i] * s;
             }
-            outb.v[t * cd + c] = d2_silu(acc);
+            outb.v[(f.tok_off + t) * cd + c] = d2_silu(acc);
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
                 uint base = t * hist * cd + c;
                 for (uint j = 0u; j < hist; ++j) {
                     uint p = t + 1u + j;
-                    tail_hist.v[base + j * cd] = p < hist ? tail.v[p * cd + c] : gproj.v[(p - hist) * ps + c];
+                    tail_hist.v[base + j * cd] = p < hist ? tail.v[p * cd + c] : gproj.v[(f.tok_off + p - hist) * ps + c];
                 }
             }
 #endif
         }
-        for (uint j = 0u; j < hist; ++j) {
-            uint p = f.num_tokens + j;
-            tail.v[j * cd + c] = p < hist ? tail.v[p * cd + c] : gproj.v[(p - hist) * ps + c];
+        if (f.readonly_state == 0u) {
+            for (uint j = 0u; j < hist; ++j) {
+                uint p = f.num_tokens + j;
+                tail.v[j * cd + c] = p < hist ? tail.v[p * cd + c] : gproj.v[(f.tok_off + p - hist) * ps + c];
+            }
         }
     }
 }
@@ -215,7 +222,8 @@ void main() {
         vec4 s4r = state4.v[s40 + 8u],  s5r = state4.v[s40 + 10u], s6r = state4.v[s40 + 12u], s7r = state4.v[s40 + 14u];
 
         for (uint t = 0u; t < f.num_tokens; ++t) {
-            uint x = t * f.conv_dim;
+            uint tt = f.tok_off + t;
+            uint x = tt * f.conv_dim;
             uint which = tid >> 4u;
             uint idx4 = tid & 15u;
             sm_kq[tid] = conv4.v[((x + 3u * vd + which * kd + kh * 64u) >> 2u) + idx4];
@@ -223,8 +231,8 @@ void main() {
             if (tid < 32u) {
                 sm_v[64u + tid] = conv.v[x + 2u * vd + col_base + tid];
             } else if (tid == 32u) {
-                sm_gb[0] = decay.v[t * hv + h];
-                uint bb = t * 3u * hv + h;
+                sm_gb[0] = decay.v[tt * hv + h];
+                uint bb = tt * 3u * hv + h;
                 sm_gb[1] = beta.v[bb];
                 sm_gb[2] = beta.v[bb + hv];
                 sm_gb[3] = beta.v[bb + 2u * hv];
@@ -253,7 +261,7 @@ void main() {
             float acc = (dot(s0r, q0) + dot(s1r, q1) + dot(s2r, q2) + dot(s3r, q3))
                       + (dot(s4r, q4) + dot(s5r, q5) + dot(s6r, q6) + dot(s7r, q7));
             acc += subgroupShuffleXor(acc, 1u);
-            if (sub2 == 0u) { ob.v[t * vd + row_id] = acc * scale; }
+            if (sub2 == 0u) { ob.v[tt * vd + row_id] = acc * scale; }
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
                 uint sh40 = (t * vd + row_id) * 16u + sub2;
@@ -266,8 +274,10 @@ void main() {
             if (t + 1u < f.num_tokens) { barrier(); }
         }
 
-        state4.v[s40 + 0u]  = s0r; state4.v[s40 + 2u]  = s1r; state4.v[s40 + 4u]  = s2r; state4.v[s40 + 6u]  = s3r;
-        state4.v[s40 + 8u]  = s4r; state4.v[s40 + 10u] = s5r; state4.v[s40 + 12u] = s6r; state4.v[s40 + 14u] = s7r;
+        if (f.readonly_state == 0u) {
+            state4.v[s40 + 0u]  = s0r; state4.v[s40 + 2u]  = s1r; state4.v[s40 + 4u]  = s2r; state4.v[s40 + 6u]  = s3r;
+            state4.v[s40 + 8u]  = s4r; state4.v[s40 + 10u] = s5r; state4.v[s40 + 12u] = s6r; state4.v[s40 + 14u] = s7r;
+        }
         return;
     }
 
@@ -281,21 +291,22 @@ void main() {
         float s_loc[64];
         for (uint i = 0u; i < dk; ++i) { s_loc[i] = state.v[sg_base + i]; }
         for (uint t = 0u; t < f.num_tokens; ++t) {
-            uint x = t * f.conv_dim;
-            float g = decay.v[t * hv + h];
+            uint tt = f.tok_off + t;
+            uint x = tt * f.conv_dim;
+            float g = decay.v[tt * hv + h];
             for (uint i = 0u; i < dk; ++i) { s_loc[i] *= g; }
             for (uint j = 0u; j < m; ++j) {
                 uint kj = x + m * vd + j * kd + kh * dk;
                 float u = 0.0;
                 for (uint i = 0u; i < dk; ++i) { u += s_loc[i] * conv.v[kj + i]; }
                 float vj = conv.v[x + j * vd + h * dv + c];
-                float delta = (vj - u) * beta.v[t * m * hv + j * hv + h];
+                float delta = (vj - u) * beta.v[tt * m * hv + j * hv + h];
                 for (uint i = 0u; i < dk; ++i) { s_loc[i] += conv.v[kj + i] * delta; }
             }
             uint qh = x + m * vd + m * kd + kh * dk;
             float acc = 0.0;
             for (uint i = 0u; i < dk; ++i) { acc += s_loc[i] * conv.v[qh + i]; }
-            ob.v[t * vd + h * dv + c] = acc * scale;
+            ob.v[tt * vd + h * dv + c] = acc * scale;
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
                 uint sh0 = (t * vd + gid) * dk;
@@ -303,7 +314,9 @@ void main() {
             }
 #endif
         }
-        for (uint i = 0u; i < dk; ++i) { state.v[sg_base + i] = s_loc[i]; }
+        if (f.readonly_state == 0u) {
+            for (uint i = 0u; i < dk; ++i) { state.v[sg_base + i] = s_loc[i]; }
+        }
     } else {
         for (uint t = 0u; t < f.num_tokens; ++t) {
             uint x = t * f.conv_dim;

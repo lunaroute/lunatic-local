@@ -66,6 +66,8 @@ struct GdpFrame {
     float l2_eps;
     uint proj_stride;
     uint write_f16;
+    uint tok_off;
+    uint readonly_state;
 };
 
 #if OP == 1
@@ -93,9 +95,10 @@ kernel void main0(
         float h1 = tail[1ul * cd + c];
         float h2 = tail[2ul * cd + c];
         for (uint t = 0; t < f.num_tokens; ++t) {
-            float x = gproj[ulong(t) * ps + c];
+            uint tt = f.tok_off + t;
+            float x = gproj[ulong(tt) * ps + c];
             float acc = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
-            out[ulong(t) * cd + c] = d2_silu(acc);
+            out[ulong(tt) * cd + c] = d2_silu(acc);
             h0 = h1; h1 = h2; h2 = x;
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
@@ -106,16 +109,18 @@ kernel void main0(
             }
 #endif
         }
-        tail[0ul * cd + c] = h0;
-        tail[1ul * cd + c] = h1;
-        tail[2ul * cd + c] = h2;
+        if (f.readonly_state == 0u) {
+            tail[0ul * cd + c] = h0;
+            tail[1ul * cd + c] = h1;
+            tail[2ul * cd + c] = h2;
+        }
     } else {
         uint hist = f.conv_kernel - 1u;
-        #define D2_SEQ(p) (((p) < hist) ? tail[ulong(p) * cd + c] : gproj[ulong((p) - hist) * ps + c])
+        #define D2_SEQ(p) (((p) < hist) ? tail[ulong(p) * cd + c] : gproj[ulong(f.tok_off + (p) - hist) * ps + c])
         for (uint t = 0; t < f.num_tokens; ++t) {
             float acc = w[hist] * D2_SEQ(t + hist);
             for (uint i = 0; i < hist; ++i) acc += w[i] * D2_SEQ(t + i);
-            out[ulong(t) * cd + c] = d2_silu(acc);
+            out[ulong(f.tok_off + t) * cd + c] = d2_silu(acc);
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
                 ulong base = ulong(t) * ulong(hist) * cd + c;
@@ -125,9 +130,11 @@ kernel void main0(
             }
 #endif
         }
-        for (uint j = 0; j < hist; ++j) {
-            float x = D2_SEQ(f.num_tokens + j);
-            tail[ulong(j) * cd + c] = x;
+        if (f.readonly_state == 0u) {
+            for (uint j = 0; j < hist; ++j) {
+                float x = D2_SEQ(f.num_tokens + j);
+                tail[ulong(j) * cd + c] = x;
+            }
         }
         #undef D2_SEQ
     }
@@ -219,7 +226,8 @@ kernel void main0(
         float4 s4v = s4[sub2 + 8u], s5 = s4[sub2 + 10u], s6 = s4[sub2 + 12u], s7 = s4[sub2 + 14u];
 
         for (uint t = 0; t < f.num_tokens; ++t) {
-            device const float* x = conv + ulong(t) * f.conv_dim;
+            uint tt = f.tok_off + t;
+            device const float* x = conv + ulong(tt) * f.conv_dim;
             uint which = tid >> 4u;
             uint idx4  = tid & 15u;
             sm_kq[tid] = reinterpret_cast<device const float4*>(x + 3u * vd + which * kd + kh * 64u)[idx4];
@@ -227,8 +235,8 @@ kernel void main0(
             if (tid < 32u) {
                 sm_v[64u + tid] = x[2u * vd + col_base + tid];
             } else if (tid == 32u) {
-                sm_gb[0] = decay[ulong(t) * hv + h];
-                ulong bb = ulong(t) * 3u * hv + h;
+                sm_gb[0] = decay[ulong(tt) * hv + h];
+                ulong bb = ulong(tt) * 3u * hv + h;
                 sm_gb[1] = beta[bb];
                 sm_gb[2] = beta[bb + hv];
                 sm_gb[3] = beta[bb + 2u * hv];
@@ -259,7 +267,7 @@ kernel void main0(
                       + (dot(s4v, q4) + dot(s5, q5) + dot(s6, q6) + dot(s7, q7));
             acc += simd_shuffle_xor(acc, 1u);
             if (sub2 == 0u) {
-                o[ulong(t) * vd + row_id] = acc * scale;
+                o[ulong(tt) * vd + row_id] = acc * scale;
             }
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
@@ -273,8 +281,10 @@ kernel void main0(
             }
         }
 
-        s4[sub2 + 0u] = s0;  s4[sub2 + 2u] = s1;   s4[sub2 + 4u] = s2;   s4[sub2 + 6u] = s3;
-        s4[sub2 + 8u] = s4v; s4[sub2 + 10u] = s5;  s4[sub2 + 12u] = s6;  s4[sub2 + 14u] = s7;
+        if (f.readonly_state == 0u) {
+            s4[sub2 + 0u] = s0;  s4[sub2 + 2u] = s1;   s4[sub2 + 4u] = s2;   s4[sub2 + 6u] = s3;
+            s4[sub2 + 8u] = s4v; s4[sub2 + 10u] = s5;  s4[sub2 + 12u] = s6;  s4[sub2 + 14u] = s7;
+        }
         return;
     }
 
@@ -287,21 +297,22 @@ kernel void main0(
         float s_loc[64];
         for (uint i = 0; i < dk; ++i) s_loc[i] = sg[i];
         for (uint t = 0; t < f.num_tokens; ++t) {
-            device const float* x = conv + ulong(t) * f.conv_dim;
-            float g = decay[ulong(t) * hv + h];
+            uint tt = f.tok_off + t;
+            device const float* x = conv + ulong(tt) * f.conv_dim;
+            float g = decay[ulong(tt) * hv + h];
             for (uint i = 0; i < dk; ++i) s_loc[i] *= g;
             for (uint j = 0; j < m; ++j) {
                 device const float* kj = x + m * vd + j * kd + kh * dk;
                 float u = 0.0f;
                 for (uint i = 0; i < dk; ++i) u += s_loc[i] * kj[i];
                 float vj = x[j * vd + h * dv + c];
-                float delta = (vj - u) * beta[ulong(t) * m * hv + j * hv + h];
+                float delta = (vj - u) * beta[ulong(tt) * m * hv + j * hv + h];
                 for (uint i = 0; i < dk; ++i) s_loc[i] += kj[i] * delta;
             }
             device const float* qh = x + m * vd + m * kd + kh * dk;
             float acc = 0.0f;
             for (uint i = 0; i < dk; ++i) acc += s_loc[i] * qh[i];
-            o[ulong(t) * vd + h * dv + c] = acc * scale;
+            o[ulong(tt) * vd + h * dv + c] = acc * scale;
 #if defined(SNAP_HIST)
             if (t + 1u < f.num_tokens) {
                 device float* sh = state_hist + (ulong(t) * vd + gid) * dk;
@@ -309,7 +320,9 @@ kernel void main0(
             }
 #endif
         }
-        for (uint i = 0; i < dk; ++i) sg[i] = s_loc[i];
+        if (f.readonly_state == 0u) {
+            for (uint i = 0; i < dk; ++i) sg[i] = s_loc[i];
+        }
     } else {
         for (uint t = 0; t < f.num_tokens; ++t) {
             device const float* x = conv + ulong(t) * f.conv_dim;
