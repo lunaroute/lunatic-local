@@ -4435,26 +4435,54 @@ impl Engine {
             }
             let mode = model::pplx_decider::PplxDeciderMode::from_env();
             if mode == model::pplx_decider::PplxDeciderMode::Separate && suffixes.len() > 1 {
+                // Pack Separate questions into bounded sub-batches so weights are read once across
+                // multiple short questions while keeping GPU scratch strictly capped!
+                let default_cap = if e >= 4096 { 512usize } else { 1024usize };
+                let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(default_cap)
+                    .min(engine.max_ctx);
                 let mut all_logits = Vec::with_capacity(suffixes.len());
                 let mut total_toks = 0usize;
-                let mut src_off = ctx_len;
+                let mut qi = 0usize;
+                let mut suf_offsets: Vec<usize> = Vec::with_capacity(suf_lens.len());
+                let mut cur_off = ctx_len;
                 for &slen in &suf_lens {
-                    let seq_len = ctx_len + slen;
+                    suf_offsets.push(cur_off);
+                    cur_off += slen;
+                }
+                while qi < suf_lens.len() {
+                    let first_len = ctx_len + suf_lens[qi];
                     anyhow::ensure!(
-                        seq_len <= engine.max_ctx,
-                        "pplx-decider sequence length {seq_len} exceeds --ctx {}",
+                        first_len <= engine.max_ctx,
+                        "pplx-decider sequence length {first_len} exceeds --ctx {}",
                         engine.max_ctx
                     );
-                    let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &[slen]);
-                    let mut packed = Vec::with_capacity(seq_len * e);
-                    packed.extend_from_slice(&src_embeds[..ctx_len * e]);
-                    packed.extend_from_slice(&src_embeds[src_off * e..(src_off + slen) * e]);
-                    let mut one = engine.eval_readouts(gpu, &packed, &batch, readout_weights_f32)?;
-                    if let Some(v) = one.pop() {
-                        all_logits.push(v);
+                    let mut end_q = qi + 1;
+                    let mut sub_toks = first_len;
+                    while end_q < suf_lens.len() {
+                        let next_len = ctx_len + suf_lens[end_q];
+                        if sub_toks + next_len <= pack_cap && (end_q - qi) < 256 {
+                            sub_toks += next_len;
+                            end_q += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    total_toks += seq_len;
-                    src_off += slen;
+                    let sub_lens = &suf_lens[qi..end_q];
+                    let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, sub_lens);
+                    let mut packed = Vec::with_capacity(batch.n_tokens() * e);
+                    for (local_q, &slen) in sub_lens.iter().enumerate() {
+                        let off = suf_offsets[qi + local_q];
+                        packed.extend_from_slice(&src_embeds[..ctx_len * e]);
+                        packed.extend_from_slice(&src_embeds[off * e..(off + slen) * e]);
+                    }
+                    let sub_out = engine.eval_readouts(gpu, &packed, &batch, readout_weights_f32)?;
+                    all_logits.extend(sub_out);
+                    total_toks += batch.n_tokens();
+                    qi = end_q;
                 }
                 return Ok((all_logits, total_toks, engine.cfg.temperature));
             }

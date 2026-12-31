@@ -960,6 +960,21 @@ fn pplx_decider_gpu_matches_cpu_separate_and_isolated() -> Result<()> {
     }
     assert!(max_err_f < 5e-3, "GPU vs CPU fused attn_qkv_gate max_err={max_err_f}");
 
+    // 5. Long-batch parity (N = 280 >= PF_INT8_MIN_N=256) on Q8_0 exercises M5+ INT8xINT8 NAX & RecordedCmd replay!
+    let long_ids: Vec<u32> = (0..280u32).map(|i| (i % 40) + 1).collect();
+    let long_emb = eng.embed_tokens(&g, &long_ids)?;
+    let long_mr: Vec<[u32; 3]> = (0..270u32).map(|p| [p, p, p]).collect();
+    let b_long = pack_pplx_batch(PplxDeciderMode::Isolated, 270, &long_mr, &[5, 5]);
+    let mut eng_long = PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+    let gpu_l1 = eng_long.eval_readouts(&gpu, &long_emb, &b_long, &readout)?;
+    // Second identical call hits the RecordedCmd cache
+    let gpu_l2 = eng_long.eval_readouts(&gpu, &long_emb, &b_long, &readout)?;
+    for qi in 0..2 {
+        for c in 0..8 {
+            assert_eq!(gpu_l1[qi][c], gpu_l2[qi][c], "RecordedCmd replay diverged at q={qi} c={c}");
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
