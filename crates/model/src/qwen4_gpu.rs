@@ -1287,13 +1287,13 @@ impl ExpsW {
         })
     }
 
-    fn stub(i_dummy: usize) -> Self {
+    fn stub(i_dummy: usize, canon: Canonical) -> Self {
         Self {
             ci: i_dummy,
             pi: i_dummy,
             stage_ci: [i_dummy, i_dummy],
             stage_pi: [i_dummy, i_dummy],
-            canon: Canonical::Q4K,
+            canon,
             k: 256,
             rows: 1,
             exp_c_bytes: 0,
@@ -2750,7 +2750,14 @@ impl Qwen4Gpu {
             let (w_gate_exps, w_up_exps, w_down_exps) = if !bsc.bundles().is_empty()
                 && bsc.tensor(&pfx("ffn_down_exps.weight")).is_none()
             {
-                (ExpsW::stub(i_dummy), ExpsW::stub(i_dummy), ExpsW::stub(i_dummy))
+                // Validate the actual expert formats before binding the streaming buffers.
+                let bundle = bsc.bundle_for_layer(il as u32)
+                    .with_context(|| format!("missing expert bundle for layer {il}"))?;
+                (
+                    ExpsW::stub(i_dummy, bundle.w13_canon),
+                    ExpsW::stub(i_dummy, bundle.up_canon),
+                    ExpsW::stub(i_dummy, bundle.dn_canon),
+                )
             } else {
                 (
                     ExpsW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_gate_exps.weight"), n_exp)?,
