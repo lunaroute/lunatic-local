@@ -240,8 +240,26 @@ Validate before launching:
 | **`Qwen3.6-35B-A3B-NVFP4`** (HF) | `TP=2` `--peer sparky2`, `8K` NIAH | `8K` NIAH: **`2,242.6 tok/s`** | — | MTP: **`181.6–194.2 tok/s`** (`1.60×` vs 1-Spark)<br>`8K` NIAH decode: **`175.8 tok/s`** | MTP `64/64 × 3` exact; `8K` NIAH **PASS** |
 | **`Flint-v1.1-NVFP4`** (GGUF + `Flint-DFlash2`) | `TP=2` `--peer sparky2` | `pp2048`: **`6,907 tok/s`** | **`163–165 tok/s`** | `Flint-DFlash2` JSON: **`240.0 tok/s`** | `Flint-DFlash2` `128/128 × 3` exact |
 | **`Muse-Glimmer-1.5-30B-NVFP4`** (HF + `DFlash-2`) | `TP=2` `--peer sparky2` (MTU 9000) | `PP2048`: **`4,445.5 tok/s`**<br>68-tok TTFT: **`55.3 ms`** (vs `87.3 ms`, **`1.58×`**) | `tg128`: **`28.77 tok/s`** (vs `14.77`, **`1.95×`**) | `DFlash-2` Tree-32 `tg128`: **`97.3 tok/s`** (vs `54.7`, **`1.78×`**)<br>`DFlash-2` Tree-32 `tg512`: **`146.0 tok/s`** (vs `82.1`, **`1.78×`**; `143.9` E2E) | `16/16` & `32/32` verify exact (`63/64` at `M=64`) |
+| **`NemoChonk-Nano-95B-A7B-Preview`** (Consolidated MXFP4+MXFP8, `fp8_ds_mla` KV) | `TP=2` `--peer sparky2` (MTU 9000, `33.8–34.8 GiB`/Spark) | `PP4096` (`chunk=2048`): **`2,621.5 tok/s`** (`1.34×`)<br>`PP4096` (`chunk=4096`): **`2,671–2,821 tok/s`** (`1.37–1.44×`) | `tg128`: **`65.5 tok/s`** (vs `38.2`, **`1.71×`**) | Depth-3 MTP `tg128`: **`75.6 tok/s`** (vs `48.8`, **`1.55×`**; `draft=1.69 ms`, `verify=18.07 ms`) | 3/3 run-to-run SHA-256 deterministic; `34.4 GiB`/Spark @ `135K` ctx |
 
-### 5.2 Model Family Coverage & Verification Honesty
+#### `NemoChonk-Nano-95B-A7B-Preview` Long-Context Agentic Sweep (`--ctx 135168 --chunk 2048 --n-gen 128`, `34.43 GiB` VRAM / Spark)
+
+| Context | Cold Turn 1 Prefill | Warm Append T2 (+81 tok) | Warm Branch T3 (+243 tok) | MTP Decode (`tg128`) | Speedup vs 1× Spark |
+|---:|---:|---:|---:|---:|---|
+| **16K** (`16,384`) | **`2,472.5 tok/s`** (`6.63 s`) | **`125.8 ms`** (`52.7×`, `99.5%` cached) | **`198.8 ms`** (`33.3×`) | **`73.2–79.1 tok/s`** | `1.30×` cold pf · `1.65×` T2 TTFT · `1.64–1.74×` dec |
+| **32K** (`32,768`) | **`2,452.1 tok/s`** (`13.36 s`) | **`132.0 ms`** (`101.3×`, `99.8%` cached) | **`216.8 ms`** (`61.6×`) | **`72.6–77.3 tok/s`** | `1.28×` cold pf · `1.62×` T2 TTFT · `1.63–1.78×` dec |
+| **64K** (`65,536`) | **`2,171.8 tok/s`** (`30.18 s`) | **`136.7 ms`** (`220.8×`, `99.9%` cached) | **`248.0 ms`** (`121.7×`) | **`68.7–78.8 tok/s`** | `1.24×` cold pf · `1.59×` T2 TTFT · `1.60×` dec |
+| **128K** (`131,072`) | **`1,882.8 tok/s`** (`69.62 s`) | **`150.4 ms`** (`462.7×`, `99.9%` cached) | **`279.5 ms`** (`249.1×`) | **`64.9–78.9 tok/s`** | `1.18×` cold pf · `1.51×` T2 TTFT · `1.70–1.87×` dec |
+
+### 5.2 Measured GB10 UMA Design Findings (What Was Tested and Discarded)
+
+Three plausible optimizations were implemented and A/B-measured live on `sparky1` ↔ `sparky2` (`mtu: 9000`) and intentionally **not** enabled by default because exact-BF16 hidden-sliced `TP=2` beat all three:
+
+1. **Zero-copy UMA `Glimmer` FP8 bulk AllReduce (`bulk_dma.dev_ptr()`):** Regressed `Muse-Glimmer-1.5-30B-NVFP4` `PP2048` by **`-16%`** (`4,429 → 3,700 tok/s`). On GB10, `cuMemHostAlloc` bypasses GPU L2 for narrow 1 B / 2 B SM reads/writes in `tpn_pack_fp8` / `tpn_bulk_sum_fp8`; Copy-Engine DMA bursts to/from L2-cached `DeviceBuffer` are ~20% faster.
+2. **L2-staged Copy-Engine `HostDmaFp8` bulk RDMA prefill (`Tp2Comm`):** Regressed 4 MiB dual-rail AllReduce by **`+25.0%`** latency (`237.5 → 296.8 µs`), slowed prefill across `NemoChonk` (`-2.2%` to `-3.4%`), `Qwen4` (`-1.0%` to `-2.1%`), and `Flint` (`-1.5%`), and reduced `NemoChonk` MTP acceptance (`-10.4%`). Staging adds ~`145 µs` of LPDDR5x copy traffic on GB10's shared 233 GB/s bus, outweighing the ~`85 µs` saved on the 196 Gbps dual-rail wire. Exact 1-kernel coalesced `tp2_push_sum_bf16` stays default.
+3. **Interleaved Expert Parallelism (`EP=2`, `eid % 2 == rank`, full `4096` hidden dim) on `NemoChonk-Nano-95B`:** Verified `0` spills and `12/12` synthetic `TP=1` parity, but lost to hidden-sliced `TP=2` on every metric (`PP4096` `2,794` vs `2,821 tok/s` `-1.0%`, plain `tg128` `62.7` vs `64.2 tok/s` `-2.3%`, MTP `tg128` `62.4` vs `74.8 tok/s` `-16.6%` / verify `+3.6%`). With `top_k = 10` per token, per-layer `Binomial(10, 0.5)` straggler skew averages `E[max(K, 10-K)] = 6.23` full experts on the slower Spark vs exact `5.00` full-expert equivalents under `TP=2` hidden slicing.
+
+### 5.3 Model Family Coverage & Verification Honesty
 
 All 9 `TP=2`-capable CUDA LLM families are wired into the `--peer` RDMA cluster control plane:
 
@@ -252,9 +270,9 @@ All 9 `TP=2`-capable CUDA LLM families are wired into the `--peer` RDMA cluster 
 | `qwen35` / `qwen35moe` (GGUF & HF `NVFP4`) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoints (`Qwen3.5-4B-Q8_0` & `Qwen3.6-35B-A3B-NVFP4`) |
 | `flint` (GGUF + `Flint-DFlash2`) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoint (`Flint-v1.1-NVFP4` + `Flint-DFlash2`) |
 | `muse-glimmer` (HF `NVFP4` & GGUF) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoint (`Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2`) |
-| `inkling2_loop` (GGUF & HF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(real checkpoint not on disk on `sparky1`; 2-node throughput unmeasured)* |
-| `nemochonk` (Consolidated & GGUF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(real checkpoint not on disk on `sparky1`; 2-node throughput unmeasured)* |
-| `nemotron_h` / `nemotron_h_moe` (GGUF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(real checkpoint not on disk on `sparky1`; 2-node throughput unmeasured)* |
-| `neutrino2` (`FV51` dir + EAGLE3) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(real checkpoint not on disk on `sparky1`; 2-node throughput unmeasured)* |
+| `nemochonk` (Consolidated & GGUF) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoint (`NemoChonk-Nano-95B-A7B-Preview`, 4K–128K agentic sweep) |
+| `inkling2_loop` (GGUF & HF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(2-node real checkpoint unmeasured)* |
+| `nemotron_h` / `nemotron_h_moe` (GGUF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(2-node real checkpoint unmeasured)* |
+| `neutrino2` (`FV51` dir + EAGLE3) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(2-node real checkpoint unmeasured)* |
 
 **Single-node only (not supported with `--peer`):** `hunyuan-dense` (Hy-MT3-1.8B), `dory2` (Dory 2.0 4B), `mistral3` (Nemotron-3.5-Decision-8B), and all audio/voice models (Cohere ASR, Whisper, Nemotron ASR/Transcribe, Nemotron-3-Diarization, Qwen3-TTS, Caramel-2, SpeechBrain Voice ID).

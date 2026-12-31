@@ -39,6 +39,24 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir models/NemoChon
 | **64K** (`65,536`) | `37.27 s` (`1,758.4 tok/s`) | `49.3 tok/s` | **`217.0 ms`** (`171.8×`, `46.7 t/s`) | **`386.1 ms`** (`96.5×`, `43.7 t/s`) |
 | **128K** (`131,072`) | `82.42 s` (`1,590.2 tok/s`) | `40.8 tok/s` | **`226.8 ms`** (`363.5×`, `46.5 t/s`) | **`417.7 ms`** (`197.3×`, `42.7 t/s`) |
 
+### Two-Node DGX Spark Cluster (`--peer sparky2`, `TP=2` over 200GbE Dual-Rail RoCEv2 RDMA, `mtu: 9000` / `active_mtu = 4096`)
+
+See [`recipes/dgx-spark-cluster/README.md`](../dgx-spark-cluster/README.md) for link/MTU setup and tested design findings (exact-BF16 hidden-sliced `TP=2` beat both L2-staged FP8 bulk RDMA and `EP=2` on GB10 UMA).
+
+| Workload (`--ctx 32768`, `33.8–34.8 GiB` / Spark) | 1× DGX Spark (`TP=1`) | 2× DGX Spark (`--peer sparky2`) | Speedup |
+|---|---:|---:|---:|
+| **`pp4096`** (`--chunk 2048`, MTP) | `1,853.2 tok/s` | **`2,621.5 tok/s`** (`1,562 ms`) | **`1.41×`** |
+| **`pp4096`** (`--chunk 4096`, MTP) | `1,956.6 tok/s` | **`2,671–2,821 tok/s`** | **`1.37–1.44×`** |
+| **`tg128` plain** (`--no-draft`) | `38.2 tok/s` | **`65.5 tok/s`** (`15.26 ms/tok`) | **`1.71×`** |
+| **`tg128` MTP-d3** | `48.8 tok/s` | **`75.6 tok/s`** (`draft=1.69 ms`, `verify=18.07 ms`) | **`1.55×`** |
+
+| 2× Spark Agentic Sweep (`--ctx 135168 --chunk 2048 --n-gen 128`, `34.43 GiB` / Spark) | Cold Turn 1 Prefill | Warm Append T2 (`+81` tok) | Warm Branch T3 (`+243` tok) | MTP Decode (`tg128`) |
+|---|---:|---:|---:|---:|
+| **16K** (`16,384`) | **`2,472.5 tok/s`** (`6.63 s`) | **`125.8 ms`** (`52.7×`) | **`198.8 ms`** (`33.3×`) | **`73.2–79.1 tok/s`** |
+| **32K** (`32,768`) | **`2,452.1 tok/s`** (`13.36 s`) | **`132.0 ms`** (`101.3×`) | **`216.8 ms`** (`61.6×`) | **`72.6–77.3 tok/s`** |
+| **64K** (`65,536`) | **`2,171.8 tok/s`** (`30.18 s`) | **`136.7 ms`** (`220.8×`) | **`248.0 ms`** (`121.7×`) | **`68.7–78.8 tok/s`** |
+| **128K** (`131,072`) | **`1,882.8 tok/s`** (`69.62 s`) | **`150.4 ms`** (`462.7×`) | **`279.5 ms`** (`249.1×`) | **`64.9–78.9 tok/s`** |
+
 ## Key `sm_121a` Optimizations & Fixes
 
 - **`BM = 64` grouped MXFP4 MoE prefill (`nc_moe_build_expert_tiles_64` + `nc_moe_mxfp4_grouped_tc_m64`):** Upgrades `Sm121a` `m >= 32` prefill from `BM = 16` to `BM = 64` (128 threads, 4 warps, 2.3 KiB SMEM, 0 spills), reusing each loaded weight subtile across 4 `M = 16` subtiles for `4×` fewer expert weight reads on LPDDR5x (`LUNATIC_NEMO_NO_M64=1` opts out). Verified bit-exact against `16×64` in `nemochonk_kernels`.
