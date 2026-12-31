@@ -73,49 +73,101 @@ void main() {
     }
     if (OP == 18u) {
         // ---- Vocoder 1x1 conv: out[M][N] = x[M][K] . W[N][K]^T + bias (bit 1: accumulate) ----
+        // Hoist the 8-token loop inside k so each weight W4[w4 + k] is read once across all 8
+        // tokens (all 32 lanes share the same X4[xi + k] -> L1/scalar broadcast, 8 VGPRs).
         uint K = p.n0, N = p.n1, M = p.n2;
         uint r_base = gl_WorkGroupID.x * 32u;
         uint n_base = gl_WorkGroupID.y * 64u;
         uint r = r_base + (t & 31u);
         uint m_grp = t >> 5u;
-        if (r_base >= N || n_base >= M || r >= N) return;
+        uint m0 = n_base + m_grp * 8u;
+        if (r_base >= N || m0 >= M || r >= N) return;
         float b = ((p.n3 & 1u) != 0u) ? ld1(p.o3 + r) : 0.0;
+        bool accum = (p.n3 & 2u) != 0u;
         uint k4 = K >> 2u;
         uint w4 = (p.o2 + r * K) >> 2u;
-        for (uint dm = 0u; dm < 8u; ++dm) {
-            uint tok = n_base + m_grp * 8u + dm;
-            if (tok >= M) break;
-            uint x4 = (p.o0 + tok * K) >> 2u;
-            vec4 acc = vec4(0.0);
-            for (uint k = 0u; k < k4; ++k) acc += W4[w4 + k] * X4[x4 + k];
-            float v = acc.x + acc.y + acc.z + acc.w + b;
-            uint oi = p.o1 + tok * N + r;
-            A[oi] = ((p.n3 & 2u) != 0u) ? A[oi] + v : v;
+        uint cnt = min(8u, M - m0);
+        if (cnt == 8u) {
+            uint x0 = (p.o0 + (m0 + 0u) * K) >> 2u;
+            uint x1 = x0 + k4, x2 = x1 + k4, x3 = x2 + k4;
+            uint x4 = x3 + k4, x5 = x4 + k4, x6 = x5 + k4, x7 = x6 + k4;
+            float a0 = b, a1 = b, a2 = b, a3 = b, a4 = b, a5 = b, a6 = b, a7 = b;
+            for (uint k = 0u; k < k4; ++k) {
+                vec4 w = W4[w4 + k];
+                a0 += dot(w, X4[x0 + k]); a1 += dot(w, X4[x1 + k]);
+                a2 += dot(w, X4[x2 + k]); a3 += dot(w, X4[x3 + k]);
+                a4 += dot(w, X4[x4 + k]); a5 += dot(w, X4[x5 + k]);
+                a6 += dot(w, X4[x6 + k]); a7 += dot(w, X4[x7 + k]);
+            }
+            uint o0 = p.o1 + m0 * N + r;
+            if (accum) {
+                A[o0 + 0u * N] += a0; A[o0 + 1u * N] += a1; A[o0 + 2u * N] += a2; A[o0 + 3u * N] += a3;
+                A[o0 + 4u * N] += a4; A[o0 + 5u * N] += a5; A[o0 + 6u * N] += a6; A[o0 + 7u * N] += a7;
+            } else {
+                A[o0 + 0u * N] = a0; A[o0 + 1u * N] = a1; A[o0 + 2u * N] = a2; A[o0 + 3u * N] = a3;
+                A[o0 + 4u * N] = a4; A[o0 + 5u * N] = a5; A[o0 + 6u * N] = a6; A[o0 + 7u * N] = a7;
+            }
+        } else {
+            for (uint dm = 0u; dm < cnt; ++dm) {
+                uint tok = m0 + dm;
+                uint x4 = (p.o0 + tok * K) >> 2u;
+                float v = b;
+                for (uint k = 0u; k < k4; ++k) v += dot(W4[w4 + k], X4[x4 + k]);
+                uint oi = p.o1 + tok * N + r;
+                A[oi] = accum ? A[oi] + v : v;
+            }
         }
         return;
     }
     if (OP == 19u) {
         // ---- Vocoder transposed conv (K = 2*stride): phase n4, x_pad[L+1, K] at A[o0] ----
+        // Hoist the 8-frame loop inside k: read wc/wp once per k and reuse consecutive x frames
+        // (xp of frame dm+1 == xc of frame dm -> 9 X4 + 2 W4 loads instead of 16 X4 + 16 W4).
         uint K = p.n0, N = p.n1, M = p.n2, stride = p.n3, phase = p.n4;
         uint r_base = gl_WorkGroupID.x * 32u;
         uint n_base = gl_WorkGroupID.y * 64u;
         uint r = r_base + (t & 31u);
         uint m_grp = t >> 5u;
-        if (r_base >= N || n_base >= M || r >= N) return;
+        uint l0 = n_base + m_grp * 8u;
+        if (r_base >= N || l0 >= M || r >= N) return;
         uint k4 = K >> 2u;
         uint w_row = (2u * stride) * K;
         uint wc = (p.o2 + r * w_row + phase * K) >> 2u;
         uint wp = wc + stride * k4;
         float b = ld1(p.o3 + r);
-        for (uint dm = 0u; dm < 8u; ++dm) {
-            uint l = n_base + m_grp * 8u + dm;
-            if (l >= M) break;
-            uint xp = (p.o0 + l * K) >> 2u;
-            uint xc = (p.o0 + (l + 1u) * K) >> 2u;
-            vec4 acc = vec4(0.0);
-            for (uint k = 0u; k < k4; ++k) acc += W4[wc + k] * X4[xc + k] + W4[wp + k] * X4[xp + k];
-            float v = acc.x + acc.y + acc.z + acc.w + b;
-            A[p.o1 + (l * stride + phase) * N + r] = v;
+        uint cnt = min(8u, M - l0);
+        if (cnt == 8u) {
+            uint x0 = (p.o0 + l0 * K) >> 2u;
+            uint x1 = x0 + k4, x2 = x1 + k4, x3 = x2 + k4, x4 = x3 + k4;
+            uint x5 = x4 + k4, x6 = x5 + k4, x7 = x6 + k4, x8 = x7 + k4;
+            float a0 = b, a1 = b, a2 = b, a3 = b, a4 = b, a5 = b, a6 = b, a7 = b;
+            for (uint k = 0u; k < k4; ++k) {
+                vec4 wcv = W4[wc + k];
+                vec4 wpv = W4[wp + k];
+                vec4 v0 = X4[x0 + k], v1 = X4[x1 + k], v2 = X4[x2 + k], v3 = X4[x3 + k];
+                vec4 v4 = X4[x4 + k], v5 = X4[x5 + k], v6 = X4[x6 + k], v7 = X4[x7 + k], v8 = X4[x8 + k];
+                a0 += dot(wcv, v1) + dot(wpv, v0);
+                a1 += dot(wcv, v2) + dot(wpv, v1);
+                a2 += dot(wcv, v3) + dot(wpv, v2);
+                a3 += dot(wcv, v4) + dot(wpv, v3);
+                a4 += dot(wcv, v5) + dot(wpv, v4);
+                a5 += dot(wcv, v6) + dot(wpv, v5);
+                a6 += dot(wcv, v7) + dot(wpv, v6);
+                a7 += dot(wcv, v8) + dot(wpv, v7);
+            }
+            uint sN = stride * N;
+            uint o0 = p.o1 + (l0 * stride + phase) * N + r;
+            A[o0 + 0u * sN] = a0; A[o0 + 1u * sN] = a1; A[o0 + 2u * sN] = a2; A[o0 + 3u * sN] = a3;
+            A[o0 + 4u * sN] = a4; A[o0 + 5u * sN] = a5; A[o0 + 6u * sN] = a6; A[o0 + 7u * sN] = a7;
+        } else {
+            for (uint dm = 0u; dm < cnt; ++dm) {
+                uint l = l0 + dm;
+                uint xp = (p.o0 + l * K) >> 2u;
+                uint xc = xp + k4;
+                float v = b;
+                for (uint k = 0u; k < k4; ++k) v += dot(W4[wc + k], X4[xc + k]) + dot(W4[wp + k], X4[xp + k]);
+                A[p.o1 + (l * stride + phase) * N + r] = v;
+            }
         }
         return;
     }

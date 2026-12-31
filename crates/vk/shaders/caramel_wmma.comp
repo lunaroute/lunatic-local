@@ -1,14 +1,15 @@
 #version 460
 // Caramel-2 Vulkan Linear kernel on AMD RDNA 3/3.5 (`16x16x16` F16 cooperative matrices, Wave32
-// subgroups): BF16 weights widened to F16 in shared, F32 activations rounded to F16 in shared,
-// FP32 accumulation. Drop-in replacement for `OP 0` of `caramel_vk.comp` (same push constants and
-// bindings) when `gpu.coopmat.f16_m == 16`.
+// subgroups, WG = 128 = 4 Wave32 subgroups): BF16 weights widened to F16 in shared, F32 activations
+// rounded to F16 in shared, FP32 accumulation. Drop-in replacement for `OP 0` of `caramel_vk.comp`.
 //
 // - M <= 4:        exact FP32 GEMV (FSQ `round()` sensitivity), grid `(ceil(N/8), 1)`.
-// - 5 <= M <= 32:  32x32 tile (4 Wave32 subgroups: 2x2 16x16 fragments), grid `(ceil(N/32), 1)`.
-// - M > 32:        64x64 tile (4 Wave32 subgroups: 2x2 -> 4 16x16 fragments each), token-major
-//                  grid `(ceil(M/64), ceil(N/64))` for L2 weight reuse across token tiles.
-// Single-stage shared tiles keep LDS at 9.2 KB so 6+ WGs/CU stay resident to hide DRAM latency.
+// - 5 <= M <= 32:  32x32 tile, BK = 64 (4 WMMA steps per barrier, 2 contiguous cache lines per
+//                  weight row, register-prefetched next tile overlapping DRAM loads with WMMA),
+//                  grid `(ceil(N/32), 1)`. Falls back to BK = 32 when K < 64.
+// - M > 32:        64x64 tile (4 Wave32 subgroups: 2x2 -> 4 16x16 fragments each), BK = 32,
+//                  register-prefetched, token-major grid `(ceil(M/64), ceil(N/64))`.
+// Single-stage shared tiles keep LDS at 9.2 KB for high occupancy across all regimes.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : enable
@@ -41,11 +42,12 @@ layout(push_constant) uniform PC {
 
 float bf16f(uint bits) { return uintBitsToFloat(bits << 16u); }
 
-const uint BK = 32u;
-const uint STRIDE2 = 18u; // f16vec2 per shared row (32 f16 + 4 pad)
+// 64 rows x 18 f16vec2 = 1152 f16vec2 (4.6 KB), also holds 32 rows x 34 f16vec2 (1088 f16vec2) for BK=64.
+const uint STRIDE2_32 = 18u; // 32 f16 + 4 pad
+const uint STRIDE2_64 = 34u; // 64 f16 + 4 pad
 
-shared f16vec2 sh_a[64u * STRIDE2]; // up to 64 rows x 32 k = 4.6 KB
-shared f16vec2 sh_b[64u * STRIDE2]; // up to 64 tokens x 32 k = 4.6 KB
+shared f16vec2 sh_a[64u * STRIDE2_32]; // 4.6 KB
+shared f16vec2 sh_b[64u * STRIDE2_32]; // 4.6 KB
 
 void main() {
     uint t = gl_LocalInvocationIndex;
@@ -99,13 +101,10 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint col = lane & 15u;
     uint row_half = lane >> 4u;
-    uint c8 = t & 3u;
-    uint r_t = t >> 2u;
-    uint bcol = t & 7u;
-    uint t_t = t >> 3u;
 
     if (M <= 32u) {
-        // 32x32 tile: high WG count + high occupancy for M = 5..32 (best_of=1 flow m=22, encoder m=5).
+        // 32x32 tile with BK = 64 and register prefetching (when K % 64 == 0, which is every
+        // Caramel-2 projection). 8 threads/row x 16 rows x 2 passes = 32 rows x 64 bf16 = 256 uvec4.
         uint r_base = gl_WorkGroupID.x * 32u;
         if (r_base >= N) { return; }
         uint m_off = (sg & 1u) * 16u;
@@ -116,40 +115,118 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb;
 
-        uint row_ld = r_base + r_t;
-        uint a_dst = r_t * STRIDE2 + c8 * 4u;
-        for (uint k0 = 0u; k0 < K; k0 += BK) {
-            if (row_ld < N) {
-                uint gk = k0 + c8 * 8u;
-                uvec4 q = floatBitsToUint(W4[(row_ld * (K >> 1u) + (gk >> 1u)) >> 2u]);
-                sh_a[a_dst + 0u] = f16vec2(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xFFFF0000u));
-                sh_a[a_dst + 1u] = f16vec2(uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xFFFF0000u));
-                sh_a[a_dst + 2u] = f16vec2(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xFFFF0000u));
-                sh_a[a_dst + 3u] = f16vec2(uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xFFFF0000u));
-            } else {
-                sh_a[a_dst + 0u] = f16vec2(0.0); sh_a[a_dst + 1u] = f16vec2(0.0);
-                sh_a[a_dst + 2u] = f16vec2(0.0); sh_a[a_dst + 3u] = f16vec2(0.0);
-            }
-            uint xk = k0 + bcol * 4u;
-            [[unroll]] for (uint p2 = 0u; p2 < 2u; ++p2) {
-                uint tl = t_t + p2 * 16u;
-                uint bdst = tl * STRIDE2 + bcol * 2u;
-                if (tl < M) {
-                    vec4 xv = X4[(p.o0 + tl * p.n4 + xk) >> 2u];
-                    sh_b[bdst + 0u] = f16vec2(xv.x, xv.y);
-                    sh_b[bdst + 1u] = f16vec2(xv.z, xv.w);
-                } else {
-                    sh_b[bdst + 0u] = f16vec2(0.0);
-                    sh_b[bdst + 1u] = f16vec2(0.0);
+        if ((K & 63u) == 0u) {
+            uint c8 = t & 7u;        // 0..7 along K (8 bf16 per thread -> 64 bf16/row)
+            uint r16 = t >> 3u;      // 0..15
+            uint row0_ld = r_base + r16;
+            uint row1_ld = row0_ld + 16u;
+            uint w_off0 = (row0_ld * (K >> 1u) + (c8 * 4u)) >> 2u;
+            uint w_off1 = (row1_ld * (K >> 1u) + (c8 * 4u)) >> 2u;
+            bool ok0 = row0_ld < N;
+            bool ok1 = row1_ld < N;
+            uint a_dst0 = r16 * STRIDE2_64 + c8 * 4u;
+            uint a_dst1 = (r16 + 16u) * STRIDE2_64 + c8 * 4u;
+
+            // Activations: 32 tokens x 64 floats = 512 vec4 -> 128 threads x 4 vec4 (16 cols/row x 8 rows x 4).
+            uint bcol = t & 15u;     // 0..15 along K (4 floats per thread -> 64 floats/token)
+            uint t8 = t >> 4u;       // 0..7
+            uint x_off0 = (p.o0 + (t8 + 0u)  * p.n4 + bcol * 4u) >> 2u;
+            uint x_off1 = (p.o0 + (t8 + 8u)  * p.n4 + bcol * 4u) >> 2u;
+            uint x_off2 = (p.o0 + (t8 + 16u) * p.n4 + bcol * 4u) >> 2u;
+            uint x_off3 = (p.o0 + (t8 + 24u) * p.n4 + bcol * 4u) >> 2u;
+            bool bx0 = (t8 + 0u)  < M;
+            bool bx1 = (t8 + 8u)  < M;
+            bool bx2 = (t8 + 16u) < M;
+            bool bx3 = (t8 + 24u) < M;
+            uint b_dst0 = (t8 + 0u)  * STRIDE2_64 + bcol * 2u;
+            uint b_dst1 = (t8 + 8u)  * STRIDE2_64 + bcol * 2u;
+            uint b_dst2 = (t8 + 16u) * STRIDE2_64 + bcol * 2u;
+            uint b_dst3 = (t8 + 24u) * STRIDE2_64 + bcol * 2u;
+
+            // Prologue: fetch k0 = 0 into registers, then store to shared.
+            uvec4 q0 = ok0 ? floatBitsToUint(W4[w_off0]) : uvec4(0u);
+            uvec4 q1 = ok1 ? floatBitsToUint(W4[w_off1]) : uvec4(0u);
+            vec4 xv0 = bx0 ? X4[x_off0] : vec4(0.0);
+            vec4 xv1 = bx1 ? X4[x_off1] : vec4(0.0);
+            vec4 xv2 = bx2 ? X4[x_off2] : vec4(0.0);
+            vec4 xv3 = bx3 ? X4[x_off3] : vec4(0.0);
+
+            uint nblk = K >> 6u;
+            for (uint i = 0u; i < nblk; ++i) {
+                sh_a[a_dst0 + 0u] = f16vec2(uintBitsToFloat(q0.x << 16u), uintBitsToFloat(q0.x & 0xFFFF0000u));
+                sh_a[a_dst0 + 1u] = f16vec2(uintBitsToFloat(q0.y << 16u), uintBitsToFloat(q0.y & 0xFFFF0000u));
+                sh_a[a_dst0 + 2u] = f16vec2(uintBitsToFloat(q0.z << 16u), uintBitsToFloat(q0.z & 0xFFFF0000u));
+                sh_a[a_dst0 + 3u] = f16vec2(uintBitsToFloat(q0.w << 16u), uintBitsToFloat(q0.w & 0xFFFF0000u));
+                sh_a[a_dst1 + 0u] = f16vec2(uintBitsToFloat(q1.x << 16u), uintBitsToFloat(q1.x & 0xFFFF0000u));
+                sh_a[a_dst1 + 1u] = f16vec2(uintBitsToFloat(q1.y << 16u), uintBitsToFloat(q1.y & 0xFFFF0000u));
+                sh_a[a_dst1 + 2u] = f16vec2(uintBitsToFloat(q1.z << 16u), uintBitsToFloat(q1.z & 0xFFFF0000u));
+                sh_a[a_dst1 + 3u] = f16vec2(uintBitsToFloat(q1.w << 16u), uintBitsToFloat(q1.w & 0xFFFF0000u));
+                sh_b[b_dst0 + 0u] = f16vec2(xv0.x, xv0.y); sh_b[b_dst0 + 1u] = f16vec2(xv0.z, xv0.w);
+                sh_b[b_dst1 + 0u] = f16vec2(xv1.x, xv1.y); sh_b[b_dst1 + 1u] = f16vec2(xv1.z, xv1.w);
+                sh_b[b_dst2 + 0u] = f16vec2(xv2.x, xv2.y); sh_b[b_dst2 + 1u] = f16vec2(xv2.z, xv2.w);
+                sh_b[b_dst3 + 0u] = f16vec2(xv3.x, xv3.y); sh_b[b_dst3 + 1u] = f16vec2(xv3.z, xv3.w);
+                barrier();
+
+                // Issue next K=64 DRAM loads into registers BEFORE WMMA so memory latency overlaps compute.
+                if (i + 1u < nblk) {
+                    w_off0 += 8u; w_off1 += 8u;
+                    x_off0 += 16u; x_off1 += 16u; x_off2 += 16u; x_off3 += 16u;
+                    q0 = ok0 ? floatBitsToUint(W4[w_off0]) : uvec4(0u);
+                    q1 = ok1 ? floatBitsToUint(W4[w_off1]) : uvec4(0u);
+                    xv0 = bx0 ? X4[x_off0] : vec4(0.0);
+                    xv1 = bx1 ? X4[x_off1] : vec4(0.0);
+                    xv2 = bx2 ? X4[x_off2] : vec4(0.0);
+                    xv3 = bx3 ? X4[x_off3] : vec4(0.0);
                 }
+
+                [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                    coopMatLoad(fa, sh_a, m_off * STRIDE2_64 + ks * 8u, STRIDE2_64, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(fb, sh_b, n_off * STRIDE2_64 + ks * 8u, STRIDE2_64, gl_CooperativeMatrixLayoutColumnMajor);
+                    sum = coopMatMulAdd(fa, fb, sum);
+                }
+                if (i + 1u < nblk) { barrier(); }
             }
-            barrier();
-            [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-                coopMatLoad(fa, sh_a, m_off * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(fb, sh_b, n_off * STRIDE2 + ks * 8u, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
-                sum = coopMatMulAdd(fa, fb, sum);
+        } else {
+            // Fallback for K == 32 (non-multiple of 64, e.g. synthetic test).
+            uint c8 = t & 3u;
+            uint r_t = t >> 2u;
+            uint bcol = t & 7u;
+            uint t_t = t >> 3u;
+            uint row_ld = r_base + r_t;
+            uint a_dst = r_t * STRIDE2_32 + c8 * 4u;
+            for (uint k0 = 0u; k0 < K; k0 += 32u) {
+                if (row_ld < N) {
+                    uint gk = k0 + c8 * 8u;
+                    uvec4 q = floatBitsToUint(W4[(row_ld * (K >> 1u) + (gk >> 1u)) >> 2u]);
+                    sh_a[a_dst + 0u] = f16vec2(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xFFFF0000u));
+                    sh_a[a_dst + 1u] = f16vec2(uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xFFFF0000u));
+                    sh_a[a_dst + 2u] = f16vec2(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xFFFF0000u));
+                    sh_a[a_dst + 3u] = f16vec2(uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xFFFF0000u));
+                } else {
+                    sh_a[a_dst + 0u] = f16vec2(0.0); sh_a[a_dst + 1u] = f16vec2(0.0);
+                    sh_a[a_dst + 2u] = f16vec2(0.0); sh_a[a_dst + 3u] = f16vec2(0.0);
+                }
+                uint xk = k0 + bcol * 4u;
+                [[unroll]] for (uint p2 = 0u; p2 < 2u; ++p2) {
+                    uint tl = t_t + p2 * 16u;
+                    uint bdst = tl * STRIDE2_32 + bcol * 2u;
+                    if (tl < M) {
+                        vec4 xv = X4[(p.o0 + tl * p.n4 + xk) >> 2u];
+                        sh_b[bdst + 0u] = f16vec2(xv.x, xv.y);
+                        sh_b[bdst + 1u] = f16vec2(xv.z, xv.w);
+                    } else {
+                        sh_b[bdst + 0u] = f16vec2(0.0);
+                        sh_b[bdst + 1u] = f16vec2(0.0);
+                    }
+                }
+                barrier();
+                [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+                    coopMatLoad(fa, sh_a, m_off * STRIDE2_32 + ks * 8u, STRIDE2_32, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(fb, sh_b, n_off * STRIDE2_32 + ks * 8u, STRIDE2_32, gl_CooperativeMatrixLayoutColumnMajor);
+                    sum = coopMatMulAdd(fa, fb, sum);
+                }
+                barrier();
             }
-            barrier();
         }
 
         uint tok = n_off + col;
@@ -167,12 +244,16 @@ void main() {
         return;
     }
 
-    // M > 32: 64x64 token-major tile (gl_WorkGroupID.x = token tile, gl_WorkGroupID.y = row tile).
+    // M > 32: 64x64 token-major tile with register prefetching overlapping DRAM loads with WMMA.
     uint n_base = gl_WorkGroupID.x * 64u;
     uint r_base = gl_WorkGroupID.y * 64u;
     if (r_base >= N || n_base >= M) { return; }
     uint m_off = (sg & 1u) * 32u;
     uint n_off = (sg >> 1u) * 32u;
+    uint c8 = t & 3u;
+    uint r_t = t >> 2u;
+    uint bcol = t & 7u;
+    uint t_t = t >> 3u;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s00, s10, s01, s11;
     s00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -182,51 +263,75 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa0, fa1;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0, fb1;
 
-    for (uint k0 = 0u; k0 < K; k0 += BK) {
-        uint gk = k0 + c8 * 8u;
-        [[unroll]] for (uint p2 = 0u; p2 < 2u; ++p2) {
-            uint rl = r_t + p2 * 32u;
-            uint row = r_base + rl;
-            uint dst = rl * STRIDE2 + c8 * 4u;
-            if (row < N) {
-                uvec4 q = floatBitsToUint(W4[(row * (K >> 1u) + (gk >> 1u)) >> 2u]);
-                sh_a[dst + 0u] = f16vec2(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xFFFF0000u));
-                sh_a[dst + 1u] = f16vec2(uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xFFFF0000u));
-                sh_a[dst + 2u] = f16vec2(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xFFFF0000u));
-                sh_a[dst + 3u] = f16vec2(uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xFFFF0000u));
-            } else {
-                sh_a[dst + 0u] = f16vec2(0.0); sh_a[dst + 1u] = f16vec2(0.0);
-                sh_a[dst + 2u] = f16vec2(0.0); sh_a[dst + 3u] = f16vec2(0.0);
-            }
-        }
-        uint xk = k0 + bcol * 4u;
-        [[unroll]] for (uint p4 = 0u; p4 < 4u; ++p4) {
-            uint tl = t_t + p4 * 16u;
-            uint tok = n_base + tl;
-            uint bdst = tl * STRIDE2 + bcol * 2u;
-            if (tok < M) {
-                vec4 xv = X4[(p.o0 + tok * p.n4 + xk) >> 2u];
-                sh_b[bdst + 0u] = f16vec2(xv.x, xv.y);
-                sh_b[bdst + 1u] = f16vec2(xv.z, xv.w);
-            } else {
-                sh_b[bdst + 0u] = f16vec2(0.0);
-                sh_b[bdst + 1u] = f16vec2(0.0);
-            }
-        }
+    uint row0_ld = r_base + r_t;
+    uint row1_ld = row0_ld + 32u;
+    bool ok0 = row0_ld < N;
+    bool ok1 = row1_ld < N;
+    uint w_off0 = (row0_ld * (K >> 1u) + c8 * 4u) >> 2u;
+    uint w_off1 = (row1_ld * (K >> 1u) + c8 * 4u) >> 2u;
+    uint a_dst0 = r_t * STRIDE2_32 + c8 * 4u;
+    uint a_dst1 = (r_t + 32u) * STRIDE2_32 + c8 * 4u;
+
+    uint x_off0 = (p.o0 + (n_base + t_t + 0u)  * p.n4 + bcol * 4u) >> 2u;
+    uint x_off1 = (p.o0 + (n_base + t_t + 16u) * p.n4 + bcol * 4u) >> 2u;
+    uint x_off2 = (p.o0 + (n_base + t_t + 32u) * p.n4 + bcol * 4u) >> 2u;
+    uint x_off3 = (p.o0 + (n_base + t_t + 48u) * p.n4 + bcol * 4u) >> 2u;
+    bool bx0 = (n_base + t_t + 0u)  < M;
+    bool bx1 = (n_base + t_t + 16u) < M;
+    bool bx2 = (n_base + t_t + 32u) < M;
+    bool bx3 = (n_base + t_t + 48u) < M;
+    uint b_dst0 = (t_t + 0u)  * STRIDE2_32 + bcol * 2u;
+    uint b_dst1 = (t_t + 16u) * STRIDE2_32 + bcol * 2u;
+    uint b_dst2 = (t_t + 32u) * STRIDE2_32 + bcol * 2u;
+    uint b_dst3 = (t_t + 48u) * STRIDE2_32 + bcol * 2u;
+
+    uvec4 q0 = ok0 ? floatBitsToUint(W4[w_off0]) : uvec4(0u);
+    uvec4 q1 = ok1 ? floatBitsToUint(W4[w_off1]) : uvec4(0u);
+    vec4 xv0 = bx0 ? X4[x_off0] : vec4(0.0);
+    vec4 xv1 = bx1 ? X4[x_off1] : vec4(0.0);
+    vec4 xv2 = bx2 ? X4[x_off2] : vec4(0.0);
+    vec4 xv3 = bx3 ? X4[x_off3] : vec4(0.0);
+
+    uint nblk = K >> 5u;
+    for (uint i = 0u; i < nblk; ++i) {
+        sh_a[a_dst0 + 0u] = f16vec2(uintBitsToFloat(q0.x << 16u), uintBitsToFloat(q0.x & 0xFFFF0000u));
+        sh_a[a_dst0 + 1u] = f16vec2(uintBitsToFloat(q0.y << 16u), uintBitsToFloat(q0.y & 0xFFFF0000u));
+        sh_a[a_dst0 + 2u] = f16vec2(uintBitsToFloat(q0.z << 16u), uintBitsToFloat(q0.z & 0xFFFF0000u));
+        sh_a[a_dst0 + 3u] = f16vec2(uintBitsToFloat(q0.w << 16u), uintBitsToFloat(q0.w & 0xFFFF0000u));
+        sh_a[a_dst1 + 0u] = f16vec2(uintBitsToFloat(q1.x << 16u), uintBitsToFloat(q1.x & 0xFFFF0000u));
+        sh_a[a_dst1 + 1u] = f16vec2(uintBitsToFloat(q1.y << 16u), uintBitsToFloat(q1.y & 0xFFFF0000u));
+        sh_a[a_dst1 + 2u] = f16vec2(uintBitsToFloat(q1.z << 16u), uintBitsToFloat(q1.z & 0xFFFF0000u));
+        sh_a[a_dst1 + 3u] = f16vec2(uintBitsToFloat(q1.w << 16u), uintBitsToFloat(q1.w & 0xFFFF0000u));
+        sh_b[b_dst0 + 0u] = f16vec2(xv0.x, xv0.y); sh_b[b_dst0 + 1u] = f16vec2(xv0.z, xv0.w);
+        sh_b[b_dst1 + 0u] = f16vec2(xv1.x, xv1.y); sh_b[b_dst1 + 1u] = f16vec2(xv1.z, xv1.w);
+        sh_b[b_dst2 + 0u] = f16vec2(xv2.x, xv2.y); sh_b[b_dst2 + 1u] = f16vec2(xv2.z, xv2.w);
+        sh_b[b_dst3 + 0u] = f16vec2(xv3.x, xv3.y); sh_b[b_dst3 + 1u] = f16vec2(xv3.z, xv3.w);
         barrier();
+
+        if (i + 1u < nblk) {
+            w_off0 += 4u; w_off1 += 4u;
+            x_off0 += 8u; x_off1 += 8u; x_off2 += 8u; x_off3 += 8u;
+            q0 = ok0 ? floatBitsToUint(W4[w_off0]) : uvec4(0u);
+            q1 = ok1 ? floatBitsToUint(W4[w_off1]) : uvec4(0u);
+            xv0 = bx0 ? X4[x_off0] : vec4(0.0);
+            xv1 = bx1 ? X4[x_off1] : vec4(0.0);
+            xv2 = bx2 ? X4[x_off2] : vec4(0.0);
+            xv3 = bx3 ? X4[x_off3] : vec4(0.0);
+        }
+
         [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-            uint a_base = m_off * STRIDE2 + ks * 8u;
-            uint b_base = n_off * STRIDE2 + ks * 8u;
-            coopMatLoad(fa0, sh_a, a_base,                 STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fa1, sh_a, a_base + 16u * STRIDE2, STRIDE2, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fb0, sh_b, b_base,                 STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(fb1, sh_b, b_base + 16u * STRIDE2, STRIDE2, gl_CooperativeMatrixLayoutColumnMajor);
+            uint a_base = m_off * STRIDE2_32 + ks * 8u;
+            uint b_base = n_off * STRIDE2_32 + ks * 8u;
+            coopMatLoad(fa0, sh_a, a_base,                    STRIDE2_32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fa1, sh_a, a_base + 16u * STRIDE2_32, STRIDE2_32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb0, sh_b, b_base,                    STRIDE2_32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(fb1, sh_b, b_base + 16u * STRIDE2_32, STRIDE2_32, gl_CooperativeMatrixLayoutColumnMajor);
             s00 = coopMatMulAdd(fa0, fb0, s00);
             s10 = coopMatMulAdd(fa1, fb0, s10);
             s01 = coopMatMulAdd(fa0, fb1, s01);
             s11 = coopMatMulAdd(fa1, fb1, s11);
         }
-        barrier();
+        if (i + 1u < nblk) { barrier(); }
     }
 
     uint tok0 = n_base + n_off + col;

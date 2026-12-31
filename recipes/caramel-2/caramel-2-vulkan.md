@@ -19,8 +19,8 @@ curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/js
 ```
 
 `LUNATIC_CARAMEL_XMX=0` (Intel) or `LUNATIC_CARAMEL_WMMA=0` (AMD RDNA 3/3.5) keeps the FP32 SIMD
-`Linear` kernel for A/B benchmarking (`1.51×` slower on Arc B390; up to `1.47×` slower at
-`best_of=4` on Radeon 890M).
+`Linear` kernel for A/B benchmarking (`1.51×` slower on Arc B390; `1.8×–2.36×` slower on Radeon
+890M).
 
 ## Kernels
 
@@ -35,8 +35,11 @@ Four SPIR-V modules (`crates/kernels/src/caramel_vk.rs`):
   **11** Concat2, **12** Embed, **13** BuildRows, **14** Concat2Rows, **15** CopyStrided.
 - `caramel_voc.comp` — vocoder ops 16..20 (**16** VocSnake, **17** VocDwConv k = 7 dilated,
   **18** VocPwConv, **19** VocConvT k = 2·stride, **20** VocOutConv k = 7 + tanh) with vec4 loads and
-  **no shared memory**, split out of the core module so the Linear tile's ~20 KB shared footprint
-  does not cut its occupancy (vocoder 282 → 200 ms for 4.16 s of audio on Arc B390).
+  **no shared memory**, split out of the core module so the Linear tile's shared footprint does not
+  cut its occupancy. `VocPwConv` and `VocConvT` hoist the 8-frame loop inside `k` so each weight
+  `vec4` is read once across all 8 frames (and `VocConvT` reuses overlapping `x[l..l+8]` frames),
+  cutting buffered vocoder time on Radeon 890M from `378 ms` → **`93 ms`** (`4.05×`, `29×` RT,
+  SNR `119.2 dB`).
 - `caramel_xmx.comp` — `Linear` on Intel XMX (`gpu.coopmat.f16_m == 8`, required subgroup size 16,
   `GL_KHR_cooperative_matrix`): 32 output rows × 32 tokens, BK = 32 double-buffered, WG = 128
   (8 SIMD16 subgroups: 4 row × 2 token), one `8×16×16` F16 fragment per subgroup, BF16 weights
@@ -46,12 +49,14 @@ Four SPIR-V modules (`crates/kernels/src/caramel_vk.rs`):
   backbone decode is sensitive to F16 noise (same reason the Metal engine keeps `m ≤ 4` FP32).
   Requires `K % 32 == 0` (every Caramel projection is a multiple of 64).
 - `caramel_wmma.comp` — `Linear` on AMD RDNA 3/3.5 WMMA (`gpu.coopmat.f16_m == 16`, required
-  subgroup size 32, `GL_KHR_cooperative_matrix`): single-stage `9.2 KB` shared tiles (BK = 32,
-  WG = 128 = 4 Wave32 subgroups) with direct register epilogue (zero epilogue staging). Uses the
-  same exact FP32 GEMV for `M ≤ 4`, a `32×32` tile (`2×2` 16×16 fragments, `(ceil(N/32), 1)`) for
-  `5 ≤ M ≤ 32` (`best_of=1` flow `m=22`, encoder `m=5`), and a `64×64` token-major tile (`2×2`
-  fragments per subgroup, `(ceil(M/64), ceil(N/64))`) for `M > 32` (`best_of=4` flow `m=88`) for
-  L2 weight reuse across token tiles.
+  subgroup size 32, `GL_KHR_cooperative_matrix`): single-stage `9.2 KB` shared tiles (WG = 128 = 4
+  Wave32 subgroups) with register prefetching (issuing next-block DRAM loads before `coopMatMulAdd`
+  so memory latency overlaps WMMA math) and direct register epilogue (zero epilogue staging). Uses
+  the same exact FP32 GEMV for `M ≤ 4`, a `32×32` `BK = 64` tile (4 WMMA steps per barrier, 2
+  contiguous cache lines per weight row, `(ceil(N/32), 1)`) for `5 ≤ M ≤ 32` (`best_of=1` flow
+  `m=22`, encoder `m=5`), and a `64×64` `BK = 32` token-major tile (`2×2` fragments per subgroup,
+  `(ceil(M/64), ceil(N/64))`) for `M > 32` (`best_of=4` flow `m=88`) for L2 weight reuse across
+  token tiles.
 
 Bindings for every op: 0 = FP32 activation arena, 1..3 = typeless `uint` views (BF16 weights / f32
 tables / u32 aux), 4 = weights or K cache as a `vec4` view, 5 = arena or V cache as a `vec4`
@@ -94,18 +99,20 @@ Vulkan on Linux `gpu` builds, else the CPU oracle.
 
 | Config | Audio | SIMD | **WMMA** | RTF (RTFx) | prep / LM / flow / vocoder (WMMA) |
 |---|---:|---:|---:|---:|---|
-| `steps=7, best_of=1` | 3.68 s (92 frames) | 4.56 s (4.16 s, RTF 1.10) | **3.98 s** | **1.08 (0.92×)** | 64 / 710 / 2,599 / 459 ms |
-| `steps=16, best_of=1` | 4.16 s (104 frames) | 8.97 s (RTF 2.16) | **8.82 s** | **2.12 (0.47×)** | 68 / 803 / 7,299 / 488 ms |
-| `steps=16, best_of=4` | 4.16 s (104 frames) | 30.28 s (4.00 s, RTF 7.57) | **21.36 s** | **5.14 (0.19×)** | 72 / 2,596 / 15,982 / 2,372 ms |
+| `steps=7, best_of=1` | 3.68 s (92 frames) | 4.56 s (4.16 s, RTF 1.10) | **2.26 s** | **0.61 (1.63×)** | 32 / 584 / 1,384 / 112 ms |
+| `steps=16, best_of=1` | 4.16 s (104 frames) | 8.97 s (RTF 2.16) | **4.85 s** | **1.17 (0.86×)** | 37 / 662 / 3,874 / 114 ms |
+| `steps=16, best_of=4` | 4.16 s (104 frames) | 30.28 s (4.00 s, RTF 7.57) | **13.36 s** | **3.21 (0.31×)** | 40 / 1,949 / 10,516 / 509 ms |
 
 - **Kernel bench** (`caramel2_vk_kernels::linear_bench`, 100 iters, SIMD → WMMA):
-  `m=22 k=1024 n=4096` 0.399 → **0.317 ms** (582 GF/s), `m=22 k=1024 n=2048` 0.284 → **0.260**,
-  `m=88 k=1024 n=4096` 1.019 → **0.607 ms** (1,216 GF/s, **1.68×**), `m=88 k=1024 n=2048`
-  0.535 → **0.391**, `m=15 k=2048 n=8192` 1.197 → **0.718 ms** (701 GF/s, **1.67×**).
+  `m=22 k=1024 n=4096` 0.399 → **0.175 ms** (1,056 GF/s, **2.28×**), `m=22 k=4096 n=1024`
+  0.522 → **0.160 ms** (1,157 GF/s, **3.26×**), `m=22 k=2048 n=1024` 0.304 → **0.155 ms** (595 GF/s),
+  `m=88 k=1024 n=4096` 1.019 → **0.361 ms** (2,044 GF/s, **2.82×**), `m=88 k=4096 n=1024`
+  0.764 → **0.387 ms** (1,908 GF/s, **1.97×**), `m=15 k=2048 n=8192` 1.197 → **0.492 ms**
+  (1,024 GF/s, **2.43×**).
 - **Real-checkpoint parity** (`caramel2_vk`, 8/8 PASS + `lunatic-tts --test caramel2`, 5/5 PASS):
   prefill `lm_h`/`res_h` rel-rms `6.67e-3` / `5.57e-3`; first patch `1.38e-4` vs CPU oracle;
-  batched flow vel `2.51e-4` / `2.60e-4`; vocoder **119.0 dB SNR** (stream == buffered `max|diff| 0.0`);
-  streaming `chunk_frames=4` TTFA `245.5 ms`.
+  batched flow vel `2.51e-4` / `2.60e-4`; vocoder **119.2 dB SNR** (`93.4 ms` for 2.72 s = `29.1×`
+  RT, stream == buffered `max|diff| 0.0`); streaming `chunk_frames=4` TTFA `245.5 ms`.
 
 ## Parity & tests
 
