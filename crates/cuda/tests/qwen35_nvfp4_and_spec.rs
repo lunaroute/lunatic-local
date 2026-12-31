@@ -2809,6 +2809,18 @@ fn qwen35_external_mtp_discovery_and_moe_mtp_parity() -> Result<()> {
         assert!(st_s.drafted > 0, "MoE MTP sampled did not draft");
         assert_eq!(plain_s, mtp_s, "MoE MTP sampled parity mismatch");
 
+        // A nonzero penalty needs the set of distinct IDs from this reply, even at T=0.
+        for (temp, presence_penalty) in [(0.0, 1.5), (0.6, -0.5)] {
+            let penalized = CudaSampleCfg { temp, presence_penalty, ..cfg };
+            let sample = Some((&penalized, seed));
+            plain.reset()?;
+            let (expected, _) = plain.generate_stream(&prompt, n, sample, &mut |_| true)?;
+            mtp.reset()?;
+            let (actual, stats) = mtp.chat_stream(&prompt, n, sample, &mut |_| true)?;
+            assert_eq!(stats.drafted, 0, "penalized chat used MTP at temp={temp}");
+            assert_eq!(actual, expected, "penalized chat diverged at temp={temp}");
+        }
+
         // A MoE MTP prompt longer than one chunk (48 > chunk 32) must still leave a restorable
         // interior-chunk prefix anchor so the next turn hits the prefix cache (`save_prefix_ckpt`
         // after the MTP priming loop + `save_generation_prefix` allowed on >= 3 slots).

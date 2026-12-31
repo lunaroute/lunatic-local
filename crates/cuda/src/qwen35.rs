@@ -7440,6 +7440,11 @@ impl Qwen35Cuda {
         Ok(stats)
     }
 
+    // MTP verifies multiple rows without tracking the completion's distinct emitted IDs.
+    pub(crate) fn can_sample_mtp(cfg: &CudaSampleCfg) -> bool {
+        !cfg.is_greedy() && !cfg.has_presence_penalty()
+    }
+
     pub fn generate_stream_mtp_sampled(
         &mut self,
         prompt: &[u32],
@@ -7448,11 +7453,11 @@ impl Qwen35Cuda {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        let sampling = sample.filter(|(cfg, _)| cfg.temp > 0.0);
-        let Some((cfg, seed)) = sampling else {
+        let Some((cfg, seed)) = sample.filter(|(cfg, _)| !cfg.is_greedy()) else {
             return self.generate_stream_mtp(prompt, max_new, n_draft, sink);
         };
-        if !self.has_mtp
+        if !Self::can_sample_mtp(cfg)
+            || !self.has_mtp
             || n_draft == 0
             || self.tp_ep.is_some()
             || self.dflash.is_some()
@@ -7579,6 +7584,17 @@ fn q35_needs_boundary_mtp_prime(use_mtp: bool, pos0: usize, mtp_kv_len: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen35_presence_penalty_excludes_both_mtp_paths() {
+        for temp in [0.0, 0.6] {
+            for presence_penalty in [-0.5, 0.0, 1.5] {
+                let cfg = CudaSampleCfg { temp, presence_penalty, ..Default::default() };
+                assert_eq!(cfg.is_greedy(), temp == 0.0 && presence_penalty == 0.0);
+                assert_eq!(Qwen35Cuda::can_sample_mtp(&cfg), temp > 0.0 && presence_penalty == 0.0);
+            }
+        }
+    }
 
     #[test]
     fn qwen35_mtp_kv_token_shadow_guards_foreign_kv_and_tracks_boundary_prime() {
