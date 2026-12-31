@@ -1857,6 +1857,8 @@ impl GlimmerGpu {
 
         if !has_pp {
             if let Some(df) = df2.as_deref_mut() {
+            let prof = std::env::var_os("LUNATIC_GLIMMER_DFLASH_TIMING").is_some();
+            let t_prefill = std::time::Instant::now();
             let df_reuse = if reuse > 0 && reuse == self.df_prefix_len { reuse } else { 0 };
             self.last_report = prefix_cache::build_simple_report(
                 prompt, df_reuse, std::iter::once(self.hist.as_slice()), false, false, false,
@@ -1872,15 +1874,26 @@ impl GlimmerGpu {
             let h = self.cfg.n_embd as usize;
             let tap_row_bytes = (n_taps * h * 2) as u64;
 
+            let mut commit_ms = 0.0f64;
+            let mut chunks = 0usize;
             let logits = {
                 let l = self.prefill_embs_with_hook(g, gpu, &prompt[df_reuse..], emb_tail(df_reuse), |tap_buf, chunk, start_pos| {
+                    let tc = std::time::Instant::now();
                     let bytes = chunk as u64 * tap_row_bytes;
                     gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
                     df.commit_staged_taps(gpu, chunk, start_pos)?;
+                    commit_ms += tc.elapsed().as_secs_f64() * 1e3;
+                    chunks += 1;
                     Ok(())
                 })?;
                 l.to_vec()
             };
+            if prof {
+                eprintln!(
+                    "[df2] prefill {} tok ({} reused): {:.1} ms total, {chunks} chunk(s), drafter commit {commit_ms:.1} ms",
+                    prompt.len() - df_reuse, df_reuse, t_prefill.elapsed().as_secs_f64() * 1e3
+                );
+            }
             let first = if greedy {
                 argmax(&logits)
             } else {
@@ -1945,9 +1958,12 @@ impl GlimmerGpu {
                             .as_ref()
                             .filter(|b| !b.tokens.is_empty())
                             .map(|b| (b.tokens.as_slice(), b.match_len));
+                        let tp = prof.then(std::time::Instant::now);
                         df.propose_tree(
                             gpu, anchor, &anchor_emb, old_pos, w - 1, &policy, true, true, burst_alt, &mut tree,
                         )?;
+                        let propose_ms = tp.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                        let tv = prof.then(std::time::Instant::now);
                         let pred = if w == 8 {
                             let (t8, m8, d8) = pad_df2_tree::<8>(&tree);
                             self.verify_tree8_greedy(g, gpu, &t8, &m8, &d8)?.to_vec()
@@ -1955,7 +1971,14 @@ impl GlimmerGpu {
                             let (t16, m16, d16) = pad_df2_tree::<16>(&tree);
                             self.verify_tree16_greedy(g, gpu, &t16, &m16, &d16)?.to_vec()
                         };
+                        let verify_ms = tv.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                         let (path, accepted_inputs, emitted, bonus) = walk_df2_tree_greedy(&tree, &pred);
+                        if prof {
+                            eprintln!(
+                                "[df2] round w={w} nodes={} propose {propose_ms:.1} ms verify {verify_ms:.1} ms -> {} tok",
+                                tree.tokens.len(), emitted.len()
+                            );
+                        }
                         (path, accepted_inputs, emitted, bonus, true)
                     }
                 } else {

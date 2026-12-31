@@ -107,6 +107,75 @@ cargo test --release --locked -p lunatic-local --test glimmer_xe -- --include-ig
 
 For a reference use llama.cpp `e922afc6eaafefa3aafe1ef5a806643171b46841` with `-dev Vulkan0 -ngl all -fa on -c 8192 -np 1 --no-mmproj --fit off`. For speculative runs add `--spec-type draft-dflash2 -md "$GLIMMER_DRAFT" -ngld all`. Submit verbatim token arrays to `/completion` with `temperature: 0`, `cache_prompt: false`, `return_tokens: true`, `ignore_eos: true`, `seed: 42`, `n_predict` equal to the row's output count. Confirm `cache_n: 0` and the full `prompt_n`. Compare against both plain and default speculative settings. [Meta Muse Inference](https://github.com/meta-models/muse-inference) lists Apple Silicon, NVIDIA CUDA and AMD ROCm, not Intel Vulkan. The B390 can run this Xe harness, but the results establish no speed advantage over Muse Inference.
 
+## DFlash-2 speculative decoding on `serve` (verified 2026-12-30)
+
+`serve` on Linux Vulkan auto-discovers a sibling `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+(or `dflash/…`, or `--draft <path>`; `--no-draft` turns it off) and loads it beside the trunk on
+Intel Arc. The drafter is the same `Qwen4DFlash2Gpu` engine as CUDA/AMD Vulkan; on Xe its `Q4_K`
+weights are packed as `Q4_MM_Q4K_UNIFORM` for the `qwen4_mm` XMX cooperative-matrix path, the
+target verifies `M = 8` (default) or `M = 16` trees through `verify_tree{8,16}_greedy`.
+
+```bash
+./target/release/lunatic-local serve models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --host 127.0.0.1 --port 18080 --ctx 8192    # drafter + mmproj auto-discovered
+LUNATIC_GLIMMER_DFLASH_TIMING=1 ./target/release/lunatic-local serve ...   # log prefill/commit/round timings
+# knobs: --draft <file> / --no-draft, LUNATIC_GLIMMER_TREE=8|16|0
+```
+
+Measured on **Core Ultra X7 358H / Arc B390** (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`,
+`--ctx 8192`, `temperature: 0`, `reasoning_effort: "none"`, SSE requests: TTFT = first content
+delta, decode rate excludes TTFT; fresh server per mode, warm-up request first):
+
+| Prompt (completion tokens) | `--no-draft` TTFT / decode | Default DFlash-2 (tree w=8) TTFT / decode | Speedup |
+|---|---|---|---|
+| Count 1–40 then done (120) | 0.54 s / **6.4 tok/s** | 0.66 s / **33.2 tok/s** | 5.2× |
+| Python reverse-list + 2 sentences (111 / 120) | 0.54 s / 6.4 tok/s | 0.67 s / **14.1 tok/s** | 2.2× |
+| Why the sky is blue (43) | 0.52 s / 6.2 tok/s | 0.36 s / **11.4 tok/s** | 1.8× |
+| Capital of France + longest river (19) | 0.52 s / 6.0 tok/s | 0.67 s / **14.5 tok/s** | 2.4× |
+| Months of the year (23) | 0.49 s / 6.1 tok/s | 0.64 s / **29.2 tok/s** | 4.8× |
+
+Five-prompt wall time **51.61 s (`--no-draft`, 316 tokens) → 20.66 s (default, 325 tokens) = 2.5×**
+aggregate. Round economics (default tree, 73 rounds / 331 tokens incl. the warm-up reply):
+**4.53 tokens per round**, propose `43.9 ms` + verify `180.6 ms` ≈ `225 ms` per round. The M=8
+verify reads the 15.7 GiB trunk once (≈166 ms at the 95 GB/s streaming ceiling), so the verify is
+at the DRAM limit and the round yield is the whole game.
+
+`LUNATIC_GLIMMER_TREE` variants on the same five prompts:
+
+| Mode | 5-prompt total | Tokens/round | Propose / verify | Notes |
+|---|---:|---:|---|---|
+| default (tree w=8) | **20.66 s** | 4.53 (73 rounds) | 43.9 / 180.6 ms | best overall |
+| `LUNATIC_GLIMMER_TREE=16` | 23.18 s | 5.34 (62 rounds) | 50.8 / 230.2 ms | prose 12.4, capital 14.8 better; count 26.8, months 24.3 worse |
+| `LUNATIC_GLIMMER_TREE=0` (linear 8-block) | 25.25 s | — | — | count **51.4 tok/s**, months 21.8, code 12.6, prose 7.1, capital 9.5 |
+
+- **Greedy parity vs `--no-draft`:** 4/5 prompts byte-identical text. The 5th (the code prompt)
+  matches the first 470 characters and then flips one near-tie in its final sentence
+  (`… returning the new head …` vs `… or extra storage.`, so EOS lands 9 tokens later) — the same
+  flip for tree w=8, tree w=16 and the linear chain, i.e. a property of the target running at
+  `M = 8/16` (`qwen4_mm` Xe GEMM reduction order) instead of the `M = 1` loop, the CUDA `sm_86`
+  caveat. The counting prompt matched all 120 tokens.
+- **Sampled `temperature: 0.6`:** 12.1 tok/s with the drafter (vs 5.9 plain); with a fixed seed
+  the same reply is produced twice (and a different seed differs).
+- **Prefill with the drafter attached:** fresh prompts cost the ordinary target prefill plus
+  ~0.15 s of drafter work — `df.reset_state` 4–9 ms, prompt shortlist observe 4 ms warm / 29–38 ms
+  cold, and the drafter tap commit 23–53 ms per 256-token chunk. TTFT 0.36–0.67 s vs 0.49–0.54 s
+  plain.
+- **Prefix reuse:** a two-turn chat continuation (user, assistant reply, next user) reuses the
+  cached prefix with the drafter attached (`cached_tokens` 73/92, `prefix-hit`; `--no-draft`
+  72/90). An identical single user prompt repeated after a generation re-prefills
+  (`cached_tokens` 0/60, `anchor-gap`) because the drafter state must continue from
+  `df_prefix_len` — `--no-draft` reports `59/60` `prefix-hit`. Vision requests do not use the
+  drafter and keep their prefix reuse (see the vision section).
+- **`/v1/systemone` and `/v1/decisions`:** identical results with and without the drafter
+  (`is_duplicate 0.999493`, `owner billing 0.991042`, `can_merge 0.998771`); both surfaces skip
+  the drafter.
+- **Test:** `GLIMMER_GGUF=$PWD/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+  cargo test --release --locked --features vulkan -p model --test glimmer_gpu_dflash -- --ignored --test-threads=1`
+  asserts the counting prompt matches plain greedy token-for-token for 32 tokens and that seeded
+  `T = 0.6` with the drafter is deterministic. The synthetic
+  `cargo test --release --locked --features vulkan -p model --test glimmer_gpu` covers
+  `verify_tree8/16_greedy` + `compact_tree_kv` against sequential decode on these kernels.
+
 ## Vulkan `mmproj` vision on Arc B390 (verified 2026-12-29)
 
 `serve` auto-discovers a sibling `mmproj*.gguf` and runs the 50-layer `muse_glimmer_vision` tower
@@ -157,10 +226,15 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   (`glimmer_vision_vk_bench_real_dims`): 224×224 `27`, 448×448 `111`, 784×560 `246`, 1120×840
   `503` ms (was `23 / 187 / 512 / 1512`). Warm image request first token was `1.46 s` (was `3.56 s`)
   with `cached_tokens 444/445` before the embedding cache.
-- With `--no-draft` (no DFlash-2 attached) identical image prompts reuse the prefix. With DFlash-2
-  attached (the default) `reusable_prefix_len_with_draft` returns 0 unless the prefix equals
-  `df_prefix_len`, so repeated image prompts get no reuse — the engine's documented DFlash rule.
-- Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain.
+- Vision requests bypass the DFlash-2 drafter: `serve` dispatches image prompts through
+  `GlimmerGpu::generate_stream_mm`, which passes no drafter, so `--draft` has no effect on image
+  requests (same answers, same `cached_tokens` 441/442 `prefix-hit` on repeat, cold first token
+  and repeat timings identical with and without the drafter). Image-digest prefix reuse therefore
+  keeps working with the drafter attached.
+- Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain, or
+  **11–33 tok/s with the default DFlash-2 drafter** (see the next section). Repeated *text*
+  prompts still re-prefill when the drafter is attached (`anchor-gap`) unless the request is the
+  exact continuation of the cached conversation turn.
 - Trunk quants on Intel Arc: `Q8_0`, `IQ4_XS`, **`Q4_K` and `Q5_K`** prefill via the XMX int8
   coopmat GEMM (`gemm_kq_xmx.comp`, `8×16×32 S8×S8→S32`; kernel parity vs the quantized CPU
   reference: `max_rel` `7e-6` Q8_0, `1.3e-3` IQ4_XS, and `inkling_ops` `gemm_kq` Q2_K..Q6_K vs
