@@ -389,12 +389,39 @@ void main() {
         return;
     }
 
-    // 4: Optional bias + GELU (a2=0 tanh, a2=1 erf) -> packed F16 [N, M/2 u32] (or F32 bias-only if a3!=0)!
-    // Dispatch: (ceil((M/2)/256), N, 1). b0f=x [N, M], b1f=bias [M], b2u=out_f16 [N, M/2 u32].
-    // Push: a0=M, a1=has_bias, a2=use_erf, a3=bias_only_f32_inplace.
+    // 4: Optional bias + GELU (a2=0 tanh, a2=1 erf) -> packed F16 [N, M/2 u32] (a4=0),
+    //    F32 bias-only inplace (a3!=0), or fused per-32-block Q8_0 into b3u/b4f (a4!=0, dispatch (ceil((M/32)/8), N, 1)).
+    // b0f=x [N, M], b1f=bias [M], b2u=out_f16 [N, M/2 u32], b3u=q8_codes [N, M/4 u32], b4f=q8_scales [N, M/32 f32].
+    // Push: a0=M, a1=has_bias, a2=use_erf, a3=bias_only_f32_inplace, a4=out_q8.
     if (op == VIT_OP_BIAS_GELU_F16) {
         uint tok = gl_WorkGroupID.y;
         uint M = pc.a0;
+        if (pc.a4 != 0u) {
+            uint nb = M >> 5u;
+            uint blk = gl_WorkGroupID.x * 8u + warp;
+            if (blk >= nb) { return; }
+            uint elem = blk * 32u + lane;
+            float x = b0f.f[tok * M + elem] + ((pc.a1 != 0u) ? b1f.f[elem] : 0.0);
+            float y = (pc.a2 != 0u) ? gelu_erf(x) : gelu_tanh(x);
+            float amax = abs(y);
+            amax = max(amax, subgroupShuffleXor(amax, 16u));
+            amax = max(amax, subgroupShuffleXor(amax, 8u));
+            amax = max(amax, subgroupShuffleXor(amax, 4u));
+            amax = max(amax, subgroupShuffleXor(amax, 2u));
+            amax = max(amax, subgroupShuffleXor(amax, 1u));
+            float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            uint q0 = uint(clamp(int(round(y * inv)), -127, 127)) & 0xFFu;
+            uint q1 = subgroupShuffleXor(q0, 1u);
+            uint q2 = subgroupShuffleXor(q0, 2u);
+            uint q3 = subgroupShuffleXor(q1, 2u);
+            if ((lane & 3u) == 0u) {
+                b3u.u[(tok * nb + blk) * 8u + (lane >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+            }
+            if (lane == 0u) {
+                b4f.f[tok * nb + blk] = amax / 127.0;
+            }
+            return;
+        }
         uint p = gl_WorkGroupID.x * 256u + t;
         uint M2 = M >> 1u;
         if (p >= M2) { return; }

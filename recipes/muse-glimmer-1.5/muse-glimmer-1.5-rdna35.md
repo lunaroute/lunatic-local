@@ -11,7 +11,7 @@ double-buffered INT8 WMMA prefill**, and **50-layer `mmproj` vision**.
 |---|---|---|
 | Target (`--model`) | `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`INT4-Q4_K`) or `AtomicChat/Muse-Glimmer-1.5-30B-GGUF` (`Q2_K`..`Q6_K`, `Q8_0`, `IQ4_XS`) | K-quants (`Q2_K`, `Q3_K_M`, `Q4_K`, `Q4_K_M`, `Q5_K_M`, `Q6_K`), `Q8_0`, `IQ4_XS` (other `IQ*`/low-bit formats stay Metal/CUDA-only) |
 | Drafter (`--draft`, auto-discovered if sibling) | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (works with all three target quants) | `Q4_K`, `Q8_0`, `IQ4_XS` (Wave32 `dp4a`) |
-| Vision (`--mmproj`, auto-discovered if sibling) | `mmproj-Muse-Glimmer-1.5-30B-*.gguf` (`clip.projector_type = muse-glimmer-1.5`) | Loaded eagerly at startup as Q8_0 (~1.6 GiB); W8A8 INT8 WMMA for >= 2048 patches (`LUNATIC_VISION_Q8=0|16` overrides) |
+| Vision (`--mmproj`, auto-discovered if sibling) | `mmproj-Muse-Glimmer-1.5-30B-*.gguf` (`clip.projector_type = muse-glimmer-1.5`) | Loaded eagerly at startup as Q8_0 (~3.4 GiB incl. scratch); full-layer W8A8 INT8 WMMA (`qkv`/`o`/`up`/`dn` with fused `bias+gelu+Q8`) for `>= 1024` patches (`LUNATIC_VISION_Q8=0|16` overrides) |
 
 First load builds sibling `.qsc` sidecars (`~15.7 GiB` for `Q4_K`, `~15.2 GiB` for `IQ4_XS`,
 `~29.6 GiB` for `Q8_0`, `~1.87 GiB` for DFlash-2). Keep the `.qsc` files between runs for ~2–5 s startup.
@@ -45,6 +45,40 @@ HTTP is `lunatic-local serve --draft` with `/v1/chat/completions`, `temperature:
   merge into `propose_tree`.
 - **Bandwidth saturation:** `M=1` plain decode and `M=8` verify already run at `91–99%` of Radeon 890M's
   `80.5 GB/s` raw DRAM read ceiling across all three formats (`Q4_K`, `IQ4_XS`, `Q8_0`).
+
+### Multimodal Vision (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 50L ViT)
+
+Measured on the same Radeon 890M host with the real 50-layer `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`
+(`3,438 MiB` GPU alloc as Q8_0 / `5,023 MiB` as F16; `VisionEncoder` runs full-layer W8A8 INT8 WMMA
+across `qkv`/`o`/`up`/`dn` with fused `bias + gelu + per-32-block Q8_0` from `>= 1024` patches, and
+splits `>= 2048`-patch Linux Vulkan ViT passes into 64-dispatch submissions so `1120×840` stays well
+below `amdgpu`'s 2 s lockup timeout):
+
+| Resolution | Patches → Tokens | **Default (Q8_0 + W8A8 ≥ 1024)** | `LUNATIC_VISION_Q8=16` (Q8_0 + F16 act) | `LUNATIC_VISION_Q8=0` (exact F16) |
+|---|---:|---:|---:|---:|
+| `224×224` | 256 → 64 | **197.7 ms** | 201.2 ms | 260.0 ms |
+| `448×448` | 1,024 → 256 | **511.2 ms** (`1.47×` vs Q8=16) | 752.8 ms | 653.7 ms |
+| `784×560` | 2,240 → 560 | **1,158.7 ms** (`1.60×` vs F16) | 1,765.4 ms | 1,850.6 ms |
+| `1120×840` | 4,800 → 1,200 | **2,806.4 ms** (`1.51×` vs F16) | 3,992.2 ms | 4,227.3 ms |
+
+End-to-end HTTP `serve` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`
++ `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `--ctx 4096`, `temperature: 0`, `reasoning_effort: "none"`):
+- **Fresh `448×448` image (323 prompt tokens, 96 output tokens):** `--no-draft` `5.26 tok/s` (`20.88 s`
+  wall, TTFT `2.83 s`) → **DFlash-2 `17.01 tok/s` (`3.23×` decode, `8.36 s` wall, `2.50×` E2E, byte-identical
+  answer)**.
+- **Repeated `448×448` image (`VisionEmbCache` + image-digest prefix reuse):** TTFT `2,771 → 262 ms`
+  (`10.6×`, `cached_tokens = 322/323`).
+- **Fresh `1120×840` image (1,265 prompt tokens):** TTFT `10.67 s`, DFlash-2 decode **`15.94 tok/s`**,
+  zero watchdog resets.
+- **`/v1/systemone` multimodal (`noul` + `choice` + `box` on `448×448`):** `noul = 0.9999`, `choice = 0.99995`,
+  `box.top = 0.33` (exact `1/3` ground truth).
+
+Reproduce isolated 50L ViT timings:
+```bash
+GLIMMER_MMPROJ=$PWD/models/Muse-Glimmer-1.5-30B/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  cargo test --release --locked --features vulkan -p model --test glimmer_vision_vk \
+  glimmer_vision_vk_real_checkpoint_bench -- --ignored --nocapture
+```
 
 ## Quick Start
 
@@ -99,7 +133,7 @@ cargo test --release --locked --features vulkan -p model --test glimmer_gpu -- -
 | `LUNATIC_GLIMMER_TREE` | `8` (`Q4_K`/`IQ4_XS`), `16` (`Q8_0`) | Greedy tree verification width (`0` = linear chain, `8` = 8-node tree, `16` = 16-node tree). |
 | `LUNATIC_DFLASH2_BS` | `8` on RDNA | Drafter proposal block size (`2..=16`). |
 | `LUNATIC_GLIMMER_KV_F16` | `0` (`Q8_0` KV) | Set `1` for lossless `FP16` KV cache. |
-| `LUNATIC_VISION_Q8` | default W8A8 (`>= 2048` patches) | `16` keeps F16 activations on Q8_0 ViT weights; `0` selects exact F16 ViT. |
+| `LUNATIC_VISION_Q8` | default W8A8 (`>= 1024` patches) | `16` keeps F16 activations on Q8_0 ViT weights; `0` selects exact F16 ViT. |
 
 - Single text slot on Vulkan (multi-slot paged KV is CUDA `TP=1` only).
 - Sampled (`temperature > 0`) DFlash-2 uses the linear chain; tree verification and `BurstEdit` apply to greedy decoding.

@@ -917,7 +917,7 @@ fn vit_int8_min_tokens() -> u32 {
     if forced > 0 {
         return forced;
     }
-    std::env::var("LUNATIC_VISION_INT8_MIN_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(2048)
+    std::env::var("LUNATIC_VISION_INT8_MIN_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024)
 }
 
 static INT8_MIN_TOKENS_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1097,6 +1097,7 @@ struct VitLayerI8 {
     qkv_n: u32,
     o: usize,
     up: usize,
+    dn: Option<usize>,
 }
 
 /// MuseGlimmer-only pipelines and scratch (windowed attention, pixel shuffle, 3-layer adapter, RMS norm).
@@ -1293,8 +1294,9 @@ impl VisionEncoder {
         // W8A8 stays RDNA-only: on the Intel XMX 8x16x32 path it measured slower than W8A16 for the
         // real Q8_0 mmproj (1120x840 encode 4.04 s vs 3.43 s warm), so Intel keeps Q8_0 weights + F16 acts.
         let use_i8 = vit_weights_mode() == VisionW8::W8a8 && gpu.coop_mat_i8_rdna3 && e % 256 == 0;
-        let i_act = alloc(&mut keep, max_pos * e)?;
-        let i_asc = alloc(&mut keep, max_pos * (e / 32) * 4)?;
+        let i8_k_max = if use_i8 && ff_pad % 256 == 0 { e.max(ff_pad) } else { e };
+        let i_act = alloc(&mut keep, max_pos * i8_k_max)?;
+        let i_asc = alloc(&mut keep, max_pos * (i8_k_max / 32) * 4)?;
 
         let push_p = |pipes: &mut Vec<Pipe>, p: Pipe| -> usize {
             pipes.push(p);
@@ -1476,11 +1478,17 @@ impl VisionEncoder {
                     ], vec![i_sub, i_big, i_v_in]),
                 };
                 let _ = y;
+                let dn = if ff_pad % 256 == 0 {
+                    Some(mk_mm_i8(&mut pipes, &keep, cdn, i_sub)?)
+                } else {
+                    None
+                };
                 Ok(VitLayerI8 {
                     qkv: [qkv_pipes[0], *qkv_pipes.get(1).unwrap_or(&0), *qkv_pipes.get(2).unwrap_or(&0)],
                     qkv_n: qkv_pipes.len() as u32,
                     o: mk_mm_i8(&mut pipes, &keep, co, i_sub)?,
                     up: mk_mm_i8(&mut pipes, &keep, cup, i_big)?,
+                    dn,
                 })
             })?;
             let i_dn_b = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ffn_down.bias"))?, e)?;
@@ -1529,7 +1537,7 @@ impl VisionEncoder {
             );
             let p_gelu = push_p(
                 &mut pipes,
-                pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_up_b], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
+                pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_up_b], &keep[i_mid_f16], &keep[i_act], &keep[i_asc], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
             );
             let ls2_b = i_ls2.unwrap_or(i_dummy);
             let p_post_ffn = push_p(
@@ -1800,10 +1808,19 @@ impl VisionEncoder {
                 }
                 _ => add_mm(&mut pushes, &mut meta, lyr.pi_up, ff_pad, n32, e, true),
             }
-            add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
-            // The wide-K FFN `down` GEMM stays on the F16 kernel: int8 gains ~1.1x there and its
-            // quantization pass would re-read the full FFN-wide activation row.
-            add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
+            if let (true, Some(i8)) = (use_i8, &lyr.i8) {
+                if let Some(dn_pi) = i8.dn {
+                    // Fused bias + GELU + per-32-block Q8_0 directly into i_act/i_asc (zero F16 round-trip).
+                    add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 1, 0.0, 0.0), (ff_pad / 32).div_ceil(8), n32, true);
+                    add_mm_i8(&mut pushes, &mut meta, dn_pi, e, ff_pad);
+                } else {
+                    add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
+                    add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
+                }
+            } else {
+                add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
+                add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
+            }
             let (p_ffn, do_ln) = lyr.p_post_ffn_ln.map_or((lyr.p_post_ffn, 0), |p| (p, 1));
             add2(&mut pushes, &mut meta, p_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), do_ln, 0, eps, 0.0), 1, n32, true);
         }
@@ -1845,7 +1862,17 @@ impl VisionEncoder {
             .zip(pushes.iter())
             .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
             .collect();
-        let gpu_secs = gpu.run_items(&items, 1)?;
+        // Split large ViT passes (e.g. 50L Glimmer at >= 4096 patches) into ~64-dispatch
+        // submissions on Linux Vulkan so a single CS stays well under amdgpu's 2 s lockup timeout.
+        let gpu_secs = if cfg!(not(target_os = "macos")) && items.len() > 64 && n_patches >= 2048 {
+            let mut total = 0.0f64;
+            for chunk in items.chunks(64) {
+                total += gpu.run_items(chunk, 1)?;
+            }
+            total
+        } else {
+            gpu.run_items(&items, 1)?
+        };
         if std::env::var_os("LUNATIC_PROFILE_VISION").is_some() {
             eprintln!("  [vision prof] pre={pre_ms:.1}ms pack+h2d={pk_ms:.1}ms gpu={:.1}ms dispatches={}", gpu_secs * 1e3, items.len());
             // Profile layer 0's dispatches individually (starting after patch_conv + patch_add + opt pre_ln)

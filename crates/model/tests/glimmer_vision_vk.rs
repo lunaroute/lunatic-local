@@ -615,3 +615,39 @@ fn glimmer_vision_vk_bench_real_dims() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "set GLIMMER_MMPROJ=/abs/path/to/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"]
+fn glimmer_vision_vk_real_checkpoint_bench() {
+    let Ok(gpu) = vk::Gpu::new() else { return };
+    if !gpu.coopmat.supported {
+        return;
+    }
+    let path = std::path::PathBuf::from(std::env::var("GLIMMER_MMPROJ").expect("GLIMMER_MMPROJ"));
+    let t0 = std::time::Instant::now();
+    let enc = VisionEncoder::open(&path, &gpu).expect("open real mmproj");
+    eprintln!(
+        "open real {}L ({}): {:.0} ms, gpu_alloc {:.1} MiB",
+        enc.cfg.n_layer,
+        path.display(),
+        t0.elapsed().as_secs_f64() * 1e3,
+        gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 20) as f64
+    );
+    for (w, h) in [(224usize, 224usize), (448, 448), (784, 560), (1120, 840)] {
+        let png = make_test_png(h as u32, w as u32, 11);
+        let mut times = Vec::new();
+        let mut n_tok = 0usize;
+        for run in 0..3 {
+            let out = enc.encode_image_bytes(&gpu, &png).unwrap();
+            assert!(out.embds.iter().all(|v| v.is_finite()), "{w}x{h} non-finite embeddings");
+            n_tok = out.n_tokens;
+            if run > 0 {
+                times.push(out.encode_ms);
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let med = times[times.len() / 2];
+        let patches = (w / 14) * (h / 14);
+        eprintln!("  {w:4}x{h:<4} ({patches:4} patches -> {n_tok:4} tokens): warm {:.1} ms (runs: {:.1}, {:.1})", med, times[0], times[1]);
+    }
+}
