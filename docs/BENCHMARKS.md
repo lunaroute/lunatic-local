@@ -2825,7 +2825,17 @@ plain decode and `BurstEdit`. The llama.cpp Vulkan comparison of the AMD section
 Correctness is pinned against NVIDIA's llama.cpp fixtures on the real checkpoint
 (`NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf`, 8.31 GiB at 4K context): **`576/576` teacher-forced
 tokens exact at 1–4 loops** (`12 × 48`, worst `|logprob|` error vs CPU `0.00441`, vs fixture `0.02259`),
-plus `cargo test -p model --test dory2_gpu` (`30/30`) and `xmx_op13_all_formats_layouts_and_epilogues_match_scalar`.
+plus `cargo test -p model --test dory2_gpu` (`33/33`, including the segmented-batch
+`eval_logits_batch_segmented_parity_and_invariance`: sequential parity `< 5e-3`, `0.0` reverse-order
+invariance, prefix state untouched) and `xmx_op13_all_formats_layouts_and_epilogues_match_scalar`.
+
+Segmented `/v1/systemone` batching (`eval_logits_batch`, shared Vulkan shader: `sc.segs` descriptors,
+read-only GDP state per segment, batched LM head) verified on Arc B390: 3,661-token shared state,
+8 questions (`noul`/`choice`/`score`, `--ctx 4096`, `num_loops` 2, `ssm.state_size = 64` so the
+segmented path is taken), medians of 4 runs after warmup: warm Q=8 **`541–584 ms`** vs forced-sequential
+fallback in the same request **`1,272 ms`** (**`2.2–2.4×`**, 8 warm single-question `/v1/systemone`
+requests sum to `1,293 ms`; per-question `132–188 ms`), cold Q=8 request (incl. prefix prefill)
+`1,240–1,262 ms`; max abs probability diff batched vs individual **`1e-6`**.
 
 
 ## Development & Testing

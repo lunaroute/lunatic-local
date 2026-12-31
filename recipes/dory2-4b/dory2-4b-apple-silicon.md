@@ -230,4 +230,9 @@ context): the Vulkan engine with XMX prefill reproduces NVIDIA's llama.cpp fixtu
 (`tests/fixtures/dory2_llama_parity.json`) **`576/576` teacher-forced tokens exact at 1–4 loops**
 (`12 × 48`, worst `|logprob|` error vs CPU `0.00441`, vs fixture `0.02259`). Run
 `DORY2_GGUF=<gguf> cargo test --release --locked -p model --test dory2_real dory2_gpu_matches_llama -- --ignored --nocapture`
-and `cargo test --release --locked -p model --test dory2_gpu` (`30/30`).
+and `cargo test --release --locked -p model --test dory2_gpu` (`33/33`). Segmented
+`eval_logits_batch` (`/v1/systemone` multi-question batching, `sc.segs` + read-only GDP state) runs on
+Arc through the shared Vulkan shader: a 3,661-token shared state with 8 `noul`/`choice`/`score`
+questions at `--ctx 4096`, 2 loops, warm Q=8 **`541–584 ms`** vs `1,272 ms` forced-sequential
+(`2.2–2.4×`; 8 warm single-question requests sum to `1,293 ms`, `132–188 ms` each), probabilities
+match to `1e-6`.
