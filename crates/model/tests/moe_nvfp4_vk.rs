@@ -10,7 +10,9 @@
 
 const SC_ALIGN: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
 
+use std::ffi::OsString;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Result;
 use gguf::Gguf;
@@ -20,6 +22,44 @@ use model::qwen4::Qwen4Config;
 use model::qwen4_gpu::Qwen4Gpu;
 use sidecar::Sidecar;
 use vk::Gpu;
+
+// Engine construction reads both settings even in cases that never change them.
+// Keep the lock through teardown and restore the caller's settings before unlocking.
+struct SlotEnv {
+    _guard: MutexGuard<'static, ()>,
+    slots: Option<OsString>,
+    no_prefix: Option<OsString>,
+}
+
+impl SlotEnv {
+    fn acquire() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = Self {
+            _guard: guard,
+            slots: std::env::var_os("LUNATIC_SLOTS"),
+            no_prefix: std::env::var_os("LUNATIC_NO_BATCH_PREFIX"),
+        };
+        unsafe {
+            std::env::remove_var("LUNATIC_SLOTS");
+            std::env::remove_var("LUNATIC_NO_BATCH_PREFIX");
+        }
+        saved
+    }
+}
+
+impl Drop for SlotEnv {
+    fn drop(&mut self) {
+        for (key, value) in [("LUNATIC_SLOTS", &self.slots), ("LUNATIC_NO_BATCH_PREFIX", &self.no_prefix)] {
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
 
 struct TensorDef {
     name: String,
@@ -571,6 +611,7 @@ fn build_qwen4exp_nvfp4_toy(path: &Path, down_exp_scale_mul: f32) -> Result<()> 
 
 #[test]
 fn qwen35moe_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()> {
+    let _env = SlotEnv::acquire();
     let Ok(gpu) = Gpu::new() else {
         eprintln!("no Vulkan GPU available; skipping qwen35moe NVFP4 parity test");
         return Ok(());
@@ -730,6 +771,7 @@ fn qwen35moe_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()>
 
 #[test]
 fn qwen4exp_nvfp4_scales_prefill_decode_and_multislot_match() -> Result<()> {
+    let _env = SlotEnv::acquire();
     let Ok(gpu) = Gpu::new() else {
         eprintln!("no Vulkan GPU available; skipping qwen4exp NVFP4 parity test");
         return Ok(());
@@ -827,6 +869,7 @@ fn qwen4exp_nvfp4_scales_prefill_decode_and_multislot_match() -> Result<()> {
 
 #[test]
 fn qwen35moe_batched_slot_prefix_reuse_and_hint() -> Result<()> {
+    let _env = SlotEnv::acquire();
     let Ok(gpu) = Gpu::new() else { return Ok(()) };
     if gpu.coopmat.f16_m == 0 {
         return Ok(());
@@ -871,10 +914,7 @@ fn qwen35moe_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let ref_a2 = cold_run(&conv_a2)?;
     let ref_b2 = cold_run(&conv_b2)?;
 
-    unsafe {
-        std::env::set_var("LUNATIC_SLOTS", "2");
-        std::env::remove_var("LUNATIC_NO_BATCH_PREFIX");
-    }
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "2") };
     let mut eng = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
 
     // Turn 1: cold prefill into slots 0 & 1, then decode 6 steps (mutates live state & KV past len=39).
@@ -959,7 +999,6 @@ fn qwen35moe_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let t0_off = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a2)])?[0];
     assert_eq!(eng_off.last_batch_prefix_hit(), 0);
     assert_eq!(t0_off, ref_a2[0]);
-    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
 
     eprintln!("qwen35moe batched prefix reuse PASS (Turn2 hit=39, Turn3 short-suffix hit=49, opt-out verified)");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -968,6 +1007,7 @@ fn qwen35moe_batched_slot_prefix_reuse_and_hint() -> Result<()> {
 
 #[test]
 fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
+    let _env = SlotEnv::acquire();
     let Ok(gpu) = Gpu::new() else { return Ok(()) };
     if gpu.coopmat.f16_m == 0 {
         return Ok(());
@@ -1010,7 +1050,6 @@ fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let ref_a3 = cold_run(&conv_a3)?;
     let ref_b2 = cold_run(&conv_b2)?;
 
-    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
     let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 128, 2, None, false, None, 2)?;
 
     // Turn 1: cold prefill into slots 0 & 1, then decode 6 steps (mutates live state, idx_pool[9], idx_raw).
@@ -1073,7 +1112,6 @@ fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let t0_off = eng_off.prefill_ragged_slots(&gpu, &[(0, &conv_a2)])?[0];
     assert_eq!(eng_off.last_batch_prefix_hit(), 0);
     assert_eq!(t0_off, ref_a2[0]);
-    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_PREFIX") };
 
     eprintln!("qwen4exp batched prefix reuse PASS (Turn2 hit=39, Turn3 short-suffix hit=49, opt-out verified)");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1086,6 +1124,7 @@ fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
 /// plus header-mismatch/corruption rejection.
 #[test]
 fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
+    let _env = SlotEnv::acquire();
     let Ok(gpu) = Gpu::new() else {
         eprintln!("skipping: no Vulkan GPU available");
         return Ok(());
@@ -1121,6 +1160,7 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
     drop(cold);
 
     let mut eng1 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    assert_eq!(eng1.n_conc_slots(), 0);
     eng1.set_kv_snapshot(Some(snap_banked.clone()), &gguf_path);
     let _ = eng1.eval_logits(&gpu, &p1)?;
     assert!(eng1.save_kv_snapshot(&gpu)?, "expected banked snapshot write");
@@ -1148,9 +1188,11 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
     // Corrupt header byte -> ignored cleanly (returns Ok(false)).
     let mut bad = std::fs::read(&snap_banked)?;
     bad[0] ^= 0xff;
-    std::fs::write(&snap_banked, &bad)?;
+    // Keep the valid banked snapshot for the slot-count mismatch check below.
+    let corrupt = tmp.join("q35_corrupt.kv");
+    std::fs::write(&corrupt, &bad)?;
     let mut eng_bad = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
-    eng_bad.set_kv_snapshot(Some(snap_banked.clone()), &gguf_path);
+    eng_bad.set_kv_snapshot(Some(corrupt), &gguf_path);
     assert!(!eng_bad.restore_kv_snapshot(&gpu)?);
     drop(eng_bad);
     drop(eng2);
@@ -1216,9 +1258,9 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
 
     // Banked snapshot rejected when loaded into batched engine (n_conc_slots mismatch in header).
     let mut b_mismatch = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
+    assert_eq!(b_mismatch.n_conc_slots(), 2);
     b_mismatch.set_kv_snapshot(Some(snap_banked), &gguf_path);
     assert!(!b_mismatch.restore_kv_snapshot(&gpu)?);
-    unsafe { std::env::remove_var("LUNATIC_SLOTS") };
 
     eprintln!("qwen35moe kv_snapshot round-trip PASS (banked vs in-mem max_diff={max_diff_mem:.2e}, cos_cold={cos_cold:.6}, batched 2-slot exact)");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1330,6 +1372,7 @@ fn build_qwen35_dense_nvfp4_toy(path: &Path) -> Result<()> {
 
 #[test]
 fn qwen35_dense_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()> {
+    let _env = SlotEnv::acquire();
     let Ok(gpu) = Gpu::new() else {
         return Ok(());
     };
@@ -1399,7 +1442,6 @@ fn qwen35_dense_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<
     let step_slots = eng2.step_decode_slots(&gpu, &[0, 1], &[next_a, next_b], &[prompt_a.len(), prompt_b.len()])?;
     assert_eq!(step_slots, vec![next_a2, next_b2], "qwen35 dense NVFP4 M=2 decode mismatch");
 
-    unsafe { std::env::remove_var("LUNATIC_SLOTS") };
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
