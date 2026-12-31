@@ -5,7 +5,10 @@ use crate::gpu::{GpuDecode, Step};
 use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
 use kernels::elementwise::{self, Elem};
-use kernels::qwen4::{pipe_q4_gdn_chunk_opt, pipe_q4_mm_acc, PcQ4GdnChunk, PcQ4Mm};
+use kernels::qwen4::{
+    gdn_nax_scratch, pipe_q4_gdn_chunk_opt, pipe_q4_gdn_nax, pipe_q4_gdn_nax_fast, pipe_q4_mm_acc,
+    verify_nax_ok, GDN_NAX_BLOCK, PcQ4GdnChunk, PcQ4Mm,
+};
 use kernels::{attn_pipe, delta_pipe_snap, upload_sidecar_stream, AttnPush, DeltaPush, Resident};
 use quant::Canonical;
 use sidecar::Sidecar;
@@ -40,6 +43,13 @@ struct WideBurstHead64 {
     _am_val_64: Buf,
     _am_idx_64: Buf,
     out_64: Buf,
+}
+
+/// M5+ NAX GDN block solve + scan shared by every linear layer's ordinary prompt chunk.
+struct GdnNax {
+    solve: usize,
+    scan: usize,
+    scan_gy: u32,
 }
 
 struct SpecGdnLayer {
@@ -125,6 +135,7 @@ pub struct GpuPrefill {
     lm_meta_idx: usize,
     i_dummy: usize,
     i_ones_ws: usize,
+    gdn_nax: Option<GdnNax>,
     p_am1_spec: usize,
     p_am2_spec: usize,
     i_logits_spec: usize,
@@ -254,6 +265,60 @@ impl GpuPrefill {
         }
 
         let i_ones_ws = upload_f32(&mut keep, gpu, &[1.0f32; 4])?;
+
+        // M5+ runs the chunkwise delta rule on the Neural Accelerators (qwen4_gdn_nax.metal);
+        // older Metal GPUs and Hunyuan keep the portable simdgroup chunk kernel.
+        let gdn_nax = if cfg!(target_os = "macos")
+            && !cfg.hunyuan
+            && cfg.d_state == 128
+            && cfg.n_group > 0
+            && hv % cfg.n_group as usize == 0
+            && !matches!(std::env::var("LUNATIC_GDN_NAX").ok().as_deref(), Some("0" | "false" | "off"))
+            && verify_nax_ok(gpu)
+        {
+            let gdn_fast = !matches!(
+                std::env::var("LUNATIC_GDN_FAST").ok().as_deref(),
+                Some("0" | "false" | "off")
+            );
+            let blocks = bmax.div_ceil(GDN_NAX_BLOCK);
+            let (kb, sb) = gdn_nax_scratch(cfg.n_group as usize, hv, blocks);
+            let i_keys = alloc_bytes(&mut keep, gpu, kb)?;
+            let i_sols = alloc_bytes(&mut keep, gpu, sb)?;
+            let heads_per_key = (hv / cfg.n_group as usize) as u32;
+            let (solve, scan) = if gdn_fast {
+                let (s, c) = pipe_q4_gdn_nax_fast(
+                    gpu,
+                    dec.gdn_f16,
+                    heads_per_key,
+                    4,
+                    &keep[i_conv16],
+                    &keep[i_gb],
+                    &keep[i_keys],
+                    &keep[i_sols],
+                    &dec.keep[dec.i_ssm],
+                    &keep[i_gdn_out],
+                    &keep[i_frame],
+                )?;
+                (push_pipe(&mut pipes, s), push_pipe(&mut pipes, c))
+            } else {
+                let (s, c) = pipe_q4_gdn_nax(
+                    gpu,
+                    dec.gdn_f16,
+                    heads_per_key,
+                    &keep[i_conv16],
+                    &keep[i_gb],
+                    &keep[i_keys],
+                    &keep[i_sols],
+                    &dec.keep[dec.i_ssm],
+                    &keep[i_gdn_out],
+                    &keep[i_frame],
+                )?;
+                (push_pipe(&mut pipes, s), push_pipe(&mut pipes, c))
+            };
+            Some(GdnNax { solve, scan, scan_gy: if gdn_fast { 4 } else { kernels::Q4_GDN_CHUNK_GY } })
+        } else {
+            None
+        };
 
         let make_mm_bn = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
             let plan = Resident::plan(sc, name)?;
@@ -633,6 +698,7 @@ impl GpuPrefill {
             lm_meta_idx,
             i_dummy,
             i_ones_ws,
+            gdn_nax,
             p_am1_spec,
             p_am2_spec,
             i_logits_spec,
@@ -713,13 +779,6 @@ impl GpuPrefill {
         let hv = cfg.dt_rank;
         let eps = cfg.rms_eps;
 
-        let t_emb = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = Canonical::from_ggml(t_emb.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let bpr = e.div_ceil(be);
-
         let mut total_gpu = 0.0f64;
         let mut cur_pos = pos0;
         let relocated = if base != 0 { 0x2000_0000 } else { 0 };
@@ -737,11 +796,8 @@ impl GpuPrefill {
 
             let mut h_host = vec![0f32; chunk_len * e];
             for (ti, &tok) in tokens[offset..offset + chunk_len].iter().enumerate() {
-                let start = tok as usize * bpr;
                 let dst = &mut h_host[ti * e..(ti + 1) * e];
-                for (bi, src) in emb_bytes[start * bb..(start + bpr) * bb].chunks_exact(bb).enumerate() {
-                    quant::dequant_block(canon, src, &mut dst[bi * be..(bi + 1) * be]);
-                }
+                dec.emb_reader.dequant_row(tok as usize, dst)?;
             }
             gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&h_host))?;
 
@@ -807,7 +863,14 @@ impl GpuPrefill {
                             snap_stride: if dec.gdn_f16 { 0x8000_0000 } else { 0 },
                             n_tokens: n_tok,
                         };
-                        add_pf(*p_gdn_chunk, bytemuck::bytes_of(&gdn_pc).to_vec(), hv, kernels::Q4_GDN_CHUNK_GY, true);
+                        if let Some(gdn) = &self.gdn_nax {
+                            let pc = gdn_pc;
+                            let pcb = bytemuck::bytes_of(&pc).to_vec();
+                            add_pf(gdn.solve, pcb.clone(), cfg.n_group, n_tok.div_ceil(GDN_NAX_BLOCK as u32), true);
+                            add_pf(gdn.scan, pcb, hv, gdn.scan_gy, true);
+                        } else {
+                            add_pf(*p_gdn_chunk, bytemuck::bytes_of(&gdn_pc).to_vec(), hv, kernels::Q4_GDN_CHUNK_GY, true);
+                        }
                         add_pf(*p_gate_norm, elementwise::push(elementwise::PF_GDN_GATE_F16, 0, eps, 0.0, 1, cfg.d_state, 0), n_tok * hv, 1, true);
                         add_mm(&mut add_pf, mm_out, true);
 
@@ -1000,13 +1063,6 @@ impl GpuPrefill {
         let hv = cfg.dt_rank;
         let eps = cfg.rms_eps;
 
-        let t_emb = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = Canonical::from_ggml(t_emb.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let bpr = e.div_ceil(be);
-
         let mut h_host = vec![0f32; sub_n * e];
         let mut frame = vec![0u32; 8 + sub_n + segs.len() * 4];
         let n_segs = segs.len() as u32;
@@ -1025,11 +1081,8 @@ impl GpuPrefill {
             frame[8 + cur_off] = if bases.is_empty() { 1 } else { bases[si] };
             for (ti, &tok) in suf.iter().enumerate() {
                 let g_tok = cur_off + ti;
-                let start = tok as usize * bpr;
                 let dst = &mut h_host[g_tok * e..(g_tok + 1) * e];
-                for (bi, src) in emb_bytes[start * bb..(start + bpr) * bb].chunks_exact(bb).enumerate() {
-                    quant::dequant_block(canon, src, &mut dst[bi * be..(bi + 1) * be]);
-                }
+                dec.emb_reader.dequant_row(tok as usize, dst)?;
             }
             let stab = 8 + sub_n + si * 4;
             frame[stab] = cur_off as u32;
@@ -1292,20 +1345,10 @@ impl GpuPrefill {
         let eps = cfg.rms_eps;
         let n_tok = n as u32;
 
-        let t_emb = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = Canonical::from_ggml(t_emb.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let bpr = e.div_ceil(be);
-
         let mut h_host = vec![0f32; n * e];
         for (ti, &tok) in tokens.iter().enumerate() {
-            let start = tok as usize * bpr;
             let dst = &mut h_host[ti * e..(ti + 1) * e];
-            for (bi, src) in emb_bytes[start * bb..(start + bpr) * bb].chunks_exact(bb).enumerate() {
-                quant::dequant_block(canon, src, &mut dst[bi * be..(bi + 1) * be]);
-            }
+            dec.emb_reader.dequant_row(tok as usize, dst)?;
         }
         gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&h_host))?;
 

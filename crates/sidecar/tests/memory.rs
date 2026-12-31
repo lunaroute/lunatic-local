@@ -109,6 +109,29 @@ fn auto_writes_a_file_only_when_memory_is_short() {
     assert!(std::fs::read(&qsc).unwrap() == written);
 }
 
+/// Concurrent launches build to unique temp paths and atomically publish one valid sidecar.
+#[test]
+fn concurrent_file_builds_leave_one_valid_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("m.gguf");
+    make_gguf(&path, &[("blk.0.ffn_up.weight", &[256, 512], 12, bytes(5, 512 * 144))]);
+    let qsc = path.with_extension("qsc");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let g = gguf::Gguf::open(&path).unwrap();
+                sidecar::build(&g, &qsc, 16_384).unwrap();
+            });
+        }
+    });
+    assert!(Sidecar::open(&qsc).is_ok());
+    let names: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "leftover temp files: {names:?}");
+}
+
 /// `LUNATIC_TEST_GGUF=/path/model.gguf`, with a fresh `model.qsc` beside it.
 #[test]
 #[ignore = "needs a real GGUF and its .qsc"]

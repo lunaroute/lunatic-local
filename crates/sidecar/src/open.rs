@@ -105,9 +105,6 @@ fn place(g: &Gguf, align: u64, room: Room) -> Result<Sidecar> {
         }
     };
     if in_memory {
-        // Engines also copy the embedding table straight from the GGUF mapping, which the uncached
-        // reads below leave cold. Paging it in on demand would take seconds.
-        g.advise_willneed("token_embd.weight");
         let sc = build_in_memory(g, align)?;
         eprintln!(
             "lunatic-local: laid out {:.2} GiB of weights in memory in {:.1}s, no .qsc written ({})",

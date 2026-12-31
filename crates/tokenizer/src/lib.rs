@@ -161,8 +161,8 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 pub struct Tokenizer {
     /// byte-encoded token text -> id
     id_of: HashMap<String, u32>,
-    /// merge pair (byte-encoded left, right) -> rank (index in merges)
-    rank_of: HashMap<(String, String), u32>,
+    /// complete merge entry (`"left right"`) -> rank (index in merges)
+    rank_of: HashMap<Box<str>, u32>,
     /// E14-FAST-BPE: raw byte slice -> id (for tokens whose `byte_encode(raw) == tok_text`, zero-alloc lookup!)
     raw_id_of: FxMap<Box<[u8]>, u32>,
     /// E14-FAST-BPE: single raw byte `0..255` -> token id
@@ -180,7 +180,6 @@ pub struct Tokenizer {
     /// Qwen3.x protocol markers resolved from the vocabulary once at construction,
     /// longest-first (every marker starts with `<`), for linear protocol segmentation.
     protocol_markers: Vec<(&'static str, u32)>,
-    tok_text: Vec<String>,
     bos: Option<u32>,
     eos: u32,
     extra_stops: Vec<u32>,
@@ -210,16 +209,17 @@ impl Tokenizer {
         Some(bytes)
     }
 
-    fn build_fast_tables(
-        tokens: &[String],
+    fn build_fast_tables<S: AsRef<str>>(
+        tokens: &[S],
         id_of: &HashMap<String, u32>,
-        rank_of: &HashMap<(String, String), u32>,
+        rank_of: &HashMap<Box<str>, u32>,
     ) -> (FxMap<Box<[u8]>, u32>, [u32; 256], bool, FxMap<u64, (u32, u32)>, Vec<Box<[u8]>>) {
         let mut raw_id_of: FxMap<Box<[u8]>, u32> = FxMap::with_capacity_and_hasher(tokens.len(), Default::default());
         let mut tok_raw: Vec<Box<[u8]>> = Vec::with_capacity(tokens.len());
-        for (id, t) in tokens.iter().enumerate() {
+        for (id, ts) in tokens.iter().enumerate() {
+            let t = ts.as_ref();
             if let Some(raw) = Self::decode_gpt2_piece(t) {
-                if Self::byte_encode(&raw) == *t {
+                if Self::byte_encode(&raw) == t {
                     raw_id_of.insert(raw.clone().into_boxed_slice(), id as u32);
                 }
                 tok_raw.push(raw.into_boxed_slice());
@@ -239,13 +239,17 @@ impl Tokenizer {
         let mut pair_merge: FxMap<u64, (u32, u32)> = FxMap::with_capacity_and_hasher(rank_of.len(), Default::default());
         if !rank_of.is_empty() {
             let mut joined = String::with_capacity(64);
-            for ((l, r), &rank) in rank_of {
-                if let (Some(&lid), Some(&rid)) = (id_of.get(l), id_of.get(r)) {
-                    joined.clear();
-                    joined.push_str(l);
-                    joined.push_str(r);
-                    if let Some(&mid) = id_of.get(&joined) {
-                        pair_merge.insert(((lid as u64) << 32) | (rid as u64), (rank, mid));
+            for (entry, &rank) in rank_of {
+                if let Some(sep) = entry.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
+                    let sep = sep + 1;
+                    let (l, r) = (&entry[..sep], &entry[sep + 1..]);
+                    if let (Some(&lid), Some(&rid)) = (id_of.get(l), id_of.get(r)) {
+                        joined.clear();
+                        joined.push_str(l);
+                        joined.push_str(r);
+                        if let Some(&mid) = id_of.get(&joined) {
+                            pair_merge.insert(((lid as u64) << 32) | (rid as u64), (rank, mid));
+                        }
                     }
                 }
             }
@@ -254,7 +258,7 @@ impl Tokenizer {
     }
     pub fn from_gguf(g: &gguf::Gguf) -> Result<Self> {
         let m = &g.meta;
-        let tokens = m.get_str_array("tokenizer.ggml.tokens")
+        let tokens = m.get_str_refs("tokenizer.ggml.tokens")
             .ok_or_else(|| anyhow::anyhow!("missing tokenizer.ggml.tokens"))?;
         let arch = m.get_str("general.architecture").unwrap_or("");
         let pre_name = match m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35") {
@@ -268,17 +272,15 @@ impl Tokenizer {
         for (id, t) in tokens.iter().enumerate() {
             let ty = types.as_ref().and_then(|v| v.get(id)).copied().unwrap_or(1);
             if !(is_tekken && ty >= 3) {
-                id_of.insert(t.clone(), id as u32);
+                id_of.insert(t.to_string(), id as u32);
             }
         }
-        let mut rank_of = HashMap::new();
+        let mut rank_of: HashMap<Box<str>, u32> = HashMap::new();
         if !is_tekken {
-            if let Some(merges) = m.get_str_array("tokenizer.ggml.merges") {
+            if let Some(merges) = m.get_str_refs("tokenizer.ggml.merges") {
                 for (i, entry) in merges.iter().enumerate() {
-                    if let Some(sep) = entry.as_bytes()[1..].iter().position(|&c| c == b' ') {
-                        let sep = sep + 1;
-                        let (l, r) = (&entry[..sep], &entry[sep + 1..]);
-                        rank_of.entry((l.to_string(), r.to_string())).or_insert(i as u32);
+                    if entry.as_bytes().get(1..).is_some_and(|b| b.iter().any(|&c| c == b' ')) {
+                        rank_of.entry((*entry).into()).or_insert(i as u32);
                     }
                 }
             }
@@ -290,8 +292,8 @@ impl Tokenizer {
             // ggml token types: 1=normal, 2=unknown, 3=control, 4=user-defined
             let keep_special = if is_tekken { ty >= 3 && !t.is_empty() } else { ty >= 3 && t.len() > 2 };
             if keep_special {
-                specials.push((t.clone(), id as u32));
-                special_id_of.insert(t.clone(), id as u32);
+                specials.push((t.to_string(), id as u32));
+                special_id_of.insert(t.to_string(), id as u32);
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
@@ -370,7 +372,6 @@ impl Tokenizer {
             all_specials_lt,
             special_id_of,
             protocol_markers,
-            tok_text: tokens,
             bos,
             eos,
             extra_stops,
@@ -415,7 +416,6 @@ impl Tokenizer {
             .get("vocab")
             .and_then(|v| v.as_array())
             .context("tekken.json missing vocab array")?;
-        let mut tok_text = vec![String::new(); default_vocab_size];
         let mut tok_raw: Vec<Box<[u8]>> = vec![Box::default(); default_vocab_size];
         let mut id_of = HashMap::with_capacity(num_ordinary);
         let mut raw_id_of: FxMap<Box<[u8]>, u32> =
@@ -440,7 +440,6 @@ impl Tokenizer {
             if bytes.len() == 1 && byte_ids[bytes[0] as usize] == u32::MAX {
                 byte_ids[bytes[0] as usize] = id;
             }
-            tok_text[id as usize] = enc.clone();
             id_of.insert(enc, id);
             raw_id_of.insert(bytes.clone().into_boxed_slice(), id);
             tok_raw[id as usize] = bytes.into_boxed_slice();
@@ -463,7 +462,6 @@ impl Tokenizer {
                     .and_then(|v| v.as_str())
                     .context("tekken special_tokens entry missing token_str")?;
                 let id = rank as u32;
-                tok_text[id as usize] = Self::byte_encode(s.as_bytes());
                 tok_raw[id as usize] = s.as_bytes().to_vec().into_boxed_slice();
                 special_id_of.insert(s.to_string(), id);
                 if !s.is_empty() {
@@ -491,7 +489,6 @@ impl Tokenizer {
             all_specials_lt,
             special_id_of,
             protocol_markers,
-            tok_text,
             bos,
             eos,
             extra_stops: Vec::new(),
@@ -606,15 +603,14 @@ impl Tokenizer {
             if let Some(merges) = model.get("merges").and_then(|v| v.as_array()) {
                 for (i, entry) in merges.iter().enumerate() {
                     if let Some(s) = entry.as_str() {
-                        if let Some(sep) = s.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
-                            let sep = sep + 1;
-                            rank_of.insert((s[..sep].to_string(), s[sep + 1..].to_string()), i as u32);
+                        if s.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')).is_some() {
+                            rank_of.insert(Box::<str>::from(s), i as u32);
                         }
                     } else if let Some(pair) = entry.as_array() {
                         if pair.len() == 2 {
                             let l = pair[0].as_str().context("merge[0] not str")?;
                             let r = pair[1].as_str().context("merge[1] not str")?;
-                            rank_of.insert((l.to_string(), r.to_string()), i as u32);
+                            rank_of.insert(format!("{l} {r}").into_boxed_str(), i as u32);
                         }
                     }
                 }
@@ -799,7 +795,6 @@ impl Tokenizer {
             all_specials_lt,
             special_id_of,
             protocol_markers,
-            tok_text,
             bos,
             eos,
             extra_stops,
@@ -897,9 +892,8 @@ impl Tokenizer {
             if line.is_empty() {
                 continue;
             }
-            if let Some(sep) = line.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')) {
-                let sep = sep + 1;
-                rank_of.insert((line[..sep].to_string(), line[sep + 1..].to_string()), rank);
+            if line.as_bytes().get(1..).and_then(|b| b.iter().position(|&c| c == b' ')).is_some() {
+                rank_of.insert(Box::<str>::from(line), rank);
                 rank += 1;
             }
         }
@@ -958,7 +952,6 @@ impl Tokenizer {
             all_specials_lt,
             special_id_of,
             protocol_markers,
-            tok_text,
             bos,
             eos,
             extra_stops: Vec::new(),
@@ -995,7 +988,7 @@ impl Tokenizer {
         }
         Some((self.special_id("<tool_call>")?, self.special_id("</tool_call>")?))
     }
-    pub fn vocab_size(&self) -> usize { self.tok_text.len() }
+    pub fn vocab_size(&self) -> usize { self.tok_raw.len() }
 
     /// Look up an exact special/control token ID (e.g. `"<think>"`, `"</think>"`, `"<tool_call>"`).
     pub fn special_id(&self, content: &str) -> Option<u32> {
@@ -1016,11 +1009,11 @@ impl Tokenizer {
     }
 
     pub fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
-        let text = self.tok_text.get(id as usize)?;
-        if text.is_empty() {
+        let raw = self.tok_raw.get(id as usize)?;
+        if raw.is_empty() {
             return None;
         }
-        Self::decode_gpt2_piece(text)
+        Some(raw.to_vec())
     }
 
     /// bytes -> gpt2 byte-encoder chars
@@ -1056,7 +1049,11 @@ impl Tokenizer {
                     cand.push_str(&syms[i + 1]);
                     self.id_of.get(&cand).copied()
                 } else {
-                    self.rank_of.get(&(syms[i].clone(), syms[i + 1].clone())).copied()
+                    let mut key = String::with_capacity(syms[i].len() + 1 + syms[i + 1].len());
+                    key.push_str(&syms[i]);
+                    key.push(' ');
+                    key.push_str(&syms[i + 1]);
+                    self.rank_of.get(key.as_str()).copied()
                 };
                 if let Some(r) = maybe_rank {
                     if best.is_none() || r < best.unwrap().0 {

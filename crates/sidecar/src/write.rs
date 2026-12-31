@@ -5,7 +5,7 @@ use crate::header::{
     segments, stream_bytes, BundleProjKind, Entry, ExpertBundleGroup, SidecarHeader, BUNDLE_ALIGN,
     MAGIC, STREAM_CODES, STREAM_PARAMS, SUB_ALIGN, VERSION, VERSION_V2,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use gguf::{Gguf, GgufType};
 use quant::{fp8_e4m3_to_f32, pack_f32_to_q8_0_row, Canonical};
 use sha2::{Digest, Sha256};
@@ -322,47 +322,104 @@ pub(crate) fn f8e4m3_entry_streams(g: &Gguf, e: &Entry, scale: f32) -> Result<(V
     Ok((cbuf, pbuf))
 }
 
+fn unique_tmp_path(out: &Path) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = out
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "sidecar".into());
+    name.push(format!(".{}.{}.tmp", std::process::id(), n));
+    out.with_file_name(name)
+}
+
 pub fn build(g: &Gguf, out: &Path, align: u64) -> Result<SidecarHeader> {
-    let TwoStreamLayout { header: mut hdr, total, f8_scales } = two_stream_layout(g, align)?;
-
-    // 4. write: reserve the whole file, header at 0, regions at their offsets
-    let tmp = out.with_extension("qsc.tmp");
-    {
-        let f = File::create(&tmp)?;
-        f.set_len(total)?;
-        let hb = hdr.to_bytes();
-        f.write_all_at(&hb, 0)?;
-        for e in &hdr.tensors {
-            let (cbuf, pbuf) = if let Some(&scale) = f8_scales.get(&e.name) {
-                f8e4m3_entry_streams(g, e, scale)?
-            } else {
-                let src = g.tensor_bytes(&e.name)?;
-                split_tensor_streams(src, e.canonical, e.codes_len as usize, e.params_len as usize)
-                    .map_err(|err| anyhow!("{}: {err}", e.name))?
-            };
-            f.write_all_at(&cbuf, e.codes_off)?;
-            if !pbuf.is_empty() {
-                f.write_all_at(&pbuf, e.params_off)?;
+    let layout = two_stream_layout(g, align)?;
+    let total = layout.total;
+    let hdr = layout.header.clone();
+    let tmp = unique_tmp_path(out);
+    let result: Result<()> = (|| {
+        let jobs = crate::memory::plan_jobs(g, &layout)?;
+        let file = File::create(&tmp)?;
+        file.set_len(total)?;
+        file.write_all_at(&hdr.to_bytes(), 0)?;
+        let workers = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .min(16)
+            .min(jobs.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let error: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let uncached = crate::memory::Uncached::new(g.shard_files());
+        let shards = g.shard_files();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut src_buf = vec![0u8; (crate::memory::CHUNK + 2 * crate::memory::PAGE) as usize];
+                    let mut codes_buf = Vec::new();
+                    let mut params_buf = Vec::new();
+                    while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs.get(idx) else { break };
+                        let result: Result<()> = (|| {
+                            match job {
+                                crate::memory::Job::Split { entry, shard, src_off, src_len, codes_at, params_at } => {
+                                    let e = &layout.header.tensors[*entry];
+                                    let src = crate::memory::read_range(&shards[*shard], &mut src_buf, *src_off, *src_len)
+                                        .with_context(|| format!("reading {}", e.name))?;
+                                    let blocks = (*src_len / e.canonical.block_bytes()) as usize;
+                                    let codes_len = blocks * stream_bytes(e.canonical, STREAM_CODES) as usize;
+                                    let params_len = blocks * stream_bytes(e.canonical, STREAM_PARAMS) as usize;
+                                    codes_buf.resize(codes_len, 0);
+                                    params_buf.resize(params_len, 0);
+                                    crate::memory::split_blocks(src, e.canonical, &mut codes_buf, &mut params_buf);
+                                    file.write_all_at(&codes_buf, *codes_at)?;
+                                    if params_len > 0 {
+                                        file.write_all_at(&params_buf, *params_at)?;
+                                    }
+                                }
+                                crate::memory::Job::Convert { entry, scale } => {
+                                    let e = &layout.header.tensors[*entry];
+                                    let (codes, params) = f8e4m3_entry_streams(g, e, *scale)?;
+                                    file.write_all_at(&codes, e.codes_off)?;
+                                    if !params.is_empty() {
+                                        file.write_all_at(&params, e.params_off)?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = result {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            error.lock().unwrap().get_or_insert(e);
+                        }
+                    }
+                });
             }
+        });
+        drop(uncached);
+        if let Some(e) = error.into_inner().unwrap() {
+            return Err(e);
         }
-        f.sync_all()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, out)?;
-
-    // 5. the source is no longer needed in cache; the sidecar is the hot file
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    // The source is no longer needed in cache; the sidecar is the hot file.
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::fd::AsRawFd;
         libc::posix_fadvise(g.shard_files()[0].as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
-
-    hdr.src_sha256 = sha256_file(&g.shard_files()[0]).unwrap_or([0; 32]);
-    // header carries the digest, so rewrite it now that we have it
-    {
-        let f = std::fs::OpenOptions::new().write(true).open(out)?;
-        f.write_all_at(&hdr.to_bytes(), 0)?;
-        f.sync_all()?;
-    }
+    // `src_sha256` is forensic only; freshness uses size, mtime and inode. Avoid a second
+    // full serial pass over the source (the in-memory builder leaves it zero too).
     Ok(hdr)
 }
 

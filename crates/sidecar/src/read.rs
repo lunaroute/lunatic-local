@@ -326,6 +326,42 @@ impl Sidecar {
         }
     }
 
+    /// Borrowed view of one tensor's split weight streams for host-side row dequantization.
+    /// Keeps only the shared mapping alive, not a copy of the tensor.
+    pub fn row_reader(&self, name: &str) -> Result<RowReader> {
+        let e = self
+            .tensor(name)
+            .ok_or_else(|| anyhow::anyhow!("missing sidecar tensor {name}"))?;
+        let c = e.canonical;
+        let be = c.block_elems() as usize;
+        let bb = c.block_bytes() as usize;
+        ensure!(bb <= RowReader::MAX_BLOCK_BYTES, "{name}: block of {bb} bytes exceeds row buffer");
+        let row_elems = e.dims.first().copied().unwrap_or(0) as usize;
+        let blocks_per_row = row_elems.div_ceil(be) as u64;
+        ensure!(
+            e.rows > 0 && blocks_per_row > 0 && e.n_blocks == blocks_per_row * e.rows,
+            "{name}: shape {:?} does not divide into {} rows of whole blocks",
+            e.dims,
+            e.rows
+        );
+        let codes_per_block = crate::header::stream_bytes(c, quant::STREAM_CODES) as usize;
+        let params_per_block = crate::header::stream_bytes(c, quant::STREAM_PARAMS) as usize;
+        ensure!(e.codes_len == e.n_blocks * codes_per_block as u64, "{name}: codes stream length mismatch");
+        ensure!(e.params_len == e.n_blocks * params_per_block as u64, "{name}: params stream length mismatch");
+        Ok(RowReader {
+            mapping: self.mmap.clone(),
+            canonical: c,
+            rows: e.rows,
+            blocks_per_row: blocks_per_row as usize,
+            codes_off: e.codes_off as usize,
+            params_off: e.params_off as usize,
+            codes_per_block,
+            params_per_block,
+            block_bytes: bb,
+            block_elems: be,
+        })
+    }
+
     /// True when the cache no longer matches its source.
     pub fn needs_rebuild(&self, g: &Gguf) -> bool {
         let Ok(meta) = g.shard_files()[0].metadata() else {
@@ -337,5 +373,65 @@ impl Sidecar {
             || mtime_ns != self.header.src_mtime_ns
             || meta.ino() != self.header.src_inode
             || g.meta.hparams_fingerprint() != self.header.hparams_fp
+    }
+}
+
+/// Dequantizes individual rows straight from a [`Sidecar`]'s split streams, matching the
+/// values the GGUF mapping holds without faulting those bytes into the process.
+#[derive(Clone)]
+pub struct RowReader {
+    mapping: std::sync::Arc<memmap2::MmapRaw>,
+    canonical: quant::Canonical,
+    rows: u64,
+    blocks_per_row: usize,
+    codes_off: usize,
+    params_off: usize,
+    codes_per_block: usize,
+    params_per_block: usize,
+    block_bytes: usize,
+    block_elems: usize,
+}
+
+impl RowReader {
+    const MAX_BLOCK_BYTES: usize = 256;
+
+    /// Write row `row` as F32 into `out` (must hold `blocks_per_row * block_elems` floats).
+    pub fn dequant_row(&self, row: usize, out: &mut [f32]) -> Result<()> {
+        ensure!(row < self.rows as usize, "row {row} out of range for {} rows", self.rows);
+        ensure!(
+            out.len() >= self.blocks_per_row * self.block_elems,
+            "row output {} floats, need {}",
+            out.len(),
+            self.blocks_per_row * self.block_elems
+        );
+        let raw = unsafe { std::slice::from_raw_parts(self.mapping.as_ptr(), self.mapping.len()) };
+        let mut block = [0u8; Self::MAX_BLOCK_BYTES];
+        let block_bytes = self.block_bytes;
+        let block_elems = self.block_elems;
+        let first = row * self.blocks_per_row;
+        for bi in 0..self.blocks_per_row {
+            let b = first + bi;
+            let codes_start = self.codes_off + b * self.codes_per_block;
+            let params_start = self.params_off + b * self.params_per_block;
+            let codes = &raw[codes_start..codes_start + self.codes_per_block];
+            let params = &raw[params_start..params_start + self.params_per_block];
+            let (mut ci, mut pi) = (0usize, 0usize);
+            for &(stream, start, len) in quant::segments(self.canonical) {
+                let (src, at) = if stream == quant::STREAM_CODES {
+                    (codes, &mut ci)
+                } else {
+                    (params, &mut pi)
+                };
+                let (start, len) = (start as usize, len as usize);
+                block[start..start + len].copy_from_slice(&src[*at..*at + len]);
+                *at += len;
+            }
+            quant::dequant_block(
+                self.canonical,
+                &block[..block_bytes],
+                &mut out[bi * block_elems..(bi + 1) * block_elems],
+            );
+        }
+        Ok(())
     }
 }
