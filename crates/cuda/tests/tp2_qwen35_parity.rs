@@ -913,3 +913,78 @@ fn tp2_qwen35_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
     eprintln!("Qwen35 TP=2 sampled DFlash-2 (top_k=1 exact + T=0.6 seeded + early stop) PASSED!");
     Ok(())
 }
+
+#[test]
+fn qwen35_cuda_kv_snapshot_round_trip() -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        eprintln!("skipping qwen35_cuda_kv_snapshot_round_trip: no CUDA GPU");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("q35_snap.gguf");
+    build_toy_qwen35(&path, Head::Routed { fused: true })?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let snap_path = dir.path().join("q35.kv");
+
+    let turn1: Vec<u32> = (0..24).map(|i| 1 + ((i * 11 + 5) % 110) as u32).collect();
+    let mut turn2 = turn1.clone();
+
+    // 1. Uninterrupted reference: Turn 1 -> Turn 2 in one live engine
+    let mut ref_eng = cuda::qwen35::Qwen35Cuda::open_on_device(Device::get(0)?, &g, &sc, 128, 32, false)?;
+    let mut t1_out = Vec::new();
+    ref_eng.generate_stream(&turn1, 8, None, &mut |t| {
+        t1_out.push(t);
+        true
+    })?;
+    turn2.extend_from_slice(&t1_out);
+    turn2.extend_from_slice(&[7, 13, 19, 23]);
+    let mut t2_ref = Vec::new();
+    let ref_hit = ref_eng.restore_prefix_or_reset(&turn2, false)?;
+    assert!(ref_hit >= turn1.len());
+    ref_eng.generate_stream(&turn2[ref_hit..], 10, None, &mut |t| {
+        t2_ref.push(t);
+        true
+    })?;
+
+    // 2. Save snapshot after Turn 1, restore into a brand-new engine, and run Turn 2
+    let mut eng_a = cuda::qwen35::Qwen35Cuda::open_on_device(Device::get(0)?, &g, &sc, 128, 32, false)?;
+    eng_a.set_kv_snapshot_path(Some(snap_path.clone()), &path);
+    let mut a_t1 = Vec::new();
+    eng_a.generate_stream(&turn1, 8, None, &mut |t| {
+        a_t1.push(t);
+        true
+    })?;
+    assert_eq!(a_t1, t1_out);
+    assert!(eng_a.save_kv_snapshot()?, "expected save_kv_snapshot to write file");
+    assert!(snap_path.exists());
+    drop(eng_a);
+
+    let mut eng_b = cuda::qwen35::Qwen35Cuda::open_on_device(Device::get(0)?, &g, &sc, 128, 32, false)?;
+    eng_b.set_kv_snapshot_path(Some(snap_path.clone()), &path);
+    assert!(eng_b.restore_kv_snapshot()?, "expected restore_kv_snapshot to succeed");
+    let b_hit = eng_b.restore_prefix_or_reset(&turn2, false)?;
+    assert_eq!(b_hit, ref_hit, "restored prefix hit mismatch ({b_hit} vs {ref_hit})");
+    let mut t2_restored = Vec::new();
+    eng_b.generate_stream(&turn2[b_hit..], 10, None, &mut |t| {
+        t2_restored.push(t);
+        true
+    })?;
+    assert_eq!(t2_restored, t2_ref, "Turn-2 output after KV snapshot restore diverged from uninterrupted run");
+
+    // 3. Mismatched ctx_cap -> ignored cleanly (returns Ok(false))
+    let mut eng_ctx = cuda::qwen35::Qwen35Cuda::open_on_device(Device::get(0)?, &g, &sc, 256, 32, false)?;
+    eng_ctx.set_kv_snapshot_path(Some(snap_path.clone()), &path);
+    assert!(!eng_ctx.restore_kv_snapshot()?, "mismatched ctx snapshot must be ignored");
+
+    // 4. Truncated/corrupt snapshot -> ignored cleanly (returns Ok(false))
+    std::fs::write(&snap_path, b"QKC1truncated")?;
+    let mut eng_bad = cuda::qwen35::Qwen35Cuda::open_on_device(Device::get(0)?, &g, &sc, 128, 32, false)?;
+    eng_bad.set_kv_snapshot_path(Some(snap_path.clone()), &path);
+    assert!(!eng_bad.restore_kv_snapshot()?, "corrupt snapshot must be ignored");
+
+    eprintln!("Qwen35Cuda KV snapshot round-trip (hit={b_hit}, 10/10 bit-exact + mismatch/corrupt guards) PASSED!");
+    Ok(())
+}

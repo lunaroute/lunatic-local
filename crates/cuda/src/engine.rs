@@ -6163,11 +6163,12 @@ impl CudaEngine {
         }
     }
 
-    /// `serve --kv-snapshot`: dump the live conversation. Only the GGUF Qwen4 `TP = 1` engine
-    /// persists state; every other engine returns `false`.
+    /// `serve --kv-snapshot`: dump the live conversation on supported `TP = 1` engines
+    /// (`Qwen4Tp1` and `Qwen35Tp1`); every other engine returns `false`.
     pub fn save_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.save_kv_snapshot(),
+            Self::Qwen35Tp1 { runner, .. } => runner.save_kv_snapshot(),
             other => {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if crate::kv_snapshot::env_path(Path::new("")).is_some()
@@ -6183,6 +6184,7 @@ impl CudaEngine {
     pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.restore_kv_snapshot(),
+            Self::Qwen35Tp1 { runner, .. } => runner.restore_kv_snapshot(),
             _ => Ok(false),
         }
     }
@@ -6190,6 +6192,7 @@ impl CudaEngine {
     pub fn tok_hist(&self) -> &[u32] {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.tok_hist(),
+            Self::Qwen35Tp1 { runner, .. } => runner.tok_hist(),
             _ => &[],
         }
     }

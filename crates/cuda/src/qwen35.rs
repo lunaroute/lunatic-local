@@ -1724,6 +1724,7 @@ pub struct Qwen35Cuda {
     graph_batch_failed: std::collections::HashSet<(usize, bool)>,
     last_head_row0: usize,
     vram_baseline_free: usize,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1891,6 +1892,7 @@ impl Qwen35Cuda {
             let ms = crate::moe_stream::CudaMoeStreamer::new(&q35.ctx, &q35.dev, &q35.kernels, &q35.stream, g, sc)?;
             q35.moe_stream = Some(std::sync::Mutex::new(ms));
         }
+        q35.kv_snapshot = crate::kv_snapshot::env_path(&g.path);
         Ok(q35)
     }
 
@@ -2401,6 +2403,7 @@ impl Qwen35Cuda {
             graph_batch_failed: std::collections::HashSet::new(),
             last_head_row0: 0,
             vram_baseline_free: free_before,
+            kv_snapshot: None,
         })
     }
 
@@ -2600,6 +2603,256 @@ impl Qwen35Cuda {
     /// rows (the non-head scratch is `chunk`-rowed), so never advertise more slots than one wave serves.
     pub fn moe_stream_stats(&self) -> Option<crate::moe_stream::CudaMoeStreamStats> {
         self.moe_stream.as_ref().and_then(|m| m.lock().ok().map(|s| s.stats()))
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.tok_hist
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<PathBuf>, model_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(model_path)));
+    }
+
+    fn kv_tok_bytes(&self) -> usize {
+        let nkv = self.local_cfg.head_count_kv as usize;
+        let hd = self.local_cfg.head_dim as usize;
+        let kv_head_u32 = if self.kv_q8 { 68usize } else { hd / 2 };
+        2 * nkv * kv_head_u32 * 4
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::Qwen35,
+            ident,
+            ctx_cap: self.ctx_cap,
+            kv_q8: self.kv_q8,
+            n_layers: self.full_cfg.n_attn_layers(),
+            kv_tok_bytes: self.kv_tok_bytes(),
+            mtp: self.has_mtp,
+        }
+    }
+
+    fn read_dev_bytes(&self, ptr: u64, bytes: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; bytes];
+        if bytes > 0 {
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(out.as_mut_ptr(), ptr, bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+        }
+        Ok(out)
+    }
+
+    fn write_dev_bytes(&self, ptr: u64, src: &[u8]) -> Result<()> {
+        if !src.is_empty() {
+            unsafe {
+                crate::runtime::copy_htod_raw_async(ptr, src.as_ptr(), src.len(), &self.stream)?;
+            }
+            self.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// `serve --kv-snapshot`: atomically persist live `[0..tok_hist.len())` KV + GDN/conv +
+    /// optional MTP state and prefix anchors on `TP=1`.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        if self.tp_ep.is_some() {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let len = self.tok_hist.len();
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
+            eprintln!("Qwen35: kv snapshot skipped: no live conversation is populated");
+            return Ok(false);
+        }
+        let header = self.kv_snapshot_header(ident);
+        let n_attn = self.full_cfg.n_attn_layers();
+        let kv_tok_bytes = self.kv_tok_bytes();
+        let e_bytes = self.full_cfg.n_embd as usize * 4;
+        let mtp_ok = self.has_mtp
+            && self.d_mtp_kv_cache.is_some()
+            && self.mtp_kv_len > 0
+            && self.mtp_kv_len <= len
+            && self.gpu_mtp_kv_tokens.len() >= self.mtp_kv_len
+            && self.gpu_mtp_kv_tokens[..self.mtp_kv_len] == self.tok_hist[..self.mtp_kv_len];
+        let mtp_len = if mtp_ok { self.mtp_kv_len } else { 0 };
+
+        let anchor_idxs: Vec<usize> = self
+            .prefix_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, ps)| !ps.tokens.is_empty() && ps.tokens.len() <= len && self.tok_hist[..ps.tokens.len()] == ps.tokens[..])
+            .map(|(i, _)| i)
+            .collect();
+
+        self.ctx.bind()?;
+        let mut w = crate::kv_snapshot::Writer::new(&header);
+        w.bool(self.gdn_fp16);
+        w.usize(self.conv_slot_bytes);
+        w.usize(self.gdn_slot_bytes);
+        w.usize(len);
+        w.usize(mtp_len);
+        w.tokens(&self.tok_hist);
+
+        let kv_layer_bytes = self.ctx_cap * kv_tok_bytes;
+        for l in 0..n_attn {
+            let src = self.d_kv_cache.ptr() + (l * kv_layer_bytes) as u64;
+            w.bytes(&self.read_dev_bytes(src, len * kv_tok_bytes)?);
+        }
+        if mtp_len > 0 {
+            let mtp_kv = self.d_mtp_kv_cache.as_ref().unwrap();
+            w.bytes(&self.read_dev_bytes(mtp_kv.ptr(), mtp_len * kv_tok_bytes)?);
+            w.bytes(&self.read_dev_bytes(self.scratch.d_mtp_last_h.ptr(), e_bytes)?);
+        }
+        let live = self.live_slot;
+        w.bytes(&self.read_dev_bytes(self.d_conv_state.ptr() + (live * self.conv_slot_bytes) as u64, self.conv_slot_bytes)?);
+        w.bytes(&self.read_dev_bytes(self.d_gdn_state.ptr() + (live * self.gdn_slot_bytes) as u64, self.gdn_slot_bytes)?);
+
+        w.usize(anchor_idxs.len());
+        for &si in &anchor_idxs {
+            let ps = &self.prefix_slots[si];
+            let has_h = ps.mtp_primed && ps.d_mtp_h_last.is_some();
+            w.usize(ps.tokens.len());
+            w.tokens(&ps.tokens);
+            w.bool(has_h);
+            w.bytes(&self.read_dev_bytes(ps.d_conv_copy.ptr(), self.conv_slot_bytes)?);
+            w.bytes(&self.read_dev_bytes(ps.d_gdn_copy.ptr(), self.gdn_slot_bytes)?);
+            if has_h {
+                w.bytes(&self.read_dev_bytes(ps.d_mtp_h_last.as_ref().unwrap().ptr(), e_bytes)?);
+            }
+        }
+        let bytes = w.finish();
+        crate::kv_snapshot::write_atomic(&path, &bytes)?;
+        eprintln!(
+            "Qwen35: saved kv snapshot {} ({len} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            anchor_idxs.len(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a previously saved Qwen3.5/3.6/3.8 KV snapshot into live state + prefix anchors.
+    /// A missing file is a cold start; a mismatched or corrupt file resets cold with one warning.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        if self.tp_ep.is_some() {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let header = self.kv_snapshot_header(ident);
+        let bytes = match crate::kv_snapshot::load(&path, &header) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                eprintln!("Qwen35: kv snapshot {} ignored: {e:#}", path.display());
+                return Ok(false);
+            }
+        };
+        let n_anchors = match self.apply_kv_snapshot(&bytes) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("Qwen35: kv snapshot {} ignored: {e:#}", path.display());
+                self.reset()?;
+                return Ok(false);
+            }
+        };
+        eprintln!(
+            "Qwen35: restored kv snapshot {} ({} tokens, {n_anchors} anchors, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            self.tok_hist.len(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.reset()?;
+        self.ctx.bind()?;
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        let gdn_fp16 = r.bool()?;
+        ensure!(gdn_fp16 == self.gdn_fp16, "gdn_fp16 mismatch ({gdn_fp16} vs {})", self.gdn_fp16);
+        let conv_b = r.usize()?;
+        let gdn_b = r.usize()?;
+        ensure!(conv_b == self.conv_slot_bytes && gdn_b == self.gdn_slot_bytes, "recurrent state geometry mismatch");
+        let len = r.usize()?;
+        let mtp_len = r.usize()?;
+        ensure!(len >= prefix_cache::MIN_ANCHOR_LEN && len <= self.ctx_cap, "snapshot len {len} out of range");
+        ensure!(mtp_len <= len, "snapshot mtp_len {mtp_len} > len {len}");
+        let tokens = r.tokens(len)?;
+
+        let n_attn = self.full_cfg.n_attn_layers();
+        let kv_tok_bytes = self.kv_tok_bytes();
+        let kv_layer_bytes = self.ctx_cap * kv_tok_bytes;
+        let e_bytes = self.full_cfg.n_embd as usize * 4;
+        for l in 0..n_attn {
+            let dst = self.d_kv_cache.ptr() + (l * kv_layer_bytes) as u64;
+            let slice = r.bytes(len * kv_tok_bytes)?;
+            self.write_dev_bytes(dst, slice)?;
+        }
+        if mtp_len > 0 {
+            let mtp_kv = self.d_mtp_kv_cache.as_ref().context("MTP KV cache missing")?.ptr();
+            let kv_slice = r.bytes(mtp_len * kv_tok_bytes)?;
+            let h_slice = r.bytes(e_bytes)?;
+            self.write_dev_bytes(mtp_kv, kv_slice)?;
+            self.write_dev_bytes(self.scratch.d_mtp_last_h.ptr(), h_slice)?;
+        }
+        let conv_live = r.bytes(self.conv_slot_bytes)?;
+        let gdn_live = r.bytes(self.gdn_slot_bytes)?;
+        self.write_dev_bytes(self.d_conv_state.ptr(), conv_live)?;
+        self.write_dev_bytes(self.d_gdn_state.ptr(), gdn_live)?;
+
+        let n_anchors = r.usize()?;
+        let mut restored = 0usize;
+        for _ in 0..n_anchors {
+            let alen = r.usize()?;
+            ensure!(alen > 0 && alen <= len, "anchor len {alen} out of range");
+            let atoks = r.tokens(alen)?;
+            let has_h = r.bool()?;
+            let a_conv = r.bytes(self.conv_slot_bytes)?;
+            let a_gdn = r.bytes(self.gdn_slot_bytes)?;
+            let a_h = if has_h { Some(r.bytes(e_bytes)?) } else { None };
+            if restored < self.prefix_slots.len() {
+                let ps_conv = self.prefix_slots[restored].d_conv_copy.ptr();
+                let ps_gdn = self.prefix_slots[restored].d_gdn_copy.ptr();
+                let ps_h = self.prefix_slots[restored].d_mtp_h_last.as_ref().map(|b| b.ptr());
+                self.write_dev_bytes(ps_conv, a_conv)?;
+                self.write_dev_bytes(ps_gdn, a_gdn)?;
+                if let (Some(dst_h), Some(src_h)) = (ps_h, a_h) {
+                    self.write_dev_bytes(dst_h, src_h)?;
+                }
+                let ps = &mut self.prefix_slots[restored];
+                ps.tokens = atoks;
+                ps.mtp_primed = has_h && ps_h.is_some();
+                ps.df_kv_copy = None;
+                restored += 1;
+            }
+        }
+        r.finish()?;
+
+        self.live_slot = 0;
+        self.mrope_delta = 0;
+        self.tok_hist = tokens.clone();
+        self.gpu_kv_tokens = tokens;
+        self.mtp_kv_len = mtp_len;
+        self.gpu_mtp_kv_tokens = if mtp_len > 0 {
+            self.tok_hist[..mtp_len].to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some(df_st) = &mut self.dflash {
+            if let Some(df) = &mut df_st.dflash {
+                df.reset();
+            }
+        }
+        if restored == 0 {
+            self.save_generation_prefix()?;
+            restored = 1;
+        }
+        Ok(restored)
     }
 
     pub fn num_slots(&self) -> usize {
