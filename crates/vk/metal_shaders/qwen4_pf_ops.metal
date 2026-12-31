@@ -629,9 +629,17 @@ kernel void main0(
             g0 = b0f[i]; g1 = b0f[i + 1u];
             u0 = b1f[i]; u1 = b1f[i + 1u];
         }
-        float y0 = clamp((g0 / (1.0f + exp(-g0))) * u0, -65504.0f, 65504.0f);
-        float y1 = clamp((g1 / (1.0f + exp(-g1))) * u1, -65504.0f, 65504.0f);
-        b2u[tok * n2 + p] = pack_h2(float2(y0, y1));
+        float y0 = (g0 / (1.0f + exp(-g0))) * u0;
+        float y1 = (g1 / (1.0f + exp(-g1))) * u1;
+        if (pc.a3 != 0u) {
+            uint u0b = as_type<uint>(y0);
+            uint u1b = as_type<uint>(y1);
+            uint b0 = (u0b + 0x7FFFu + ((u0b >> 16u) & 1u)) >> 16u;
+            uint b1 = (u1b + 0x7FFFu + ((u1b >> 16u) & 1u)) >> 16u;
+            b2u[tok * n2 + p] = (b0 & 0xFFFFu) | (b1 << 16u);
+        } else {
+            b2u[tok * n2 + p] = pack_h2(clamp(float2(y0, y1), float2(-65504.0f), float2(65504.0f)));
+        }
         return;
     }
 #endif

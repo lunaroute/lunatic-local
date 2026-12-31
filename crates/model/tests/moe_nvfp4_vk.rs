@@ -1,11 +1,14 @@
-#![cfg(all(feature = "vulkan", not(target_os = "macos")))]
+#![cfg(feature = "vulkan")]
 
-//! Synthetic GPU-vs-CPU parity tests for NVFP4 MoE GGUFs (including per-expert and scalar
-//! companion `.scale` tensors and mixed `F8_E4M3` + `.scale` projections) on Vulkan:
-//! - `qwen35moe` (`Qwen35Gpu` vs `Qwen35Cpu`: prefill, M=1 decode, M=2 multislot decode,
+//! Synthetic GPU-vs-CPU parity tests for NVFP4 GGUFs (including per-expert and scalar
+//! companion `.scale` tensors and mixed `F8_E4M3` + `.scale` projections) on Vulkan & macOS Metal:
+//! - `qwen35` dense (`Qwen35Gpu` vs `Qwen35Cpu`: prefill, M=1 decode, M=2 multislot decode).
+//! - `qwen35moe` (`Qwen35Gpu` vs `Qwen35Cpu`: prefill, M=1 decode, M=2/M=4 multislot decode,
 //!   scale-sensitivity, and wrong-length `.scale` fail-closed check).
-//! - `qwen4exp` (`Qwen4Gpu`: prefill vs M=1 decode, M=2 multislot decode vs M=1 decode,
+//! - `qwen4exp` (`Qwen4Gpu`: prefill vs M=1 decode, M=2/M=4 multislot decode vs M=1 decode,
 //!   and per-expert `.scale` sensitivity).
+
+const SC_ALIGN: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
 
 use std::path::Path;
 
@@ -586,7 +589,7 @@ fn qwen35moe_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()>
     build_qwen35moe_nvfp4_toy(&gguf_path, 1.0, false, false)?;
 
     let g = Gguf::open(&gguf_path)?;
-    sidecar::build(&g, &qsc_path, 4096)?;
+    sidecar::build(&g, &qsc_path, SC_ALIGN)?;
     let sc = Sidecar::open(&qsc_path)?;
     let cfg = Qwen35Config::from_gguf(&g)?;
 
@@ -665,7 +668,7 @@ fn qwen35moe_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()>
     let qsc_scaled = tmp.join("toy-q35moe-nvfp4-scaled.qsc");
     build_qwen35moe_nvfp4_toy(&gguf_scaled, 50.0, false, false)?;
     let gs = Gguf::open(&gguf_scaled)?;
-    sidecar::build(&gs, &qsc_scaled, 4096)?;
+    sidecar::build(&gs, &qsc_scaled, SC_ALIGN)?;
     let scs = Sidecar::open(&qsc_scaled)?;
     let cfgs = Qwen35Config::from_gguf(&gs)?;
     let mut cpu_s = Qwen35CpuState::new(&cfgs);
@@ -690,7 +693,7 @@ fn qwen35moe_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()>
     let qsc_bad = tmp.join("toy-q35moe-nvfp4-bad.qsc");
     build_qwen35moe_nvfp4_toy(&gguf_bad, 1.0, true, false)?;
     let gb = Gguf::open(&gguf_bad)?;
-    sidecar::build(&gb, &qsc_bad, 4096)?;
+    sidecar::build(&gb, &qsc_bad, SC_ALIGN)?;
     let scb = Sidecar::open(&qsc_bad)?;
     let cfgb = Qwen35Config::from_gguf(&gb)?;
     assert!(
@@ -703,7 +706,7 @@ fn qwen35moe_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()>
     let qsc_fgu = tmp.join("toy-q35moe-nvfp4-fgu.qsc");
     build_qwen35moe_nvfp4_toy(&gguf_fgu, 1.0, false, true)?;
     let gf = Gguf::open(&gguf_fgu)?;
-    sidecar::build(&gf, &qsc_fgu, 4096)?;
+    sidecar::build(&gf, &qsc_fgu, SC_ALIGN)?;
     let scf = Sidecar::open(&qsc_fgu)?;
     let cfgf = Qwen35Config::from_gguf(&gf)?;
     let mut cpu_f = Qwen35CpuState::new(&cfgf);
@@ -745,7 +748,7 @@ fn qwen4exp_nvfp4_scales_prefill_decode_and_multislot_match() -> Result<()> {
     build_qwen4exp_nvfp4_toy(&gguf_path, 1.0)?;
 
     let g = Gguf::open(&gguf_path)?;
-    sidecar::build(&g, &qsc_path, 4096)?;
+    sidecar::build(&g, &qsc_path, SC_ALIGN)?;
     let sc = Sidecar::open(&qsc_path)?;
     let cfg = Qwen4Config::from_gguf(&g)?;
 
@@ -805,7 +808,7 @@ fn qwen4exp_nvfp4_scales_prefill_decode_and_multislot_match() -> Result<()> {
     let qsc_scaled = tmp.join("toy-q4-nvfp4-scaled.qsc");
     build_qwen4exp_nvfp4_toy(&gguf_scaled, 50.0)?;
     let gs = Gguf::open(&gguf_scaled)?;
-    sidecar::build(&gs, &qsc_scaled, 4096)?;
+    sidecar::build(&gs, &qsc_scaled, SC_ALIGN)?;
     let scs = Sidecar::open(&qsc_scaled)?;
     let cfgs = Qwen4Config::from_gguf(&gs)?;
     let mut eng_s = Qwen4Gpu::new_with_slots(&gs, &cfgs, &scs, &gpu, 128, 1, None, false, None, 1)?;
@@ -835,7 +838,7 @@ fn qwen35moe_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let qsc_path = tmp.join("toy.qsc");
     build_qwen35moe_nvfp4_toy(&gguf_path, 1.0, false, false)?;
     let g = Gguf::open(&gguf_path)?;
-    sidecar::build(&g, &qsc_path, 4096)?;
+    sidecar::build(&g, &qsc_path, SC_ALIGN)?;
     let sc = Sidecar::open(&qsc_path)?;
     let cfg = Qwen35Config::from_gguf(&g)?;
 
@@ -976,7 +979,7 @@ fn qwen4exp_batched_slot_prefix_reuse_and_hint() -> Result<()> {
     let qsc_path = tmp.join("toy.qsc");
     build_qwen4exp_nvfp4_toy(&gguf_path, 1.0)?;
     let g = Gguf::open(&gguf_path)?;
-    sidecar::build(&g, &qsc_path, 4096)?;
+    sidecar::build(&g, &qsc_path, SC_ALIGN)?;
     let sc = Sidecar::open(&qsc_path)?;
     let cfg = Qwen4Config::from_gguf(&g)?;
 
@@ -1100,7 +1103,7 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
     let snap_batched = tmp.join("q35_batched.kv");
     build_qwen35moe_nvfp4_toy(&gguf_path, 1.0, false, false)?;
     let g = Gguf::open(&gguf_path)?;
-    sidecar::build(&g, &sc_path, 4096)?;
+    sidecar::build(&g, &sc_path, SC_ALIGN)?;
     let sc = Sidecar::open(&sc_path)?;
     let cfg = Qwen35Config::from_gguf(&g)?;
 
@@ -1171,6 +1174,15 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
     b1.set_kv_snapshot(Some(snap_batched.clone()), &gguf_path);
     let _ = b1.prefill_ragged_slots(&gpu, &[(0, &p1), (1, &pb1)])?;
     assert!(b1.save_kv_snapshot(&gpu)?, "expected batched snapshot write");
+    let mem_t0s = b1.prefill_ragged_slots(&gpu, &[(1, &pb2), (0, &p2)])?;
+    let mut mem_a_seq = vec![mem_t0s[1]];
+    let mut mem_b_seq = vec![mem_t0s[0]];
+    let mut mem_pair = vec![mem_t0s[1], mem_t0s[0]];
+    for s in 0..4 {
+        mem_pair = b1.step_decode_slots(&gpu, &[0, 1], &mem_pair, &[p2.len() + s, pb2.len() + s])?;
+        mem_a_seq.push(mem_pair[0]);
+        mem_b_seq.push(mem_pair[1]);
+    }
     drop(b1);
 
     let mut b2 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
@@ -1188,8 +1200,19 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
         got_a_seq.push(pair[0]);
         got_b_seq.push(pair[1]);
     }
-    assert_eq!(got_a_seq, ref_a_seq, "batched kv_snapshot slot 0 diverged from cold");
-    assert_eq!(got_b_seq, ref_b_seq, "batched kv_snapshot slot 1 diverged from cold");
+    assert_eq!(got_a_seq, mem_a_seq, "batched kv_snapshot slot 0 diverged from in-memory prefix reuse");
+    assert_eq!(got_b_seq, mem_b_seq, "batched kv_snapshot slot 1 diverged from in-memory prefix reuse");
+    // On Linux Vulkan, cold 45-tok prefill also matches 39+6 prefix reuse on all 5 tokens; on macOS
+    // Metal, splitting 45 tokens at 39+6 changes the GDN chunk boundary (1e-4 logit drift on this
+    // random-weight toy can flip a near-tie at step 3), so check exact match against in-memory above
+    // and exact match of the first 3 tokens against cold prefill.
+    if cfg!(target_os = "macos") {
+        assert_eq!(&got_a_seq[..3], &ref_a_seq[..3], "batched kv_snapshot slot 0 diverged from cold");
+        assert_eq!(got_b_seq, ref_b_seq, "batched kv_snapshot slot 1 diverged from cold");
+    } else {
+        assert_eq!(got_a_seq, ref_a_seq, "batched kv_snapshot slot 0 diverged from cold");
+        assert_eq!(got_b_seq, ref_b_seq, "batched kv_snapshot slot 1 diverged from cold");
+    }
 
     // Banked snapshot rejected when loaded into batched engine (n_conc_slots mismatch in header).
     let mut b_mismatch = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 2, false)?;
@@ -1198,6 +1221,185 @@ fn qwen35moe_kv_snapshot_round_trip_banked_and_batched() -> Result<()> {
     unsafe { std::env::remove_var("LUNATIC_SLOTS") };
 
     eprintln!("qwen35moe kv_snapshot round-trip PASS (banked vs in-mem max_diff={max_diff_mem:.2e}, cos_cold={cos_cold:.6}, batched 2-slot exact)");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+fn build_qwen35_dense_nvfp4_toy(path: &Path) -> Result<()> {
+    let n_embd = 256usize;
+    let vocab = 256usize;
+    let n_layer = 2usize; // layer 0 = GDN, layer 1 = full attn
+    let nk = 2usize;
+    let nv = 4usize;
+    let ds = 128usize;
+    let key_dim = nk * ds; // 256
+    let val_dim = nv * ds; // 512
+    let conv_dim = 2 * key_dim + val_dim; // 1024
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let n_ff = 256usize;
+
+    let mut kv = Vec::new();
+    let mut n_kv_cnt = 0u64;
+    macro_rules! kv {
+        ($e:expr) => {{
+            $e;
+            n_kv_cnt += 1;
+        }};
+    }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen35"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen35-Dense-NVFP4"));
+    kv!(put_kv_u32(&mut kv, "qwen35.block_count", n_layer as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.embedding_length", n_embd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "qwen35.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen35.full_attention_interval", 2));
+    kv!(put_kv_u32(&mut kv, "qwen35.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen35.rope.freq_base", 10_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.inner_size", val_dim as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.state_size", ds as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.group_count", nk as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.ssm.time_step_rank", nv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen35.context_length", 512));
+
+    let mut tensors = Vec::<TensorDef>::new();
+    let mut seed = 3100u64;
+    let push_f32 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        *sd += 1;
+        ts.push(TensorDef { name, dims, ty: 0, bytes: f32_bytes(ne, *sd, scale, bias) });
+    };
+    let push_q8 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        *sd += 1;
+        ts.push(TensorDef { name, dims, ty: 8, bytes: q8_bytes(ne, *sd, scale) });
+    };
+    let push_nvfp4 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        *sd += 1;
+        ts.push(TensorDef { name: name.clone(), dims, ty: 40, bytes: nvfp4_bytes(ne, *sd) });
+        let sname = name.strip_suffix(".weight").map(|s| format!("{s}.scale")).unwrap();
+        ts.push(TensorDef { name: sname, dims: vec![1], ty: 0, bytes: scale.to_le_bytes().to_vec() });
+    };
+    let push_f8 = |ts: &mut Vec<TensorDef>, sd: &mut u64, name: String, dims: Vec<u64>, scale: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        *sd += 1;
+        ts.push(TensorDef { name: name.clone(), dims, ty: 43, bytes: f8e4m3_bytes(ne, *sd) });
+        let sname = name.strip_suffix(".weight").map(|s| format!("{s}.scale")).unwrap();
+        ts.push(TensorDef { name: sname, dims: vec![1], ty: 0, bytes: scale.to_le_bytes().to_vec() });
+    };
+
+    push_nvfp4(&mut tensors, &mut seed, "token_embd.weight".into(), vec![n_embd as u64, vocab as u64], 0.04);
+    push_f32(&mut tensors, &mut seed, "output_norm.weight".into(), vec![n_embd as u64], 0.1, 1.0);
+    push_nvfp4(&mut tensors, &mut seed, "output.weight".into(), vec![n_embd as u64, vocab as u64], 0.035);
+
+    for il in 0..n_layer {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        push_f32(&mut tensors, &mut seed, p("attn_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
+        push_f32(&mut tensors, &mut seed, p("post_attention_norm.weight"), vec![n_embd as u64], 0.1, 1.0);
+        if il == 0 {
+            push_f8(&mut tensors, &mut seed, p("attn_qkv.weight"), vec![n_embd as u64, conv_dim as u64], 0.05);
+            push_nvfp4(&mut tensors, &mut seed, p("attn_gate.weight"), vec![n_embd as u64, val_dim as u64], 0.025);
+            push_q8(&mut tensors, &mut seed, p("ssm_beta.weight"), vec![n_embd as u64, nv as u64], 0.1);
+            push_q8(&mut tensors, &mut seed, p("ssm_alpha.weight"), vec![n_embd as u64, nv as u64], 0.1);
+            push_f32(&mut tensors, &mut seed, p("ssm_conv1d.weight"), vec![4, conv_dim as u64], 0.15, 0.0);
+            push_f32(&mut tensors, &mut seed, p("ssm_dt.bias"), vec![nv as u64], 0.2, -0.5);
+            push_f32(&mut tensors, &mut seed, p("ssm_a"), vec![nv as u64], 0.1, -0.4);
+            push_f32(&mut tensors, &mut seed, p("ssm_norm.weight"), vec![ds as u64], 0.1, 1.0);
+            push_nvfp4(&mut tensors, &mut seed, p("ssm_out.weight"), vec![val_dim as u64, n_embd as u64], 0.022);
+        } else {
+            push_nvfp4(&mut tensors, &mut seed, p("attn_q.weight"), vec![n_embd as u64, (2 * nh * hd) as u64], 0.015);
+            push_nvfp4(&mut tensors, &mut seed, p("attn_k.weight"), vec![n_embd as u64, (nkv * hd) as u64], 0.017);
+            push_nvfp4(&mut tensors, &mut seed, p("attn_v.weight"), vec![n_embd as u64, (nkv * hd) as u64], 0.019);
+            push_f32(&mut tensors, &mut seed, p("attn_q_norm.weight"), vec![hd as u64], 0.1, 1.0);
+            push_f32(&mut tensors, &mut seed, p("attn_k_norm.weight"), vec![hd as u64], 0.1, 1.0);
+            push_nvfp4(&mut tensors, &mut seed, p("attn_output.weight"), vec![(nh * hd) as u64, n_embd as u64], 0.018);
+        }
+        push_nvfp4(&mut tensors, &mut seed, p("ffn_gate.weight"), vec![n_embd as u64, n_ff as u64], 0.03);
+        push_nvfp4(&mut tensors, &mut seed, p("ffn_up.weight"), vec![n_embd as u64, n_ff as u64], 0.035);
+        push_nvfp4(&mut tensors, &mut seed, p("ffn_down.weight"), vec![n_ff as u64, n_embd as u64], 0.04);
+    }
+    write_gguf(path, &kv, n_kv_cnt, &tensors)
+}
+
+#[test]
+fn qwen35_dense_nvfp4_scales_match_cpu_prefill_decode_and_multislot() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else {
+        return Ok(());
+    };
+    if gpu.coopmat.f16_m == 0 {
+        return Ok(());
+    }
+    let tmp = std::env::temp_dir().join(format!("lunatic-q35-dense-nvfp4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = tmp.join("toy-q35-dense-nvfp4.gguf");
+    let qsc_path = tmp.join("toy-q35-dense-nvfp4.qsc");
+    build_qwen35_dense_nvfp4_toy(&gguf_path)?;
+
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, SC_ALIGN)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen35Config::from_gguf(&g)?;
+
+    let prompt_a: Vec<u32> = vec![1, 7, 19, 42, 88, 123, 200, 15, 63, 91];
+    let prompt_b: Vec<u32> = vec![5, 31, 77, 111, 205, 18];
+
+    let mut cpu = Qwen35CpuState::new(&cfg);
+    let mut cpu_a = Vec::new();
+    for (pos, &tok) in prompt_a.iter().enumerate() {
+        cpu_a = qwen35_cpu_step(&g, &cfg, &mut cpu, tok, pos as u32)?;
+    }
+    let next_a = argmax(&cpu_a) as u32;
+    let cpu_a_step = qwen35_cpu_step(&g, &cfg, &mut cpu, next_a, prompt_a.len() as u32)?;
+    let next_a2 = argmax(&cpu_a_step) as u32;
+
+    let mut cpu2 = Qwen35CpuState::new(&cfg);
+    let mut cpu_b = Vec::new();
+    for (pos, &tok) in prompt_b.iter().enumerate() {
+        cpu_b = qwen35_cpu_step(&g, &cfg, &mut cpu2, tok, pos as u32)?;
+    }
+    let next_b = argmax(&cpu_b) as u32;
+    let cpu_b_step = qwen35_cpu_step(&g, &cfg, &mut cpu2, next_b, prompt_b.len() as u32)?;
+    let next_b2 = argmax(&cpu_b_step) as u32;
+
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "1") };
+    let mut eng = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    eng.reset_state(&gpu)?;
+    let mut gpu_m1 = Vec::new();
+    for (pos, &tok) in prompt_a.iter().enumerate() {
+        let (_, l, _) = eng.step_logits(&gpu, tok, pos as u32)?;
+        gpu_m1 = l;
+    }
+    let cos_m1 = cosine(&cpu_a, &gpu_m1);
+    assert!(cos_m1 > 0.995, "qwen35 dense NVFP4 M=1 cosine too low: {cos_m1}");
+    assert_eq!(argmax(&cpu_a), argmax(&gpu_m1), "qwen35 dense NVFP4 M=1 top-1 mismatch");
+
+    eng.reset_state(&gpu)?;
+    let (gpu_pf, _) = eng.eval_logits(&gpu, &prompt_a)?;
+    let cos_pf = cosine(&cpu_a, &gpu_pf);
+    assert!(cos_pf > 0.995, "qwen35 dense NVFP4 prefill cosine too low: {cos_pf}");
+    assert_eq!(argmax(&cpu_a), argmax(&gpu_pf), "qwen35 dense NVFP4 prefill top-1 mismatch");
+
+    let (_, gpu_pf_step, _) = eng.step_logits(&gpu, next_a, prompt_a.len() as u32)?;
+    let cos_pf_step = cosine(&cpu_a_step, &gpu_pf_step);
+    assert!(cos_pf_step > 0.995, "qwen35 dense NVFP4 post-prefill decode cosine too low: {cos_pf_step}");
+    assert_eq!(argmax(&cpu_a_step), argmax(&gpu_pf_step), "qwen35 dense NVFP4 post-prefill top-1 mismatch");
+
+    unsafe { std::env::set_var("LUNATIC_SLOTS", "4") };
+    let mut eng2 = Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
+    let pf_slots = eng2.prefill_ragged_slots(&gpu, &[(0, &prompt_a), (1, &prompt_b)])?;
+    assert_eq!(pf_slots, vec![next_a, next_b], "qwen35 dense NVFP4 multislot prefill mismatch");
+    let step_slots = eng2.step_decode_slots(&gpu, &[0, 1], &[next_a, next_b], &[prompt_a.len(), prompt_b.len()])?;
+    assert_eq!(step_slots, vec![next_a2, next_b2], "qwen35 dense NVFP4 M=2 decode mismatch");
+
+    unsafe { std::env::remove_var("LUNATIC_SLOTS") };
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

@@ -439,8 +439,8 @@ impl Qwen35Prefill {
                         let pgu = mk_moe(pipes, 0, gu, &bufs[i_cur_f16], dummy, &bufs[i_big2])?;
                         steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pgu, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
-                        // Vulkan `qwen4_moe_mm` reads BF16 intermediates for NVFP4 `down` (FMT=3, MODE=2).
-                        let bf16_mid = u32::from(!cfg!(target_os = "macos") && w_down_exps.canon == Canonical::Nvfp4);
+                        // Metal `qwen4_moe_mm` always uses BF16 intermediates for `MODE=2`; Vulkan uses BF16 for NVFP4 `down`.
+                        let bf16_mid = u32::from(cfg!(target_os = "macos") || w_down_exps.canon == Canonical::Nvfp4);
                         steps.push(PfStep::OpScaled {
                             pi: p_sw,
                             push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_exp as u32, 0, 2, bf16_mid, 0, 0.0, 0.0),
