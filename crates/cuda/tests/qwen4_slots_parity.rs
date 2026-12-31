@@ -321,10 +321,18 @@ fn sampled_prefill_slot_matches_independent_logits_and_serves_duplicates() -> Re
         let sc_path = shard1.with_extension("qsc");
         sidecar::build(&g, &sc_path, 4096)?;
         let sc = sidecar::Sidecar::open(&sc_path)?;
+        let a = prompt(37, 1); // Five rows in the final chunk.
+        // Also check against an engine with no slot arena. read_local_logits
+        // reprojects screened heads instead of returning their bounds.
+        let reference = {
+            let mut single = open(&g, &sc, &shard2, 1024, 1)?;
+            assert_eq!(single.screened_lm_head(), head);
+            single.prefill(&a, false)?;
+            single.read_local_logits()?
+        };
         let mut batch = open(&g, &sc, &shard2, 1024, 4)?;
         assert_eq!(batch.screened_lm_head(), head, "unexpected LM head fallback");
 
-        let a = prompt(37, 1); // Five rows in the final chunk.
         // The wider synthetic heads have larger weights. Keep multiple tokens in the draw.
         let sample = cfg(if head.is_some() { 32.0 } else { 0.6 });
         let got = batch.prefill_ragged_slots(&[
@@ -333,7 +341,13 @@ fn sampled_prefill_slot_matches_independent_logits_and_serves_duplicates() -> Re
             (2, &a, Some((sample, 23))),
         ])?;
         let actual = batch.read_rows_logits(1)?;
-        // Independent greedy prefill and full projection, with the same per-row seed convention.
+        assert!(!reference.is_empty());
+        assert_eq!(actual[0].len(), reference.len());
+        for (id, (x, y)) in actual[0].iter().zip(&reference).enumerate() {
+            assert!((x - y).abs() < 1e-2, "{head:?}: sampled vs single logit {id}: {x} vs {y}");
+        }
+
+        // The greedy slot followed by a full projection must still match exactly.
         let logits = batch.prefill_slot_local_logits(3, &a)?;
         assert!(logits.iter().all(|x| x.is_finite()), "{head:?}: invalid reference logits");
         assert!(actual[0] == logits, "{head:?}: sampled prefill logits differ from full projection");
@@ -356,6 +370,7 @@ fn sampled_prefill_slot_matches_independent_logits_and_serves_duplicates() -> Re
         batch.reset_seq_slot(1)?;
         let again = batch.prefill_ragged_slots(&[(0, &a, Some((cfg(0.0), 0))), (1, &a, Some((sample, 11)))])?;
         assert_eq!(again, [got[1], got[0]], "{head:?}: greedy lead with sampled duplicate");
+        assert!(batch.read_rows_logits(1)?[0] == actual[0], "{head:?}: full logits changed with lead order");
     }
     Ok(())
 }
