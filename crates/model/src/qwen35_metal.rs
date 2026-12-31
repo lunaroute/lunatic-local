@@ -34,6 +34,42 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+/// A presence penalty disables draft injection during decode. Only the saved
+/// prompt is reusable when the next request includes the 17 emitted tokens.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal, QWEN35_GGUF, QWEN35_DRAFT"]
+fn dflash_penalty_keeps_only_the_injected_prefix() -> Result<()> {
+    let target = std::env::var("QWEN35_GGUF")?;
+    let draft = std::env::var("QWEN35_DRAFT")?;
+    let g = Gguf::open(Path::new(&target))?;
+    let gpu = Gpu::new()?;
+    let sc = crate::weight_image::open(&g, &gpu, 16384, 0)?;
+    let mut e = Qwen35MetalEngine::open(&g, &sc, &gpu, 2048, Some(Path::new(&draft)), true)?;
+    ensure!(e.has_dflash() && e.cache.max_banks >= 2, "need DFlash and multiple banks");
+    let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+    let text = tok.tokenize_protocol_segment(include_str!("../../../LICENSE"))?;
+    let a = &text[..128];
+    let b = &text[256..416];
+    const N: usize = 17;
+    let penalty = SampleCfg { temp: 0.6, presence_penalty: 0.75, ..Default::default() };
+    let mut turn = a.to_vec();
+    let result = e.generate_stream(&gpu, &g, a, N, Some((&penalty, 947)), None, &[], &mut |t| {
+        turn.push(t);
+        true
+    })?;
+    assert_eq!(result, (N, 0));
+    assert_eq!(turn.len(), a.len() + N);
+    assert_eq!(e.reusable_prefix_len(&turn), a.len(), "draft KV ends at the prompt");
+    assert_eq!(e.eval_logits(&gpu, &g, b)?.1, 0);
+    assert_eq!(e.reusable_prefix_len(&turn), a.len());
+    let (_, hit) = e.eval_logits(&gpu, &g, &turn)?;
+    assert_eq!(hit, a.len());
+    assert_eq!(e.last_prefix_report().restored_tokens, hit);
+    assert_eq!(e.reusable_prefix_len(&turn), turn.len());
+    Ok(())
+}
+
 struct GpuRecAnchor {
     len: usize,
     ssm: Buf,
@@ -1861,6 +1897,14 @@ impl Qwen35MetalEngine {
                     }
                 }
             }
+        }
+
+        // Presence penalties take the target-only path. Reusing its generated
+        // rows would also restore draft KV that was never written. The prompt
+        // checkpoint saved before decoding remains valid for both models.
+        if self.dflash.is_some() && has_pp {
+            self.invalidate_live();
+            return Ok((emitted, cached_tokens));
         }
 
         // Record exact live GPU state (`committed_tokens` matches live KV + GDN + DFlash state at `pos`!)
