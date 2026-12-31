@@ -877,3 +877,287 @@ fn pplx_decider_gpu_matches_cpu_separate_and_isolated() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn pplx_decider_hf_import_round_trip_bf16_q8_q4_and_vision() -> Result<()> {
+    use model::pplx_decider_gpu::PplxDeciderGpu;
+    use model::pplx_decider_hf::{
+        ensure_pplx_decider_hf_cache, inspect_pplx_decider_v4_hf_dir, is_pplx_decider_v4_hf_dir,
+        PplxDeciderQuant,
+    };
+    use model::vision::VisionConfig;
+    use sidecar::Sidecar;
+    use vk::Gpu;
+
+    let dir = std::env::temp_dir().join(format!("pplx_hf_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let e = 256usize;
+    let ff = 256usize;
+    let n_layer = 4usize;
+    let n_head = 2usize;
+    let n_kv = 1usize;
+    let hd = 256usize;
+    let ds = 128usize;
+    let nk = 1usize;
+    let nv = 2usize;
+    let ck = 4usize;
+    let kd = nk * ds;
+    let vd = nv * ds;
+    let cd = 2 * kd + vd;
+    let vocab = 64usize;
+    let n_codes = 8usize;
+
+    let ve = 64usize;
+    let vff = 64usize;
+    let v_patch = 16usize;
+    let v_merge = 2usize;
+    let v_mdim = ve * v_merge * v_merge;
+
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "architectures": ["Qwen3_5Model"],
+            "model_type": "qwen3_5",
+            "dtype": "bfloat16",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": e,
+                "intermediate_size": ff,
+                "num_hidden_layers": n_layer,
+                "num_attention_heads": n_head,
+                "num_key_value_heads": n_kv,
+                "head_dim": hd,
+                "rms_norm_eps": 1e-6,
+                "partial_rotary_factor": 0.25,
+                "rope_parameters": { "rope_theta": 10000000.0, "mrope_section": [11, 11, 10], "mrope_interleaved": true },
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": ck,
+                "linear_key_head_dim": ds,
+                "linear_num_key_heads": nk,
+                "linear_num_value_heads": nv,
+                "linear_value_head_dim": ds,
+                "max_position_embeddings": 1024,
+                "vocab_size": vocab,
+                "eos_token_id": 0
+            },
+            "vision_config": {
+                "model_type": "qwen3_5_vision",
+                "depth": 2,
+                "hidden_size": ve,
+                "intermediate_size": vff,
+                "num_heads": 2,
+                "patch_size": v_patch,
+                "spatial_merge_size": v_merge,
+                "temporal_patch_size": 2,
+                "out_hidden_size": e,
+                "num_position_embeddings": 16
+            }
+        }))?,
+    )?;
+    std::fs::write(
+        dir.join("decision_config.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "format_version": 2,
+            "attention_mode": "noncausal_full_attention",
+            "pooling": "last",
+            "temperature": 1.226388,
+            "max_pixels": 1638400,
+            "codes": ["A", "B", "C", "D", "E", "F", "G", "H"],
+            "token_ids": [1, 2, 3, 4, 5, 6, 7, 8]
+        }))?,
+    )?;
+    std::fs::write(
+        dir.join("joint_config.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 4,
+            "template": "joint-chunked-readout-v1",
+            "marker": "<|fim_suffix|>",
+            "separator": "<|fim_middle|>",
+            "readout_offset": 0
+        }))?,
+    )?;
+
+    let mut vocab_map = serde_json::Map::new();
+    for i in 0..vocab {
+        vocab_map.insert(format!("t{i}"), serde_json::json!(i));
+    }
+    vocab_map.insert("<|im_start|>".into(), serde_json::json!(50));
+    vocab_map.insert("<|im_end|>".into(), serde_json::json!(51));
+    vocab_map.insert("<|fim_middle|>".into(), serde_json::json!(52));
+    vocab_map.insert("<|fim_suffix|>".into(), serde_json::json!(53));
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_string(&serde_json::json!({
+            "version": "1.0",
+            "model": { "type": "BPE", "vocab": vocab_map, "merges": [] },
+            "added_tokens": [
+                {"id": 50, "content": "<|im_start|>", "special": true},
+                {"id": 51, "content": "<|im_end|>", "special": true},
+                {"id": 52, "content": "<|fim_middle|>", "special": true},
+                {"id": 53, "content": "<|fim_suffix|>", "special": true}
+            ]
+        }))?,
+    )?;
+
+    let write_st = |path: &Path, items: Vec<(String, &str, Vec<usize>, Vec<u8>)>| -> Result<()> {
+        let mut hdr = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in items {
+            let start = data.len();
+            data.extend_from_slice(&bytes);
+            let end = data.len();
+            hdr.insert(
+                name,
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, end] }),
+            );
+        }
+        let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr))?;
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + data.len());
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        out.extend_from_slice(&data);
+        std::fs::write(path, out)?;
+        Ok(())
+    };
+
+    let mut seed = 500u64;
+    let mut ns = || {
+        seed += 19;
+        seed
+    };
+    let bf16_from_f32 = |v: &[f32]| -> Vec<u8> {
+        v.iter().flat_map(|&x| bf16::from_f32(x).to_bits().to_le_bytes()).collect()
+    };
+
+    write_st(
+        &dir.join("readout.safetensors"),
+        vec![("weight".into(), "BF16", vec![n_codes, e], synth_bf16_bytes(n_codes * e, ns(), 0.2))],
+    )?;
+
+    let mut st: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    st.push(("language_model.embed_tokens.weight".into(), "BF16", vec![vocab, e], synth_bf16_bytes(vocab * e, ns(), 0.25)));
+    st.push(("language_model.norm.weight".into(), "BF16", vec![e], bf16_from_f32(&gen_f32_vec(e, ns(), 0.0, 0.2))));
+
+    for il in 0..n_layer {
+        let lp = |s: &str| format!("language_model.layers.{il}.{s}");
+        st.push((lp("input_layernorm.weight"), "BF16", vec![e], bf16_from_f32(&gen_f32_vec(e, ns(), 0.0, 0.2))));
+        st.push((lp("post_attention_layernorm.weight"), "BF16", vec![e], bf16_from_f32(&gen_f32_vec(e, ns(), 0.0, 0.2))));
+        if (il + 1) % 4 != 0 {
+            st.push((lp("linear_attn.in_proj_qkv.weight"), "BF16", vec![cd, e], synth_bf16_bytes(cd * e, ns(), 0.08)));
+            st.push((lp("linear_attn.in_proj_z.weight"), "BF16", vec![vd, e], synth_bf16_bytes(vd * e, ns(), 0.08)));
+            st.push((lp("linear_attn.in_proj_a.weight"), "BF16", vec![nv, e], synth_bf16_bytes(nv * e, ns(), 0.08)));
+            st.push((lp("linear_attn.in_proj_b.weight"), "BF16", vec![nv, e], synth_bf16_bytes(nv * e, ns(), 0.08)));
+            st.push((lp("linear_attn.conv1d.weight"), "BF16", vec![cd, 1, ck], synth_bf16_bytes(cd * ck, ns(), 0.15)));
+            st.push((lp("linear_attn.A_log"), "F32", vec![nv], f32_bytes(&gen_f32_vec(nv, ns(), -0.3, 0.4))));
+            st.push((lp("linear_attn.dt_bias"), "BF16", vec![nv], bf16_from_f32(&gen_f32_vec(nv, ns(), -0.5, 0.4))));
+            st.push((lp("linear_attn.norm.weight"), "BF16", vec![ds], bf16_from_f32(&gen_f32_vec(ds, ns(), 1.0, 0.2))));
+            st.push((lp("linear_attn.out_proj.weight"), "BF16", vec![e, vd], synth_bf16_bytes(e * vd, ns(), 0.08)));
+        } else {
+            st.push((lp("self_attn.q_proj.weight"), "BF16", vec![2 * n_head * hd, e], synth_bf16_bytes(2 * n_head * hd * e, ns(), 0.08)));
+            st.push((lp("self_attn.k_proj.weight"), "BF16", vec![n_kv * hd, e], synth_bf16_bytes(n_kv * hd * e, ns(), 0.08)));
+            st.push((lp("self_attn.v_proj.weight"), "BF16", vec![n_kv * hd, e], synth_bf16_bytes(n_kv * hd * e, ns(), 0.08)));
+            st.push((lp("self_attn.o_proj.weight"), "BF16", vec![e, n_head * hd], synth_bf16_bytes(e * n_head * hd, ns(), 0.08)));
+            st.push((lp("self_attn.q_norm.weight"), "BF16", vec![hd], bf16_from_f32(&gen_f32_vec(hd, ns(), 0.0, 0.2))));
+            st.push((lp("self_attn.k_norm.weight"), "BF16", vec![hd], bf16_from_f32(&gen_f32_vec(hd, ns(), 0.0, 0.2))));
+        }
+        st.push((lp("mlp.gate_proj.weight"), "BF16", vec![ff, e], synth_bf16_bytes(ff * e, ns(), 0.08)));
+        st.push((lp("mlp.up_proj.weight"), "BF16", vec![ff, e], synth_bf16_bytes(ff * e, ns(), 0.08)));
+        st.push((lp("mlp.down_proj.weight"), "BF16", vec![e, ff], synth_bf16_bytes(e * ff, ns(), 0.08)));
+    }
+
+    st.push(("visual.patch_embed.proj.weight".into(), "BF16", vec![ve, 3, 2, v_patch, v_patch], synth_bf16_bytes(ve * 3 * 2 * v_patch * v_patch, ns(), 0.05)));
+    st.push(("visual.patch_embed.proj.bias".into(), "BF16", vec![ve], bf16_from_f32(&vec![0.0; ve])));
+    st.push(("visual.pos_embed.weight".into(), "BF16", vec![16, ve], synth_bf16_bytes(16 * ve, ns(), 0.05)));
+    for vl in 0..2 {
+        let vp = |s: &str| format!("visual.blocks.{vl}.{s}");
+        st.push((vp("norm1.weight"), "BF16", vec![ve], bf16_from_f32(&vec![1.0; ve])));
+        st.push((vp("norm1.bias"), "BF16", vec![ve], bf16_from_f32(&vec![0.0; ve])));
+        st.push((vp("norm2.weight"), "BF16", vec![ve], bf16_from_f32(&vec![1.0; ve])));
+        st.push((vp("norm2.bias"), "BF16", vec![ve], bf16_from_f32(&vec![0.0; ve])));
+        st.push((vp("attn.qkv.weight"), "BF16", vec![3 * ve, ve], synth_bf16_bytes(3 * ve * ve, ns(), 0.05)));
+        st.push((vp("attn.qkv.bias"), "BF16", vec![3 * ve], bf16_from_f32(&vec![0.0; 3 * ve])));
+        st.push((vp("attn.proj.weight"), "BF16", vec![ve, ve], synth_bf16_bytes(ve * ve, ns(), 0.05)));
+        st.push((vp("attn.proj.bias"), "BF16", vec![ve], bf16_from_f32(&vec![0.0; ve])));
+        st.push((vp("mlp.linear_fc1.weight"), "BF16", vec![vff, ve], synth_bf16_bytes(vff * ve, ns(), 0.05)));
+        st.push((vp("mlp.linear_fc1.bias"), "BF16", vec![vff], bf16_from_f32(&vec![0.0; vff])));
+        st.push((vp("mlp.linear_fc2.weight"), "BF16", vec![ve, vff], synth_bf16_bytes(ve * vff, ns(), 0.05)));
+        st.push((vp("mlp.linear_fc2.bias"), "BF16", vec![ve], bf16_from_f32(&vec![0.0; ve])));
+    }
+    st.push(("visual.merger.norm.weight".into(), "BF16", vec![ve], bf16_from_f32(&vec![1.0; ve])));
+    st.push(("visual.merger.norm.bias".into(), "BF16", vec![ve], bf16_from_f32(&vec![0.0; ve])));
+    st.push(("visual.merger.linear_fc1.weight".into(), "BF16", vec![v_mdim, v_mdim], synth_bf16_bytes(v_mdim * v_mdim, ns(), 0.05)));
+    st.push(("visual.merger.linear_fc1.bias".into(), "BF16", vec![v_mdim], bf16_from_f32(&vec![0.0; v_mdim])));
+    st.push(("visual.merger.linear_fc2.weight".into(), "BF16", vec![e, v_mdim], synth_bf16_bytes(e * v_mdim, ns(), 0.05)));
+    st.push(("visual.merger.linear_fc2.bias".into(), "BF16", vec![e], bf16_from_f32(&vec![0.0; e])));
+
+    write_st(&dir.join("model.safetensors"), st)?;
+
+    assert!(is_pplx_decider_v4_hf_dir(&dir));
+    let summary = inspect_pplx_decider_v4_hf_dir(&dir)?;
+    assert_eq!(summary.n_layer, 4);
+    assert_eq!(summary.n_embd, 256);
+    assert!(summary.has_vision);
+    assert_eq!(summary.max_pixels, 1_638_400);
+
+    let c_bf16 = ensure_pplx_decider_hf_cache(&dir, PplxDeciderQuant::Bf16, 4096)?;
+    let c_q8 = ensure_pplx_decider_hf_cache(&dir, PplxDeciderQuant::Q8_0, 4096)?;
+    let c_q4 = ensure_pplx_decider_hf_cache(&dir, PplxDeciderQuant::Q4_1, 4096)?;
+    assert!(c_bf16.mmproj_path.is_some());
+
+    let mm_g = Gguf::open(c_bf16.mmproj_path.as_ref().unwrap())?;
+    let vcfg = VisionConfig::from_gguf(&mm_g)?;
+    assert_eq!(vcfg.min_pixels, 65_536);
+    assert_eq!(vcfg.max_pixels, 1_638_400);
+    vcfg.validate_contract(&mm_g)?;
+
+    let mtime_before = std::fs::metadata(&c_bf16.qsc_path)?.modified()?;
+    let c_bf16_again = ensure_pplx_decider_hf_cache(&dir, PplxDeciderQuant::Bf16, 4096)?;
+    assert_eq!(c_bf16_again.qsc_path, c_bf16.qsc_path);
+    assert_eq!(std::fs::metadata(&c_bf16_again.qsc_path)?.modified()?, mtime_before);
+
+    let sz_bf16 = std::fs::metadata(&c_bf16.qsc_path)?.len();
+    let sz_q8 = std::fs::metadata(&c_q8.qsc_path)?.len();
+    let sz_q4 = std::fs::metadata(&c_q4.qsc_path)?.len();
+    assert!(sz_q8 < sz_bf16 && sz_q4 < sz_q8, "expected q4({sz_q4}) < q8({sz_q8}) < bf16({sz_bf16})");
+
+    let gpu = Gpu::new()?;
+    let g_bf16 = Gguf::open(&c_bf16.gguf_path)?;
+    let cfg_bf16 = PplxDeciderConfig::from_gguf(&g_bf16)?;
+    let an_bytes = g_bf16.tensor_bytes("blk.0.attn_norm.weight")?;
+    let an_vals: &[f32] = bytemuck::cast_slice(an_bytes);
+    assert!(an_vals.iter().all(|&v| v > 0.5 && v < 1.5), "expected +1.0 shifted attn_norm");
+    let a_vals: &[f32] = bytemuck::cast_slice(g_bf16.tensor_bytes("blk.0.ssm_a")?);
+    assert!(a_vals.iter().all(|&v| v < 0.0), "expected negative ssm_a = -exp(A_log)");
+
+    let sc_bf16 = Sidecar::open(&c_bf16.qsc_path)?;
+    let rw = read_pplx_readout_weights_f32(&g_bf16, &cfg_bf16, &[])?;
+    let mut eng_bf16 = PplxDeciderGpu::new(&g_bf16, &cfg_bf16, &sc_bf16, &gpu, 128)?;
+    let ids = vec![1u32, 3, 5, 7, 9, 11, 52, 2, 4, 53];
+    let emb = eng_bf16.embed_tokens(&g_bf16, &ids)?;
+    let mrope: Vec<[u32; 3]> = (0..7u32).map(|p| [p, p, p]).collect();
+    let batch = pack_pplx_batch(PplxDeciderMode::Separate, 7, &mrope, &[3]);
+    let out_bf16 = eng_bf16.eval_readouts(&gpu, &emb, &batch, &rw)?;
+
+    let g_q8 = Gguf::open(&c_q8.gguf_path)?;
+    let sc_q8 = Sidecar::open(&c_q8.qsc_path)?;
+    let mut eng_q8 = PplxDeciderGpu::new(&g_q8, &PplxDeciderConfig::from_gguf(&g_q8)?, &sc_q8, &gpu, 128)?;
+    let out_q8 = eng_q8.eval_readouts(&gpu, &emb, &batch, &rw)?;
+
+    let g_q4 = Gguf::open(&c_q4.gguf_path)?;
+    let sc_q4 = Sidecar::open(&c_q4.qsc_path)?;
+    let mut eng_q4 = PplxDeciderGpu::new(&g_q4, &PplxDeciderConfig::from_gguf(&g_q4)?, &sc_q4, &gpu, 128)?;
+    let out_q4 = eng_q4.eval_readouts(&gpu, &emb, &batch, &rw)?;
+
+    for c in 0..n_codes {
+        assert!(out_bf16[0][c].is_finite() && out_q8[0][c].is_finite() && out_q4[0][c].is_finite());
+        assert!((out_bf16[0][c] - out_q8[0][c]).abs() < 5e-2, "Q8 drift too large at c={c}");
+        assert!((out_bf16[0][c] - out_q4[0][c]).abs() < 0.25, "Q4_1 drift too large at c={c}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
