@@ -5079,6 +5079,37 @@ impl Qwen35Cuda {
         self.verify_dflash_ex(toks, pos0, None)
     }
 
+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        let m = toks.len();
+        let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
+        ensure!((2..=max_b).contains(&m), "verify_dflash_local_logits m={m} out of 2..={max_b}");
+        ensure!(pos0 + m <= self.ctx_cap, "verify_dflash_local_logits exceeds ctx_cap");
+        self.ctx.bind()?;
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(toks), &self.stream)?;
+        self.write_frame_1d(pos0, 2)?;
+        let use_graph = std::env::var("QWEN35_NO_GRAPH").ok().as_deref() != Some("1")
+            && self.moe_stream.is_none();
+        if use_graph {
+            let cached = self.dflash.as_ref().unwrap().verify_sample_graphs.contains_key(&m);
+            if !cached {
+                let cap = crate::runtime::Graph::begin_capture_relaxed(&self.stream)?;
+                self.launch_trunk_body_ex(m, Head::AllLogits, false, false, true, true, Q35Arena::C1)?;
+                let ge = cap.end()?.instantiate(0)?;
+                ge.upload(&self.stream)?;
+                self.dflash.as_mut().unwrap().verify_sample_graphs.insert(m, ge);
+            }
+            self.dflash.as_ref().unwrap().verify_sample_graphs.get(&m).unwrap().launch(&self.stream)?;
+        } else {
+            self.launch_trunk_body_ex(m, Head::AllLogits, false, false, true, true, Q35Arena::C1)?;
+        }
+        self.last_head_row0 = 0;
+        self.stream.synchronize()?;
+        let lv = self.weights.local_vocab;
+        let mut out = vec![0.0f32; m * lv];
+        self.dflash.as_ref().unwrap().d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
     fn verify_dflash_sampled(
         &mut self,
         toks: &[u32],
@@ -6616,10 +6647,39 @@ impl Qwen35Cuda {
         draft_sync: (&crate::qwen4::TpDraftSync, bool),
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_synced_ex(prompt, max_new, None, draft_sync, sink)
+    }
+
+    /// Lockstep `TP=2` greedy (`sample == None`) or exact point-mass rejection-sampled (`T > 0`)
+    /// DFlash / DFlash-2 speculative decoding over `TpDraftSync`.
+    pub fn generate_stream_dflash_synced_ex(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        draft_sync: (&crate::qwen4::TpDraftSync, bool),
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         let (sync, is_leader) = draft_sync;
+        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
+        let mut rng = sampling.map_or(1u64, |(_, s)| s.max(1));
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt, false)?;
+        if let Some((cfg, _)) = sampling {
+            if is_leader {
+                let mut full = self.read_local_logits()?;
+                let Some(l1) = sync.wait_peer_logits(1) else {
+                    return Ok(stats);
+                };
+                full.extend_from_slice(&l1);
+                full.truncate(self.full_cfg.vocab_size as usize);
+                next_tok = crate::runner::sample_host_logits(&full, cfg, &mut rng);
+            } else {
+                let l1 = self.read_local_logits()?;
+                sync.publish_peer_logits(1, l1);
+            }
+        }
         let _ = self.save_generation_prefix();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -6635,10 +6695,12 @@ impl Qwen35Cuda {
         }
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        let mut round = 0u64;
+        let mut round = 1u64; // round 1 reserved for prefill peer logits
 
         if is_leader {
             let e = self.full_cfg.n_embd as usize;
+            let lv = self.weights.local_vocab;
+            let full_v = self.full_cfg.vocab_size as usize;
             let cfg_bs = self
                 .dflash
                 .as_ref()
@@ -6655,6 +6717,7 @@ impl Qwen35Cuda {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(if cfg_bs > 8 { 0.25 } else { 0.0 });
+            let mut row_buf = if sampling.is_some() { Vec::with_capacity(full_v) } else { Vec::new() };
 
             let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
@@ -6665,7 +6728,18 @@ impl Qwen35Cuda {
                 if block_len < 2 {
                     sync.publish_batch(round, 1, 0, &[next_tok]);
                     let tv = std::time::Instant::now();
-                    next_tok = self.step_m1(next_tok, pos)?;
+                    if let Some((cfg, _)) = sampling {
+                        self.advance_m1(next_tok, pos, Head::LastLogits)?;
+                        let mut full = self.read_local_logits()?;
+                        let Some(l1) = sync.wait_peer_logits(round) else {
+                            break;
+                        };
+                        full.extend_from_slice(&l1);
+                        full.truncate(full_v);
+                        next_tok = crate::runner::sample_host_logits(&full, cfg, &mut rng);
+                    } else {
+                        next_tok = self.step_m1(next_tok, pos)?;
+                    }
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     pos += 1;
@@ -6710,9 +6784,42 @@ impl Qwen35Cuda {
                 sync.publish_batch(round, batch.len(), d_use, &batch);
 
                 let tv = std::time::Instant::now();
-                let preds = self.verify_dflash(&batch, pos)?;
-                let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
-                let bonus = preds[n_acc];
+                let (n_acc, bonus) = if let Some((cfg, _)) = sampling {
+                    let l0 = self.verify_dflash_local_logits(&batch, pos)?;
+                    let Some(l1) = sync.wait_peer_logits(round) else {
+                        break;
+                    };
+                    let lv1 = l1.len() / batch.len();
+                    let mut acc = 0usize;
+                    let mut bon = 0u32;
+                    let mut rejected = false;
+                    for j in 0..d_use {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(&l0[j * lv..(j + 1) * lv]);
+                        row_buf.extend_from_slice(&l1[j * lv1..(j + 1) * lv1]);
+                        row_buf.truncate(full_v);
+                        let (ok, tok) = crate::runner::accept_or_resample_host(&row_buf, batch[j + 1], cfg, &mut rng);
+                        if ok {
+                            acc += 1;
+                        } else {
+                            bon = tok;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if !rejected {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(&l0[d_use * lv..(d_use + 1) * lv]);
+                        row_buf.extend_from_slice(&l1[d_use * lv1..(d_use + 1) * lv1]);
+                        row_buf.truncate(full_v);
+                        bon = crate::runner::sample_host_logits(&row_buf, cfg, &mut rng);
+                    }
+                    (acc, bon)
+                } else {
+                    let preds = self.verify_dflash(&batch, pos)?;
+                    let acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    (acc, preds[acc])
+                };
                 stats.verify_secs += tv.elapsed().as_secs_f64();
 
                 let mut stopped_at: Option<usize> = None;
@@ -6775,7 +6882,13 @@ impl Qwen35Cuda {
                     break;
                 };
                 if verify_m == 1 {
-                    let _ = self.step_m1(batch[0], pos)?;
+                    if sampling.is_some() {
+                        self.advance_m1(batch[0], pos, Head::LastLogits)?;
+                        let l1 = self.read_local_logits()?;
+                        sync.publish_peer_logits(round, l1);
+                    } else {
+                        let _ = self.step_m1(batch[0], pos)?;
+                    }
                     pos += 1;
                     let Some((_keep, _bonus, done)) = sync.wait_post(round) else {
                         break;
@@ -6785,7 +6898,12 @@ impl Qwen35Cuda {
                     }
                     continue;
                 }
-                let _ = self.verify_dflash(&batch[..verify_m], pos)?;
+                if sampling.is_some() {
+                    let l1 = self.verify_dflash_local_logits(&batch[..verify_m], pos)?;
+                    sync.publish_peer_logits(round, l1);
+                } else {
+                    let _ = self.verify_dflash(&batch[..verify_m], pos)?;
+                }
                 let Some((eff_keep, _bonus, done)) = sync.wait_post(round) else {
                     break;
                 };

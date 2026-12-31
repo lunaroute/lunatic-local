@@ -861,3 +861,55 @@ fn tp2_qwen35_batched_slots_parity() -> Result<()> {
     eprintln!("Qwen35 TP=2 multi-slot (B=18 greedy + B=4 mixed sampled + prefix snapshot) PASSED!");
     Ok(())
 }
+
+#[test]
+fn tp2_qwen35_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        eprintln!("skipping tp2_qwen35_sampled_dflash_reproducible_and_early_stop: no CUDA GPU");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("dense_tp2_df_samp.gguf");
+    build_toy_qwen35(&path, Head::Tied)?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let df_path = dir.path().join("dflash-q35-tp2-samp.gguf");
+    build_toy_dflash_for_q35(&df_path, 128, &[0, 2], 8)?;
+
+    let n_dev = Device::count()?;
+    let mut eng = if n_dev >= 2 {
+        CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 2, Some("0,1"))?
+    } else {
+        CudaEngine::open_qwen35_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 0)?
+    };
+    assert!(eng.attach_dflash(&df_path, &g, &sc)?);
+    let prompt: Vec<u32> = (0..12).map(|i| 1 + ((i * 7 + 3) % 110) as u32).collect();
+
+    let (greedy_out, _) = eng.chat_stream_with_prediction(&prompt, 16, None, None, &[], &mut |_| true)?;
+    let near_greedy = cuda::CudaSampleCfg { temp: 1e-5, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
+    eng.reset()?;
+    let (ng_out, ng_st) = eng.chat_stream_with_prediction(&prompt, 16, Some((&near_greedy, 7)), None, &[], &mut |_| true)?;
+    assert_eq!(ng_out, greedy_out, "Qwen35 TP=2 sampled (top_k=1) DFlash diverged from greedy");
+    assert!(ng_st.drafted > 0, "expected Qwen35 TP=2 sampled DFlash to draft tokens");
+
+    let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+    eng.reset()?;
+    let (s1, s1_st) = eng.chat_stream_with_prediction(&prompt, 16, Some((&scfg, 42)), None, &[], &mut |_| true)?;
+    eng.reset()?;
+    let (s2, _) = eng.chat_stream_with_prediction(&prompt, 16, Some((&scfg, 42)), None, &[], &mut |_| true)?;
+    assert_eq!(s1, s2, "Qwen35 TP=2 sampled DFlash must be seeded-reproducible");
+    assert!(s1_st.drafted > 0);
+
+    eng.reset()?;
+    let mut seen = 0usize;
+    let (short_out, _) = eng.chat_stream_with_prediction(&prompt, 16, Some((&scfg, 42)), None, &[], &mut |_| {
+        seen += 1;
+        seen < 6
+    })?;
+    assert_eq!(short_out, s1[..6]);
+    eprintln!("Qwen35 TP=2 sampled DFlash-2 (top_k=1 exact + T=0.6 seeded + early stop) PASSED!");
+    Ok(())
+}

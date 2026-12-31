@@ -2557,7 +2557,13 @@ enum FlRank1Cmd {
     ReadLocalLogits,
     AttachDFlashWorker { model_path: std::path::PathBuf },
     GenerateGreedy { ids: Vec<u32>, max_new: usize, epoch: u64, gate: Arc<TpSinkGate> },
-    GenerateDFlash { ids: Vec<u32>, max_new: usize, epoch: u64, draft_sync: Arc<crate::qwen4::TpDraftSync> },
+    GenerateDFlash {
+        ids: Vec<u32>,
+        max_new: usize,
+        epoch: u64,
+        sample: Option<(CudaSampleCfg, u64)>,
+        draft_sync: Arc<crate::qwen4::TpDraftSync>,
+    },
     GenerateBurst { ids: Vec<u32>, max_new: usize, epoch: u64, draft_sync: Arc<crate::qwen4::TpDraftSync> },
     VramUsed,
     Shutdown,
@@ -2681,8 +2687,14 @@ impl Tp2Flint {
                                 })
                                 .map(|_| FlRank1Ack::Ok)
                         }
-                        FlRank1Cmd::GenerateDFlash { ids, max_new, epoch: _, draft_sync } => rank1
-                            .generate_stream_dflash_synced(&ids, max_new, (&draft_sync, false), &mut |_| true)
+                        FlRank1Cmd::GenerateDFlash { ids, max_new, epoch: _, sample, draft_sync } => rank1
+                            .generate_stream_dflash_synced_ex(
+                                &ids,
+                                max_new,
+                                sample.as_ref().map(|(c, s)| (c, *s)),
+                                (&draft_sync, false),
+                                &mut |_| true,
+                            )
                             .map(|_| FlRank1Ack::Ok),
                         FlRank1Cmd::GenerateBurst { ids, max_new, epoch: _, draft_sync } => rank1
                             .generate_stream_burst_synced(&ids, max_new, None, &[], (&draft_sync, false), &mut |_| true)
@@ -2936,7 +2948,7 @@ impl Tp2Flint {
                     FlRank1Cmd::GenerateGreedy { ids, max_new, epoch, gate: _ } => {
                         FlWireCmd::GenerateGreedy { ids, max_new, epoch }
                     }
-                    FlRank1Cmd::GenerateDFlash { ids, max_new, epoch, draft_sync: _ } => {
+                    FlRank1Cmd::GenerateDFlash { ids, max_new, epoch, sample: _, draft_sync: _ } => {
                         FlWireCmd::GenerateDFlash { ids, max_new, epoch }
                     }
                     FlRank1Cmd::GenerateBurst { ids, max_new, epoch, draft_sync: _ } => {
@@ -3230,6 +3242,7 @@ enum Q35Rank1Cmd {
     GenerateGreedy { ids: Vec<u32>, max_new: usize, epoch: u64, gate: Arc<TpSinkGate> },
     GenerateMtp { ids: Vec<u32>, max_new: usize, n_draft: usize, epoch: u64, gate: Arc<TpSinkGate> },
     GenerateDFlash { ids: Vec<u32>, max_new: usize, epoch: u64, tree_sync: Arc<crate::qwen35::TpQ35TreeSync> },
+    GenerateDFlashSampled { ids: Vec<u32>, max_new: usize, sample: (CudaSampleCfg, u64), draft_sync: Arc<crate::qwen4::TpDraftSync> },
     EvalLogitsMm { segs: Vec<OwnedSegment> },
     PrefillMm { segs: Vec<OwnedSegment> },
     GenerateMmGreedy { segs: Vec<OwnedSegment>, max_new: usize, epoch: u64, gate: Arc<TpSinkGate> },
@@ -3290,6 +3303,7 @@ impl Q35Rank1Cmd {
                 Q35WireCmd::GenerateDFlash { ids: ids.clone(), max_new: *max_new, epoch: *epoch },
                 Vec::new(),
             ),
+            Self::GenerateDFlashSampled { .. } => unreachable!("GenerateDFlashSampled is local-TP=2 only"),
             Self::EvalLogitsMm { segs } => {
                 let (w, blob) = encode_segments_wire(segs);
                 (Q35WireCmd::EvalLogitsMm { segs: w }, blob)
@@ -3430,6 +3444,9 @@ fn execute_q35_rank1_cmd(rank1: &mut Qwen35Cuda, cmd: Q35Rank1Cmd) -> Result<Q35
         }
         Q35Rank1Cmd::GenerateDFlash { ids, max_new, tree_sync, .. } => rank1
             .generate_stream_dflash_tree_synced(&ids, max_new, (&tree_sync, false), &mut |_| true)
+            .map(|_| Q35Rank1Ack::Ok),
+        Q35Rank1Cmd::GenerateDFlashSampled { ids, max_new, sample: (cfg, seed), draft_sync } => rank1
+            .generate_stream_dflash_synced_ex(&ids, max_new, Some((&cfg, seed)), (&draft_sync, false), &mut |_| true)
             .map(|_| Q35Rank1Ack::Ok),
         Q35Rank1Cmd::GenerateBurst { ids, max_new, draft_sync, .. } => rank1
             .generate_stream_burst_synced(&ids, max_new, None, &[], (&draft_sync, false), &mut |_| true)
@@ -7569,17 +7586,11 @@ impl CudaEngine {
                 Ok((out, stats))
             }
             Self::FlintTp2(tp) => {
+                let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
                 let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
-                if !greedy {
-                    let (cfg, seed) = sample.unwrap();
-                    let stats = tp.generate_sampled(ids, max_new, cfg, seed, &mut |t| {
-                        out.push(t);
-                        sink(t)
-                    })?;
-                    return Ok((out, stats));
-                }
-                if tp.rank0.has_dflash() && !crate::runner::env_flag("LUNATIC_NO_DFLASH") {
+                let can_sampled_df = !greedy && !has_pp && matches!(tp.peer, FlRank1Link::Local { .. });
+                if (greedy || can_sampled_df) && tp.rank0.has_dflash() && !crate::runner::env_flag("LUNATIC_NO_DFLASH") {
                     let (epoch, draft_sync) = tp.next_draft_sync();
                     if let Ok(mut g) = tp.active_draft_sync.lock() {
                         *g = Some(Arc::clone(&draft_sync));
@@ -7588,12 +7599,14 @@ impl CudaEngine {
                         ids: ids.to_vec(),
                         max_new,
                         epoch,
+                        sample: if greedy { None } else { sample.map(|(c, s)| (*c, s)) },
                         draft_sync: Arc::clone(&draft_sync),
                     })?;
                     let comm_ref = &tp.comm;
-                    let r0 = tp.rank0.generate_stream_dflash_synced(
+                    let r0 = tp.rank0.generate_stream_dflash_synced_ex(
                         ids,
                         max_new,
+                        if greedy { None } else { sample },
                         (&draft_sync, true),
                         &mut |t| {
                             if comm_ref.rdma_proxy().is_some_and(|p| p.is_aborted()) {
@@ -7618,6 +7631,14 @@ impl CudaEngine {
                     }
                     r1?;
                     return Ok((out, r0?));
+                }
+                if !greedy {
+                    let (cfg, seed) = sample.unwrap();
+                    let stats = tp.generate_sampled(ids, max_new, cfg, seed, &mut |t| {
+                        out.push(t);
+                        sink(t)
+                    })?;
+                    return Ok((out, stats));
                 }
                 let (epoch, gate) = tp.next_gate();
                 tp.send_rank1(FlRank1Cmd::GenerateGreedy {
@@ -7669,10 +7690,38 @@ impl CudaEngine {
                 Ok((out, stats))
             }
             Self::Qwen35Tp2(tp) => {
+                let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
                 let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 if !greedy {
                     let (cfg, seed) = sample.unwrap();
+                    if !has_pp
+                        && matches!(tp.peer, Q35Rank1Link::Local { .. })
+                        && tp.rank0.has_dflash()
+                        && !crate::runner::env_flag("LUNATIC_NO_DFLASH")
+                    {
+                        let draft_sync = Arc::new(crate::qwen4::TpDraftSync::new());
+                        tp.send_rank1(Q35Rank1Cmd::GenerateDFlashSampled {
+                            ids: ids.to_vec(),
+                            max_new,
+                            sample: (*cfg, seed),
+                            draft_sync: Arc::clone(&draft_sync),
+                        })?;
+                        let r0 = tp.rank0.generate_stream_dflash_synced_ex(
+                            ids,
+                            max_new,
+                            Some((cfg, seed)),
+                            (&draft_sync, true),
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        );
+                        draft_sync.abort();
+                        let r1 = tp.wait_ok();
+                        r1?;
+                        return Ok((out, r0?));
+                    }
                     let stats = tp.generate_sampled(ids, max_new, cfg, seed, &mut |t| {
                         out.push(t);
                         sink(t)

@@ -3889,7 +3889,7 @@ impl Qwen4Cuda {
         }
         let has_pp = sample.is_some_and(|(c, _)| c.has_presence_penalty());
         let greedy = sample.is_none_or(|(c, _)| c.is_greedy());
-        let single_gpu_df2_sample = matches!(self.sm, Sm::Sm120a | Sm::Sm121a)
+        let single_gpu_df2_sample = matches!(self.sm, Sm::Sm86 | Sm::Sm120a | Sm::Sm121a)
             && self.n_slots == 1
             && self.tp_ep.is_none()
             && !env_flag("Q4_NO_DF2_SAMPLE");

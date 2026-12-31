@@ -49,6 +49,8 @@ pub enum TpDraftSync {
         slots: [[AtomicU32; 18]; 4],
         post_seq: AtomicU64,
         post_slots: [[AtomicU32; 4]; 4],
+        peer_logits_seq: AtomicU64,
+        peer_logits: std::sync::Mutex<Vec<f32>>,
         mismatches: AtomicU64,
     },
     Remote {
@@ -78,6 +80,8 @@ impl TpDraftSync {
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             post_seq: AtomicU64::new(0),
             post_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            peer_logits_seq: AtomicU64::new(0),
+            peer_logits: std::sync::Mutex::new(Vec::new()),
             mismatches: AtomicU64::new(0),
         }
     }
@@ -100,13 +104,42 @@ impl TpDraftSync {
         matches!(self, Self::Remote { .. })
     }
 
+    /// Publish Rank 1's `[m * local_vocab]` logits for sampled local `TP=2` DFlash-2 verification.
+    pub fn publish_peer_logits(&self, round1: u64, logits: Vec<f32>) {
+        if let Self::Local { peer_logits_seq, peer_logits, .. } = self {
+            *peer_logits.lock().unwrap() = logits;
+            peer_logits_seq.store(round1, Ordering::Release);
+        }
+    }
+
+    /// Wait for Rank 1's logits for `round1` (local `TP=2`), returning `None` if aborted or remote.
+    pub fn wait_peer_logits(&self, round1: u64) -> Option<Vec<f32>> {
+        let Self::Local { peer_logits_seq, peer_logits, aborted, .. } = self else {
+            return None;
+        };
+        loop {
+            if peer_logits_seq.load(Ordering::Acquire) >= round1 {
+                break;
+            }
+            if aborted.load(Ordering::Acquire) {
+                if peer_logits_seq.load(Ordering::Acquire) >= round1 {
+                    break;
+                }
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+        Some(std::mem::take(&mut *peer_logits.lock().unwrap()))
+    }
+
     /// Resets per-request state (on `Remote`, advances the monotonic epoch counter so previous
     /// request flags in `RdmaMailbox` can never alias new rounds).
     pub fn reset(&self) {
         match self {
-            Self::Local { seq, aborted, post_seq, .. } => {
+            Self::Local { seq, aborted, post_seq, peer_logits_seq, .. } => {
                 seq.store(0, Ordering::Release);
                 post_seq.store(0, Ordering::Release);
+                peer_logits_seq.store(0, Ordering::Release);
                 aborted.store(false, Ordering::Release);
             }
             Self::Remote { epoch, .. } => {

@@ -446,6 +446,29 @@ fn flint_tp2_dflash_matches_plain_tp2_and_early_stop() -> Result<()> {
     assert_eq!(short_out.len(), 5);
     assert_eq!(short_out, plain_out[..5]);
 
+    // 4. Sampled (T > 0) TP=2 DFlash-2: low-temp top_k=1 matches greedy, T=0.6 is seeded-reproducible
+    //    and early disconnect does not deadlock rank 1.
+    let near_greedy = cuda::CudaSampleCfg { temp: 1e-5, top_k: 1, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
+    df_tp2.reset()?;
+    let (ng_out, ng_st) = df_tp2.chat_stream_with_prediction(&prompt, 16, Some((&near_greedy, 7)), None, &[], &mut |_| true)?;
+    assert_eq!(ng_out, plain_out[..16], "Flint TP=2 sampled (top_k=1) DFlash diverged from greedy");
+    assert!(ng_st.drafted > 0, "expected Flint TP=2 sampled DFlash to draft tokens");
+
+    let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+    df_tp2.reset()?;
+    let (s1, s1_st) = df_tp2.chat_stream_with_prediction(&prompt, 16, Some((&scfg, 42)), None, &[], &mut |_| true)?;
+    df_tp2.reset()?;
+    let (s2, _) = df_tp2.chat_stream_with_prediction(&prompt, 16, Some((&scfg, 42)), None, &[], &mut |_| true)?;
+    assert_eq!(s1, s2, "Flint TP=2 sampled DFlash must be seeded-reproducible");
+    assert!(s1_st.drafted > 0);
+    df_tp2.reset()?;
+    let mut seen_s = 0usize;
+    let (s_short, _) = df_tp2.chat_stream_with_prediction(&prompt, 16, Some((&scfg, 42)), None, &[], &mut |_| {
+        seen_s += 1;
+        seen_s < 6
+    })?;
+    assert_eq!(s_short, s1[..6]);
+
     Ok(())
 }
 

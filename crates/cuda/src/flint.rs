@@ -2071,6 +2071,12 @@ impl FlintCuda {
         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
 
         let slot = m - 2;
+        if self.dflash.is_none() {
+            self.launch_trunk_body_ex(m, head, false)?;
+            self.stream.synchronize()?;
+            self.last_head_row0 = 0;
+            return Ok(());
+        }
         let use_graph = !env_flag("FLINT_NO_GRAPH");
         let is_logits = head == FlintHead::VerifyLogits;
         if use_graph {
@@ -2677,10 +2683,39 @@ impl FlintCuda {
         draft_sync: (&crate::qwen4::TpDraftSync, bool),
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        self.generate_stream_dflash_synced_ex(prompt, max_new, None, draft_sync, sink)
+    }
+
+    /// Lockstep `TP=2` greedy (`sample == None`) or exact point-mass rejection-sampled (`T > 0`)
+    /// DFlash-2 speculative decoding over `TpDraftSync`.
+    pub fn generate_stream_dflash_synced_ex(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        draft_sync: (&crate::qwen4::TpDraftSync, bool),
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
         let (sync, is_leader) = draft_sync;
+        let sampling = sample.filter(|(c, _)| c.temp > 0.0);
+        let mut rng = sampling.map_or(1u64, |(_, s)| s.max(1));
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
         let mut next_tok = self.prefill(prompt)?;
+        if let Some((cfg, _)) = sampling {
+            if is_leader {
+                let mut full = self.read_local_logits()?;
+                let Some(l1) = sync.wait_peer_logits(1) else {
+                    return Ok(stats);
+                };
+                full.extend_from_slice(&l1);
+                full.truncate(self.full_cfg.vocab_size as usize);
+                next_tok = sample_host_logits(&full, cfg, &mut rng);
+            } else {
+                let l1 = self.read_local_logits()?;
+                sync.publish_peer_logits(1, l1);
+            }
+        }
         let _ = self.save_prefix_ckpt();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -2696,10 +2731,12 @@ impl FlintCuda {
         }
         let mut emitted = 1usize;
         let mut pos = self.tok_hist.len();
-        let mut round = 0u64;
+        let mut round = 1u64; // round 1 reserved for prefill peer logits
 
         if is_leader {
             let e = self.full_cfg.n_embd as usize;
+            let lv = self.weights.local_vocab;
+            let full_v = self.full_cfg.vocab_size as usize;
             let cfg_bs = self.dflash.as_ref().context("Flint DFlash not attached")?.dflash.cfg.block_size;
             let req_bs: usize = std::env::var("LUNATIC_DFLASH_BLOCK")
                 .ok()
@@ -2710,6 +2747,7 @@ impl FlintCuda {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.45);
+            let mut row_buf = if sampling.is_some() { Vec::with_capacity(full_v) } else { Vec::new() };
 
             let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
@@ -2720,7 +2758,18 @@ impl FlintCuda {
                 if block_len < 2 {
                     sync.publish_batch(round, 1, 0, &[next_tok]);
                     let tv = std::time::Instant::now();
-                    next_tok = self.step_m1(next_tok, pos)?;
+                    if let Some((cfg, _)) = sampling {
+                        self.advance_m1(next_tok, pos, FlintHead::LastLogits)?;
+                        let mut full = self.read_local_logits()?;
+                        let Some(l1) = sync.wait_peer_logits(round) else {
+                            break;
+                        };
+                        full.extend_from_slice(&l1);
+                        full.truncate(full_v);
+                        next_tok = sample_host_logits(&full, cfg, &mut rng);
+                    } else {
+                        next_tok = self.step_m1(next_tok, pos)?;
+                    }
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     pos += 1;
@@ -2764,11 +2813,46 @@ impl FlintCuda {
                 sync.publish_batch(round, batch.len(), d_use, &batch);
 
                 let tv = std::time::Instant::now();
-                self.verify_dflash_tapped(&batch, pos, FlintHead::VerifyAll)?;
-                let mut preds = vec![0u32; batch.len()];
-                self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut preds))?;
-                let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
-                let bonus = preds[n_acc];
+                let (n_acc, bonus) = if let Some((cfg, _)) = sampling {
+                    self.verify_dflash_tapped(&batch, pos, FlintHead::VerifyLogits)?;
+                    let mut l0 = vec![0.0f32; batch.len() * lv];
+                    self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut l0))?;
+                    let Some(l1) = sync.wait_peer_logits(round) else {
+                        break;
+                    };
+                    let lv1 = l1.len() / batch.len();
+                    let mut acc = 0usize;
+                    let mut bon = 0u32;
+                    let mut rejected = false;
+                    for j in 0..d_use {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(&l0[j * lv..(j + 1) * lv]);
+                        row_buf.extend_from_slice(&l1[j * lv1..(j + 1) * lv1]);
+                        row_buf.truncate(full_v);
+                        let (ok, tok) = crate::runner::accept_or_resample_host(&row_buf, batch[j + 1], cfg, &mut rng);
+                        if ok {
+                            acc += 1;
+                        } else {
+                            bon = tok;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if !rejected {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(&l0[d_use * lv..(d_use + 1) * lv]);
+                        row_buf.extend_from_slice(&l1[d_use * lv1..(d_use + 1) * lv1]);
+                        row_buf.truncate(full_v);
+                        bon = sample_host_logits(&row_buf, cfg, &mut rng);
+                    }
+                    (acc, bon)
+                } else {
+                    self.verify_dflash_tapped(&batch, pos, FlintHead::VerifyAll)?;
+                    let mut preds = vec![0u32; batch.len()];
+                    self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut preds))?;
+                    let acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    (acc, preds[acc])
+                };
                 stats.verify_secs += tv.elapsed().as_secs_f64();
 
                 let mut stopped_at: Option<usize> = None;
@@ -2815,6 +2899,7 @@ impl FlintCuda {
                 sync.abort();
             }
         } else {
+            let lv = self.weights.local_vocab;
             let mut batch = [0u32; 16];
             loop {
                 round += 1;
@@ -2822,7 +2907,13 @@ impl FlintCuda {
                     break;
                 };
                 if verify_m == 1 {
-                    let _ = self.step_m1(batch[0], pos)?;
+                    if sampling.is_some() {
+                        self.advance_m1(batch[0], pos, FlintHead::LastLogits)?;
+                        let l1 = self.read_local_logits()?;
+                        sync.publish_peer_logits(round, l1);
+                    } else {
+                        let _ = self.step_m1(batch[0], pos)?;
+                    }
                     pos += 1;
                     let Some((_keep, _bonus, done)) = sync.wait_post(round) else {
                         break;
@@ -2832,7 +2923,14 @@ impl FlintCuda {
                     }
                     continue;
                 }
-                let _ = self.verify_batch(&batch[..verify_m], pos)?;
+                if sampling.is_some() {
+                    self.verify_dflash_tapped(&batch[..verify_m], pos, FlintHead::VerifyLogits)?;
+                    let mut l1 = vec![0.0f32; verify_m * lv];
+                    self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut l1))?;
+                    sync.publish_peer_logits(round, l1);
+                } else {
+                    let _ = self.verify_batch(&batch[..verify_m], pos)?;
+                }
                 let Some((eff_keep, _bonus, done)) = sync.wait_post(round) else {
                     break;
                 };
