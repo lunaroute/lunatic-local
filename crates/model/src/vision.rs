@@ -192,12 +192,22 @@ impl VisionConfig {
         let factor = patch_size * n_merge;
         // Keep max_pos <= 2305 (768x768 for patch=16 -> 2304 patches = 576 tokens; 640x640..960x960 for patch=20!)
         let max_pixels = match arch {
-            VisionArch::Qwen3Vl => 768 * 768,
+            VisionArch::Qwen3Vl => g
+                .meta
+                .get_u32("clip.vision.image_max_pixels")
+                .map(|v| v as usize)
+                .filter(|&v| v >= factor * factor)
+                .unwrap_or(768 * 768),
             VisionArch::Inkling2v => 920 * 920,
             VisionArch::MuseGlimmer => max_image_tokens.saturating_mul(factor * factor),
         };
         let min_pixels = match arch {
-            VisionArch::Qwen3Vl => 64 * 64,
+            VisionArch::Qwen3Vl => g
+                .meta
+                .get_u32("clip.vision.image_min_pixels")
+                .map(|v| v as usize)
+                .filter(|&v| v >= factor * factor && v <= max_pixels)
+                .unwrap_or(64 * 64),
             VisionArch::Inkling2v => 40 * 40,
             VisionArch::MuseGlimmer => factor * factor,
         };
@@ -1191,7 +1201,11 @@ impl VisionEncoder {
         // Widest merged-token scratch column count (adapter / projection outputs).
         let merged_cols = m_dim.max(ad_pad).max(cfg.proj_dim);
         let max_pos = match cfg.arch {
-            VisionArch::Qwen3Vl => (768 / cfg.patch_size) * (768 / cfg.patch_size), // 2304
+            VisionArch::Qwen3Vl => {
+                let p2 = cfg.patch_size * cfg.patch_size;
+                let base_pos = (768 / cfg.patch_size) * (768 / cfg.patch_size);
+                cfg.max_pixels.div_ceil(p2).max(base_pos)
+            }
             VisionArch::Inkling2v => (920 / cfg.patch_size) * (920 / cfg.patch_size) + 1, // 2117
             VisionArch::MuseGlimmer => cfg.max_image_tokens * cfg.n_merge * cfg.n_merge, // 16384 by default
         };

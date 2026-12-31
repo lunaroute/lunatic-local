@@ -717,3 +717,163 @@ fn pplx_decider_q35_mrope_and_gate_ops_match_cpu() -> Result<()> {
     assert!(max_err < 5e-3, "Q35 M-RoPE / gate ops max_err={max_err}");
     Ok(())
 }
+
+#[test]
+fn vision_qwen3vl_respects_gguf_min_max_pixels() -> Result<()> {
+    use model::vision::VisionConfig;
+    let dir = std::env::temp_dir().join(format!("pplx_vis_px_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    let make_mm = |path: &Path, custom_px: bool| -> Result<()> {
+        let mut kvs = Vec::new();
+        let mut n = 0u64;
+        macro_rules! kv {
+            ($f:ident, $k:expr, $v:expr) => {{
+                $f(&mut kvs, $k, $v);
+                n += 1;
+            }};
+        }
+        kv!(put_kv_str, "clip.projector_type", "qwen3vl_merger");
+        kv!(put_kv_u32, "clip.vision.block_count", 2);
+        kv!(put_kv_u32, "clip.vision.embedding_length", 64);
+        kv!(put_kv_u32, "clip.vision.attention.head_count", 2);
+        kv!(put_kv_u32, "clip.vision.feed_forward_length", 128);
+        kv!(put_kv_u32, "clip.vision.projection_dim", 256);
+        kv!(put_kv_u32, "clip.vision.patch_size", 16);
+        kv!(put_kv_u32, "clip.vision.spatial_merge_size", 2);
+        kv!(put_kv_u32, "clip.vision.image_size", 768);
+        if custom_px {
+            kv!(put_kv_u32, "clip.vision.image_min_pixels", 65_536);
+            kv!(put_kv_u32, "clip.vision.image_max_pixels", 1_638_400);
+        }
+        write_gguf(path, &kvs, n, &[])
+    };
+
+    let p_def = dir.join("def.gguf");
+    let p_cus = dir.join("cus.gguf");
+    make_mm(&p_def, false)?;
+    make_mm(&p_cus, true)?;
+
+    let c_def = VisionConfig::from_gguf(&Gguf::open(&p_def)?)?;
+    assert_eq!(c_def.min_pixels, 64 * 64);
+    assert_eq!(c_def.max_pixels, 768 * 768);
+
+    let c_cus = VisionConfig::from_gguf(&Gguf::open(&p_cus)?)?;
+    assert_eq!(c_cus.min_pixels, 65_536);
+    assert_eq!(c_cus.max_pixels, 1_638_400);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn pplx_decider_gpu_matches_cpu_separate_and_isolated() -> Result<()> {
+    use model::pplx_decider_gpu::PplxDeciderGpu;
+    use sidecar::Sidecar;
+    use vk::Gpu;
+
+    let dir = std::env::temp_dir().join(format!("pplx_decider_gpu_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let dec_path = dir.join("dec.gguf");
+    let sc_path = dir.join("dec.qsc");
+    build_synthetic_pplx_v4_gguf(&dec_path, true, true)?;
+    let g = Gguf::open(&dec_path)?;
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = Sidecar::open(&sc_path)?;
+
+    let cfg = PplxDeciderConfig::from_gguf(&g)?;
+    let e = cfg.qwen35.n_embd as usize;
+    let readout = read_pplx_readout_weights_f32(&g, &cfg, &[])?;
+    let gpu = Gpu::new()?;
+    let cpu = PplxDeciderCpu::new(cfg.clone());
+    let mut eng = PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, 256)?;
+
+    let ctx: Vec<u32> = vec![1, 5, 9, 12, 18, 21, 25, 28, 31];
+    let s0: Vec<u32> = vec![3, 7, 11, 2];
+    let s1: Vec<u32> = vec![14, 15, 16, 17, 2];
+    let s2: Vec<u32> = vec![20, 22, 23, 2];
+    let ctx_mrope: Vec<[u32; 3]> = (0..ctx.len() as u32).map(|p| [p, p, p]).collect();
+
+    let mut all_ids = ctx.clone();
+    all_ids.extend_from_slice(&s0);
+    all_ids.extend_from_slice(&s1);
+    all_ids.extend_from_slice(&s2);
+    let src_embeds = eng.embed_tokens(&g, &all_ids)?;
+
+    // 1. Separate (3 questions) GPU vs CPU + exact reversed-order invariance
+    let b_sep = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s0.len(), s1.len(), s2.len()]);
+    let packed_sep: Vec<f32> = b_sep
+        .token_indices
+        .iter()
+        .flat_map(|&idx| src_embeds[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let cpu_sep = cpu.eval_readouts(&g, &packed_sep, &b_sep, &readout)?;
+    let gpu_sep = eng.eval_readouts(&gpu, &packed_sep, &b_sep, &readout)?;
+    let mut max_err_sep = 0.0f32;
+    for qi in 0..3 {
+        for c in 0..8 {
+            max_err_sep = max_err_sep.max((cpu_sep[qi][c] - gpu_sep[qi][c]).abs());
+        }
+    }
+    assert!(max_err_sep < 5e-3, "GPU vs CPU Separate max_err={max_err_sep}");
+
+    let mut rev_ids = ctx.clone();
+    rev_ids.extend_from_slice(&s2);
+    rev_ids.extend_from_slice(&s1);
+    rev_ids.extend_from_slice(&s0);
+    let rev_src = eng.embed_tokens(&g, &rev_ids)?;
+    let b_rev = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s2.len(), s1.len(), s0.len()]);
+    let packed_rev: Vec<f32> = b_rev
+        .token_indices
+        .iter()
+        .flat_map(|&idx| rev_src[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let gpu_rev = eng.eval_readouts(&gpu, &packed_rev, &b_rev, &readout)?;
+    for qi in 0..3 {
+        let rqi = 2 - qi;
+        for c in 0..8 {
+            let d = (gpu_sep[qi][c] - gpu_rev[rqi][c]).abs();
+            assert!(d < 1e-4, "GPU Separate order invariance drifted at q={qi} c={c}: {d}");
+        }
+    }
+
+    // 2. Isolated (Q=1 and Q=3) GPU vs CPU
+    let b_iso = pack_pplx_batch(PplxDeciderMode::Isolated, ctx.len(), &ctx_mrope, &[s0.len(), s1.len(), s2.len()]);
+    let packed_iso: Vec<f32> = b_iso
+        .token_indices
+        .iter()
+        .flat_map(|&idx| src_embeds[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let cpu_iso = cpu.eval_readouts(&g, &packed_iso, &b_iso, &readout)?;
+    let gpu_iso = eng.eval_readouts(&gpu, &packed_iso, &b_iso, &readout)?;
+    let mut max_err_iso = 0.0f32;
+    for qi in 0..3 {
+        for c in 0..8 {
+            max_err_iso = max_err_iso.max((cpu_iso[qi][c] - gpu_iso[qi][c]).abs());
+        }
+    }
+    assert!(max_err_iso < 5e-3, "GPU vs CPU Isolated 3Q max_err={max_err_iso}");
+
+    // 3. 3D M-RoPE multimodal embeddings spliced into context
+    let mrope_3d: Vec<[u32; 3]> = vec![
+        [0, 0, 0], [1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2], [3, 3, 3], [4, 4, 4], [5, 5, 5], [6, 6, 6],
+    ];
+    let mut mm_ids = ctx.clone();
+    mm_ids.extend_from_slice(&s0);
+    let mut mm_embeds = eng.embed_tokens(&g, &mm_ids)?;
+    // Overwrite 4 image-pad positions [1..5] with synthetic visual embeddings
+    let img_emb = gen_f32_vec(4 * e, 777, 0.0, 0.3);
+    mm_embeds[e..5 * e].copy_from_slice(&img_emb);
+    let b_mm = pack_pplx_batch(PplxDeciderMode::Isolated, ctx.len(), &mrope_3d, &[s0.len()]);
+    let cpu_mm = cpu.eval_readouts(&g, &mm_embeds, &b_mm, &readout)?;
+    let gpu_mm = eng.eval_readouts(&gpu, &mm_embeds, &b_mm, &readout)?;
+    let mut max_err_mm = 0.0f32;
+    for c in 0..8 {
+        max_err_mm = max_err_mm.max((cpu_mm[0][c] - gpu_mm[0][c]).abs());
+    }
+    assert!(max_err_mm < 5e-3, "GPU vs CPU 3D M-RoPE multimodal max_err={max_err_mm}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
