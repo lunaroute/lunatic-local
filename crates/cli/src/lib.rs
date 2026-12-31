@@ -67,7 +67,39 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--no-whisper-filter",
     "--return-speaker-embeddings",
     "--identify-speakers",
+    "--oneshot",
 ];
+
+/// Resolve effective `(tp, pp, peer)` for `serve`:
+/// - When `--peer` (or `LUNATIC_PEER`) is set, `--tp` defaults to `2` and explicit `--tp != 2`
+///   or `--pp > 1` fails fast with a clear error.
+/// - When `--peer` is absent, `--tp` and `--pp` default to `1`.
+pub fn resolve_serve_peer_tp_pp(
+    peer_raw: Option<&str>,
+    tp_arg: Option<usize>,
+    tp_env: Option<usize>,
+    pp_arg: Option<usize>,
+    pp_env: Option<usize>,
+) -> anyhow::Result<(usize, usize, Option<String>)> {
+    let pp = pp_arg.or(pp_env).unwrap_or(1);
+    if let Some(raw) = peer_raw {
+        let trimmed = raw.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "--peer requires a non-empty <host[:port]>");
+        anyhow::ensure!(
+            pp == 1,
+            "--peer does not support pipeline parallelism (--pp {pp}); only --pp 1 --tp 2 is supported"
+        );
+        if let Some(tp) = tp_arg.or(tp_env) {
+            anyhow::ensure!(
+                tp == 2,
+                "--peer requires --tp 2 (got --tp {tp})"
+            );
+        }
+        return Ok((2, 1, Some(trimmed.to_string())));
+    }
+    let tp = tp_arg.or(tp_env).unwrap_or(1);
+    Ok((tp, pp, None))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpTopic {
@@ -75,6 +107,7 @@ pub enum HelpTopic {
     Catalog,
     Probe,
     Serve,
+    Worker,
     Info,
     Bench,
     Transcribe,
@@ -92,6 +125,7 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "catalog" => Some(HelpTopic::Catalog),
         "probe" => Some(HelpTopic::Probe),
         "serve" => Some(HelpTopic::Serve),
+        "worker" => Some(HelpTopic::Worker),
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
         "transcribe" => Some(HelpTopic::Transcribe),
@@ -134,6 +168,7 @@ COMMANDS:
   probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM, ASR & TTS)
   catalog [OPTIONS]               List all supported hardware targets, models (LLM, ASR & TTS) & quantizations
   serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic, SystemOne, ASR & TTS APIs)
+  worker --listen <addr>          Run Rank-1 CUDA cluster worker for two-node RoCEv2 RDMA TP=2 (`--peer`)
   info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
@@ -180,6 +215,7 @@ KEY `serve` OPTIONS:
   --nvfp4-moe                     CUDA Qwen4 HF: down-quantize FP8 experts to NVFP4 instead of MXFP8
   --chunk <TOKENS>                Prefill chunk size override
   --tp <1|2|4>                    CUDA GPU count (model-dependent; Glimmer Q4_K supports TP=1|2|4) [default: 1]
+  --peer <HOST[:PORT]>            Two-node CUDA RDMA TP=2 peer (`host` auto-launches worker via SSH; `host:port` connects directly; env LUNATIC_PEER)
   --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
   --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
@@ -268,6 +304,7 @@ OPTIONS:
   --ctx <TOKENS>                  Context length for LLM fit estimate [default: 8192]
   --slots <N>                     Concurrent KV slots for fit estimate [default: 1]
   --type <llm|asr>                Filter output by model type
+  --peer <HOST[:PORT]>            Include a two-node cluster peer (env LUNATIC_PEER)
   --all                           Also display models/quantizations that exceed memory (with shortfall)
   --json                          Emit machine-readable JSON (ideal for agents & automation)
 "
@@ -347,6 +384,7 @@ OPTIONS:
   --kv-q8                         Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
   --host-kv | --no-host-kv        Force or disable CUDA UVA pinned host-RAM KV spill for Qwen4 (default: auto)
   --tp <1|2|4>                    CUDA tensor parallelism degree (model-dependent) [default: 1]
+  --peer <HOST[:PORT]>            Two-node CUDA RDMA TP=2 peer (`host` auto-launches over SSH; `host:port` connects directly; env LUNATIC_PEER; defaults --tp 2)
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
@@ -358,6 +396,24 @@ ENDPOINTS:
   POST /v1/messages
   POST /v1/systemone   (also aliased at POST /systemone)
   POST /v1/decisions   (also aliased at POST /decisions)
+"
+        ),
+        HelpTopic::Worker => format!(
+            "{ver} — `worker` command
+
+USAGE:
+  lunatic-local worker --listen <ADDR:PORT> [--oneshot] [--device <N>]
+
+DESCRIPTION:
+  Runs the Rank-1 CUDA cluster worker process for two-node RoCEv2 RDMA TP=2.
+  When the head node runs `lunatic-local serve <model> --peer <host>`, it launches this worker
+  automatically over passwordless SSH (`--listen 0.0.0.0:0 --oneshot`). Start it manually with a
+  fixed `--listen <ip:port>` to accept direct `--peer <ip:port>` connections.
+
+OPTIONS:
+  --listen <ADDR:PORT>            TCP bind address and port [default: 0.0.0.0:0]
+  --oneshot                       Serve one session and exit (also exits if stdin closes)
+  --device <N>                    CUDA GPU ordinal [default: 0 or LUNATIC_CUDA_DEVICE]
 "
         ),
         HelpTopic::Info => format!(
@@ -846,5 +902,53 @@ mod tests {
         }
         assert!(render_help(HelpTopic::Proxy).contains("--check"));
         assert!(render_help(HelpTopic::Overview).contains("proxy <config.yaml>"));
+    }
+
+    #[test]
+    fn worker_and_peer_cli_parsing_and_validation() {
+        use super::{detect_help_topic, parse_positional, render_help, resolve_serve_peer_tp_pp, HelpTopic, BOOL_FLAGS};
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+
+        assert_eq!(detect_help_topic(&v(&["worker", "--help"])), Some(HelpTopic::Worker));
+        assert_eq!(detect_help_topic(&v(&["help", "worker"])), Some(HelpTopic::Worker));
+        assert!(render_help(HelpTopic::Worker).contains("--listen <ADDR:PORT>"));
+        assert!(render_help(HelpTopic::Worker).contains("--oneshot"));
+        assert!(render_help(HelpTopic::Serve).contains("--peer <HOST[:PORT]>"));
+        assert!(render_help(HelpTopic::Probe).contains("--peer <HOST[:PORT]>"));
+
+        assert_eq!(
+            parse_positional(&v(&["worker", "--listen", "0.0.0.0:0", "--oneshot", "--device", "0"]), BOOL_FLAGS),
+            vec!["worker"]
+        );
+        assert_eq!(
+            parse_positional(&v(&["serve", "--peer", "sparky2", "model.gguf", "--ctx", "8192"]), BOOL_FLAGS),
+            vec!["serve", "model.gguf"]
+        );
+
+        // --peer defaults tp=2, pp=1
+        assert_eq!(
+            resolve_serve_peer_tp_pp(Some("sparky2"), None, None, None, None).unwrap(),
+            (2, 1, Some("sparky2".to_string()))
+        );
+        assert_eq!(
+            resolve_serve_peer_tp_pp(Some("192.168.100.11:29500"), Some(2), None, Some(1), None).unwrap(),
+            (2, 1, Some("192.168.100.11:29500".to_string()))
+        );
+        // Reject explicit --tp != 2 or --pp > 1 or empty --peer
+        assert!(resolve_serve_peer_tp_pp(Some("sparky2"), Some(1), None, None, None).is_err());
+        assert!(resolve_serve_peer_tp_pp(Some("sparky2"), Some(4), None, None, None).is_err());
+        assert!(resolve_serve_peer_tp_pp(Some("sparky2"), None, Some(1), None, None).is_err());
+        assert!(resolve_serve_peer_tp_pp(Some("sparky2"), None, None, Some(2), None).is_err());
+        assert!(resolve_serve_peer_tp_pp(Some("sparky2"), None, None, None, Some(2)).is_err());
+        assert!(resolve_serve_peer_tp_pp(Some("   "), None, None, None, None).is_err());
+        // Without --peer, defaults stay tp=1, pp=1
+        assert_eq!(
+            resolve_serve_peer_tp_pp(None, None, None, None, None).unwrap(),
+            (1, 1, None)
+        );
+        assert_eq!(
+            resolve_serve_peer_tp_pp(None, Some(4), None, Some(2), None).unwrap(),
+            (4, 2, None)
+        );
     }
 }

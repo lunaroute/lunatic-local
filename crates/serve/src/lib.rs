@@ -1488,7 +1488,7 @@ pub struct Engine {
 impl Engine {
     pub fn open(model: &Path, ctx: u32) -> Result<Self> {
         let (tp, devices) = Self::default_devices();
-        Self::open_impl(model, None, None, ctx, None, false, false, false, tp, devices.as_deref(), None, false)
+        Self::open_impl(model, None, None, ctx, None, false, false, false, tp, devices.as_deref(), None, false, None)
             .map(|mut me| {
                 me.restore_kv_snapshot();
                 me
@@ -1617,12 +1617,60 @@ impl Engine {
         mmproj_path: Option<&Path>,
         no_mmproj: bool,
     ) -> Result<Self> {
-        Self::open_impl(model, draft_path, Some(n_draft), ctx, chunk, bf16, kv_bf16, _kv_fp8_compat,
-            tp_size, devices_spec, mmproj_path, no_mmproj)
-            .map(|mut me| {
-                me.restore_kv_snapshot();
-                me
-            })
+        Self::open_with_cluster_opts(
+            model,
+            draft_path,
+            n_draft,
+            ctx,
+            chunk,
+            bf16,
+            kv_bf16,
+            _kv_fp8_compat,
+            tp_size,
+            devices_spec,
+            mmproj_path,
+            no_mmproj,
+            None,
+        )
+    }
+
+    /// Same as [`open_with_all_opts`](Self::open_with_all_opts), plus optional two-node cluster
+    /// peer specification (`--peer <host[:port]>` / `LUNATIC_PEER`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_cluster_opts(
+        model: &Path,
+        draft_path: Option<&Path>,
+        n_draft: usize,
+        ctx: u32,
+        chunk: Option<usize>,
+        bf16: bool,
+        kv_bf16: bool,
+        _kv_fp8_compat: bool,
+        tp_size: usize,
+        devices_spec: Option<&str>,
+        mmproj_path: Option<&Path>,
+        no_mmproj: bool,
+        peer: Option<&str>,
+    ) -> Result<Self> {
+        Self::open_impl(
+            model,
+            draft_path,
+            Some(n_draft),
+            ctx,
+            chunk,
+            bf16,
+            kv_bf16,
+            _kv_fp8_compat,
+            tp_size,
+            devices_spec,
+            mmproj_path,
+            no_mmproj,
+            peer,
+        )
+        .map(|mut me| {
+            me.restore_kv_snapshot();
+            me
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1630,9 +1678,38 @@ impl Engine {
         model: &Path, draft_path: Option<&Path>, requested_draft: Option<usize>, ctx: u32,
         chunk: Option<usize>, bf16: bool, kv_bf16: bool, _kv_fp8_compat: bool, tp_size: usize,
         devices_spec: Option<&str>, mmproj_path: Option<&Path>, no_mmproj: bool,
+        peer: Option<&str>,
     ) -> Result<Self> {
         let n_draft = requested_draft.unwrap_or(3); // preserve the library default on other backends
         let _ = (mmproj_path, no_mmproj);
+        #[cfg(not(feature = "cuda"))]
+        if peer.is_some() {
+            anyhow::bail!("--peer cluster TP=2 requires a CUDA build (--features cuda)");
+        }
+        #[cfg(feature = "cuda")]
+        let peer_spec: Option<cuda::cluster::PeerSpec> = peer
+            .map(cuda::cluster::PeerSpec::parse)
+            .transpose()?;
+        #[cfg(feature = "cuda")]
+        if let Some(ref spec) = peer_spec {
+            anyhow::ensure!(
+                tp_size == 2,
+                "--peer requires --tp 2 (got --tp {tp_size})"
+            );
+            let pp_env: usize = std::env::var("LUNATIC_PP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            anyhow::ensure!(
+                pp_env == 1,
+                "--peer does not support pipeline parallelism (--pp {pp_env}); only --pp 1 --tp 2 is supported"
+            );
+            // Tasks 4–8 hook each CUDA TP=2 family's `open_cluster(..., spec)` constructor here.
+            anyhow::bail!(
+                "--peer {spec:?} cluster TP=2 engine open is not yet wired for {} (Tasks 4-8)",
+                model.display()
+            );
+        }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         if model.join("neutrino-2-mac.weights").is_file() {
             anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(),
@@ -5095,15 +5172,20 @@ pub fn run_generation(
     })
 }
 
-/// A lost GPU device cannot recover: without this, every later request returns an
-/// empty 200 while `/health` still reports ok, so no supervisor ever restarts us.
+/// A lost GPU device or severed cluster peer cannot recover: without this, every later
+/// request returns an empty 200 while `/health` still reports ok, so no supervisor ever restarts us.
 fn exit_if_device_lost(e: &anyhow::Error) {
     #[cfg(feature = "vulkan")]
     if ::vk::is_device_lost(e) {
         eprintln!("lunatic: Vulkan device lost; exiting so a supervisor can restart the server");
         std::process::exit(70);
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(feature = "cuda")]
+    if ::cuda::cluster::is_cluster_peer_lost(e) {
+        eprintln!("lunatic: cluster peer lost ({e:#}); exiting so a supervisor can restart the server");
+        std::process::exit(70);
+    }
+    #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
     let _ = e;
 }
 

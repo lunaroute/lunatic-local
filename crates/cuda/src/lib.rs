@@ -15,6 +15,8 @@ pub mod toy_ckpt;
 #[cfg(feature = "cuda")]
 pub mod caramel;
 #[cfg(feature = "cuda")]
+pub mod cluster;
+#[cfg(feature = "cuda")]
 pub mod cohere_asr;
 #[cfg(feature = "cuda")]
 pub mod dflash;
