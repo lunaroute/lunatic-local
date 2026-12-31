@@ -152,5 +152,20 @@ fn glimmer_vk_dflash2_matches_plain_greedy_on_image_prompt() -> Result<()> {
     let draft_out = drafted.generate_stream_mm(&g, &sc, &gpu, Some(&mut df), &segs, 24, None, None, &[], |_| true)?;
     assert_eq!(draft_out.len(), 24);
     assert_eq!(draft_out, plain_out, "DFlash-2 greedy must match plain greedy on an image prompt");
+
+    // Repeated image with a new trailing suffix rewinds DFlash-2 KV to the shared image prefix
+    // without re-prefilling the image and still matches a fresh plain greedy run.
+    let tail = [vocab_token(&g, "9"), vocab_token(&g, ",")];
+    let segs2 = [InputSegment::Text(head), InputSegment::Image(&img), InputSegment::Text(&tail)];
+    let reuse2 = drafted.reusable_prefix_len_mm(&g, &segs2)?;
+    assert_eq!(reuse2, head.len() + img.n_tokens);
+    assert!(drafted.df_can_reuse(reuse2, df.cfg.sliding_window));
+    let draft_out2 = drafted.generate_stream_mm(&g, &sc, &gpu, Some(&mut df), &segs2, 24, None, None, &[], |_| true)?;
+    assert_eq!(drafted.last_prefix_report().restored_tokens, reuse2);
+    drop(drafted);
+
+    let mut plain2 = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+    let plain_out2 = plain2.generate_stream_mm(&g, &sc, &gpu, None, &segs2, 24, None, None, &[], |_| true)?;
+    assert_eq!(draft_out2, plain_out2, "rewound repeated-image DFlash-2 greedy must match plain greedy");
     Ok(())
 }

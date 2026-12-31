@@ -68,6 +68,14 @@ End-to-end HTTP `serve` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Gl
   answer)**.
 - **Repeated `448×448` image (`VisionEmbCache` + image-digest prefix reuse):** TTFT `2,771 → 262 ms`
   (`10.6×`, `cached_tokens = 322/323`).
+- **Fresh & repeated `1280×720` image (`assets/lunatic-local.jpg`, 1,282 prompt tokens, `T = 0`, DFlash-2
+  KV ring rewind `df_can_reuse` while `df_prefix_len <= 2048`):**
+  - Fresh image (`96` tokens): `--no-draft` `28.41 s` (`5.24 tok/s`) → **DFlash-2 `17.56 s` (`13.53 tok/s`,
+    `2.58×` decode, `1.62×` wall, byte-identical)**.
+  - Repeated image, new follow-up question (`1,257/1,271` cached, `32` tokens): `6.45 s` → **`2.59 s`**
+    (`first_ms = 347 ms`, `13.80 tok/s` decode, **`2.49×` wall**, byte-identical).
+  - Repeated image, same question (`1,257/1,282` cached, `96` tokens): `18.53 s` → **`7.90 s`**
+    (`first_ms = 386 ms`, `12.65 tok/s` decode, **`2.35×` wall**, byte-identical).
 - **Fresh `1120×840` image (1,265 prompt tokens):** TTFT `10.67 s`, DFlash-2 decode **`15.94 tok/s`**,
   zero watchdog resets.
 - **`/v1/systemone` multimodal (`noul` + `choice` + `box` on `448×448`):** `noul = 0.9999`, `choice = 0.99995`,

@@ -1260,11 +1260,21 @@ const PF_MAX_SEGS: usize = 256;
         reusable_len(&self.hist, ids, PF_CHUNK as usize)
     }
 
-    /// Same, but with a DFlash-2 drafter attached: the draft state can only continue from
-    /// the exact position where its taps/KV were committed.
-    pub fn reusable_prefix_len_with_draft(&self, ids: &[u32], draft_active: bool) -> usize {
+    /// True when the DFlash-2 drafter KV ring already holds valid taps for `[0..reuse)`: either
+    /// continuing from the exact end of the previous run, or rewinding before the ring has wrapped.
+    pub fn df_can_reuse(&self, reuse: usize, df_window: usize) -> bool {
+        reuse > 0
+            && (reuse == self.df_prefix_len
+                || (reuse < self.df_prefix_len && self.df_prefix_len <= df_window))
+    }
+
+    /// Same as `reusable_prefix_len`, accounting for a DFlash-2 drafter's ring window when active.
+    pub fn reusable_prefix_len_with_draft(&self, ids: &[u32], df_window: Option<usize>) -> usize {
         let p = self.reusable_prefix_len(ids);
-        if draft_active && p != self.df_prefix_len { 0 } else { p }
+        match df_window {
+            Some(win) if !self.df_can_reuse(p, win) => 0,
+            _ => p,
+        }
     }
 
     pub fn lm_head_bufs(&self) -> (&Buf, &Buf, Canonical) {
@@ -2161,7 +2171,7 @@ const PF_MAX_SEGS: usize = 256;
             if let Some(df) = df2.as_deref_mut() {
             let prof = std::env::var_os("LUNATIC_GLIMMER_DFLASH_TIMING").is_some();
             let t_prefill = std::time::Instant::now();
-            let df_reuse = if reuse > 0 && reuse == self.df_prefix_len { reuse } else { 0 };
+            let df_reuse = if self.df_can_reuse(reuse, df.cfg.sliding_window) { reuse } else { 0 };
             self.last_report = prefix_cache::build_simple_report(
                 prompt, df_reuse, std::iter::once(self.hist.as_slice()), false, false, false,
             );

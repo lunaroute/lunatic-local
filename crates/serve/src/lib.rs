@@ -4414,10 +4414,6 @@ impl Engine {
                     ModelGraph::GlimmerVk(gl, df2) => {
                         let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
                         mm_cached = gl.reusable_prefix_len_mm(g.as_ref().expect("gguf"), &segs)?;
-                        publish_cached_out(cached_out, mm_cached);
-                        // DFlash-2 for a fresh prompt (an image prompt shares only the ~48-token chat
-                        // template with history); a repeated image keeps its image-digest prefix
-                        // cache, which the drafter would have to re-prefill.
                         let prompt_tokens: usize = segs
                             .iter()
                             .map(|s| match s {
@@ -4425,7 +4421,17 @@ impl Engine {
                                 model::vision::InputSegment::Image(i) => i.n_tokens,
                             })
                             .sum();
-                        let draft = if mm_cached * 2 < prompt_tokens { df2.as_mut() } else { None };
+                        let df_reusable = df2
+                            .as_ref()
+                            .is_some_and(|df| gl.df_can_reuse(mm_cached, df.cfg.sliding_window));
+                        let draft = match df2.as_mut() {
+                            Some(df) if df_reusable || mm_cached * 2 < prompt_tokens => Some(df),
+                            _ => None,
+                        };
+                        if draft.is_some() && !df_reusable {
+                            mm_cached = 0;
+                        }
+                        publish_cached_out(cached_out, mm_cached);
                         gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, draft, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
                     }
                     #[cfg(target_os = "macos")]
@@ -4834,7 +4840,9 @@ impl Engine {
                 }
                 ModelGraph::NemotronDecision { .. } => 0,
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, df2) => gl.reusable_prefix_len_with_draft(ids, df2.is_some()),
+                ModelGraph::GlimmerVk(gl, df2) => {
+                    gl.reusable_prefix_len_with_draft(ids, df2.as_ref().map(|d| d.cfg.sliding_window))
+                }
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => ids.len().saturating_sub(hy.uncached_tokens(ids)),
                 #[cfg(target_os = "macos")]
@@ -5128,7 +5136,10 @@ impl Engine {
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            cached = gl.reusable_prefix_len_with_draft(ids, df2.is_some());
+                            cached = gl.reusable_prefix_len_with_draft(
+                                ids,
+                                df2.as_ref().map(|d| d.cfg.sliding_window),
+                            );
                             publish_cached_out(cached_out, cached);
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
                             let mut auto_views: Vec<Vec<u32>> = Vec::new();
