@@ -56,10 +56,10 @@ below `amdgpu`'s 2 s lockup timeout):
 
 | Resolution | Patches → Tokens | **Default (Q8_0 + W8A8 ≥ 1024)** | `LUNATIC_VISION_Q8=16` (Q8_0 + F16 act) | `LUNATIC_VISION_Q8=0` (exact F16) |
 |---|---:|---:|---:|---:|
-| `224×224` | 256 → 64 | **197.7 ms** | 201.2 ms | 260.0 ms |
-| `448×448` | 1,024 → 256 | **511.2 ms** (`1.47×` vs Q8=16) | 752.8 ms | 653.7 ms |
-| `784×560` | 2,240 → 560 | **1,158.7 ms** (`1.60×` vs F16) | 1,765.4 ms | 1,850.6 ms |
-| `1120×840` | 4,800 → 1,200 | **2,806.4 ms** (`1.51×` vs F16) | 3,992.2 ms | 4,227.3 ms |
+| `224×224` | 256 → 64 | **197.9 ms** | 201.2 ms | 260.0 ms |
+| `448×448` | 1,024 → 256 | **501.7 ms** (`1.50×` vs Q8=16) | 752.8 ms | 653.7 ms |
+| `784×560` | 2,240 → 560 | **1,211.6 ms** (`1.53×` vs F16) | 1,765.4 ms | 1,850.6 ms |
+| `1120×840` | 4,800 → 1,200 | **2,767.3 ms** (`1.53×` vs F16) | 3,992.2 ms | 4,227.3 ms |
 
 End-to-end HTTP `serve` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`
 + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `--ctx 4096`, `temperature: 0`, `reasoning_effort: "none"`):

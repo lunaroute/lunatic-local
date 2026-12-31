@@ -377,6 +377,31 @@ void main() {
         if (lane == 0u) { sm1[warp] = vs; }
         barrier();
         float inv = inversesqrt((sm1[0]+sm1[1]+sm1[2]+sm1[3]+sm1[4]+sm1[5]+sm1[6]+sm1[7]) / float(E) + pc.f0);
+        if (pc.a4 != 0u) {
+            uint nb = E >> 5u;
+            for (uint blk = warp; blk < nb; blk += 8u) {
+                uint elem = blk * 32u + lane;
+                float y = (b0f.f[base + elem] - mean) * inv * b4f.f[elem] + b5f.f[elem];
+                float amax = abs(y);
+                amax = max(amax, subgroupShuffleXor(amax, 16u));
+                amax = max(amax, subgroupShuffleXor(amax, 8u));
+                amax = max(amax, subgroupShuffleXor(amax, 4u));
+                amax = max(amax, subgroupShuffleXor(amax, 2u));
+                amax = max(amax, subgroupShuffleXor(amax, 1u));
+                float qinv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                uint q0 = uint(clamp(int(round(y * qinv)), -127, 127)) & 0xFFu;
+                uint q1 = subgroupShuffleXor(q0, 1u);
+                uint q2 = subgroupShuffleXor(q0, 2u);
+                uint q3 = subgroupShuffleXor(q1, 2u);
+                if ((lane & 3u) == 0u) {
+                    b6u.u[(tok * nb + blk) * 8u + (lane >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+                }
+                if (lane == 0u) {
+                    b7f.f[tok * nb + blk] = amax / 127.0;
+                }
+            }
+            return;
+        }
         uint E2 = E >> 1u;
         uint obase = tok * E2;
         for (uint p = t; p < E2; p += 256u) {

@@ -1098,6 +1098,10 @@ struct VitLayerI8 {
     o: usize,
     up: usize,
     dn: Option<usize>,
+    /// Fused `p_post_attn` + `ln2` + per-32-block Q8_0 directly into `i_act`/`i_asc`.
+    p_post_attn_q8: usize,
+    /// Fused `p_post_ffn` + next layer's `ln1` + per-32-block Q8_0 directly into `i_act`/`i_asc`.
+    p_post_ffn_ln_q8: Option<usize>,
 }
 
 /// MuseGlimmer-only pipelines and scratch (windowed attention, pixel shuffle, 3-layer adapter, RMS norm).
@@ -1496,6 +1500,8 @@ impl VisionEncoder {
                     o: mk_mm_i8(&mut pipes, &keep, co, i_sub)?,
                     up: mk_mm_i8(&mut pipes, &keep, cup, i_big)?,
                     dn,
+                    p_post_attn_q8: 0,
+                    p_post_ffn_ln_q8: None,
                 })
             })?;
             let i_dn_b = upload_f32_pad(gpu, &mut keep, &read_f32_tensor(&g, &pfx("ffn_down.bias"))?, e)?;
@@ -1511,6 +1517,12 @@ impl VisionEncoder {
                     &mut pipes,
                     pipe_vit_op(gpu, VIT_OP_BIAS_LS_RES_LN_F16, &keep[i_h], &keep[i_sub], &keep[prev.i_dn_b], &keep[ls2], &keep[i_ln1_w], &keep[i_ln1_b], &keep[i_xn_f16], &keep[i_dummy])?,
                 ));
+                if let Some(prev_i8) = prev.i8.as_mut() {
+                    prev_i8.p_post_ffn_ln_q8 = Some(push_p(
+                        &mut pipes,
+                        pipe_vit_op(gpu, VIT_OP_BIAS_LS_RES_LN_F16, &keep[i_h], &keep[i_sub], &keep[prev.i_dn_b], &keep[ls2], &keep[i_ln1_w], &keep[i_ln1_b], &keep[i_act], &keep[i_asc])?,
+                    ));
+                }
             }
 
             let p_ln1 = push_p(
@@ -1542,6 +1554,13 @@ impl VisionEncoder {
                 &mut pipes,
                 pipe_vit_op(gpu, VIT_OP_BIAS_LS_RES_LN_F16, &keep[i_h], &keep[i_sub], &keep[i_o_b], &keep[ls1_b], &keep[i_ln2_w], &keep[i_ln2_b], &keep[i_xn_f16], &keep[i_dummy])?,
             );
+            let mut i8 = i8;
+            if let Some(i8_mut) = i8.as_mut() {
+                i8_mut.p_post_attn_q8 = push_p(
+                    &mut pipes,
+                    pipe_vit_op(gpu, VIT_OP_BIAS_LS_RES_LN_F16, &keep[i_h], &keep[i_sub], &keep[i_o_b], &keep[ls1_b], &keep[i_ln2_w], &keep[i_ln2_b], &keep[i_act], &keep[i_asc])?,
+                );
+            }
             let p_gelu = push_p(
                 &mut pipes,
                 pipe_vit_op(gpu, VIT_OP_BIAS_GELU_F16, &keep[i_big], &keep[i_up_b], &keep[i_mid_f16], &keep[i_act], &keep[i_asc], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?,
@@ -1732,10 +1751,10 @@ impl VisionEncoder {
                 add2(pushes, meta, p, q4_op_push(VIT_OP_QUANT_Q8, k, 0, 0, 0, 0, 0.0, 0.0), 1, n32, true);
             }
         };
-        let add_mm_i8 = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, pi: usize, m: u32, k: u32| {
+        let add_mm_i8 = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, pi: usize, m: u32, k: u32, bar: bool| {
             let pc = kernels::inkling::PcGemm { n_rows: m, n_blocks: k / 256, n_tok: n32, pad: 0 };
             pushes.push(bytemuck::bytes_of(&pc).to_vec());
-            meta.push((pi, m.div_ceil(64), n32.div_ceil(64), 1, true));
+            meta.push((pi, m.div_ceil(64), n32.div_ceil(64), 1, bar));
         };
         let add_mm = |pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>, pi: usize, m: u32, n: u32, k: u32, bar: bool| {
             let pc = PcQ4Mm { m, n, k, split_k: 1, hc: 1 };
@@ -1765,12 +1784,15 @@ impl VisionEncoder {
             }
             match (use_i8, &lyr.i8, &lyr.qkv) {
                 (true, Some(i8), _) => {
-                    add_quant(&mut pushes, &mut meta, p_quant.map(|(xn, _)| xn), e);
+                    // Layers >= 1 already have `i_act`/`i_asc` quantized by the previous layer's `p_post_ffn_ln_q8`.
+                    if il == 0 {
+                        add_quant(&mut pushes, &mut meta, p_quant.map(|(xn, _)| xn), e);
+                    }
                     if i8.qkv_n == 1 {
-                        add_mm_i8(&mut pushes, &mut meta, i8.qkv[0], 3 * e, e);
+                        add_mm_i8(&mut pushes, &mut meta, i8.qkv[0], 3 * e, e, true);
                     } else {
-                        for &pi in &i8.qkv[..i8.qkv_n as usize] {
-                            add_mm_i8(&mut pushes, &mut meta, pi, e, e);
+                        for (qi, &pi) in i8.qkv[..i8.qkv_n as usize].iter().enumerate() {
+                            add_mm_i8(&mut pushes, &mut meta, pi, e, e, qi == 0);
                         }
                     }
                 }
@@ -1803,23 +1825,26 @@ impl VisionEncoder {
             match (use_i8, &lyr.i8) {
                 (true, Some(i8)) => {
                     add_quant(&mut pushes, &mut meta, p_quant.map(|(_, mid)| mid), e);
-                    add_mm_i8(&mut pushes, &mut meta, i8.o, e, e);
+                    add_mm_i8(&mut pushes, &mut meta, i8.o, e, e, true);
                 }
                 _ => add_mm(&mut pushes, &mut meta, lyr.pi_o, e, n32, e, true),
             }
-            add2(&mut pushes, &mut meta, lyr.p_post_attn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls1), 1, 0, eps, 0.0), 1, n32, true);
             match (use_i8, &lyr.i8) {
                 (true, Some(i8)) => {
-                    add_quant(&mut pushes, &mut meta, p_quant.map(|(xn, _)| xn), e);
-                    add_mm_i8(&mut pushes, &mut meta, i8.up, ff_pad, e);
+                    // Fused residual + ln2 + per-32-block Q8_0 directly into `i_act`/`i_asc`.
+                    add2(&mut pushes, &mut meta, i8.p_post_attn_q8, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls1), 1, 1, eps, 0.0), 1, n32, true);
+                    add_mm_i8(&mut pushes, &mut meta, i8.up, ff_pad, e, true);
                 }
-                _ => add_mm(&mut pushes, &mut meta, lyr.pi_up, ff_pad, n32, e, true),
+                _ => {
+                    add2(&mut pushes, &mut meta, lyr.p_post_attn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls1), 1, 0, eps, 0.0), 1, n32, true);
+                    add_mm(&mut pushes, &mut meta, lyr.pi_up, ff_pad, n32, e, true);
+                }
             }
             if let (true, Some(i8)) = (use_i8, &lyr.i8) {
                 if let Some(dn_pi) = i8.dn {
                     // Fused bias + GELU + per-32-block Q8_0 directly into i_act/i_asc (zero F16 round-trip).
                     add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 1, 0.0, 0.0), (ff_pad / 32).div_ceil(8), n32, true);
-                    add_mm_i8(&mut pushes, &mut meta, dn_pi, e, ff_pad);
+                    add_mm_i8(&mut pushes, &mut meta, dn_pi, e, ff_pad, true);
                 } else {
                     add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
                     add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
@@ -1828,8 +1853,12 @@ impl VisionEncoder {
                 add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
                 add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
             }
-            let (p_ffn, do_ln) = lyr.p_post_ffn_ln.map_or((lyr.p_post_ffn, 0), |p| (p, 1));
-            add2(&mut pushes, &mut meta, p_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), do_ln, 0, eps, 0.0), 1, n32, true);
+            if let (true, Some(p_q8)) = (use_i8, lyr.i8.as_ref().and_then(|i8| i8.p_post_ffn_ln_q8)) {
+                add2(&mut pushes, &mut meta, p_q8, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), 1, 1, eps, 0.0), 1, n32, true);
+            } else {
+                let (p_ffn, do_ln) = lyr.p_post_ffn_ln.map_or((lyr.p_post_ffn, 0), |p| (p, 1));
+                add2(&mut pushes, &mut meta, p_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), do_ln, 0, eps, 0.0), 1, n32, true);
+            }
         }
 
         if let Some(p_pln) = self.p_post_ln {
