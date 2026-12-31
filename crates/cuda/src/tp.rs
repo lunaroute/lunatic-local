@@ -1754,17 +1754,54 @@ impl Tp2Comm {
             "Tp2Comm::open_rdma: peer handshake reported 0 RDMA rails"
         );
         let peer_gids: Vec<[u8; 16]> = peer_hs.rails.iter().map(|r| r.data_qp.gid).collect();
-        let peer_idx = match_peer_rail_indices(&local_gids, &peer_gids);
-        let n_rails = peer_idx.len();
+        let rail_pairs = match_peer_rail_pairs(&local_gids, &peer_gids);
+        let n_rails = rail_pairs.len();
         ensure!(
             n_rails >= 1,
             "Tp2Comm::open_rdma: no matching RDMA rails between peers"
         );
-        rails.truncate(n_rails);
-        data_qps.truncate(n_rails);
-        mb_tx_mrs.truncate(n_rails);
-        mb_rx_mrs.truncate(n_rails);
-        mb_qps.truncate(n_rails);
+
+        // Select local rail resources in matched pair order (preserving asymmetric 1-rail vs 2-rail matches).
+        let mut rails_opt: Vec<Option<_>> = rails.into_iter().map(Some).collect();
+        let mut qps_opt: Vec<Option<_>> = data_qps.into_iter().map(Some).collect();
+        let mut mb_tx_opt: Vec<Option<_>> = mb_tx_mrs.into_iter().map(Some).collect();
+        let mut mb_rx_opt: Vec<Option<_>> = mb_rx_mrs.into_iter().map(Some).collect();
+        let mut mb_qp_opt: Vec<Option<_>> = mb_qps.into_iter().map(Some).collect();
+
+        let mut rails = Vec::with_capacity(n_rails);
+        let mut data_qps = Vec::with_capacity(n_rails);
+        let mut mb_tx_mrs = Vec::with_capacity(n_rails);
+        let mut mb_rx_mrs = Vec::with_capacity(n_rails);
+        let mut mb_qps = Vec::with_capacity(n_rails);
+        let mut sel_local_gids = Vec::with_capacity(n_rails);
+        let mut sel_tx_inbox_lkey = [0u32; RDMA_MAX_RAILS];
+        let mut sel_tx_pkt_lkey = [0u32; RDMA_MAX_RAILS];
+        let mut peer_idx = Vec::with_capacity(n_rails);
+
+        for (ri, &(li, pi)) in rail_pairs.iter().enumerate() {
+            ensure!(
+                pi < RDMA_MAX_RAILS && pi < peer_hs.rails.len(),
+                "Tp2Comm::open_rdma: matched peer rail index {pi} out of bounds (max={RDMA_MAX_RAILS}, peer_rails={})",
+                peer_hs.rails.len()
+            );
+            rails.push(rails_opt[li].take().context("duplicate matched local rail")?);
+            data_qps.push(qps_opt[li].take().context("duplicate matched local QP")?);
+            mb_tx_mrs.push(mb_tx_opt[li].take().context("duplicate matched mailbox TX MR")?);
+            mb_rx_mrs.push(mb_rx_opt[li].take().context("duplicate matched mailbox RX MR")?);
+            mb_qps.push(mb_qp_opt[li].take().context("duplicate matched mailbox QP")?);
+            sel_local_gids.push(local_gids[li]);
+            sel_tx_inbox_lkey[ri] = tx_inbox_lkey[li];
+            sel_tx_pkt_lkey[ri] = tx_pkt_lkey[li];
+            peer_idx.push(pi);
+        }
+        drop(mb_qp_opt);
+        drop(mb_tx_opt);
+        drop(mb_rx_opt);
+        drop(qps_opt);
+        drop(rails_opt);
+        let tx_inbox_lkey = sel_tx_inbox_lkey;
+        let tx_pkt_lkey = sel_tx_pkt_lkey;
+        let local_gids = sel_local_gids;
 
         // Validate peer MR sizes, non-zero base addresses, and cross-rail base address equality
         // before connecting QPs or launching RdmaProxy.
@@ -1783,10 +1820,12 @@ impl Tp2Comm {
         let peer_rail_flags_base = p0.rx_rail_flags.addr;
 
         for ri in 0..n_rails {
-            let pr = &peer_hs.rails[peer_idx[ri]];
+            let pi = peer_idx[ri];
+            let pr = &peer_hs.rails[pi];
             let pr_pkt = pr
                 .rx_pkt
                 .with_context(|| format!("peer RDMA rail {} missing rx_pkt MR", pr.dev_name))?;
+            let need_rail_flag_bytes = rail_flag_bytes.max((pi + 1) * TP2_RING_SLOTS * 128);
 
             ensure!(
                 pr.rx_inbox.addr != 0 && pr.rx_inbox.len as usize >= inbox_bytes,
@@ -1810,8 +1849,8 @@ impl Tp2Comm {
                 pr.rx_flags.len
             );
             ensure!(
-                pr.rx_rail_flags.addr != 0 && pr.rx_rail_flags.len as usize >= rail_flag_bytes,
-                "peer RDMA rail {} rx_rail_flags MR invalid (addr=0x{:x}, len={}, need>={rail_flag_bytes})",
+                pr.rx_rail_flags.addr != 0 && pr.rx_rail_flags.len as usize >= need_rail_flag_bytes,
+                "peer RDMA rail {} rx_rail_flags MR invalid (addr=0x{:x}, len={}, need>={need_rail_flag_bytes})",
                 pr.dev_name,
                 pr.rx_rail_flags.addr,
                 pr.rx_rail_flags.len
@@ -2538,42 +2577,40 @@ fn gid_ipv4_subnet24(gid: &[u8; 16]) -> Option<[u8; 3]> {
     }
 }
 
-/// Matches each local RDMA rail (`0..n`) to a peer rail index on the same `/24` IPv4 subnet when
-/// local rails occupy distinct `/24` subnets and a unique 1-to-1 subnet match exists on the peer;
-/// otherwise falls back to positional order `(0..n)`.
-pub(crate) fn match_peer_rail_indices(local_gids: &[[u8; 16]], peer_gids: &[[u8; 16]]) -> Vec<usize> {
-    let n = local_gids.len().min(peer_gids.len()).min(RDMA_MAX_RAILS);
-    if n == 0 {
+/// Symmetrically matches local RDMA rails (`0..local_gids.len().min(RDMA_MAX_RAILS)`) against
+/// peer RDMA rails (`0..peer_gids.len().min(RDMA_MAX_RAILS)`) by `/24` IPv4 subnet whenever both
+/// sides have distinct IPv4 `/24` subnets and share at least one `/24` match; otherwise falls back
+/// to positional pairs `(0..n).map(|i| (i, i))`.
+pub(crate) fn match_peer_rail_pairs(
+    local_gids: &[[u8; 16]],
+    peer_gids: &[[u8; 16]],
+) -> Vec<(usize, usize)> {
+    let n_loc = local_gids.len().min(RDMA_MAX_RAILS);
+    let n_peer = peer_gids.len().min(RDMA_MAX_RAILS);
+    let n_min = n_loc.min(n_peer);
+    if n_min == 0 {
         return Vec::new();
     }
-    let local_subs: Vec<Option<[u8; 3]>> = local_gids[..n].iter().map(gid_ipv4_subnet24).collect();
-    let peer_subs: Vec<Option<[u8; 3]>> = peer_gids.iter().map(gid_ipv4_subnet24).collect();
+    let local_subs: Vec<Option<[u8; 3]>> = local_gids[..n_loc].iter().map(gid_ipv4_subnet24).collect();
+    let peer_subs: Vec<Option<[u8; 3]>> = peer_gids[..n_peer].iter().map(gid_ipv4_subnet24).collect();
 
     let all_local_distinct = local_subs.iter().all(Option::is_some)
-        && (0..n).all(|i| ((i + 1)..n).all(|j| local_subs[i] != local_subs[j]));
+        && (0..n_loc).all(|i| ((i + 1)..n_loc).all(|j| local_subs[i] != local_subs[j]));
+    let all_peer_distinct = peer_subs.iter().all(Option::is_some)
+        && (0..n_peer).all(|i| ((i + 1)..n_peer).all(|j| peer_subs[i] != peer_subs[j]));
 
-    if all_local_distinct {
-        let mut used = vec![false; peer_gids.len()];
-        let mut matched = Vec::with_capacity(n);
-        let mut ok = true;
-        for ls in &local_subs {
-            if let Some(j) = peer_subs
-                .iter()
-                .enumerate()
-                .position(|(idx, ps)| !used[idx] && ps == ls)
-            {
-                used[j] = true;
-                matched.push(j);
-            } else {
-                ok = false;
-                break;
+    if all_local_distinct && all_peer_distinct {
+        let mut matched = Vec::with_capacity(n_min);
+        for (li, ls) in local_subs.iter().enumerate() {
+            if let Some(pi) = peer_subs.iter().position(|ps| ps == ls) {
+                matched.push((li, pi));
             }
         }
-        if ok {
+        if !matched.is_empty() {
             return matched;
         }
     }
-    (0..n).collect()
+    (0..n_min).map(|i| (i, i)).collect()
 }
 
 #[cfg(test)]
@@ -2585,22 +2622,38 @@ mod rdma_rail_match_tests {
     }
 
     #[test]
-    fn subnet24_matching_handles_swapped_rails_loopback_and_same_subnet() {
+    fn subnet24_matching_handles_swapped_rails_asymmetric_1v2_and_cap() {
         let l = [v4_gid(192, 168, 100, 10), v4_gid(192, 168, 101, 10)];
         // Swapped peer order -> pairs 100.x with 100.x and 101.x with 101.x
         let p_swapped = [v4_gid(192, 168, 101, 11), v4_gid(192, 168, 100, 11)];
-        assert_eq!(match_peer_rail_indices(&l, &p_swapped), vec![1, 0]);
+        assert_eq!(match_peer_rail_pairs(&l, &p_swapped), vec![(0, 1), (1, 0)]);
 
-        // Loopback -> identical order [0, 1]
-        assert_eq!(match_peer_rail_indices(&l, &l), vec![0, 1]);
+        // Symmetric 1-rail vs 2-rail: [101.10] <-> [100.11, 101.11] in BOTH directions!
+        let single_101 = [v4_gid(192, 168, 101, 10)];
+        let dual_100_101 = [v4_gid(192, 168, 100, 11), v4_gid(192, 168, 101, 11)];
+        assert_eq!(match_peer_rail_pairs(&single_101, &dual_100_101), vec![(0, 1)]);
+        assert_eq!(match_peer_rail_pairs(&dual_100_101, &single_101), vec![(1, 0)]);
 
-        // Same subnet on both local rails -> positional fallback [0, 1]
+        // Peer reporting > RDMA_MAX_RAILS (3 rails): index 2 is ignored so peer_idx < RDMA_MAX_RAILS
+        let peer_three = [
+            v4_gid(192, 168, 100, 11),
+            v4_gid(192, 168, 102, 11),
+            v4_gid(192, 168, 101, 11),
+        ];
+        let pairs_capped = match_peer_rail_pairs(&l, &peer_three);
+        assert_eq!(pairs_capped, vec![(0, 0)]);
+        assert!(pairs_capped.iter().all(|&(_, pi)| pi < RDMA_MAX_RAILS));
+
+        // Loopback -> identical order [(0, 0), (1, 1)]
+        assert_eq!(match_peer_rail_pairs(&l, &l), vec![(0, 0), (1, 1)]);
+
+        // Same subnet on both local rails -> positional fallback [(0, 0), (1, 1)]
         let l_same = [v4_gid(10, 0, 0, 1), v4_gid(10, 0, 0, 2)];
         let p_same = [v4_gid(10, 0, 0, 3), v4_gid(10, 0, 0, 4)];
-        assert_eq!(match_peer_rail_indices(&l_same, &p_same), vec![0, 1]);
+        assert_eq!(match_peer_rail_pairs(&l_same, &p_same), vec![(0, 0), (1, 1)]);
 
-        // Non-IPv4 (link-local) GIDs -> positional fallback [0, 1]
+        // Non-IPv4 (link-local) GIDs -> positional fallback [(0, 0), (1, 1)]
         let ll = [[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]; 2];
-        assert_eq!(match_peer_rail_indices(&ll, &ll), vec![0, 1]);
+        assert_eq!(match_peer_rail_pairs(&ll, &ll), vec![(0, 0), (1, 1)]);
     }
 }
