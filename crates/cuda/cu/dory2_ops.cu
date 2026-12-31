@@ -1257,7 +1257,9 @@ LF_KERNEL(d2_attn_prefill, Dory2AttnArgs) {
     const int t = wg / nh;
     const int h = wg - t * nh;
     const int kh = h / (nh / nkv);
-    const int len = *a.pos + t + 1;
+    const int pos0 = *a.pos;
+    const int seg_off = a.split_k; // 0 on unsegmented prefill
+    const int len = pos0 + t + 1;
     const int64_t tok_elems = (int64_t)2 * nkv * hd;
     const uint16_t* kbase = a.kv_cache + ((int64_t)a.slot * a.kv_len) * tok_elems + kh * hd;
     const uint16_t* vbase = kbase + nkv * hd;
@@ -1273,7 +1275,8 @@ LF_KERNEL(d2_attn_prefill, Dory2AttnArgs) {
     float m = -INFINITY;
     float l = 0.f;
     for (int j = 0; j < len; ++j) {
-        const uint16_t* kp = kbase + (int64_t)j * tok_elems;
+        const int j_phys = (j < pos0) ? j : (j + seg_off);
+        const uint16_t* kp = kbase + (int64_t)j_phys * tok_elems;
         float dot = 0.f;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -1290,7 +1293,7 @@ LF_KERNEL(d2_attn_prefill, Dory2AttnArgs) {
         }
         const float p = expf(dot - m);
         l += p;
-        const uint16_t* vp = vbase + (int64_t)j * tok_elems;
+        const uint16_t* vp = vbase + (int64_t)j_phys * tok_elems;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int d = lane + 32 * r;

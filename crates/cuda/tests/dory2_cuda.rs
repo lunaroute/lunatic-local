@@ -532,13 +532,13 @@ fn dory2_cuda_eval_logits_batch_invariants() -> Result<()> {
         assert_eq!(argmax(row), X_TOKEN as usize, "suffix {i}: the biased token must win");
     }
 
-    // Each suffix equals a cold engine's single-suffix batch bit-exactly: the
-    // prefix and the suffix take the same batches.
+    // Each suffix matches a cold engine's single-suffix batch within the GEMM-vs-GEMV
+    // partition tolerance (and preserves argmax); reverse-order invariance below stays bit-exact.
     for (i, s) in refs.iter().enumerate() {
         let mut fresh = engine(ord, &t, opts(CTX, 2, 4, 32))?;
         let (one, hit) = fresh.eval_logits_batch(&prefix, &[s])?;
         assert_eq!(hit, 0, "suffix {i}: a fresh engine primes the prefix cold");
-        assert_identical(&format!("batch suffix {i} vs one-suffix batch"), &rows[i], &one[0]);
+        assert_matches(&format!("batch suffix {i} vs one-suffix batch"), &rows[i], &one[0], TOL_ABS, TOL_REL, true);
     }
 
     // The chat turn after the batch still reuses the prefix (Review Focus 3).
@@ -567,7 +567,8 @@ fn dory2_cuda_eval_logits_batch_invariants() -> Result<()> {
     // Repeating a batch on the same engine reuses the primed prefix in full.
     let (again, hit) = e.eval_logits_batch(&prefix, &refs[..1])?;
     assert_eq!(hit, prefix.len(), "the primed prefix anchor is still there");
-    assert_identical("repeated batch suffix 0", &again[0], &rows[0]);
+    // Repeating a batch with fewer suffixes matches within the GEMM partition tolerance.
+    assert_matches("repeated batch suffix 0", &again[0], &rows[0], TOL_ABS, TOL_REL, true);
 
     // Q = 0 returns nothing and changes nothing.
     let (none, zero_hit) = e.eval_logits_batch(&prefix, &[])?;
@@ -1255,6 +1256,100 @@ fn dory2_cuda_on_load_q8_0_and_q4_1_match_bf16_oracle() -> Result<()> {
         let (burst, burst_st) = b.generate_stream_with_burst(&p, 16, None, Some(&plain), &[], &mut |_| true)?;
         assert_eq!(burst, plain, "Dory2 {q:?} BurstEdit diverged from plain M=1");
         assert!(burst_st.accepted > 0 && burst_st.rounds < plain_st.rounds);
+    }
+    Ok(())
+}
+
+#[test]
+fn dory2_cuda_eval_logits_batch_segmented_invariants() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let dev = Device::get(ord)?;
+    // Use chunk=16 so 5 suffixes (lengths 3, 5, 4, 6, 3 = 21 tokens) span multiple sub-batches
+    // AND include a trailing singleton sub-batch!
+    let o = opts(128, 2, 4, 16);
+    let prefix: Vec<u32> = (0..12u32).map(|i| 1 + (i * 5) % 24).collect();
+    let s0: Vec<u32> = vec![3, 7, 11];
+    let s1: Vec<u32> = vec![2, 6, 10, 14, 18];
+    let s2: Vec<u32> = vec![4, 8, 12, 16];
+    let s3: Vec<u32> = vec![5, 9, 13, 17, 21, 1];
+    let s4: Vec<u32> = vec![15, 19, 23];
+    let suffixes: Vec<&[u32]> = vec![&s0, &s1, &s2, &s3, &s4];
+    let rev_suffixes: Vec<&[u32]> = suffixes.iter().rev().copied().collect();
+
+    for q in [model::dory2::Dory2Quant::Bf16, model::dory2::Dory2Quant::Q8_0] {
+        let mut e = Dory2Cuda::open_on_device_with_quant(dev, &t.g, &t.sc, o.ctx, o.chunk, o, q)?;
+        for loops in [1usize, 2, 4] {
+            e.set_loops(loops)?;
+
+            // Sequential oracle: prime(prefix) once, then each suffix individually.
+            let mut seq_ref = Vec::with_capacity(suffixes.len());
+            for suf in &suffixes {
+                e.reset_state()?;
+                let (mut one, _) = e.eval_logits_batch(&prefix, &[suf])?;
+                seq_ref.push(one.pop().unwrap());
+            }
+
+            // Segmented forward order.
+            e.reset_state()?;
+            let (bat_fwd, reused_fwd) = e.eval_logits_batch(&prefix, &suffixes)?;
+            assert_eq!(bat_fwd.len(), suffixes.len());
+            assert_eq!(reused_fwd, (suffixes.len() - 1) * prefix.len());
+
+            // Segmented reverse order -> must be 0.000000 diff!
+            let (bat_rev, reused_rev) = e.eval_logits_batch(&prefix, &rev_suffixes)?;
+            assert_eq!(reused_rev, suffixes.len() * prefix.len());
+
+            let mut max_seq = 0.0f32;
+            let mut max_rev = 0.0f32;
+            let mut min_cos = 1.0f64;
+            for i in 0..suffixes.len() {
+                let ds = seq_ref[i]
+                    .iter()
+                    .zip(&bat_fwd[i])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let dr = bat_fwd[i]
+                    .iter()
+                    .zip(&bat_rev[suffixes.len() - 1 - i])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let dot: f64 = seq_ref[i].iter().zip(&bat_fwd[i]).map(|(&a, &b)| a as f64 * b as f64).sum();
+                let na = seq_ref[i].iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+                let nb = bat_fwd[i].iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+                let c = dot / (na * nb);
+                min_cos = min_cos.min(c);
+                max_seq = max_seq.max(ds);
+                max_rev = max_rev.max(dr);
+                assert_eq!(argmax(&bat_fwd[i]), argmax(&seq_ref[i]), "Dory2 ({q:?}, K={loops}) argmax mismatch on suffix {i}");
+            }
+            eprintln!(
+                "Dory2 segmented ({q:?}, K={loops}): min_cos={min_cos:.6}, max_seq_diff={max_seq:.6}, order_rev_diff={max_rev:.6}"
+            );
+            let cos_min = if q == model::dory2::Dory2Quant::Bf16 { 0.9999 } else { 0.985 };
+            assert!(min_cos > cos_min, "Dory2 ({q:?}, K={loops}) min_cos {min_cos:.6} < {cos_min}");
+            assert_eq!(max_rev, 0.0, "Dory2 ({q:?}, K={loops}) reverse-order invariance broken: {max_rev:.6}");
+
+            // Follow-up chat decode sharing prefix must match cold decode bit-exact.
+            let mut cont = prefix.clone();
+            cont.extend_from_slice(&s0);
+            let (warm_gen, _) = e.generate_stream(&cont, 8, None, &mut |_| true)?;
+            e.reset_state()?;
+            let (cold_gen, _) = e.generate_stream(&cont, 8, None, &mut |_| true)?;
+            assert_eq!(warm_gen, cold_gen, "follow-up decode after segmented eval_logits_batch diverged");
+        }
+
+        // Edge cases: Q=0, Q=1, empty prefix.
+        let (empty_res, r0) = e.eval_logits_batch(&prefix, &[])?;
+        assert!(empty_res.is_empty() && r0 == 0);
+        let (one_res, _) = e.eval_logits_batch(&prefix, &[&s0])?;
+        assert_eq!(one_res.len(), 1);
+        let (nopfx_res, r_np) = e.eval_logits_batch(&[], &[&s0, &s1])?;
+        assert_eq!(nopfx_res.len(), 2);
+        assert_eq!(r_np, 0);
     }
     Ok(())
 }

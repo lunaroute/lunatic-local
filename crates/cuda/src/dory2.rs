@@ -878,6 +878,9 @@ struct Dory2Scratch {
     sp_part: DeviceBuffer,
     gdp_state: DeviceBuffer,
     gdp_tail: DeviceBuffer,
+    /// Reusable single-layer read-only scratch for segmented `eval_logits_batch`.
+    seg_gdp_state: DeviceBuffer,
+    seg_gdp_tail: DeviceBuffer,
     kv: DeviceBuffer,
     gdp_state_stride: usize,
     gdp_tail_stride: usize,
@@ -933,6 +936,8 @@ impl Dory2Scratch {
             sp_part: alloc(D2_SPARSE_SK_MAX as usize * d * 4)?,
             gdp_state: alloc((instances * gdp_state_stride * 4).max(16))?,
             gdp_tail: alloc((instances * gdp_tail_stride * 4).max(16))?,
+            seg_gdp_state: alloc((gdp_state_stride * 4).max(16))?,
+            seg_gdp_tail: alloc((gdp_tail_stride * 4).max(16))?,
             kv,
             gdp_state_stride,
             gdp_tail_stride,
@@ -1621,6 +1626,10 @@ impl Dory2Cuda {
     /// Launch one batch of `n` tokens (`tokens` holds the ids, `pos` the start
     /// position). `head`: `0` = trunk only, `1` = full logits, `2` = `Q8P` screened argmax.
     fn launch_batch_body(&self, n: usize, head: u8) -> Result<()> {
+        self.launch_batch_body_ex(n, head, None)
+    }
+
+    fn launch_batch_body_ex(&self, n: usize, head: u8, segs: Option<&[(usize, usize)]>) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
 
@@ -1640,7 +1649,7 @@ impl Dory2Cuda {
         // 2. Input block, then `h_in = x` and `s = x`.
         let schedule = self.schedule.clone();
         let mut cursor = 0usize;
-        self.run_block(&schedule[cursor..cursor + c.n_input], None, n, &self.sc.x)?;
+        self.run_block(&schedule[cursor..cursor + c.n_input], None, n, &self.sc.x, segs)?;
         cursor += c.n_input;
         self.copy_f32(self.sc.x.ptr(), self.sc.h_in.ptr(), n * d)?;
         self.copy_f32(self.sc.x.ptr(), self.sc.s.ptr(), n * d)?;
@@ -1676,7 +1685,7 @@ impl Dory2Cuda {
                 self.launch_elem(&mut e, [n as u32, 1, 1])?;
             }
             let nr = lo.layers.len();
-            self.run_block(&schedule[cursor..cursor + nr], Some(&lo.layers), n, &self.sc.x)?;
+            self.run_block(&schedule[cursor..cursor + nr], Some(&lo.layers), n, &self.sc.x, segs)?;
             cursor += nr;
             // Loop seam: `beta = sigmoid(state_update(xl) + b) * softplus(alpha)`,
             // `s_new = s + beta * (x - s)`, `s += (exit_gate + [k == 0]) * (s_new - s)`.
@@ -1705,7 +1714,7 @@ impl Dory2Cuda {
         // 4. Output block on `x = s`.
         self.copy_f32(self.sc.s.ptr(), self.sc.x.ptr(), n * d)?;
         let no = ck.output.len();
-        self.run_block(&schedule[cursor..cursor + no], Some(&ck.output), n, &self.sc.x)?;
+        self.run_block(&schedule[cursor..cursor + no], Some(&ck.output), n, &self.sc.x, segs)?;
         cursor += no;
         debug_assert_eq!(cursor, schedule.len());
 
@@ -1918,6 +1927,7 @@ impl Dory2Cuda {
         conds: Option<&[model::dory2::LayerOff]>,
         rows: usize,
         residual: &DeviceBuffer,
+        segs: Option<&[(usize, usize)]>,
     ) -> Result<()> {
         if visits.is_empty() {
             return Ok(());
@@ -1940,7 +1950,7 @@ impl Dory2Cuda {
         for (i, &visit) in visits.iter().enumerate() {
             let cond = conds.map(|cs| &cs[i]);
             let next = visits.get(i + 1).map(|nv| (&self.weights.layers[nv.layer], conds.map(|cs| &cs[i + 1])));
-            self.run_layer_body(visit, cond, next, rows, residual)?;
+            self.run_layer_body(visit, cond, next, rows, residual, segs)?;
         }
         Ok(())
     }
@@ -1953,6 +1963,7 @@ impl Dory2Cuda {
         next: Option<(&LayerW, Option<&model::dory2::LayerOff>)>,
         rows: usize,
         residual: &DeviceBuffer,
+        segs: Option<&[(usize, usize)]>,
     ) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
@@ -2139,12 +2150,12 @@ impl Dory2Cuda {
             }
             MixerW::Attn { qkv, o } => {
                 self.launch_group(qkv, &self.sc.y, 0, rows)?;
-                self.run_attention(qkv, o, visit.slot, rows)?;
+                self.run_attention(qkv, o, visit.slot, rows, segs)?;
                 self.launch_proj(o, &self.sc.attn_o, 0, self.sc.mo.ptr(), rows)?;
             }
             MixerW::Gdp(w) => {
                 self.launch_group(&w.proj, &self.sc.y, 0, rows)?;
-                self.run_gdp(w, visit.slot, rows)?;
+                self.run_gdp(w, visit.slot, rows, segs)?;
                 self.launch_proj(&w.out, &self.sc.pre, 0, self.sc.mo.ptr(), rows)?;
             }
         }
@@ -2179,7 +2190,14 @@ impl Dory2Cuda {
         }
     }
 
-    fn run_attention(&self, qkv: &ProjGroup, o: &QscLinear, slot: usize, rows: usize) -> Result<()> {
+    fn run_attention(
+        &self,
+        qkv: &ProjGroup,
+        o: &QscLinear,
+        slot: usize,
+        rows: usize,
+        segs: Option<&[(usize, usize)]>,
+    ) -> Result<()> {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let qd = nh * hd;
@@ -2212,7 +2230,26 @@ impl Dory2Cuda {
         }
         aa.out = self.sc.attn_o.f32.ptr();
         let mut emit = true;
-        if rows == 1 {
+        if let Some(segs) = segs {
+            let q_base = aa.q;
+            let o_base = aa.out;
+            let q_stride = aa.q_stride as usize;
+            for &(seg_off, seg_len) in segs {
+                aa.rows = seg_len as i32;
+                aa.q = q_base + (seg_off * q_stride * 4) as u64;
+                aa.out = o_base + (seg_off * qd * 4) as u64;
+                aa.split_k = seg_off as i32;
+                let warps = seg_len * nh;
+                let blocks = (warps as u32).div_ceil(8);
+                unsafe {
+                    self.kernels.launch(
+                        "d2_attn_prefill",
+                        &LaunchConfig::new([blocks, 1, 1], [256, 1, 1], &self.stream),
+                        &mut aa,
+                    )?;
+                }
+            }
+        } else if rows == 1 {
             aa.split_k = self.attn_split_k;
             aa.part_o = self.sc.part_o.ptr();
             aa.part_ml = self.sc.part_ml.ptr();
@@ -2315,75 +2352,95 @@ impl Dory2Cuda {
         Ok(())
     }
 
-    fn run_gdp(&self, w: &GdpW, slot: usize, rows: usize) -> Result<()> {
+    fn run_gdp(&self, w: &GdpW, slot: usize, rows: usize, segs: Option<&[(usize, usize)]>) -> Result<()> {
         let c = &self.cfg;
         let (m, hv) = (c.gdp_householder, c.gdp_val_heads);
         let vd = hv * c.gdp_val_dim;
         let gsz = vd / c.gdp_key_heads;
         let state = self.sc.gdp_state.ptr() + (slot * self.sc.gdp_state_stride * 4) as u64;
         let tail = self.sc.gdp_tail.ptr() + (slot * self.sc.gdp_tail_stride * 4) as u64;
-        let mut ga = Dory2GdpArgs {
-            rows: rows as i32,
-            conv_dim: c.conv_dim() as i32,
-            conv_kernel: c.gdp_conv_kernel as i32,
-            householder: m as i32,
-            key_heads: c.gdp_key_heads as i32,
-            key_dim: c.gdp_key_dim as i32,
-            val_heads: hv as i32,
-            val_dim: c.gdp_val_dim as i32,
-            conv_w: w.conv_w.ptr(),
-            tail,
-            conv: self.sc.conv.ptr(),
-            ssm_a: w.ssm_a.ptr(),
-            dt_bias: w.dt_bias.ptr(),
-            decay: self.sc.decay.ptr(),
-            beta: self.sc.beta.ptr(),
-            state,
-            o: self.sc.gdp_o.ptr(),
-            ..Default::default()
-        };
-        for i in 0..6 {
-            ga.proj[i] = w.proj.part_ptr(i, 0);
-            ga.pstride[i] = w.proj.part_stride(i) as i32;
-            ga.pscale[i] = w.proj.part_scales[i];
-        }
         let cd = c.conv_dim();
-        unsafe {
-            let conv_ty = if c.gdp_conv_kernel == 4 && rows >= 32 {
-                (rows as u32).div_ceil(32)
-            } else {
-                1
+
+        let launch_seg = |seg_off: usize, seg_len: usize, st_ptr: u64, tl_ptr: u64| -> Result<()> {
+            let mut ga = Dory2GdpArgs {
+                rows: seg_len as i32,
+                conv_dim: cd as i32,
+                conv_kernel: c.gdp_conv_kernel as i32,
+                householder: m as i32,
+                key_heads: c.gdp_key_heads as i32,
+                key_dim: c.gdp_key_dim as i32,
+                val_heads: hv as i32,
+                val_dim: c.gdp_val_dim as i32,
+                conv_w: w.conv_w.ptr(),
+                tail: tl_ptr,
+                conv: self.sc.conv.ptr(),
+                ssm_a: w.ssm_a.ptr(),
+                dt_bias: w.dt_bias.ptr(),
+                decay: self.sc.decay.ptr(),
+                beta: self.sc.beta.ptr(),
+                state: st_ptr,
+                o: self.sc.gdp_o.ptr() + (seg_off * vd * 4) as u64,
+                ..Default::default()
             };
-            self.kernels.launch(
-                "d2_gdp_conv",
-                &LaunchConfig::new([(cd as u32).div_ceil(D2_BLOCK), conv_ty, 1], [D2_BLOCK, 1, 1], &self.stream),
-                &mut ga,
-            )?;
-            self.kernels.launch(
-                "d2_gdp_prep",
-                &LaunchConfig::new([rows as u32, 1, 1], [D2_BLOCK, 1, 1], &self.stream),
-                &mut ga,
-            )?;
-            if m == 3 && c.gdp_key_dim == 64 && c.gdp_val_dim == 32 {
-                if rows <= 4 {
-                    self.kernels.launch(
-                        "d2_gdp_recur_m1",
-                        &LaunchConfig::new([hv as u32, 1, 1], [512, 1, 1], &self.stream),
-                        &mut ga,
-                    )?;
-                } else {
-                    self.kernels.launch(
-                        "d2_gdp_recur_fast",
-                        &LaunchConfig::new([hv as u32, 1, 1], [256, 1, 1], &self.stream),
-                        &mut ga,
-                    )?;
-                }
-            } else {
-                let smem = ((m + 1) * c.gdp_key_dim + m * c.gdp_val_dim + m) * 4;
-                let mut lc = LaunchConfig::new([hv as u32, 1, 1], [D2_BLOCK, 1, 1], &self.stream);
-                lc.smem = smem as u32;
-                self.kernels.launch("d2_gdp_recur", &lc, &mut ga)?;
+            for i in 0..6 {
+                ga.proj[i] = w.proj.part_ptr(i, seg_off);
+                ga.pstride[i] = w.proj.part_stride(i) as i32;
+                ga.pscale[i] = w.proj.part_scales[i];
             }
+            unsafe {
+                let conv_ty = if c.gdp_conv_kernel == 4 && seg_len >= 32 {
+                    (seg_len as u32).div_ceil(32)
+                } else {
+                    1
+                };
+                self.kernels.launch(
+                    "d2_gdp_conv",
+                    &LaunchConfig::new([(cd as u32).div_ceil(D2_BLOCK), conv_ty, 1], [D2_BLOCK, 1, 1], &self.stream),
+                    &mut ga,
+                )?;
+                self.kernels.launch(
+                    "d2_gdp_prep",
+                    &LaunchConfig::new([seg_len as u32, 1, 1], [D2_BLOCK, 1, 1], &self.stream),
+                    &mut ga,
+                )?;
+                if m == 3 && c.gdp_key_dim == 64 && c.gdp_val_dim == 32 {
+                    if seg_len <= 4 {
+                        self.kernels.launch(
+                            "d2_gdp_recur_m1",
+                            &LaunchConfig::new([hv as u32, 1, 1], [512, 1, 1], &self.stream),
+                            &mut ga,
+                        )?;
+                    } else {
+                        self.kernels.launch(
+                            "d2_gdp_recur_fast",
+                            &LaunchConfig::new([hv as u32, 1, 1], [256, 1, 1], &self.stream),
+                            &mut ga,
+                        )?;
+                    }
+                } else {
+                    let smem = ((m + 1) * c.gdp_key_dim + m * c.gdp_val_dim + m) * 4;
+                    let mut lc = LaunchConfig::new([hv as u32, 1, 1], [D2_BLOCK, 1, 1], &self.stream);
+                    lc.smem = smem as u32;
+                    self.kernels.launch("d2_gdp_recur", &lc, &mut ga)?;
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(segs) = segs {
+            let st_bytes = self.sc.gdp_state_stride * 4;
+            let tl_bytes = self.sc.gdp_tail_stride * 4;
+            for &(seg_off, seg_len) in segs {
+                if st_bytes > 0 {
+                    copy_dtod_async(self.sc.seg_gdp_state.ptr(), state, st_bytes, &self.stream)?;
+                }
+                if tl_bytes > 0 {
+                    copy_dtod_async(self.sc.seg_gdp_tail.ptr(), tail, tl_bytes, &self.stream)?;
+                }
+                launch_seg(seg_off, seg_len, self.sc.seg_gdp_state.ptr(), self.sc.seg_gdp_tail.ptr())?;
+            }
+        } else {
+            launch_seg(0, rows, state, tail)?;
         }
         // `pre = RMSNorm_groups(o * silu(z)) * ssm_norm`.
         let mut e = self.elem_args(DORY2_OP_GATE_NORM, rows, vd);
@@ -2824,11 +2881,79 @@ impl Dory2Cuda {
         }
         let reused = self.prime(prefix)?;
         let slot = self.anchor_slot_of(prefix).context("primed prefix has no anchor")?;
-        for s in suffixes {
-            self.restore(slot)?;
-            self.last_prefix_hit = prefix.len();
-            out.push(self.feed(s, true)?.context("prefill produced no logits")?);
+        let eff_cap = self.chunk.min(self.ctx_cap.saturating_sub(prefix.len()));
+        if suffixes.len() < 2 || eff_cap < 2 {
+            for s in suffixes {
+                self.restore(slot)?;
+                self.last_prefix_hit = prefix.len();
+                out.push(self.feed(s, true)?.context("prefill produced no logits")?);
+            }
+            return Ok((out, reused + (suffixes.len() - 1) * prefix.len()));
+        }
+
+        // Pack independent suffixes into read-only segmented sub-batches of <= `eff_cap` tokens.
+        self.restore(slot)?;
+        self.last_prefix_hit = prefix.len();
+        let mut idx = 0usize;
+        while idx < suffixes.len() {
+            if suffixes[idx].len() > eff_cap {
+                self.restore(slot)?;
+                out.push(self.feed(suffixes[idx], true)?.context("prefill produced no logits")?);
+                self.restore(slot)?;
+                idx += 1;
+                continue;
+            }
+            let mut packed = Vec::new();
+            let mut segs = Vec::new();
+            while idx < suffixes.len() && packed.len() + suffixes[idx].len() <= eff_cap {
+                let off = packed.len();
+                packed.extend_from_slice(suffixes[idx]);
+                segs.push((off, suffixes[idx].len()));
+                idx += 1;
+            }
+            if segs.len() == 1 {
+                self.restore(slot)?;
+                out.push(self.feed(&packed, true)?.context("prefill produced no logits")?);
+                self.restore(slot)?;
+            } else {
+                out.extend(self.run_batch_segmented(&packed, &segs)?);
+            }
         }
         Ok((out, reused + (suffixes.len() - 1) * prefix.len()))
+    }
+
+    /// Read-only segmented batch pass: runs all dense GEMMs/norms/adapters once over `packed`
+    /// while isolating NoPE attention and DeltaProduct state per segment `(seg_off, seg_len)`.
+    /// Live prefix KV `[0..pos0)` and `gdp_state`/`gdp_tail` remain unmodified.
+    fn run_batch_segmented(&mut self, packed: &[u32], segs: &[(usize, usize)]) -> Result<Vec<Vec<f32>>> {
+        self.ctx.bind()?;
+        let n = packed.len();
+        let d = self.cfg.n_embd;
+        let toks: Vec<i32> = packed.iter().map(|&t| t as i32).collect();
+        self.sc.tokens.write_async(0, bytemuck::cast_slice(&toks), &self.stream)?;
+        self.sc.pos.write_async(0, &(self.history.len() as i32).to_le_bytes(), &self.stream)?;
+        self.launch_batch_body_ex(n, 0, Some(segs))?;
+
+        let out_w = &self.weights.output;
+        let mut results = Vec::with_capacity(segs.len());
+        for &(seg_off, seg_len) in segs {
+            let last = ((seg_off + seg_len - 1) * d * 4) as u64;
+            let mut e = self.elem_args(DORY2_OP_NORM, 1, d);
+            e.x = self.sc.x.ptr() + last;
+            e.w = self.weights.output_norm.ptr();
+            (e.out, e.out_bf16, e.out_q8, e.out_ds) = self.emit_ptrs(
+                &self.sc.hn,
+                self.lin_uses_f32x(out_w, 1),
+                self.lin_needs_bf16(out_w, 1),
+                self.lin_needs_q8(out_w, 1),
+            );
+            self.launch_elem(&mut e, [1, 1, 1])?;
+            self.launch_proj(out_w, &self.sc.hn, 0, self.sc.logits.ptr(), 1)?;
+            self.stream.synchronize()?;
+            let mut logits = vec![0f32; self.cfg.n_vocab];
+            self.sc.logits.read(0, bytemuck::cast_slice_mut(&mut logits))?;
+            results.push(logits);
+        }
+        Ok(results)
     }
 }
