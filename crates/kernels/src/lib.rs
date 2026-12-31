@@ -758,13 +758,16 @@ pub fn matvec_with_metal_tiles(
     gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
     hy_mt3: bool,
 ) -> Result<(Pipe, MatvecMeta)> {
-    matvec_with_metal_tiles_opts(gpu, sc, plan, x, q8, sa, out, hy_mt3, hy_mt3)
+    matvec_with_metal_tiles_opts(gpu, sc, plan, x, q8, sa, out, hy_mt3, hy_mt3, false)
 }
 
+/// `prefer_one_row` gives the K-quant matvec (`gemv_kq`) one output row per
+/// simdgroup instead of two. The threadgroups are then twice as many and half as
+/// long, so less of a matvec drains before the next dependent dispatch starts.
 #[allow(clippy::too_many_arguments)]
 pub fn matvec_with_metal_tiles_opts(
     gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
-    hy_mt3: bool, allow_metal_2row: bool,
+    hy_mt3: bool, allow_metal_2row: bool, prefer_one_row: bool,
 ) -> Result<(Pipe, MatvecMeta)> {
     let e = sc
         .tensor(&plan.name)
@@ -802,6 +805,7 @@ pub fn matvec_with_metal_tiles_opts(
         let hy_q6_512 = cfg!(target_os = "macos") && hy_mt3 && matches!(k, 2048 | 6144) && fmt == 7;
         let nb1_q6 = cfg!(target_os = "macos") && allow_metal_2row && fmt == 7 && k == 256;
         let two_rows = cfg!(target_os = "macos")
+            && !prefer_one_row
             && ((hy_mt3 && matches!(k, 2048 | 6144) && fmt == 5)
                 || (allow_metal_2row && matches!(fmt, 5 | 6) && plan.rows >= 512 && k % 256 == 0));
         let spec5 = if nb1_q6 {
@@ -850,6 +854,7 @@ pub fn matvec_with_metal_tiles_opts(
             };
             let nb1_q6 = cfg!(target_os = "macos") && allow_metal_2row && fmt == 7 && k == 256;
             let two_rows = cfg!(target_os = "macos")
+                && !prefer_one_row
                 && allow_metal_2row
                 && matches!(fmt, 5 | 6)
                 && plan.rows >= 512
