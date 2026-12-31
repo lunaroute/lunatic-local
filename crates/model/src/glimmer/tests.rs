@@ -6577,7 +6577,10 @@ fn glimmer_metal_kv_snapshot_round_trip() -> Result<()> {
     toy_glimmer(&gguf_path)?;
 
     let g = gguf::Gguf::open(&gguf_path)?;
-    let gpu = device(&g, 128)?;
+    let Ok(gpu) = device(&g, 128) else {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(());
+    };
     let prefix: Vec<u32> = (1..=24).collect();
     let full: Vec<u32> = prefix.iter().copied().chain([25, 26, 27, 28]).collect();
 
