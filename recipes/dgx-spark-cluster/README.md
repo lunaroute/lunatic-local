@@ -8,33 +8,104 @@ Verified on **`sparky1` + `sparky2`** (`2× NVIDIA DGX Spark`, `2× GB10` `sm_12
 
 ## 1. Hardware, Link & Verified RDMA Microbenchmarks
 
-Measured directly between `sparky1` and `sparky2` (200GbE direct QSFP DAC, ConnectX-7 `rocep1s0f1` + `roceP2p1s0f1`, Ethernet MTU `1500` / RoCEv2 `active_mtu = 1024`, `cuMemHostAlloc` direct UMA MR):
+Measured directly between `sparky1` and `sparky2` (200GbE direct QSFP DAC, ConnectX-7 `rocep1s0f1` + `roceP2p1s0f1`, `cuMemHostAlloc` direct UMA MR):
 
-| Benchmark | Measured Result | Notes |
-|---|---:|---|
-| Raw `ib_write_lat` | **`1.48 µs`** typical (`1.59 µs` p99.9) | Direct QSFP DAC RoCEv2 RC QP |
-| Raw dual-rail `ib_write_bw` | **`185.2 Gbps`** (`92.58 + 92.57 Gbps`) | Aggregate across both ConnectX-7 rails |
-| CUDA-Graphed `M=1` 8 KiB AllReduce | **`7.14 µs`** median (`7.08 µs` min) | Single-rail direct GPU-flag write |
-| 4 MiB dual-rail AllReduce | **`17.18 GB/s`** unidir / **`34.36 GB/s`** bidir | `1.58×` over single-rail (`10.89 GB/s`) |
-| `RdmaMailbox` 16 B one-way | **`2.42 µs`** | Inline RDMA per-token & speculative lockstep sync |
+| Benchmark | MTU 1500 (`active_mtu 1024`) | MTU 9000 (`active_mtu 4096`) | Notes |
+|---|---:|---:|---|
+| Raw `ib_write_lat` (2 B / 8 KiB) | `1.48 µs` (2 B, p99.9 `1.59 µs`) | **`3.45 µs`** (8 KiB, p99 `3.55 µs`) | Direct QSFP DAC RoCEv2 RC QP |
+| Raw dual-rail `ib_write_bw` (64 KiB) | `185.2 Gbps` (`92.58 × 2`) | **`196.04 Gbps`** (`98.02 × 2`, **+5.9%**) | Aggregate across both ConnectX-7 rails (98% of 200GbE line rate) |
+| CUDA-Graphed `M=1` 8 KiB AllReduce | **`7.14 µs`** median (`7.08 µs` min) | — | Single-rail direct GPU-flag write |
+| 4 MiB dual-rail AllReduce | **`17.18 GB/s`** unidir / **`34.36 GB/s`** bidir | — | `1.58×` over single-rail (`10.89 GB/s`) |
+| `RdmaMailbox` 16 B one-way | **`2.42 µs`** | — | Inline RDMA per-token & speculative lockstep sync |
 
 ---
 
 ## 2. Cluster Prerequisites & Setup
 
-### 2.1 Direct QSFP RoCEv2 Link & Networking
-1. Connect `sparky1` and `sparky2` with a 200GbE QSFP DAC cable and assign static point-to-point IPv4 addresses on dedicated `/24` subnets per rail (e.g. `192.168.100.10/24` + `192.168.101.10/24` on `sparky1`, `192.168.100.11/24` + `192.168.101.11/24` on `sparky2`) so both ConnectX-7 rails expose active IPv4-mapped RoCEv2 GIDs (`rocep1s0f1` + `roceP2p1s0f1`).
-2. Confirm both ports report `state: 4: ACTIVE` and `200 Gb/sec (4X HDR)`:
+### 2.1 Direct QSFP RoCEv2 Link, Jumbo Frames (`mtu: 9000`) & Power-Drain Gotcha
+
+1. **Plug one 200GbE QSFP DAC cable** into the same rear QSFP port on both Sparks (pull-tab facing up; e.g. right port → `enp1s0f1np1` + `enP2p1s0f1np1`). A single cable already saturates both PCIe Gen5 ×4 paths from the GB10 SoC to ConnectX-7 (`~196 Gbps` aggregate); a second cable does not double 2-node bandwidth.
+2. **Assign static IPs + Jumbo Frames (`mtu: 9000`)** on both nodes so ConnectX-7 negotiates **RoCEv2 `active_mtu = 4096`** (`lunatic-local` auto-detects `active_mtu` with zero code changes, cutting packet count 4× and boosting raw wire throughput from `185.2` to `196.04 Gbps`):
+
+   On **`sparky1`** (drop any NetworkManager auto-DHCP profiles on `enp1s0f1np1` / `enP2p1s0f1np1` first if present):
    ```bash
-   for d in /sys/class/infiniband/*; do
-     echo "$d: $(cat "$d/ports/1/state") · $(cat "$d/ports/1/rate")"
-   done
+   sudo tee /etc/netplan/40-cx7.yaml >/dev/null <<'EOF'
+   network:
+     version: 2
+     renderer: NetworkManager
+     ethernets:
+       enp1s0f1np1:
+         addresses: [192.168.100.10/24]
+         dhcp4: no
+         mtu: 9000
+       enP2p1s0f1np1:
+         addresses: [192.168.101.10/24]
+         dhcp4: no
+         mtu: 9000
+   EOF
+   sudo chmod 600 /etc/netplan/40-cx7.yaml && sudo netplan apply
    ```
-3. Configure passwordless SSH from Rank 0 (`sparky1`) to Rank 1 (`sparky2`) and verify batch mode works:
+
+   On **`sparky2`** (use `.11` addresses):
    ```bash
-   ssh -o BatchMode=yes sparky2 hostname
+   sudo tee /etc/netplan/40-cx7.yaml >/dev/null <<'EOF'
+   network:
+     version: 2
+     renderer: NetworkManager
+     ethernets:
+       enp1s0f1np1:
+         addresses: [192.168.100.11/24]
+         dhcp4: no
+         mtu: 9000
+       enP2p1s0f1np1:
+         addresses: [192.168.101.11/24]
+         dhcp4: no
+         mtu: 9000
+   EOF
+   sudo chmod 600 /etc/netplan/40-cx7.yaml && sudo netplan apply
    ```
-4. **Power & cooling:** Keep each DGX Spark on its own dedicated AC power brick with unobstructed intake/exhaust airflow. Sustained two-node `TP=2` prefill plus dual-rail 200GbE ConnectX-7 traffic exercises full SoC + NIC power envelopes on both nodes simultaneously; avoid under-rated power strips or stacked chassis that trap exhaust heat.
+
+   Add both hostnames to `/etc/hosts` on **both** nodes so `sparky1` / `sparky2` resolve directly over the 200GbE link (not Wi-Fi/Tailscale):
+   ```bash
+   printf '192.168.100.10 sparky1\n192.168.100.11 sparky2\n' | sudo tee -a /etc/hosts
+   ```
+
+3. **Verify `ACTIVE`, `200 Gb/sec`, and `active_mtu: 4096 (5)` on BOTH nodes:**
+   ```bash
+   ibdev2netdev
+   ibv_devinfo -d rocep1s0f1 | grep -E 'state:|active_mtu:'
+   ibv_devinfo -d roceP2p1s0f1 | grep -E 'state:|active_mtu:'
+   ```
+   Confirm `ping -c3 192.168.100.11 && ping -c3 192.168.101.11` pass from `sparky1`.
+
+4. **Known DGX Spark hot-plug bug (`~13 Gbps` cap → full AC power drain fix):**
+   - If you plug in the QSFP cable while the Sparks are powered on, `ethtool` reports `200000Mb/s` with zero errors, yet actual `ib_write_bw` / TCP throughput caps at **~13 Gbps per interface (~26 Gbps total)**, and a soft `reboot` often does **not** clear it.
+   - **Fix:** Leave the QSFP cable plugged in, run `sudo poweroff` on **both** Sparks, **unplug both AC power cords for 60 seconds**, plug back in, and boot. Never replug the QSFP cable hot afterward.
+   - **Verify full line rate (`>= 184 Gbps` aggregate, expect `~196 Gbps` at MTU 9000):**
+     ```bash
+     # From sparky1 (after passwordless SSH below):
+     ssh sparky2 'ib_write_bw -d rocep1s0f1 -F --report_gbits -q 4 -D 5 -p 19211 >/dev/null 2>&1 & \
+                  ib_write_bw -d roceP2p1s0f1 -F --report_gbits -q 4 -D 5 -p 19212 >/dev/null 2>&1 & wait' &
+     sleep 1.5
+     ib_write_bw -d rocep1s0f1 -F --report_gbits -q 4 -D 5 -p 19211 192.168.100.11 | grep -A1 '^ #bytes' &
+     ib_write_bw -d roceP2p1s0f1 -F --report_gbits -q 4 -D 5 -p 19212 192.168.101.11 | grep -A1 '^ #bytes' &
+     wait
+     ```
+
+5. **Configure bidirectional passwordless SSH** (same username on both Sparks):
+   ```bash
+   # On each node:
+   [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ''
+   cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+   # On sparky1:
+   ssh-copy-id -i ~/.ssh/id_ed25519.pub "$USER@192.168.100.11"
+   # On sparky2:
+   ssh-copy-id -i ~/.ssh/id_ed25519.pub "$USER@192.168.100.10"
+   # Verify both directions:
+   ssh -o BatchMode=yes sparky2 'ssh -o BatchMode=yes sparky1 hostname'
+   ```
+
+6. **Power & cooling:** Keep each DGX Spark on its own dedicated AC power brick with unobstructed intake/exhaust airflow. Sustained two-node `TP=2` prefill plus dual-rail 200GbE ConnectX-7 traffic exercises full SoC + NIC power envelopes on both nodes simultaneously; avoid under-rated power strips or stacked chassis that trap exhaust heat.
 
 ### 2.2 Build & Sync Binaries and Checkpoints
 1. Build release CUDA binaries on `sparky1` (`crates/cuda/build.rs` auto-targets `sm_121a` on ARM64 Linux) and sync to the identical path on `sparky2` (or set `LUNATIC_PEER_BIN` to the remote path):
@@ -99,6 +170,9 @@ All `TP=2` CUDA benchmark runners accept `--peer <host[:port]>` (implying `--tp 
   - `LUNATIC_PEER_BIN=<path>` — override the remote `lunatic-local` binary path when `sparky2` uses a different path.
   - `LUNATIC_PEER_DEVICE=<ordinal>` — CUDA device ordinal on Rank 1 (default `0`).
   - `LUNATIC_RDMA_DEVS=dev0,dev1` / `LUNATIC_RDMA_GID_IDX=N` — override automatic RoCEv2 rail or GID selection.
+  - `LUNATIC_RDMA_PIN_CPU=<cpu|-1>` — `RdmaProxy` automatically pins to the last highest-frequency Cortex-X925 P-core (CPU `19` on GB10, avoiding the 2.8 GHz A725 E-cores); set `-1`/`off` to disable or pass an explicit CPU index.
+  - `LUNATIC_RDMA_FP8=1` — opt-in FP8 AllReduce packing on `Tp2Comm` engines (auto-synchronized from Rank 0 to Rank 1 via `RdmaRingHandshake`). **Keep default exact BF16 (`0`) on GB10:** `tp2_push_sum_bf16` uses coalesced 16 B `uint4` writes (`pp4096 = 4,464 tok/s`), whereas `tp2_push_sum_fp8` does narrow 2 B writes into L2-bypassing `cuMemHostAlloc` memory (`pp4096 = 3,051 tok/s`, though `24/24` parity holds).
+  - `LUNATIC_RDMA_DUAL_MIN_BYTES=<N>` — byte threshold for dual-rail 50/50 striping (default `32768`).
 - **Peer crash lifecycle:** If Rank 1 dies or the TCP/RDMA link drops mid-request, `RdmaProxy` writes `u64::MAX` into `rx_flags` to unblock any spinning GPU collective within `< 50 ms`, fails the in-flight request, and `serve` exits non-zero (matching `exit_if_device_lost`) instead of wedging.
 
 ---
@@ -160,12 +234,12 @@ Validate before launching:
 
 | Model & Checkpoint | Config | Prefill | Plain Decode | Speculative Decode | Speedup vs 1× Spark & Parity |
 |---|---|---:|---:|---:|---|
-| **`Qwen4-35B-A3B-UD-IQ4_XS`** (GGUF) | `--ctx 8192` | `pp1024`: **`4,475.1 tok/s`** (vs `3,463.6`, **`1.29×`**) | `tg128`: **`119.9 tok/s`** (vs `78.5`, **`1.53×`**) | MTP: **`172.6 tok/s`** (vs `116.1`, **`1.49×`**)<br>DFlash-2 prose / math / python / JSON: **`135.5 / 299.2 / 364.3 / 381.8 tok/s`** (vs `92.2 / 180.9 / 246.1 / 246.2`, **`1.47–1.65×`**) | `24/24` `llama.cpp` parity on plain `tg128` |
+| **`Qwen4-35B-A3B-UD-IQ4_XS`** (GGUF) | `--ctx 8192` | `pp1024`: **`4,475.1 tok/s`** (`1.29×` vs `3,463.6`)<br>`pp4096` (MTU 9000): **`4,463.7 tok/s`** | `tg128`: **`119.9 tok/s`** (vs `78.5`, **`1.53×`**) | MTP: **`172.6 tok/s`** (vs `116.1`, **`1.49×`**)<br>DFlash-2 prose / math / python / JSON: **`135.5 / 299.2 / 364.3 / 381.8 tok/s`** (vs `92.2 / 180.9 / 246.1 / 246.2`, **`1.47–1.65×`**) | `24/24` `llama.cpp` parity on plain `tg128` |
 | **`Qwen4-35B-A3B-NVFP4`** (HF + DFlash-2) | HTTP `serve --peer sparky2` | — | — | **`107.3 tok/s`** E2E HTTP | `/v1/systemone` `0.9998`; clean `SIGTERM` worker reap |
 | **`Qwen3.5-4B-Q8_0`** (GGUF + ext MTP + DFlash) | `TP=2` `--peer sparky2` | — | — | MTP: **`134.5–143.9 tok/s`** (`1.51×` vs 1-Spark)<br>DFlash: **`250.1–341.2 tok/s`** | MTP `64/64 × 3` exact |
 | **`Qwen3.6-35B-A3B-NVFP4`** (HF) | `TP=2` `--peer sparky2`, `8K` NIAH | `8K` NIAH: **`2,242.6 tok/s`** | — | MTP: **`181.6–194.2 tok/s`** (`1.60×` vs 1-Spark)<br>`8K` NIAH decode: **`175.8 tok/s`** | MTP `64/64 × 3` exact; `8K` NIAH **PASS** |
 | **`Flint-v1.1-NVFP4`** (GGUF + `Flint-DFlash2`) | `TP=2` `--peer sparky2` | `pp2048`: **`6,907 tok/s`** | **`163–165 tok/s`** | `Flint-DFlash2` JSON: **`240.0 tok/s`** | `Flint-DFlash2` `128/128 × 3` exact |
-| **`Muse-Glimmer-1.5-30B-NVFP4`** (HF + `DFlash-2`) | `TP=2` `--peer sparky2` | `PP2048`: **`4,131 tok/s`** | `tg128`: **`28.77 tok/s`** (vs `14.77`, **`1.95×`**) | `DFlash-2` Tree-32 `tg128`: **`97.30 tok/s`** | `16/16` & `32/32` verify exact (`63/64` at `M=64`) |
+| **`Muse-Glimmer-1.5-30B-NVFP4`** (HF + `DFlash-2`) | `TP=2` `--peer sparky2` (MTU 9000) | `PP2048`: **`4,445.5 tok/s`**<br>68-tok TTFT: **`55.3 ms`** (vs `87.3 ms`, **`1.58×`**) | `tg128`: **`28.77 tok/s`** (vs `14.77`, **`1.95×`**) | `DFlash-2` Tree-32 `tg128`: **`97.3 tok/s`** (vs `54.7`, **`1.78×`**)<br>`DFlash-2` Tree-32 `tg512`: **`146.0 tok/s`** (vs `82.1`, **`1.78×`**; `143.9` E2E) | `16/16` & `32/32` verify exact (`63/64` at `M=64`) |
 
 ### 5.2 Model Family Coverage & Verification Honesty
 
