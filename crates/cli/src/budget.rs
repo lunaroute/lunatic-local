@@ -289,13 +289,15 @@ pub fn report_gguf_tp_backend_with_family(
             warn: total_gib > limit_gib * MARGIN,
         });
     }
-    if model::nemotron_decision::is_nemotron_decision_gguf(g) {
-        // Bidirectional encoder has zero autoregressive KV cache / recurrent SSM state.
-        // `token_embd.weight` is row-gathered on host and only `cfg.labels` rows of `output.weight`
-        // are retained on CPU; GPU buffers hold the transformer layers + transient batch workspace.
+    if model::nemotron_decision::is_nemotron_decision_gguf(g)
+        || model::pplx_decider::is_pplx_decider_v4_gguf(g)
+    {
+        // Pure decision encoders have zero autoregressive KV cache / persistent recurrent state.
+        // `token_embd.weight` is row-gathered on host and only readout rows (`readout.weight` or
+        // label rows of `output.weight`) are retained on CPU; GPU buffers hold the trunk + scratch.
         let mut gpu_weights = 0u64;
         for t in &g.tensors {
-            if t.name == "token_embd.weight" || t.name == "output.weight" {
+            if t.name == "token_embd.weight" || t.name == "output.weight" || t.name == "readout.weight" {
                 continue;
             }
             gpu_weights += t.nbytes;
@@ -1059,6 +1061,28 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
     assert_eq!(b_nd.state_gib, 0.0);
     assert!(b_nd.total_gib > 0.0);
     assert!(!b_nd.warn);
+
+    // 2b. Synthetic `qwen35` pplx-decider-v4 GGUF (zero KV and zero recurrent state).
+    let px_path = tmp.path().join("synth-pplx-decider.gguf");
+    let mut kv_px = Vec::new();
+    put_kv_str(&mut kv_px, "general.architecture", "qwen35");
+    put_kv_str(&mut kv_px, "qwen35.decision.type", "pplx-decider-v4");
+    write_synth_budget_gguf(
+        &px_path,
+        &kv_px,
+        2,
+        &[
+            ("token_embd.weight", &[64, 32]),
+            ("blk.0.attn_qkv.weight", &[64, 64]),
+            ("readout.weight", &[64, 8]),
+        ],
+    );
+    let g_px = Gguf::open(&px_path).unwrap();
+    let b_px = report_gguf(&g_px, 8192, 1, 100.0).unwrap();
+    assert_eq!(b_px.kv_gib, 0.0);
+    assert_eq!(b_px.state_gib, 0.0);
+    assert!(b_px.total_gib > 0.0);
+    assert!(!b_px.warn);
 
     // 3. Synthetic 52-layer `muse-glimmer` GGUF: `Hparams::from_model` must count only the 13 global layers!
     let gl_path = tmp.path().join("synth-glimmer.gguf");

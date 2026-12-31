@@ -410,6 +410,44 @@ fn main() -> Result<()> {
                     );
                     return Ok(());
                 }
+                if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(model) {
+                    let ctx = flag("--ctx", 32768) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(slots == 1, "pplx-decider-v4 supports only 1 slot (got --slots {slots})");
+                    let quant = if let Some(q) = flag_str("--quant") {
+                        model::pplx_decider_hf::PplxDeciderQuant::parse(&q)?
+                    } else if bf16 {
+                        model::pplx_decider_hf::PplxDeciderQuant::Bf16
+                    } else {
+                        model::pplx_decider_hf::PplxDeciderQuant::from_env()?
+                    };
+                    let sum = model::pplx_decider_hf::inspect_pplx_decider_v4_hf_dir(model)?;
+                    let w_gib = sum.estimated_weight_bytes(quant) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let v_gib = sum.vision_bytes_bf16 as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let scratch_gib = 0.50;
+                    println!(
+                        "pplx-decider-v4 (HF dir): {}\n  layers={} hidden={} ff={} heads={}/{} hd={} ctx_limit={} codes={} temp={:.6}\n  vision={} (max_pixels={}, ~{:.2} GiB lazy)\n  quant={} weights={:.2} GiB kv=0.00 GiB scratch={:.2} GiB total={:.2} GiB (at --ctx {})",
+                        model.display(),
+                        sum.n_layer,
+                        sum.n_embd,
+                        sum.n_ff,
+                        sum.n_head,
+                        sum.n_kv,
+                        sum.head_dim,
+                        sum.ctx_len,
+                        sum.n_codes,
+                        sum.temperature,
+                        sum.has_vision,
+                        sum.max_pixels,
+                        v_gib,
+                        quant.suffix(),
+                        w_gib,
+                        scratch_gib,
+                        w_gib + scratch_gib,
+                        ctx.min(sum.ctx_len as usize),
+                    );
+                    return Ok(());
+                }
                 if model::dory2_hf::is_dory2_hf_dir(model) {
                     let ctx = flag("--ctx", 8192) as usize;
                     let slots = flag("--slots", 1) as usize;
@@ -1198,7 +1236,8 @@ fn main() -> Result<()> {
             }
             if let Some(q) = flag_str("--quant") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
-                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", q) };
+                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
+                unsafe { std::env::set_var("LUNATIC_PPLX_QUANT", &q) };
             }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");

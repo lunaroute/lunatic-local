@@ -333,6 +333,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "neutrino2" && (opts.slots != 1 || !(1..=131_072).contains(&opts.ctx)) {
                     continue;
                 }
+                if model.arch == "pplx-decider-v4" && (opts.slots != 1 || !(1..=262_144).contains(&opts.ctx)) {
+                    continue;
+                }
                 for quant in model.quants {
                     if !quant.hardware_ids.contains(&target_id) {
                         continue;

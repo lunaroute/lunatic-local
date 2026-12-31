@@ -628,6 +628,18 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                 trained_ctx,
             }));
         }
+        if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(path) {
+            let trained_ctx = std::fs::read_to_string(path.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.pointer("/text_config/max_position_embeddings")
+                        .or_else(|| v.get("max_position_embeddings"))
+                        .and_then(|x| x.as_u64())
+                })
+                .unwrap_or(262_144) as u32;
+            return Ok(Facts::Decision { trained_ctx });
+        }
         if let Some((kind, trained_ctx)) = inspect_hf_dir(path, &field)? {
             let (dialect, is_qwen4, supports_tools) = match kind {
                 HfKind::Qwen4 => (serve::ModelDialect::Qwen, true, true),
@@ -655,6 +667,15 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
     match arch.as_str() {
         "mistral3" if meta.get_str("mistral3.decision.type") == Some("nvidia-nemotron-decision") => {
             Ok(Facts::Decision { trained_ctx: meta.get_u32("mistral3.context_length").unwrap_or(131_072) })
+        }
+        "qwen35"
+            if meta.get_str("qwen35.decision.type") == Some("pplx-decider-v4")
+                || (meta.get_bool("qwen35.attention.causal") == Some(false)
+                    && meta
+                        .get_str("qwen35.decision.type")
+                        .is_some_and(|s| s.starts_with("pplx-decider"))) =>
+        {
+            Ok(Facts::Decision { trained_ctx: meta.get_u32("qwen35.context_length").unwrap_or(262_144) })
         }
         "qwen4exp" | "qwen4" => {
             let trained_ctx = meta
@@ -1757,6 +1778,46 @@ groups:
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("--peer") && err.contains(expect), "{name}: unexpected error {err}");
+        }
+    }
+
+    #[test]
+    fn pplx_decider_v4_gguf_and_hf_dir_resolve_as_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_p = dir.path().join("pplx-v4.gguf");
+        fixtures::write_gguf(
+            &gguf_p,
+            &[
+                ("general.architecture", fixtures::GgufVal::Str("qwen35")),
+                ("qwen35.decision.type", fixtures::GgufVal::Str("pplx-decider-v4")),
+                ("qwen35.context_length", fixtures::GgufVal::U32(262_144)),
+            ],
+        );
+
+        let hf_dir = dir.path().join("pplx-v4-hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+        std::fs::write(
+            hf_dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","text_config":{"max_position_embeddings":262144}}"#,
+        )
+        .unwrap();
+        std::fs::write(hf_dir.join("decision_config.json"), r#"{"temperature":1.226388}"#).unwrap();
+        std::fs::write(
+            hf_dir.join("joint_config.json"),
+            r#"{"version":4,"template":"joint-chunked-readout-v1"}"#,
+        )
+        .unwrap();
+        std::fs::write(hf_dir.join("readout.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+
+        let yaml = format!(
+            "models:\n  p_gguf: {{path: {}}}\n  p_hf: {{path: {}, args: [\"--quant\", \"q8_0\"]}}\ngroups:\n  g: {{models: [p_gguf, p_hf]}}\n",
+            gguf_p.display(),
+            hf_dir.display()
+        );
+        let reg = inspect_yaml(dir.path(), &yaml, host(true, &[], None)).unwrap();
+        for id in ["p_gguf", "p_hf"] {
+            let surfaces = reg.entries[id].cold["surfaces"].as_array().unwrap();
+            assert_eq!(surfaces, &vec![serde_json::json!("decisions"), serde_json::json!("systemone")]);
         }
     }
 }
