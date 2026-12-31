@@ -32,22 +32,31 @@ K-quant / XMX-Q8 prefill GEMM uses the shared
 128-token tile above 64 tokens plus the token-tile-major grid (`LUNATIC_HY_Q8_XMX=0`,
 `LUNATIC_HY_PF_T128=0`, `LUNATIC_HY_PF_SWAP=0` opt out).
 
+`ffn_down` (`Q6_K`) now runs its own XMX kernel, `gemm_kq_q6k_xmx.comp` (`LUNATIC_Q6K_XMX=0`
+keeps dp4a `gemm_kq`): Q6_K has per-16-element scales while the XMX mma spans K = 32, so each
+32-block does two mma of the unmasked weight matrix against masked activation tiles
+(`[a_lo16, 0]` and `[0, a_hi16]`) and scales each int32 result by its own `d * sc` (same
+`(p·d_lo + q·d_hi)·sa` form as the dp4a kernel; codes are sign-extended 6-bit, no min term).
+Kernel A/B (`gemm_kq_q6k_xmx_vs_dp4a_bench`, `rel diff 9.4e-7` vs dp4a):
+`2048×6144×512` 3.2–4.1 → 1.3–1.6 ms (**2.0–3.2×**), `2048×6144×256` 1.8–2.0×,
+`2048×6144×96` 1.9–2.0×, `6144×2048×512` 1.4–2.2× (`t64` / `t128`, token-tile-major grid).
+
 Measured on the same Framework 13 Pro / Arc B390, `serve --ctx 4096 --slots 1 --no-mmproj`,
 fresh (non-cached) translation prompts, `max_tokens: 1`, medians of 3 after 1 warmup, paired server
 restarts:
 
-| Prompt tokens | Baseline (`Q8_XMX=0`, `T128=0`, `SWAP=0`) | Grid swap only | Defaults (all on) |
+| Prompt tokens | Baseline (`Q8_XMX=0`, `T128=0`, `SWAP=0`, `Q6K_XMX=0`) | Q8 XMX + t128 + swap | + Q6_K XMX (defaults) |
 |---:|---:|---:|---:|
-| 429 | 171–172 ms | 170 ms | **154 ms** (**1.11×**) |
-| 1,661 | 675–676 ms | 664 ms | **602–619 ms** (**1.10×**) |
+| 429 | 171–172 ms | 154 ms | **119–120 ms** (**1.43–1.44×**) |
+| 1,661 | 675–676 ms | 602–619 ms | **460–461 ms** (**1.47×**) |
 
-A 121-character French translation (32 greedy tokens) is byte-identical (`md5 11bdf6eb…`).
-`cargo test --release --locked --features vulkan -p serve --lib hunyuan_vulkan_translation -- --ignored`
-passes with the new path (`cos 0.999746`, top ID `628`). `LUNATIC_HY_FP16_MM=1` (all-weights
-`qwen4_mm` F16 XMX) measures the same total time (618 ms at 1,661 tokens), so the mixed int8 path
-stays the default. Remaining prefill headroom: `ffn_down` `Q6_K` (~25 % of prefill GEMM FLOPs)
-still runs dp4a `gemm_kq`; `gemm_kq_xmx` only folds per-32-block scales, while Q6_K has per-16-block
-scales (a masked-half two-mma variant is the next lever).
+A 121-character French translation (32 greedy tokens) is byte-identical (`md5 11bdf6eb…`) across
+all settings. `cargo test --release --locked --features vulkan -p serve --lib
+hunyuan_vulkan_translation -- --ignored` passes (`cos 0.999748`, top ID `628`).
+`LUNATIC_HY_FP16_MM=1` (all-weights `qwen4_mm` F16 XMX) measured the same total as the mixed
+int8 path before Q6_K XMX (618 vs 614 ms at 1,661 tokens), so the mixed int8 path stays the
+default. Remaining headroom: Q6_K pays 2 mma per 32-block (~9 TF/s vs ~15–16 TF/s for Q4_K);
+attention + norms/rope and the Q4_K gate/up GEMMs now dominate.
 
 ## Reproduce
 

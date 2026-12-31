@@ -2,7 +2,7 @@ const OWNED: &[&str] = &[
     "gemv", "gemv_l4t", "gemv_iq3", "elementwise", "deltarule", "attn", "gemv_kq",
     "gemv_q8", "gemv_nvfp4_id", "gemv_id_misc", "ink_ops", "ink_attn", "ink_attn_prefill",
     "ink_attn_prefill_wmma", "ink_kv_prep", "dspark_ops", "gemm_f32", "gemm_q8", "gemm_q8_wmma",
-    "gemm_kq", "gemm_kq_wmma", "gemm_kq_xmx", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
+    "gemm_kq", "gemm_kq_wmma", "gemm_kq_xmx", "gemm_kq_q6k_xmx", "gemm_nvfp4_moe", "gemm_nvfp4_moe_wmma", "gemm_misc_moe", "gemm_misc_moe_wmma",
     "qwen4_ops", "qwen4_gdn", "qwen4_qsa", "qwen4_mm", "qwen4_moe_mm",
     "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
     "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
@@ -65,6 +65,7 @@ fn main() {
         ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
         ("gemm_kq_xmx", "t128", &["-DXMX_T128=1"]),
+        ("gemm_kq_q6k_xmx", "t128", &["-DXMX_T128=1"]),
         ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
         ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
         ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),
@@ -288,7 +289,7 @@ fn main() {
         }
     }
     // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` / `kernels::nemotron_h` (`use_w32` is false on Metal), and the Intel XMX 128-token `gemm_kq_xmx` variant (`pipe_gemm_kq_xmx_t128` returns None without `coop_mat_i8_xmx`).
-    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma", "pee_attn_d128_wmma", "gemm_kq_xmx_t128"] {
+    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma", "pee_attn_d128_wmma", "gemm_kq_xmx_t128", "gemm_kq_q6k_xmx_t128"] {
         let p = format!("{out}/{w}.spv");
         if !std::path::Path::new(&p).exists() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));

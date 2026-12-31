@@ -15,6 +15,8 @@ pub const GEMM_KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq
 pub const GEMM_KQ_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_wmma.spv"));
 pub const GEMM_KQ_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx.spv"));
 pub const GEMM_KQ_XMX_T128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx_t128.spv"));
+pub const GEMM_KQ_Q6K_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_q6k_xmx.spv"));
+pub const GEMM_KQ_Q6K_XMX_T128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_q6k_xmx_t128.spv"));
 pub const GEMM_NVFP4_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe.spv"));
 pub const GEMM_NVFP4_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe_wmma.spv"));
 pub const GEMM_MISC_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe.spv"));
@@ -332,9 +334,14 @@ pub fn pipe_gemm_kq(
         quant::Canonical::Iq4Xs => (8, 128, 8),
         other => anyhow::bail!("pipe_gemm_kq: unsupported format {other:?}"),
     };
+    // Q6_K on Intel Xe: the XMX kernel with masked per-16-sub-block mma (`gemm_kq_q6k_xmx.comp`).
+    if canon == quant::Canonical::Q6K && q6k_xmx_enabled(gpu) {
+        return pipe_gemm_kq_q6k_xmx(gpu, codes, params, q8, sa, out, false);
+    }
     // Q8_0 (FORMAT 0) and IQ4_XS (FORMAT 8) exist only in the int8 cooperative-matrix kernels:
     // Wave32 WMMA (RDNA 3/3.5) or XMX 8x16x32 (Intel Xe2/Xe3). Q4_K / Q5_K also run on Intel XMX
-    // (affine per 32-block); Q2_K/Q3_K/Q6_K have per-16-block scales and stay on the dp4a kernel.
+    // (affine per 32-block); Q6_K runs the masked-activation `gemm_kq_q6k_xmx.comp` there, and
+    // Q2_K/Q3_K have per-16-block scales and stay on the dp4a kernel.
     anyhow::ensure!(
         !matches!(canon, quant::Canonical::Q8 | quant::Canonical::Iq4Xs)
             || gpu.coop_mat_i8_rdna3
@@ -355,6 +362,30 @@ pub fn pipe_gemm_kq(
     }
 }
 
+/// Q6_K prefill GEMM on Intel Xe XMX: per-16-element scales need two masked-activation mma per
+/// 32-block (`gemm_kq_q6k_xmx.comp`); `t128` selects the WG 256 / 128-token variant.
+/// `LUNATIC_Q6K_XMX=0` keeps the dp4a `gemm_kq` path.
+pub fn q6k_xmx_enabled(gpu: &Gpu) -> bool {
+    gpu.coop_mat_i8_xmx && std::env::var("LUNATIC_Q6K_XMX").map(|v| v != "0").unwrap_or(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_gemm_kq_q6k_xmx(
+    gpu: &Gpu,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+    t128: bool,
+) -> Result<Pipe> {
+    if t128 {
+        gpu.new_pipe_sg(GEMM_KQ_Q6K_XMX_T128_SPV, &[codes, params, q8, sa, out], 16, 256, &[], Some(16))
+    } else {
+        gpu.new_pipe_sg(GEMM_KQ_Q6K_XMX_SPV, &[codes, params, q8, sa, out], 16, 128, &[], Some(16))
+    }
+}
+
 /// 128-token-tile variant of the Intel XMX `gemm_kq_xmx` pipeline (`-DXMX_T128=1`, WG 256 = 4
 /// row x 4 token SIMD16 subgroups, 64 rows x 128 tokens per workgroup). Returns `None` unless
 /// the GPU and quantization take the XMX int8 path (`pipe_gemm_kq` selects it there).
@@ -368,6 +399,13 @@ pub fn pipe_gemm_kq_xmx_t128(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Option<Pipe>> {
+    if canon == quant::Canonical::Q6K {
+        return Ok(if q6k_xmx_enabled(gpu) {
+            Some(pipe_gemm_kq_q6k_xmx(gpu, codes, params, q8, sa, out, true)?)
+        } else {
+            None
+        });
+    }
     let (fmt, cb, pb) = match canon {
         quant::Canonical::Q4K => (5u32, 128u32, 16u32),
         quant::Canonical::Q5K => (6, 160, 16),
