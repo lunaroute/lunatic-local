@@ -18,12 +18,13 @@ curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/js
   -d '{"input":"Streaming test.","voice":"caramel-2-male","response_format":"pcm","stream":true}' --output stream.pcm
 ```
 
-`LUNATIC_CARAMEL_XMX=0` keeps the FP32 SIMD `Linear` kernel on Intel GPUs (A/B; `1.51×` slower
-end to end on Arc B390).
+`LUNATIC_CARAMEL_XMX=0` (Intel) or `LUNATIC_CARAMEL_WMMA=0` (AMD RDNA 3/3.5) keeps the FP32 SIMD
+`Linear` kernel for A/B benchmarking (`1.51×` slower on Arc B390; up to `1.47×` slower at
+`best_of=4` on Radeon 890M).
 
 ## Kernels
 
-Three SPIR-V modules (`crates/kernels/src/caramel_vk.rs`):
+Four SPIR-V modules (`crates/kernels/src/caramel_vk.rs`):
 
 - `caramel_vk.comp` — core ops 0..15, one module with `OP` (spec constant 0) and the workgroup
   size (constant 1): **0** Linear, **1** RMSNorm, **2** RoPE (rotate-half, q/k), **3** KV write,
@@ -44,6 +45,13 @@ Three SPIR-V modules (`crates/kernels/src/caramel_vk.rs`):
   16 lanes per row, 16-lane shuffle reduce) — the FSQ `round()` boundary right after the m = 1
   backbone decode is sensitive to F16 noise (same reason the Metal engine keeps `m ≤ 4` FP32).
   Requires `K % 32 == 0` (every Caramel projection is a multiple of 64).
+- `caramel_wmma.comp` — `Linear` on AMD RDNA 3/3.5 WMMA (`gpu.coopmat.f16_m == 16`, required
+  subgroup size 32, `GL_KHR_cooperative_matrix`): single-stage `9.2 KB` shared tiles (BK = 32,
+  WG = 128 = 4 Wave32 subgroups) with direct register epilogue (zero epilogue staging). Uses the
+  same exact FP32 GEMV for `M ≤ 4`, a `32×32` tile (`2×2` 16×16 fragments, `(ceil(N/32), 1)`) for
+  `5 ≤ M ≤ 32` (`best_of=1` flow `m=22`, encoder `m=5`), and a `64×64` token-major tile (`2×2`
+  fragments per subgroup, `(ceil(M/64), ceil(N/64))`) for `M > 32` (`best_of=4` flow `m=88`) for
+  L2 weight reuse across token tiles.
 
 Bindings for every op: 0 = FP32 activation arena, 1..3 = typeless `uint` views (BF16 weights / f32
 tables / u32 aux), 4 = weights or K cache as a `vec4` view, 5 = arena or V cache as a `vec4`
@@ -79,6 +87,26 @@ Vulkan on Linux `gpu` builds, else the CPU oracle.
 - `serve models/caramel-2`: `/v1/audio/speech` WAV 200 and streamed PCM 200, `X-Sample-Rate 48000`;
   the HTTP WAV transcribes correctly.
 
+## Measured — AMD Radeon 890M (Ryzen AI 9 HX 370, RDNA 3.5, RADV STRIX1)
+
+`lunatic-local speak models/caramel-2 "Hey there, this is Caramel speaking on the Radeon 890M." --voice caramel-2-female --tone happy`
+(`LUNATIC_TTS_TIMING=1`). "SIMD" = `LUNATIC_CARAMEL_WMMA=0`; "WMMA" = default (`caramel_wmma.comp`).
+
+| Config | Audio | SIMD | **WMMA** | RTF (RTFx) | prep / LM / flow / vocoder (WMMA) |
+|---|---:|---:|---:|---:|---|
+| `steps=7, best_of=1` | 3.68 s (92 frames) | 4.56 s (4.16 s, RTF 1.10) | **3.98 s** | **1.08 (0.92×)** | 64 / 710 / 2,599 / 459 ms |
+| `steps=16, best_of=1` | 4.16 s (104 frames) | 8.97 s (RTF 2.16) | **8.82 s** | **2.12 (0.47×)** | 68 / 803 / 7,299 / 488 ms |
+| `steps=16, best_of=4` | 4.16 s (104 frames) | 30.28 s (4.00 s, RTF 7.57) | **21.36 s** | **5.14 (0.19×)** | 72 / 2,596 / 15,982 / 2,372 ms |
+
+- **Kernel bench** (`caramel2_vk_kernels::linear_bench`, 100 iters, SIMD → WMMA):
+  `m=22 k=1024 n=4096` 0.399 → **0.317 ms** (582 GF/s), `m=22 k=1024 n=2048` 0.284 → **0.260**,
+  `m=88 k=1024 n=4096` 1.019 → **0.607 ms** (1,216 GF/s, **1.68×**), `m=88 k=1024 n=2048`
+  0.535 → **0.391**, `m=15 k=2048 n=8192` 1.197 → **0.718 ms** (701 GF/s, **1.67×**).
+- **Real-checkpoint parity** (`caramel2_vk`, 8/8 PASS + `lunatic-tts --test caramel2`, 5/5 PASS):
+  prefill `lm_h`/`res_h` rel-rms `6.67e-3` / `5.57e-3`; first patch `1.38e-4` vs CPU oracle;
+  batched flow vel `2.51e-4` / `2.60e-4`; vocoder **119.0 dB SNR** (stream == buffered `max|diff| 0.0`);
+  streaming `chunk_frames=4` TTFA `245.5 ms`.
+
 ## Parity & tests
 
 ```bash
@@ -107,7 +135,8 @@ CARAMEL_DIR=$PWD/models/caramel-2 cargo test --release --locked --features vulka
   patch-encoder + backbone remain the runtime: the XMX GEMM runs at ~75 % of the iGPU's DRAM ceiling
   (`416 MB` of flow weights per step); the m = 1 backbone GEMV is already at ~100 GB/s. Further gains
   would need fewer weight reads (quantization is refused) or fused QKV/gate-up dispatches.
-- AMD RDNA Vulkan runs the same FP32 SIMD shaders (no coopmat dependency) but is not measured here;
-  Apple Silicon keeps the native Metal engine (`caramel-2-apple-silicon.md`), NVIDIA CUDA keeps
-  `CaramelCuda` (`caramel-2-cuda.md`).
+- AMD RDNA 3/3.5 Vulkan uses `caramel_wmma.comp` (`16×16×16` Wave32 WMMA); older Vulkan GPUs
+  without cooperative matrices fall back to the FP32 SIMD shaders in `caramel_vk.comp`; Apple Silicon
+  keeps the native Metal engine (`caramel-2-apple-silicon.md`), NVIDIA CUDA keeps `CaramelCuda`
+  (`caramel-2-cuda.md`).
 - Weights are uploaded once into VRAM (2.20 GB) — no zero-copy mmap on Vulkan.

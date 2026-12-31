@@ -189,11 +189,11 @@ fn bias_off(lay: &Layout, i: usize) -> usize {
 
 /// `out[M][N] = x[M][K] . W^T (+ bias)`; bit 1 accumulates into `out`, bit 2 reads packed bfloat `x`.
 /// `xmx` selects the 32x32 cooperative-matrix tile grid (also used for M == 1).
-fn lin(xmx: bool, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool) -> (CaramelParams, (u32, u32)) {
+fn lin(xmx: LinearMode, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool) -> (CaramelParams, (u32, u32)) {
     lin_ex(xmx, k, n, m, x, xs, out, os, bias, accum, false)
 }
 
-fn lin_ex(xmx: bool, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool, x_bf16: bool) -> (CaramelParams, (u32, u32)) {
+fn lin_ex(xmx: LinearMode, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool, x_bf16: bool) -> (CaramelParams, (u32, u32)) {
     let flags = (bias.is_some() as usize) | ((accum as usize) << 1) | ((x_bf16 as usize) << 2);
     let mut p = CaramelParams::new(k, n, m, flags);
     p.n4 = xs as u32;
@@ -201,7 +201,7 @@ fn lin_ex(xmx: bool, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usi
     p.o0 = x as u32;
     p.o1 = out as u32;
     p.o2 = bias.unwrap_or(0) as u32;
-    (p, linear_grid_xmx(m, k, n, xmx))
+    (p, linear_grid_mode(m, k, n, xmx))
 }
 
 fn norm(hidden: usize, m: usize, eps: f32, at: usize) -> (CaramelParams, u32) {
@@ -293,8 +293,8 @@ pub struct CaramelVk {
     cache_len: usize,
     /// Weight subviews (kept alive for the pipelines that bind them).
     weight_bufs: Vec<Buf>,
-    /// Linear runs on the Intel XMX cooperative-matrix kernel (32x32 tile grid for every M).
-    xmx: bool,
+    /// Active `Linear` kernel backend (`Xmx`, `Wmma`, or `Simd`).
+    xmx: LinearMode,
     gpu: Gpu,
 }
 
@@ -316,7 +316,7 @@ impl CaramelVk {
         // weight is a subview of that buffer.
         let (path, _, _) = weights.file_range("base_lm.embed_tokens.weight")?;
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let xmx = linear_uses_xmx(&gpu);
+        let xmx = linear_mode(&gpu);
         let parent = gpu.alloc(bytes.len() as u64)?;
         gpu.write_buf(&parent, &bytes)?;
         drop(bytes);
@@ -439,7 +439,7 @@ impl CaramelVk {
 #[allow(clippy::too_many_arguments)]
 fn block<'a>(
     items: &mut Vec<Cmd<'a>>,
-    xmx: bool,
+    xmx: LinearMode,
     t: &'a Layer,
     copy_pipe: &'a Pipe,
     swiglu: &'a Pipe,

@@ -110,7 +110,7 @@ fn linear_matches_cpu_for_m_1_4_11_22_88() -> Result<()> {
             p.o2 = bo as u32;
             p.n4 = k as u32;
             p.n5 = n as u32;
-            let (gx, gy) = linear_grid_xmx(m, k, n, linear_uses_xmx(&gpu));
+            let (gx, gy) = linear_grid_mode(m, k, n, linear_mode(&gpu));
     gpu.run_items(&[dispatch2(&pipe, &p, gx, gy, true)], 1)?;
             let got = ar.get(&gpu, oo, m * n)?;
             let want = cpu_linear(&x, &w, with_bias.then_some(&bias), m, k, n);
@@ -397,7 +397,7 @@ fn linear_bench() -> Result<()> {
         ar.put(&gpu, 0, &x)?;
         let wb = upload_bytes(&gpu, &w)?;
         let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a, &ar.a, &wb, &ar.a], "")?;
-        let (gx, gy) = linear_grid_xmx(m, k, n, linear_uses_xmx(&gpu));
+        let (gx, gy) = linear_grid_mode(m, k, n, linear_mode(&gpu));
         let mut p = CaramelParams::new(k, n, m, 0).offsets(0, m * k, 0, 0, 0);
         p.n4 = k as u32;
         p.n5 = n as u32;

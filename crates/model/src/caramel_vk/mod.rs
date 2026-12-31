@@ -112,6 +112,19 @@ pub fn compile_op(gpu: &Gpu, op: COps, bufs: &[&Buf], _defines: &str) -> Result<
             )
             .with_context(|| "compile caramel XMX linear op".to_string());
     }
+    if op == COps::Linear && linear_uses_wmma(gpu) {
+        // AMD RDNA 3/3.5 WMMA: 16x16x16 F16 cooperative matrices on 32-lane subgroups.
+        return gpu
+            .new_pipe_sg(
+                kernels::caramel_vk::CARAMEL_WMMA_SPV,
+                &b[..6],
+                std::mem::size_of::<CaramelParams>() as u32,
+                128,
+                &[],
+                32u32,
+            )
+            .with_context(|| "compile caramel WMMA linear op".to_string());
+    }
     let spv = match op {
         COps::VocSnake | COps::VocDwConv | COps::VocPwConv | COps::VocConvT | COps::VocOutConv => kernels::caramel_vk::CARAMEL_VOC_SPV,
         _ => kernels::caramel_vk::CARAMEL_VK_SPV,
@@ -133,6 +146,22 @@ pub fn linear_uses_xmx(gpu: &Gpu) -> bool {
     gpu.coopmat.supported
         && gpu.coopmat.f16_m == 8
         && std::env::var("LUNATIC_CARAMEL_XMX").map(|v| v != "0").unwrap_or(true)
+}
+
+/// True when `compile_op` routes `Linear` to the RDNA 3/3.5 WMMA cooperative-matrix kernel
+/// (`16x16x16` F16 tiles on 32-lane subgroups; exact FP32 GEMV for `M <= 4`, 32x32 tile above).
+/// `LUNATIC_CARAMEL_WMMA=0` keeps the FP32 SIMD kernel everywhere.
+pub fn linear_uses_wmma(gpu: &Gpu) -> bool {
+    gpu.coopmat.supported
+        && gpu.coopmat.f16_m == 16
+        && gpu.subgroup.1 <= 32
+        && gpu.subgroup.2 >= 32
+        && std::env::var("LUNATIC_CARAMEL_WMMA").map(|v| v != "0").unwrap_or(true)
+}
+
+/// True when `Linear` uses either XMX or RDNA WMMA cooperative-matrix tiles.
+pub fn linear_uses_coopmat(gpu: &Gpu) -> bool {
+    linear_uses_xmx(gpu) || linear_uses_wmma(gpu)
 }
 
 pub fn alloc_f32(gpu: &Gpu, len: usize) -> Result<Buf> {
@@ -198,14 +227,55 @@ pub fn linear_grid(m: usize, _k: usize, n: usize) -> (u32, u32) {
     }
 }
 
+/// Active `Linear` kernel backend for the current Vulkan device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinearMode {
+    Simd,
+    Xmx,
+    Wmma,
+}
+
+/// Select the `Linear` kernel mode (`Xmx` on Intel Xe, `Wmma` on AMD RDNA 3/3.5, else `Simd`).
+pub fn linear_mode(gpu: &Gpu) -> LinearMode {
+    if linear_uses_xmx(gpu) {
+        LinearMode::Xmx
+    } else if linear_uses_wmma(gpu) {
+        LinearMode::Wmma
+    } else {
+        LinearMode::Simd
+    }
+}
+
+/// Grid for `Linear` matching `linear_mode(gpu)`:
+/// - `Simd`: `(ceil(n/8), 1)` for `m == 1`, `(ceil(n/32), ceil(m/32))` otherwise.
+/// - `Xmx`:  `(ceil(n/8), 1)` for `m <= 4`, `(ceil(n/32), ceil(m/32))` otherwise.
+/// - `Wmma`: `(ceil(n/8), 1)` for `m <= 4`, token-major `(ceil(m/64), ceil(n/64))` otherwise.
+pub fn linear_grid_mode(m: usize, k: usize, n: usize, mode: LinearMode) -> (u32, u32) {
+    match mode {
+        LinearMode::Simd => linear_grid(m, k, n),
+        LinearMode::Xmx => {
+            if m <= 4 {
+                ((n as u32).div_ceil(8), 1)
+            } else {
+                ((n as u32).div_ceil(32), (m as u32).div_ceil(32))
+            }
+        }
+        LinearMode::Wmma => {
+            if m <= 4 {
+                ((n as u32).div_ceil(8), 1)
+            } else if m <= 32 {
+                ((n as u32).div_ceil(32), 1)
+            } else {
+                ((m as u32).div_ceil(64), (n as u32).div_ceil(64))
+            }
+        }
+    }
+}
+
 /// Grid for `Linear` when `xmx` is selected: the XMX kernel runs the exact FP32 small-M GEMV
 /// path for `M <= 4` (`ceil(n/8)` workgroups) and the 32x32 cooperative-matrix tile above it.
 pub fn linear_grid_xmx(m: usize, _k: usize, n: usize, xmx: bool) -> (u32, u32) {
-    if xmx && m <= 4 {
-        ((n as u32).div_ceil(8), 1)
-    } else {
-        linear_grid(m, _k, n)
-    }
+    linear_grid_mode(m, _k, n, if xmx { LinearMode::Xmx } else { LinearMode::Simd })
 }
 
 /// Dispatch an op with its push constants (1D grid).

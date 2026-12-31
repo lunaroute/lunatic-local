@@ -7,3 +7,5 @@ pub const CARAMEL_VK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cara
 pub const CARAMEL_VOC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caramel_voc.spv"));
 /// Linear on Intel XMX (8x16x16 F16 cooperative matrices, SIMD16 subgroups).
 pub const CARAMEL_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caramel_xmx.spv"));
+/// Linear on AMD RDNA 3/3.5 WMMA (16x16x16 F16 cooperative matrices, Wave32 subgroups).
+pub const CARAMEL_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caramel_wmma.spv"));
