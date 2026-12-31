@@ -494,6 +494,11 @@ Evaluates **multiple typed decision questions over a shared `state` in a single 
    {"type": "box", "instructions": "Locate the primary submit button."}
    ```
    Returns: `{"type": "box", "top": 0.52, "bottom": 0.75, "left": 0.28, "right": 0.68}`
+5. **`"locate"`** (verbatim character-offset span extraction on `pplx-decider-v4` when `capabilities.locate.supported == true`):
+   ```json
+   {"type": "locate", "instructions": "Find the invoice identifier."}
+   ```
+   Returns: `{"type": "locate", "spans": [{"start": 249, "end": 261, "text": "INV-2026-881", "score": 0.999988}]}` (`state[start:end] == text` in Unicode char offsets; omitted/blank `instructions` defaults to the question key; requires a non-empty string `state`, no `images`, and `<= 128` questions; runs lazily via `<model_dir>/locate-span/` or `--locate <dir>` / `--no-locate` with zero impact on `noul`/`choice`/`score` in mixed requests).
 
 #### Complete `/v1/systemone` Example:
 ```bash
@@ -784,7 +789,7 @@ To carry a main agent's conversation across model switches in an `exclusive_pool
 - Every model ID belongs to exactly one group; at most one eager group may use an `exclusive_pool`.
 - Paths (including relative paths in child `args` for `--draft`, `--ple`, `--mmproj`, `--vad-model`, `--moe-profile`, `--kv-snapshot`) resolve from the YAML directory, not the caller's cwd; no shell or variable expansion. Explicitly configured `--draft`, `--ple`, `--mmproj` and `--vad-model` paths must exist even alongside `--no-draft`, `--no-mmproj` or `--no-vad`, so omit disabled input paths. `--moe-profile` and `--kv-snapshot` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths, and their paths need not exist beforehand (the child creates them at shutdown).
 - `path` must be inspectable without loading weights: ASR (Cohere, Whisper or Nemotron 3.5), TTS (Qwen3-TTS), a standalone `ecapa_tdnn_speaker` Voice ID checkpoint directory, a `pplx-decider-v4` HF directory (`perplexity-ai/pplx-decider-v1.3` / `flash-v1.3`), a NemoChonk directory, a Qwen4 or Inkling HF directory, or a GGUF architecture `mistral3` (Nemotron-3.5-Decision), `qwen4` / `qwen4exp`, `qwen35` (including `pplx-decider-v4` decision GGUFs) / `qwen35moe`, `flint`, `muse-glimmer`, `hunyuan-dense`, `nemotron_h` / `nemotron_h_moe`, `inkling2` / `inkling2_loop` or `dory2` (Apple Silicon Metal, AMD RDNA 3/3.5 Vulkan & NVIDIA CUDA on DGX Spark `GB10` / RTX 3090). Other paths — for example a NemoChonk GGUF or a generative Qwen3.5 HF directory — are rejected by `--check` and startup even when `serve` can load them directly.
-- Decision-only `pplx-decider-v4` models in proxy mode advertise `surfaces: ["decisions", "systemone"]` (and `vision: true` when a projector or `vision_config` is present) even while cold, support `--quant bf16|q8_0|q4_1`, `--max-pixels <N>`, `--sidecar memory|file`, and `--no-mmproj` in `args`, and support both JSON-object and JSON-array (`[req1, req2, ...]`) `/v1/systemone` routing (every specified `model` inside an array must agree).
+- Decision-only `pplx-decider-v4` models in proxy mode advertise `surfaces: ["decisions", "systemone"]` (and `vision: true` when a projector or `vision_config` is present, plus `capabilities.locate.supported: true` when `locate-span/` or `--locate <dir>` is configured) even while cold, support `--quant bf16|q8_0|q4_1`, `--max-pixels <N>`, `--locate <dir>`, `--no-locate`, `--sidecar memory|file`, and `--no-mmproj` in `args`, and support both JSON-object and JSON-array (`[req1, req2, ...]`) `/v1/systemone` routing (every specified `model` inside an array must agree).
 - `args` accepts known `serve` options and their arity only. Reject extra positionals, duplicates, missing values, `--help`/`--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx`, `--diarizer` or `--speaker-model`. Backend weight/runtime checks stay in `serve`.
 - Unknown fields, duplicate keys, multiple YAML documents and broken references are errors; diagnostics name the field and offending ID.
 
