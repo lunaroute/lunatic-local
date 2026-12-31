@@ -5215,7 +5215,7 @@ pub fn run_generation(
 
 /// A lost GPU device or severed cluster peer cannot recover: without this, every later
 /// request returns an empty 200 while `/health` still reports ok, so no supervisor ever restarts us.
-fn exit_if_device_lost(e: &anyhow::Error) {
+pub(crate) fn exit_if_device_lost(e: &anyhow::Error) {
     #[cfg(feature = "vulkan")]
     if ::vk::is_device_lost(e) {
         eprintln!("lunatic: Vulkan device lost; exiting so a supervisor can restart the server");

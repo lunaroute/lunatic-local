@@ -181,6 +181,10 @@ impl TpDraftSync {
                 if recv_ep != ep {
                     return None;
                 }
+                let recv_r = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                if recv_r != r {
+                    return None;
+                }
                 let mode = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
                 if mode == DRAFT_SYNC_ABORT_SENTINEL {
                     return None;
@@ -263,6 +267,10 @@ impl TpDraftSync {
                 }
                 let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
                 if recv_ep != ep {
+                    return None;
+                }
+                let recv_r = u64::from_le_bytes(bytes[80..88].try_into().ok()?);
+                if recv_r != r {
                     return None;
                 }
                 let vm_raw = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
@@ -14675,6 +14683,13 @@ mod tests {
         let mut recv2 = [0u32; 16];
         assert_eq!(sync1.wait_batch(1, &mut recv2), Some((3, 2)));
         assert_eq!(&recv2[..3], &blk2);
+
+        // 3b. Round mismatch (e.g. peer published round 3 while waiter expects round 2) is rejected
+        sync0.publish_batch(3, 3, 2, &blk2);
+        let mut recv_bad = [0u32; 16];
+        assert_eq!(sync1.wait_batch(2, &mut recv_bad), None);
+        sync0.publish_post(3, 1, 2, true);
+        assert_eq!(sync1.wait_post(2), None);
 
         // 4. Local-side abort on Rank 1 poisons mailbox and unblocks wait_post immediately
         let sync1_b = Arc::new(TpDraftSync::new_remote(Arc::clone(&mb1), false, 3));

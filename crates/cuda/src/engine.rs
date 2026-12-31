@@ -1005,16 +1005,28 @@ enum Q4Rank1Link {
     },
 }
 
+/// Resolves a host path to an absolute path before sending it over the cluster handshake or RPC,
+/// without calling `canonicalize` so host-local symlinks matching on both nodes are preserved.
+pub(crate) fn resolve_cluster_path(p: &Path) -> Result<std::path::PathBuf> {
+    if p.is_relative() {
+        Ok(std::env::current_dir()
+            .context("resolve current directory for cluster path")?
+            .join(p))
+    } else {
+        Ok(p.to_path_buf())
+    }
+}
+
 /// Watches a cloned control-plane TCP fd with `poll(POLLRDHUP | POLLERR | POLLHUP)` (never
 /// consuming stream bytes) so peer `SIGKILL` / TCP RST immediately poisons RDMA `rx_flags` and
 /// `RdmaMailbox` even when the local node has zero pending RDMA TX WRs.
-struct ClusterPeerWatch {
+pub(crate) struct ClusterPeerWatch {
     stop: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ClusterPeerWatch {
-    fn start(
+    pub(crate) fn start(
         stream: std::net::TcpStream,
         comm: Arc<Tp2Comm>,
         mailbox: Arc<RdmaMailbox>,
@@ -1058,7 +1070,7 @@ impl ClusterPeerWatch {
         })
     }
 
-    fn stop_and_join(&mut self) {
+    pub(crate) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -1379,12 +1391,19 @@ impl Tp2Qwen4 {
             slot_stride_elems: plan.slot_stride_elems,
             syncs_per_step: plan.syncs_per_step,
         };
+        let abs_model = resolve_cluster_path(model_path)?;
+        let abs_draft = draft_path.map(resolve_cluster_path).transpose()?;
+        let abs_ple = plan
+            .ple_file
+            .as_deref()
+            .map(resolve_cluster_path)
+            .transpose()?;
         let opts_json = serde_json::to_string(&opts)?;
         let hs = ClusterHandshake::new(
             ClusterEngineKind::Qwen4Gguf,
-            model_path.to_string_lossy(),
-            draft_path.map(|p| p.to_string_lossy().into_owned()),
-            plan.ple_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            abs_model.to_string_lossy(),
+            abs_draft.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            abs_ple.as_ref().map(|p| p.to_string_lossy().into_owned()),
             ctx_len,
             plan.eff_chunk,
             if draft_path.is_some() { 0 } else { n_draft },
@@ -1691,9 +1710,10 @@ impl Tp2Qwen4 {
         ensure!(matches!(self.tp_size(), 2 | 4), "Qwen4 DFlash2 supports TP=1, TP=2, or TP=4");
         self.rank0.attach_dflash(draft_path, g, sc)?;
         let max_b = self.rank0.dflash_max_b();
+        let model_path = resolve_cluster_path(&g.path)?;
         self.send_peers(Q4Rank1Cmd::AttachDFlashWorker {
             max_b,
-            model_path: g.path.clone(),
+            model_path,
         })?;
         self.wait_ok()
     }
@@ -1735,17 +1755,18 @@ impl Tp2Qwen4 {
         }
     }
 
-    fn extend_peer_logits(&self, out: &mut Vec<f32>) -> Result<()> {
-        for v in self.recv_peer_logits_vec()? {
-            out.extend_from_slice(&v);
-        }
-        Ok(())
-    }
-
     fn read_full_logits(&self) -> Result<Vec<f32>> {
         self.send_peers(Q4Rank1Cmd::ReadLocalLogits)?;
-        let mut l0 = self.rank0.read_local_logits()?;
-        self.extend_peer_logits(&mut l0)?;
+        let r0 = self.rank0.read_local_logits();
+        let r1 = self.recv_peer_logits_vec();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        let bufs = r1?;
+        let mut l0 = r0?;
+        for v in bufs {
+            l0.extend_from_slice(&v);
+        }
         Ok(l0)
     }
 
@@ -1868,7 +1889,11 @@ impl Tp2Qwen4 {
             with_mtp: false,
         })?;
         let r0 = self.rank0.prefill(prompt, false);
-        self.wait_ok()?;
+        let r1 = self.wait_ok();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        r1?;
         let _ = r0?;
         let mut logits0 = self.read_full_logits()?;
         let mut pp = model::sample::PresencePenalty::new(cfg.presence_penalty, logits0.len());
@@ -1890,8 +1915,16 @@ impl Tp2Qwen4 {
             }
             let tv = std::time::Instant::now();
             self.send_peers(Q4Rank1Cmd::StepLogits { tok: next_tok, pos })?;
-            let (_, mut l0) = self.rank0.step_logits(next_tok, pos)?;
-            self.extend_peer_logits(&mut l0)?;
+            let r0 = self.rank0.step_logits(next_tok, pos);
+            let r1 = self.recv_peer_logits_vec();
+            if self.is_rdma_aborted() {
+                return Err(self.rdma_lost_err());
+            }
+            let bufs = r1?;
+            let (_, mut l0) = r0?;
+            for v in bufs {
+                l0.extend_from_slice(&v);
+            }
             stats.verify_secs += tv.elapsed().as_secs_f64();
             stats.rounds += 1;
             next_tok = sample_host_logits_with_presence(&mut l0, cfg, &mut rng, &pp);
@@ -4776,8 +4809,16 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.step_logits(tok, pos),
             Self::Qwen4Tp2(tp) => {
                 tp.send_peers(Q4Rank1Cmd::StepLogits { tok, pos })?;
-                let (arg, mut l0) = tp.rank0.step_logits(tok, pos)?;
-                tp.extend_peer_logits(&mut l0)?;
+                let r0 = tp.rank0.step_logits(tok, pos);
+                let r1 = tp.recv_peer_logits_vec();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                let bufs = r1?;
+                let (arg, mut l0) = r0?;
+                for v in bufs {
+                    l0.extend_from_slice(&v);
+                }
                 Ok((arg, l0))
             }
             Self::Qwen4Pp(pp) => {
@@ -4882,8 +4923,16 @@ impl CudaEngine {
             Self::Qwen4Tp1 { runner, .. } => runner.eval_local_logits(ids),
             Self::Qwen4Tp2(tp) => {
                 tp.send_peers(Q4Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits(ids)?;
-                tp.extend_peer_logits(&mut l0)?;
+                let r0 = tp.rank0.eval_local_logits(ids);
+                let r1 = tp.recv_peer_logits_vec();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                let bufs = r1?;
+                let (mut l0, hit) = r0?;
+                for v in bufs {
+                    l0.extend_from_slice(&v);
+                }
                 Ok((l0, hit))
             }
             Self::Qwen4Pp(pp) => {
@@ -4974,8 +5023,16 @@ impl CudaEngine {
             Self::Qwen4Tp2(tp) => {
                 let owned = own_segments(segs);
                 tp.send_peers(Q4Rank1Cmd::EvalLogitsMm { segs: owned })?;
-                let (mut l0, hit) = tp.rank0.eval_local_logits_mm(segs)?;
-                tp.extend_peer_logits(&mut l0)?;
+                let r0 = tp.rank0.eval_local_logits_mm(segs);
+                let r1 = tp.recv_peer_logits_vec();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                let bufs = r1?;
+                let (mut l0, hit) = r0?;
+                for v in bufs {
+                    l0.extend_from_slice(&v);
+                }
                 Ok((l0, hit))
             }
             Self::Qwen4Pp(pp) => {
@@ -5085,8 +5142,13 @@ impl CudaEngine {
                     let mut stats = CudaSpecStats::default();
                     let t0 = std::time::Instant::now();
                     tp.send_peers(Q4Rank1Cmd::PrefillMm { segs: owned })?;
-                    let _ = tp.rank0.prefill_mm(segs)?;
-                    tp.wait_ok()?;
+                    let r0 = tp.rank0.prefill_mm(segs);
+                    let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
+                    r1?;
+                    let _ = r0?;
                     let mut logits = tp.read_full_logits()?;
                     let mut pp = model::sample::PresencePenalty::new(sc.presence_penalty, logits.len());
                     let mut next = sample_host_logits_with_presence(&mut logits, sc, &mut rng, &pp);
@@ -5100,8 +5162,16 @@ impl CudaEngine {
                         }
                         let tv = std::time::Instant::now();
                         tp.send_peers(Q4Rank1Cmd::StepLogits { tok: next, pos })?;
-                        let (_, mut l0) = tp.rank0.step_logits(next, pos)?;
-                        tp.extend_peer_logits(&mut l0)?;
+                        let r0 = tp.rank0.step_logits(next, pos);
+                        let r1 = tp.recv_peer_logits_vec();
+                        if tp.is_rdma_aborted() {
+                            return Err(tp.rdma_lost_err());
+                        }
+                        let bufs = r1?;
+                        let (_, mut l0) = r0?;
+                        for v in bufs {
+                            l0.extend_from_slice(&v);
+                        }
                         next = sample_host_logits_with_presence(&mut l0, sc, &mut rng, &pp);
                         pp.record(next);
                         stats.verify_secs += tv.elapsed().as_secs_f64();
@@ -6040,13 +6110,23 @@ impl CudaEngine {
                     })?;
                     if let Some((cfg, seed)) = sampled {
                         let r0 = tp.rank0.prefill_slot_local_logits(slot, ids);
+                        let r1 = tp.recv_peer_logits_vec();
+                        if tp.is_rdma_aborted() {
+                            return Err(tp.rdma_lost_err());
+                        }
+                        let bufs = r1?;
                         let mut full = r0?;
-                        tp.extend_peer_logits(&mut full)?;
+                        for v in bufs {
+                            full.extend_from_slice(&v);
+                        }
                         let mut rng = seed.max(1);
                         out.push(crate::runner::sample_host_logits(&full, &cfg, &mut rng));
                     } else {
                         let r0 = tp.rank0.prefill_slot(slot, ids);
                         let r1 = tp.wait_ok();
+                        if tp.is_rdma_aborted() {
+                            return Err(tp.rdma_lost_err());
+                        }
                         r1?;
                         out.push(r0?);
                     }
@@ -6141,13 +6221,21 @@ impl CudaEngine {
                     let greedy_none = vec![None; slots.len()];
                     let r0 = tp.rank0.step_batched_slots(slots, toks, pos, &greedy_none);
                     let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
                     r1?;
                     r0
                 } else {
                     let b = slots.len();
-                    let l0 = tp.rank0.step_batched_slots_local_logits(slots, toks, pos)?;
+                    let r0 = tp.rank0.step_batched_slots_local_logits(slots, toks, pos);
+                    let r1 = tp.recv_peer_logits_vec();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
+                    let peer_bufs = r1?;
+                    let l0 = r0?;
                     let lv0 = l0.len() / b;
-                    let peer_bufs = tp.recv_peer_logits_vec()?;
                     let full_v = tp.rank0.full_cfg.vocab_size as usize;
                     let mut row_buf = Vec::with_capacity(full_v);
                     let mut out = Vec::with_capacity(b);
@@ -6952,6 +7040,20 @@ mod cluster_sync_tests {
         let logits = vec![-1.5f32, 0.0, 2.25, 17.5];
         let lbytes = f32_slice_to_le_bytes(&logits);
         assert_eq!(le_bytes_to_f32_vec(&lbytes, logits.len())?, logits);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_cluster_path_makes_relative_paths_absolute_without_canonicalizing() -> Result<()> {
+        let cwd = std::env::current_dir()?;
+        let rel = Path::new("models/foo/bar.gguf");
+        let resolved_rel = resolve_cluster_path(rel)?;
+        assert!(resolved_rel.is_absolute());
+        assert_eq!(resolved_rel, cwd.join(rel));
+
+        let abs = Path::new("/nonexistent/symlink/model.gguf");
+        let resolved_abs = resolve_cluster_path(abs)?;
+        assert_eq!(resolved_abs, abs);
         Ok(())
     }
 }

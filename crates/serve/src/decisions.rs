@@ -1804,7 +1804,9 @@ pub fn evaluate_decisions(
         }
 
         if eval_items.len() >= 2 && shared_prefix_ids.len() >= 16 {
-            let _ = eng.prime_prefix_ephemeral(&shared_prefix_ids);
+            if let Err(e) = eng.prime_prefix_ephemeral(&shared_prefix_ids) {
+                crate::exit_if_device_lost(&e);
+            }
         }
 
         let multi_q = eval_items.len() >= 2;
@@ -1842,12 +1844,15 @@ pub fn evaluate_decisions(
                     think_ids.push(id_think_c);
                 }
                 full_ids.extend_from_slice(&think_ids);
-                let (logits, _) = eng
-                    .eval_logits(&full_ids)
-                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+                let (logits, _) = eng.eval_logits(&full_ids).map_err(|e| {
+                    crate::exit_if_device_lost(&e);
+                    mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}"))
+                })?;
                 total_cached_tokens += shared_prefix_ids.len();
                 if multi_q {
-                    let _ = eng.prime_prefix_ephemeral(&shared_prefix_ids);
+                    if let Err(e) = eng.prime_prefix_ephemeral(&shared_prefix_ids) {
+                        crate::exit_if_device_lost(&e);
+                    }
                 }
                 let probs = score_label_groups(&eng.tok, &logits, &label_groups);
                 answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
@@ -1859,7 +1864,10 @@ pub fn evaluate_decisions(
             }
             let (logits_batch, cached) = eng
                 .eval_logits_batch(&shared_prefix_ids, &suffix_slices)
-                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_batch: {e}")))?;
+                .map_err(|e| {
+                    crate::exit_if_device_lost(&e);
+                    mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_batch: {e}"))
+                })?;
             total_cached_tokens += cached;
             for ((orig_idx, label_groups, _), logits) in eval_items.into_iter().zip(logits_batch.into_iter()) {
                 let probs = score_label_groups(&eng.tok, &logits, &label_groups);
@@ -1873,7 +1881,10 @@ pub fn evaluate_decisions(
                 total_input_tokens += shared_prefix_ids.len() + suffix_ids.len();
                 let (mut logits_batch, cached) = eng
                     .eval_logits_batch(&shared_prefix_ids, &[suffix_ids.as_slice()])
-                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_batch: {e}")))?;
+                    .map_err(|e| {
+                        crate::exit_if_device_lost(&e);
+                        mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_batch: {e}"))
+                    })?;
                 total_cached_tokens += cached;
                 let logits = logits_batch.pop().unwrap_or_default();
                 let probs = score_label_groups(&eng.tok, &logits, &label_groups);
@@ -1883,9 +1894,10 @@ pub fn evaluate_decisions(
                 full_ids.extend_from_slice(&shared_prefix_ids);
                 full_ids.extend_from_slice(&suffix_ids);
                 total_input_tokens += full_ids.len();
-                let (logits, cached) = eng
-                    .eval_logits(&full_ids)
-                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+                let (logits, cached) = eng.eval_logits(&full_ids).map_err(|e| {
+                    crate::exit_if_device_lost(&e);
+                    mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}"))
+                })?;
                 total_cached_tokens += cached;
                 let probs = score_label_groups(&eng.tok, &logits, &label_groups);
                 answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
@@ -1943,7 +1955,10 @@ pub fn evaluate_decisions(
                 }
                 true
             })
-            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("box generate: {e}")))?;
+            .map_err(|e| {
+                crate::exit_if_device_lost(&e);
+                mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("box generate: {e}"))
+            })?;
             let gen_text = tok_arc.decode(&gen_ids).unwrap_or_default();
             // A truncated or prose decode is not a whole-image box: the wire carries
             // `confidence: null` for a parsed box and a fallback alike, so a fabricated
@@ -1977,7 +1992,10 @@ pub fn evaluate_decisions(
         total_input_tokens += text_toks + image_tok_count;
         let (logits, cached) = eng
             .eval_logits_mm(&chunks, &encoded_images)
-            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_mm: {e}")))?;
+            .map_err(|e| {
+                crate::exit_if_device_lost(&e);
+                mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_mm: {e}"))
+            })?;
         total_cached_tokens += cached;
 
         let probs = score_label_groups(&eng.tok, &logits, &label_groups);
