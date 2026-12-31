@@ -243,7 +243,7 @@ async fn no_wake() {
     };
     let launches_before_valid_post = starts();
 
-    for target in ["/v1/models", "/models", "/v1/models/nw-text", "/props", "/v1/props", "/health"] {
+    for target in ["/v1/models", "/models", "/v1/models/nw-text", "/props", "/v1/props", "/health", "/status", "/v1/status"] {
         let (status, headers, body) = call(proxy.addr, get(proxy.addr, target)).await.unwrap();
         assert_eq!(status, StatusCode::OK, "{target}: {:?}", String::from_utf8_lossy(&body));
         assert_eq!(headers.get("content-type").unwrap(), "application/json");
@@ -1037,6 +1037,67 @@ async fn speaker_endpoints_relay_and_strip_credentials() {
         assert_eq!(headers["content-type"], ct, "{target}");
     }
     assert_eq!(fx.start_pids("vr-speaker").len(), 1);
+
+    proxy.stop().await;
+    assert_eq!(fixtures::remaining_children(fx.path()), 0);
+}
+
+const STATUS_YAML: &str = r#"
+models:
+  st-text: {path: ./models/qwen4-hf}
+  st-flint: {path: ./models/flint-Q4_K_M.gguf}
+groups:
+  st-primary: {models: [st-text], startup: lazy}
+  st-alt: {models: [st-flint], startup: lazy}
+"#;
+
+#[tokio::test]
+async fn status_aggregates_live_children() {
+    let fx = Harness::new(STATUS_YAML);
+    let proxy = Proxy::start(fx.reg.clone()).await;
+
+    // Cold /status never wakes any child and reports zeroed totals + unloaded models.
+    for target in ["/status", "/v1/status"] {
+        let (code, headers, body) = call(proxy.addr, get(proxy.addr, target)).await.unwrap();
+        assert_eq!(code, StatusCode::OK, "{target}");
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert!(v["started_ms"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(v["requests"], serde_json::json!({"submitted": 0, "completed": 0, "cancelled": 0, "failed": 0}));
+        assert_eq!(v["metrics"], serde_json::json!({"decode_tokens": 0, "decode_wall_ms": 0}));
+        assert_eq!(v["models"]["st-text"]["status"], "unloaded");
+        assert_eq!(v["models"]["st-flint"]["status"], "unloaded");
+    }
+    assert!(fx.start_pids("st-text").is_empty());
+    assert!(fx.start_pids("st-flint").is_empty());
+
+    // Wake st-text only; /status aggregates its live counters without waking st-flint.
+    let (code, _, _) = call(
+        proxy.addr,
+        post(
+            proxy.addr,
+            "/v1/chat/completions",
+            &[("content-type", "application/json")],
+            br#"{"model":"st-text"}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, StatusCode::OK);
+
+    let (code, _, body) = call(proxy.addr, get(proxy.addr, "/v1/status")).await.unwrap();
+    assert_eq!(code, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["requests"], serde_json::json!({"submitted": 2, "completed": 1, "cancelled": 1, "failed": 0}));
+    assert_eq!(v["metrics"], serde_json::json!({"decode_tokens": 42, "decode_wall_ms": 100}));
+    assert_eq!(v["models"]["st-text"]["status"], "loaded");
+    assert_eq!(v["models"]["st-text"]["requests"]["submitted"], 2);
+    assert_eq!(v["models"]["st-text"]["metrics"]["decode_tokens"], 42);
+    assert_eq!(v["models"]["st-flint"]["status"], "unloaded");
+    assert!(v["models"]["st-flint"].get("requests").is_none());
+    assert!(fx.start_pids("st-flint").is_empty());
 
     proxy.stop().await;
     assert_eq!(fixtures::remaining_children(fx.path()), 0);

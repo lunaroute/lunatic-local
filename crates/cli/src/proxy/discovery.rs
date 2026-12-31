@@ -153,15 +153,86 @@ fn props(r: &Registry, views: &Views) -> Value {
     }
 }
 
-fn health(views: &Views) -> Value {
-    let status = if views.groups.values().any(|view| view.phase == Phase::Failed) {
+fn health_status(views: &Views) -> &'static str {
+    if views.groups.values().any(|view| view.phase == Phase::Failed) {
         "degraded"
     } else if !views.starting.is_empty() {
         "starting"
     } else {
         "ok"
-    };
-    json!({ "status": status })
+    }
+}
+
+fn health(views: &Views) -> Value {
+    json!({ "status": health_status(views) })
+}
+
+pub(super) fn live_status_targets(r: &Registry, views: &Views) -> Vec<(String, SocketAddr)> {
+    r.entries
+        .values()
+        .filter(|entry| is_text(entry.kind))
+        .filter_map(|entry| live_for(entry, views).map(|live| (entry.id.clone(), live.addr)))
+        .collect()
+}
+
+/// Build proxy `GET /status` (`GET /v1/status`) from cold/live views plus any live child `/status`
+/// snapshots. Unloaded groups are never woken.
+/// shortcut: totals sum currently live text/decision children and reset when a pooled child is
+/// evicted; upgrade by banking child `/status` snapshots on graceful group stop if needed.
+pub(super) fn status(
+    r: &Registry,
+    views: &Views,
+    started_ms: u128,
+    child_status: &BTreeMap<String, Value>,
+) -> Value {
+    let (mut submitted, mut completed, mut cancelled, mut failed) = (0u64, 0u64, 0u64, 0u64);
+    let (mut decode_tokens, mut decode_wall_ms) = (0u64, 0u64);
+    let mut models = serde_json::Map::new();
+    for entry in r.entries.values() {
+        let phase = views
+            .groups
+            .get(&entry.group)
+            .map(|v| v.phase.as_str())
+            .unwrap_or("unloaded");
+        let mut m = serde_json::Map::new();
+        m.insert("status".to_string(), json!(phase));
+        m.insert("group".to_string(), json!(entry.group));
+        if live_for(entry, views).is_some() {
+            if let Some(cs) = child_status.get(&entry.id) {
+                if let Some(ms) = cs.get("started_ms") {
+                    m.insert("started_ms".to_string(), ms.clone());
+                }
+                if let Some(req) = cs.get("requests") {
+                    submitted += req["submitted"].as_u64().unwrap_or(0);
+                    completed += req["completed"].as_u64().unwrap_or(0);
+                    cancelled += req["cancelled"].as_u64().unwrap_or(0);
+                    failed += req["failed"].as_u64().unwrap_or(0);
+                    m.insert("requests".to_string(), req.clone());
+                }
+                if let Some(met) = cs.get("metrics") {
+                    decode_tokens += met["decode_tokens"].as_u64().unwrap_or(0);
+                    decode_wall_ms += met["decode_wall_ms"].as_u64().unwrap_or(0);
+                    m.insert("metrics".to_string(), met.clone());
+                }
+            }
+        }
+        models.insert(entry.id.clone(), Value::Object(m));
+    }
+    json!({
+        "status": health_status(views),
+        "started_ms": started_ms,
+        "requests": {
+            "submitted": submitted,
+            "completed": completed,
+            "cancelled": cancelled,
+            "failed": failed,
+        },
+        "metrics": {
+            "decode_tokens": decode_tokens,
+            "decode_wall_ms": decode_wall_ms,
+        },
+        "models": models,
+    })
 }
 
 pub(super) fn get(r: &Registry, views: &Views, path: &str) -> Result<Value, Problem> {

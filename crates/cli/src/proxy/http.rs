@@ -17,11 +17,12 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -30,6 +31,8 @@ const MAX_REQUESTS: usize = 64;
 const MAX_RESERVED_BYTES: u32 = 512 << 20;
 const CONN_GRACE: Duration = Duration::from_secs(2);
 const CONN_CLEANUP_BOUND: Duration = Duration::from_secs(2);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+const STATUS_BODY_LIMIT: usize = 64 * 1024;
 const FORWARD_HEADERS: [&str; 4] = [
     "content-type",
     "x-session-id",
@@ -66,18 +69,24 @@ pub(super) struct State {
     requests: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     stop: watch::Sender<bool>,
+    started_ms: u128,
 }
 
 impl State {
     pub(super) fn new(registry: Arc<Registry>, limits: Limits) -> State {
         let pools = Pools::start(registry.clone());
         let (stop, _) = watch::channel(false);
+        let started_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         State {
             registry,
             pools,
             requests: Arc::new(Semaphore::new(limits.requests)),
             bytes: Arc::new(Semaphore::new(limits.bytes as usize)),
             stop,
+            started_ms,
         }
     }
 }
@@ -207,15 +216,44 @@ async fn peer_gone(socket: TcpStream) {
 
 async fn handle(req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
     match *req.method() {
-        Method::GET => get(req, &state),
+        Method::GET => get(req, &state).await,
         Method::POST => post(req, state).await,
         _ => problem_response(Problem::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed".to_string())),
     }
 }
 
-fn get(req: Request<Incoming>, state: &State) -> Response<Body> {
+async fn get(req: Request<Incoming>, state: &State) -> Response<Body> {
+    let path = req.uri().path();
+    if matches!(path, "/status" | "/v1/status") {
+        let targets = {
+            let views = state.pools.views.read().unwrap_or_else(|e| e.into_inner());
+            discovery::live_status_targets(&state.registry, &views)
+        };
+        let mut child_status = BTreeMap::new();
+        if !targets.is_empty() {
+            let mut fetches = JoinSet::new();
+            for (id, addr) in targets {
+                fetches.spawn(async move {
+                    let res = tokio::time::timeout(
+                        STATUS_TIMEOUT,
+                        upstream::get_json(addr, "/status", STATUS_BODY_LIMIT),
+                    )
+                    .await;
+                    (id, res.ok().and_then(Result::ok))
+                });
+            }
+            while let Some(joined) = fetches.join_next().await {
+                if let Ok((id, Some(val))) = joined {
+                    child_status.insert(id, val);
+                }
+            }
+        }
+        let views = state.pools.views.read().unwrap_or_else(|e| e.into_inner());
+        let value = discovery::status(&state.registry, &views, state.started_ms, &child_status);
+        return json_response(StatusCode::OK, &value);
+    }
     let views = state.pools.views.read().unwrap_or_else(|e| e.into_inner());
-    match discovery::get(&state.registry, &views, req.uri().path()) {
+    match discovery::get(&state.registry, &views, path) {
         Ok(value) => json_response(StatusCode::OK, &value),
         Err(problem) => problem_response(problem),
     }
