@@ -34,27 +34,55 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-struct GpuRecAnchor {
+/// Plain decode advances only target KV and recurrent state. If a loaded
+/// drafter stayed at the prompt, recover from a saved prompt on the next turn.
+/// Even a live prompt tag would be wrong after the recurrent state advanced.
+fn decode_checkpoint(
+    committed: Vec<u32>,
+    active_bank: &mut Option<(usize, usize)>,
+    draft_loaded: bool,
+    draft_injected: bool,
+) -> Option<Vec<u32>> {
+    if draft_loaded && !draft_injected {
+        *active_bank = None;
+        return None;
+    }
+    Some(committed)
+}
+
+struct GpuRecAnchor<B = Buf> {
     len: usize,
-    ssm: Buf,
-    conv: Buf,
+    ssm: B,
+    conv: B,
     last_logits: Option<Vec<f32>>,
     approx_bytes: usize,
     last_used_tick: u64,
 }
 
-struct GpuHistoryBank {
+struct GpuHistoryBank<B = Buf> {
     tokens: Vec<u32>,
     cap_rows: usize,
-    kv_bufs: Vec<(Buf, Buf)>,
-    df_kv_bufs: Vec<(Buf, Buf)>,
-    anchors: Vec<GpuRecAnchor>,
+    kv_bufs: Vec<(B, B)>,
+    df_kv_bufs: Vec<(B, B)>,
+    anchors: Vec<GpuRecAnchor<B>>,
     kv_bytes: usize,
     last_used_tick: u64,
 }
 
-struct GpuHistoryCache {
-    banks: Vec<GpuHistoryBank>,
+// Every published boundary covers the same committed rows in target KV,
+// SSM, convolution and (when loaded) draft KV. Unpublished storage may be
+// dropped on allocation failure without invalidating any such boundary.
+struct HistorySave<B> {
+    bank: usize,
+    replacement: Option<usize>,
+    kv: Vec<(B, B)>,
+    draft_kv: Vec<(B, B)>,
+    kv_bytes: usize,
+    anchor: GpuRecAnchor<B>,
+}
+
+struct GpuHistoryCache<B = Buf> {
+    banks: Vec<GpuHistoryBank<B>>,
     max_banks: usize,
     max_anchors: usize,
     max_bytes: usize,
@@ -62,7 +90,7 @@ struct GpuHistoryCache {
     tick: u64,
 }
 
-impl GpuHistoryCache {
+impl<B> GpuHistoryCache<B> {
     fn new(max_banks: usize, max_anchors: usize, max_bytes: usize) -> Self {
         Self {
             banks: Vec::with_capacity(max_banks),
@@ -129,47 +157,254 @@ impl GpuHistoryCache {
         }
     }
 
-    /// Evict cold interior anchors / LRU banks until `total_bytes + needed <= max_bytes` and `total_anchors < max_anchors`.
-    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: Option<usize>) {
-        // 1. Evict oldest non-sole anchors first (preserving every bank's latest anchor when possible).
-        while (need_anchor_slot && self.total_anchors() >= self.max_anchors)
-            || (self.total_bytes + needed_bytes > self.max_bytes && self.total_anchors() > self.banks.len())
+    fn bank_for_save(&self, active: Option<usize>) -> usize {
+        if let Some(bi) = active.filter(|&bi| bi < self.banks.len()) {
+            bi
+        } else if self.banks.len() < self.max_banks {
+            self.banks.len()
+        } else {
+            self.banks
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, bank)| bank.last_used_tick)
+                .map_or(0, |(bi, _)| bi)
+        }
+    }
+
+    /// Return the destination and the number of rows that can skip the blit.
+    fn save_target(&self, active: Option<(usize, usize)>, tokens: &[u32]) -> Option<(usize, usize)> {
+        let synced = active.map_or(0, |(_, n)| n.min(tokens.len()));
+        // An interior recompute has fresh recurrent state but different KV
+        // provenance. Preserve the longer conversation and keep this one live.
+        if synced < tokens.len() && self.banks.iter().any(|bank| {
+            bank.tokens.len() > tokens.len() && bank.tokens.starts_with(tokens)
+        }) {
+            return None;
+        }
+        let target = self.bank_for_save(active.map(|(bi, _)| bi));
+        let common = self.banks.get(target).map_or(0, |bank| {
+            synced.min(common_prefix_len(&bank.tokens, tokens))
+        });
+        Some((target, common))
+    }
+
+    /// Acquire every fallible buffer before changing a token, anchor or bank.
+    /// Count the old cache and the detached allocations together at their peak.
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_save(
+        &mut self,
+        pin: usize,
+        common: usize,
+        len: usize,
+        kv: (usize, usize),
+        draft_kv: (usize, usize),
+        recurrent: (usize, usize),
+        logits_bytes: Option<usize>,
+        mut alloc: impl FnMut(usize) -> Option<B>,
+    ) -> Option<HistorySave<B>> {
+        let bank = self.banks.get(pin);
+        let kv_bytes = 2 * (kv.0 * kv.1 + draft_kv.0 * draft_kv.1);
+        let recurrent_bytes = recurrent.0 + recurrent.1;
+        let grow = bank.is_none_or(|b| kv_bytes > b.kv_bytes);
+        let replacement = common == len && bank.is_some_and(|b| b.anchors.iter().any(|a| a.len == len));
+        let spare = self
+            .max_bytes
+            .checked_sub(self.total_bytes)?
+            .checked_sub(if grow { kv_bytes } else { 0 })?;
+        if kv_bytes
+            .checked_add(recurrent_bytes)?
+            .checked_add(logits_bytes.unwrap_or(0))?
+            > self.max_bytes
         {
-            let mut victim: Option<(usize, usize, u64)> = None;
-            for (bi, b) in self.banks.iter().enumerate() {
-                if b.anchors.len() <= 1 {
+            return None;
+        }
+
+        let mut pairs =
+            |(count, size)| -> Option<Vec<(B, B)>> { (0..count).map(|_| Some((alloc(size)?, alloc(size)?))).collect() };
+        let (kv, draft_kv) = if grow {
+            (pairs(kv)?, pairs(draft_kv)?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // At capacity, use the recurrent buffers of an evicted checkpoint.
+        // Never inherit its logits, even on a branch with the same length.
+        let mut fresh = if !replacement && recurrent_bytes <= spare {
+            Some((alloc(recurrent.0)?, alloc(recurrent.1)?))
+        } else {
+            None
+        };
+        let (bi, ai) = self.make_room(pin, common, len, kv_bytes, recurrent_bytes, logits_bytes, &mut fresh)?;
+        let anchor = if let Some(ai) = ai {
+            let old = self.banks[bi].anchors.remove(ai);
+            self.recompute_bytes();
+            old
+        } else {
+            let (ssm, conv) = fresh.expect("room reserved for a new checkpoint");
+            GpuRecAnchor {
+                len,
+                ssm,
+                conv,
+                last_logits: None,
+                approx_bytes: recurrent_bytes,
+                last_used_tick: 0,
+            }
+        };
+        Some(HistorySave {
+            bank: bi,
+            replacement: ai,
+            kv,
+            draft_kv,
+            kv_bytes,
+            anchor,
+        })
+    }
+
+    /// Resolve the pinned checkpoint by token boundary after eviction.
+    #[allow(clippy::too_many_arguments)]
+    fn make_room(
+        &mut self,
+        mut pin: usize,
+        common: usize,
+        len: usize,
+        kv_bytes: usize,
+        recurrent_bytes: usize,
+        logits_bytes: Option<usize>,
+        fresh: &mut Option<(B, B)>,
+    ) -> Option<(usize, Option<usize>)> {
+        let bank = self.banks.get(pin);
+        // A read-only decision or shorter prompt can add an interior
+        // checkpoint without changing a single KV row. Only a divergent
+        // write invalidates the old tail.
+        let keep = if common == len { bank.map_or(0, |b| b.tokens.len()) } else { common };
+        let retained = bank
+            .into_iter()
+            .flat_map(|b| &b.anchors)
+            .filter(|a| a.len <= keep);
+        let replacement = retained.clone().find(|a| a.len == len);
+        // With no replacement, eviction keeps the most recently used retained anchor.
+        // Ties keep the last entry, since eviction removes the first oldest entry.
+        let protected = replacement.or_else(|| retained.max_by_key(|a| a.last_used_tick));
+        let old_kv_bytes = bank.map_or(0, |b| b.kv_bytes);
+        let old_anchor_bytes = replacement.map_or(0, |a| a.approx_bytes);
+        let protected_len = protected.map(|a| a.len);
+        let additional_anchor_bytes = if replacement.is_none() {
+            protected.map_or(0, |a| a.approx_bytes)
+        } else {
+            0
+        };
+        let anchor_bytes = recurrent_bytes
+            + logits_bytes.unwrap_or_else(|| {
+                replacement
+                    .and_then(|a| a.last_logits.as_deref())
+                    .map_or(0, std::mem::size_of_val)
+            });
+        // The old and new KV buffers coexist through the growth blit.
+        let grow_peak = if kv_bytes > old_kv_bytes { old_kv_bytes } else { 0 };
+        let reserved_bytes = kv_bytes + anchor_bytes.max(grow_peak);
+        let new_anchor = replacement.is_none();
+        let retained_anchors = usize::from(new_anchor && protected.is_some());
+
+        // Even evicting every eligible entry cannot make this save fit. Leave the
+        // cache untouched, including anchors beyond `common` and a cold LRU candidate.
+        if reserved_bytes + additional_anchor_bytes > self.max_bytes
+            || 1 + retained_anchors > self.max_anchors
+            || (new_anchor && fresh.is_none() && self.total_anchors() <= retained_anchors)
+        {
+            return None;
+        }
+
+        if pin == self.banks.len() {
+            self.banks.push(GpuHistoryBank {
+                tokens: Vec::new(),
+                cap_rows: 0,
+                kv_bufs: Vec::new(),
+                df_kv_bufs: Vec::new(),
+                anchors: Vec::new(),
+                kv_bytes: 0,
+                last_used_tick: 0,
+            });
+        }
+        self.banks[pin].tokens.truncate(keep);
+        if new_anchor && fresh.is_none()
+            && let Some(i) = self.banks[pin].anchors.iter().position(|a| a.len > keep)
+        {
+            let old = self.banks[pin].anchors.remove(i);
+            *fresh = Some((old.ssm, old.conv));
+        }
+        self.banks[pin].anchors.retain(|a| a.len <= keep);
+        self.recompute_bytes();
+
+        let full = |cache: &Self| {
+            cache.total_bytes - old_kv_bytes - old_anchor_bytes + reserved_bytes > cache.max_bytes
+                || cache.total_anchors() + usize::from(new_anchor) > cache.max_anchors
+        };
+        while full(self) || (new_anchor && fresh.is_none()) {
+            let mut victim = None;
+            for (bi, bank) in self.banks.iter().enumerate() {
+                if bi != pin && bank.anchors.len() <= 1 {
                     continue;
                 }
-                for (ai, a) in b.anchors.iter().enumerate() {
-                    if victim.map_or(true, |(_, _, vt)| a.last_used_tick < vt) {
-                        victim = Some((bi, ai, a.last_used_tick));
+                for (ai, anchor) in bank.anchors.iter().enumerate() {
+                    if bi == pin && Some(anchor.len) == protected_len {
+                        continue;
+                    }
+                    if victim.is_none_or(|(_, _, tick)| anchor.last_used_tick < tick) {
+                        victim = Some((bi, ai, anchor.last_used_tick));
                     }
                 }
             }
-            if let Some((bi, ai, _)) = victim {
-                self.banks[bi].anchors.remove(ai);
-                self.recompute_bytes();
+            let evicted = if let Some((bi, ai, _)) = victim {
+                Some(self.banks[bi].anchors.remove(ai))
             } else {
-                break;
+                // Preflight proved that the protected part of the pinned bank fits.
+                let bi = self
+                    .banks
+                    .iter()
+                    .enumerate()
+                    .filter(|(bi, _)| *bi != pin)
+                    .min_by_key(|(_, bank)| bank.last_used_tick)
+                    .expect("save fits without unpinned banks")
+                    .0;
+                pin -= usize::from(bi < pin);
+                self.banks.remove(bi).anchors.pop()
+            };
+            if new_anchor && fresh.is_none() {
+                *fresh = evicted.map(|a| (a.ssm, a.conv));
             }
+            self.recompute_bytes();
         }
 
-        // 2. If still over byte budget, evict cold unpinned banks.
-        while self.total_bytes + needed_bytes > self.max_bytes && self.banks.len() > usize::from(pin_bank.is_some()) {
-            let victim = self
-                .banks
-                .iter()
-                .enumerate()
-                .filter(|(bi, _)| Some(*bi) != pin_bank)
-                .min_by_key(|(_, b)| b.last_used_tick)
-                .map(|(bi, _)| bi);
-            if let Some(v) = victim {
-                self.banks.remove(v);
-                self.recompute_bytes();
-            } else {
-                break;
-            }
+        let ai = self.banks[pin].anchors.iter().position(|a| a.len == len);
+        Some((pin, ai))
+    }
+
+    fn publish_anchor(
+        &mut self,
+        bi: usize,
+        ai: Option<usize>,
+        suffix: &[u32],
+        mut anchor: GpuRecAnchor<B>,
+        recurrent_bytes: usize,
+        logits: Option<Vec<f32>>,
+    ) {
+        self.tick += 1;
+        let bank = &mut self.banks[bi];
+        bank.last_used_tick = self.tick;
+        bank.tokens.extend_from_slice(suffix);
+        anchor.last_used_tick = self.tick;
+        if logits.is_some() {
+            anchor.last_logits = logits;
         }
+        anchor.approx_bytes = recurrent_bytes
+            + anchor
+                .last_logits
+                .as_deref()
+                .map_or(0, std::mem::size_of_val);
+        bank.anchors
+            .insert(ai.unwrap_or(bank.anchors.len()), anchor);
+        self.recompute_bytes();
+        debug_assert!(self.total_bytes <= self.max_bytes);
+        debug_assert!(self.total_anchors() <= self.max_anchors);
     }
 }
 
@@ -185,7 +420,9 @@ pub struct Qwen35MetalEngine {
     pub pf: GpuPrefill,
     dflash: Option<LoadedDFlash>,
     cache: GpuHistoryCache,
-    active_bank: Option<usize>,
+    /// (bank index, rows known identical to live KV). Equal token IDs after
+    /// a different prefill split do not establish byte identity.
+    active_bank: Option<(usize, usize)>,
     live_tokens: Vec<u32>,
     live_logits: Option<Vec<f32>>,
     // Dense causal attention can reuse any prefix still resident in the live KV buffers.
@@ -385,41 +622,6 @@ impl Qwen35MetalEngine {
         (self.cfg.head_count_kv as usize) * (self.cfg.head_dim as usize) * 2
     }
 
-    /// Ensure an active `GpuHistoryBank` is selected for a fresh cold sequence starting from position 0.
-    fn select_or_create_cold_bank(&mut self) -> usize {
-        self.cache.tick += 1;
-        let t = self.cache.tick;
-        if self.cache.banks.len() < self.cache.max_banks {
-            self.cache.banks.push(GpuHistoryBank {
-                tokens: Vec::new(),
-                cap_rows: 0,
-                kv_bufs: Vec::new(),
-                df_kv_bufs: Vec::new(),
-                anchors: Vec::new(),
-                kv_bytes: 0,
-                last_used_tick: t,
-            });
-            let bi = self.cache.banks.len() - 1;
-            self.active_bank = Some(bi);
-            bi
-        } else {
-            let victim = self
-                .cache
-                .banks
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, b)| b.last_used_tick)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            self.cache.banks[victim].tokens.clear();
-            self.cache.banks[victim].anchors.clear();
-            self.cache.banks[victim].last_used_tick = t;
-            self.cache.recompute_bytes();
-            self.active_bank = Some(victim);
-            victim
-        }
-    }
-
     /// Delta-sync `tokens[synced..tokens.len()]` KV rows on-GPU (`Item::Copy`) and save/update a GPU recurrent anchor at `tokens.len()`.
     fn sync_bank_anchor(
         &mut self,
@@ -434,9 +636,10 @@ impl Qwen35MetalEngine {
         if tokens.len() > ctx_cap {
             return Ok(());
         }
-        let mut bi = match self.active_bank {
-            Some(idx) if idx < self.cache.banks.len() => idx,
-            _ => self.select_or_create_cold_bank(),
+        let Some((candidate, common)) = self.cache.save_target(self.active_bank, tokens) else {
+            // Keep the destination and previously proven length for the next
+            // save. No newly computed row is associated with this bank.
+            return Ok(());
         };
 
         let ssm_b = self.ssm_byte_len();
@@ -447,9 +650,7 @@ impl Qwen35MetalEngine {
             Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
             None => (0, 0),
         };
-        let per_row_total = n_attn * 2 * row_b + n_df * 2 * df_row_b;
-
-        let cur_cap = self.cache.banks[bi].cap_rows;
+        let cur_cap = self.cache.banks.get(candidate).map_or(0, |b| b.cap_rows);
         let need_cap = if tokens.len() > cur_cap {
             tokens
                 .len()
@@ -460,51 +661,31 @@ impl Qwen35MetalEngine {
         } else {
             cur_cap
         };
-        let grow_bytes = need_cap.saturating_sub(cur_cap) * per_row_total;
-        let existing_ai = self.cache.banks[bi]
-            .anchors
-            .iter()
-            .position(|a| a.len == tokens.len() && common_prefix_len(&self.cache.banks[bi].tokens, tokens) >= tokens.len());
-        let anchor_bytes = if existing_ai.is_some() {
-            0
-        } else {
-            ssm_b + conv_b + last_logits.as_ref().map_or(0, |v| v.len() * 4)
-        };
-
-        if grow_bytes + anchor_bytes > self.cache.max_bytes {
+        let Some(HistorySave {
+            bank: bi,
+            replacement: existing_ai,
+            kv: new_kv,
+            draft_kv: new_df_kv,
+            kv_bytes,
+            anchor,
+        }) = self.cache.reserve_save(
+            candidate,
+            common,
+            tokens.len(),
+            (n_attn, (need_cap * row_b).max(16)),
+            (n_df, (need_cap * df_row_b).max(16)),
+            (ssm_b.max(16), conv_b.max(16)),
+            last_logits.as_deref().map(std::mem::size_of_val),
+            |bytes| gpu.alloc(bytes as u64).ok(),
+        )
+        else {
             return Ok(());
-        }
-        let banks_before = self.cache.banks.len();
-        self.cache
-            .make_room(grow_bytes + anchor_bytes, existing_ai.is_none(), Some(bi));
-        if self.cache.banks.len() != banks_before {
-            // Re-locate `bi` in case an earlier bank index was removed.
-            bi = bi.min(self.cache.banks.len() - 1);
-            self.active_bank = Some(bi);
-        }
+        };
+        self.active_bank = Some((bi, common));
 
-        let common = common_prefix_len(&self.cache.banks[bi].tokens, tokens);
-        if common < self.cache.banks[bi].tokens.len() {
-            self.cache.banks[bi].tokens.truncate(common);
-            self.cache.banks[bi].anchors.retain(|a| a.len <= common);
-        }
-
-        // Grow bank KV buffers on demand in `BANK_GROW_STRIDE` (`512`-row) increments via GPU-to-GPU blit.
         if need_cap > self.cache.banks[bi].cap_rows {
-            let mut new_kv = Vec::with_capacity(n_attn);
-            for _ in 0..n_attn {
-                let kb = gpu.alloc((need_cap * row_b).max(16) as u64)?;
-                let vb = gpu.alloc((need_cap * row_b).max(16) as u64)?;
-                new_kv.push((kb, vb));
-            }
-            let mut new_df_kv = Vec::with_capacity(n_df);
-            for _ in 0..n_df {
-                let kb = gpu.alloc((need_cap * df_row_b).max(16) as u64)?;
-                let vb = gpu.alloc((need_cap * df_row_b).max(16) as u64)?;
-                new_df_kv.push((kb, vb));
-            }
             let keep_rows = common;
-            if keep_rows > 0 && !self.cache.banks[bi].kv_bufs.is_empty() {
+            if keep_rows > 0 {
                 let cp_b = (keep_rows * row_b) as u64;
                 let df_cp_b = (keep_rows * df_row_b) as u64;
                 let mut grow_items = Vec::with_capacity((n_attn + n_df) * 2);
@@ -523,34 +704,15 @@ impl Qwen35MetalEngine {
             self.cache.banks[bi].kv_bufs = new_kv;
             self.cache.banks[bi].df_kv_bufs = new_df_kv;
             self.cache.banks[bi].cap_rows = need_cap;
-            self.cache.banks[bi].kv_bytes = need_cap * per_row_total;
+            self.cache.banks[bi].kv_bytes = kv_bytes;
+            self.cache.recompute_bytes();
         }
-
-        self.cache.tick += 1;
-        let tick = self.cache.tick;
-
-        let ai = if let Some(idx) = self.cache.banks[bi].anchors.iter().position(|a| a.len == tokens.len()) {
-            idx
-        } else {
-            let ssm = gpu.alloc(ssm_b.max(16) as u64)?;
-            let conv = gpu.alloc(conv_b.max(16) as u64)?;
-            self.cache.banks[bi].anchors.push(GpuRecAnchor {
-                len: tokens.len(),
-                ssm,
-                conv,
-                last_logits: None,
-                approx_bytes: ssm_b + conv_b,
-                last_used_tick: tick,
-            });
-            self.cache.banks[bi].anchors.len() - 1
-        };
 
         // Single GPU-to-GPU blit submission: delta KV `[common .. tokens.len())` + recurrent `(ssm, conv)`!
         let delta_rows = tokens.len().saturating_sub(common);
         let mut items: Vec<Item> = Vec::with_capacity(2 + if delta_rows > 0 { (n_attn + n_df) * 2 } else { 0 });
         {
             let bank = &self.cache.banks[bi];
-            let anchor = &bank.anchors[ai];
             items.push(Item::Copy(
                 &self.dec.keep[self.dec.i_ssm],
                 0,
@@ -584,20 +746,15 @@ impl Qwen35MetalEngine {
         }
         let _ = gpu.run_items(&items, 1)?;
 
-        {
-            let bank = &mut self.cache.banks[bi];
-            bank.last_used_tick = tick;
-            if tokens.len() > bank.tokens.len() {
-                bank.tokens.extend_from_slice(&tokens[common..]);
-            }
-            let a = &mut bank.anchors[ai];
-            a.last_used_tick = tick;
-            if last_logits.is_some() {
-                a.last_logits = last_logits;
-            }
-            a.approx_bytes = ssm_b + conv_b + a.last_logits.as_ref().map_or(0, |v| v.len() * 4);
-        }
-        self.cache.recompute_bytes();
+        self.cache.publish_anchor(
+            bi,
+            existing_ai,
+            &tokens[common..],
+            anchor,
+            ssm_b.max(16) + conv_b.max(16),
+            last_logits,
+        );
+        self.active_bank = Some((bi, tokens.len()));
         Ok(())
     }
 
@@ -608,7 +765,7 @@ impl Qwen35MetalEngine {
         gpu: &Gpu,
         ids: &[u32],
         allow_full_match: bool,
-    ) -> Result<(usize, Option<Vec<f32>>)> {
+    ) -> Result<usize> {
         let common_live = common_prefix_len(&self.live_tokens, ids);
         let live_exact_usable = !self.live_tokens.is_empty()
             && self.live_tokens.len() == common_live
@@ -620,12 +777,7 @@ impl Qwen35MetalEngine {
 
         // 1. Live GPU state itself is at least as long as any cached bank anchor -> ZERO GPU copies!
         if live_cand_len > 0 && live_cand_len >= bank_cand_len {
-            let logits = if live_cand_len == self.live_tokens.len() {
-                self.live_logits.clone()
-            } else {
-                None
-            };
-            if let Some(bi) = self.active_bank {
+            if let Some((bi, _)) = self.active_bank {
                 self.cache.touch_bank_anchor(bi, None);
             }
             self.last_prefix_report = prefix_cache::build_simple_report(
@@ -636,17 +788,21 @@ impl Qwen35MetalEngine {
                 false,
                 false,
             );
-            return Ok((live_cand_len, logits));
+            return Ok(live_cand_len);
         }
 
         // 2. Restore from best `GpuHistoryBank` anchor `(bi, ai, a_len)`.
         if let Some((bi, ai, a_len)) = bank_cand {
-            let skip_kv = self.active_bank == Some(bi) && a_len <= common_live;
+            let skip_kv = self.active_bank.is_some_and(|(active, synced)| {
+                active == bi && a_len <= synced && a_len <= common_live
+            });
             let ssm_b = self.ssm_byte_len() as u64;
             let conv_b = self.conv_byte_len() as u64;
             let row_b = self.kv_row_bytes();
             let df_row_b = self.dflash.as_ref().map_or(0, |d| d.runner.kv_row_bytes());
 
+            // A failed blit may already have overwritten live state.
+            self.invalidate_live();
             let saved_logits = {
                 let bank = &self.cache.banks[bi];
                 let anchor = &bank.anchors[ai];
@@ -686,14 +842,13 @@ impl Qwen35MetalEngine {
                     }
                 }
                 let _ = gpu.run_items(&items, 1)?;
-                anchor.last_logits.clone()
+                if a_len == ids.len() { anchor.last_logits.clone() } else { None }
             };
 
             self.cache.touch_bank_anchor(bi, Some(ai));
-            self.active_bank = Some(bi);
-            self.live_tokens.clear();
+            self.active_bank = Some((bi, a_len));
             self.live_tokens.extend_from_slice(&ids[..a_len]);
-            self.live_logits = saved_logits.clone();
+            self.live_logits = saved_logits;
             self.last_prefix_report = prefix_cache::build_simple_report(
                 ids,
                 a_len,
@@ -702,10 +857,10 @@ impl Qwen35MetalEngine {
                 false,
                 false,
             );
-            return Ok((a_len, saved_logits));
+            return Ok(a_len);
         }
 
-        // 3. Cold miss -> reset GPU recurrent state and bind an empty/LRU bank.
+        // 3. Cold miss -> reset GPU recurrent state. Select a bank when a save fits.
         self.last_prefix_report = prefix_cache::build_simple_report(
             ids,
             0,
@@ -714,10 +869,15 @@ impl Qwen35MetalEngine {
             false,
             false,
         );
+        // Recompute a primed prompt in its own bank. A miss on its final logits
+        // must not evict another conversation or create a second copy of this one.
+        let replace = (!allow_full_match).then(|| {
+            self.cache.banks.iter().position(|bank| bank.tokens == ids)
+        }).flatten();
         self.invalidate_live();
         self.dec.reset_state(gpu)?;
-        let _ = self.select_or_create_cold_bank();
-        Ok((0, None))
+        self.active_bank = replace.map(|bi| (bi, 0));
+        Ok(0)
     }
 
     /// Prefill `ids[start_pos..]` in `PF_CHUNK`-token hardware-matrix chunks, injecting into `DFlash`
@@ -802,7 +962,7 @@ impl Qwen35MetalEngine {
                 }
             }
             if cur < ids.len() && (hit_target || cur % ANCHOR_STRIDE == 0 || Some(cur) == think_split) {
-                let _ = self.sync_bank_anchor(gpu, &ids[..cur], None);
+                self.sync_bank_anchor(gpu, &ids[..cur], None)?;
             }
         }
 
@@ -813,11 +973,7 @@ impl Qwen35MetalEngine {
         };
         self.live_tokens = ids.to_vec();
         self.live_logits = if need_final_logits { Some(logits.clone()) } else { None };
-        let _ = self.sync_bank_anchor(
-            gpu,
-            ids,
-            if need_final_logits { Some(logits.clone()) } else { None },
-        );
+        self.sync_bank_anchor(gpu, ids, self.live_logits.clone())?;
         Ok(logits)
     }
 
@@ -832,7 +988,7 @@ impl Qwen35MetalEngine {
             prefix.len(),
             self.dec.ctx
         );
-        let (restored_len, _) = self.restore_best_prefix(gpu, prefix, true)?;
+        let restored_len = self.restore_best_prefix(gpu, prefix, true)?;
         if restored_len < prefix.len() {
             let _ = self.prefill_suffix_and_cache(gpu, g, prefix, restored_len, false)?;
         }
@@ -849,36 +1005,16 @@ impl Qwen35MetalEngine {
             ids.len(),
             self.dec.ctx
         );
-        let (restored_len, saved_logits) = self.restore_best_prefix(gpu, ids, true)?;
-        if restored_len == ids.len() {
-            if let Some(l) = saved_logits {
-                return Ok((l, restored_len));
-            }
-            // Exact state match without cached logits: step back to strict prefix `< ids.len()` to run final head.
-            let strict_slice = &ids[..ids.len() - 1];
-            let prev_bank = self.active_bank;
-            if !strict_slice.is_empty() {
-                if let Some((bi2, ai2, _)) = self.cache.find_best(strict_slice, true) {
-                    let _ = (bi2, ai2);
-                    let (r2, _) = self.restore_best_prefix(gpu, strict_slice, true)?;
-                    let logits = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
-                    return Ok((logits, r2));
-                }
-            }
-            // Re-prefill in the same bank (`prev_bank`) rather than evicting an unrelated LRU bank!
-            self.live_tokens.clear();
-            self.live_logits = None;
-            self.dec.reset_state(gpu)?;
-            if let Some(bi) = prev_bank.filter(|&b| b < self.cache.banks.len()) {
-                self.active_bank = Some(bi);
-            } else {
-                let _ = self.select_or_create_cold_bank();
-            }
-            let logits = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
-            return Ok((logits, 0));
-        }
-        let logits = self.prefill_suffix_and_cache(gpu, g, ids, restored_len, true)?;
-        Ok((logits, restored_len))
+        // An exact checkpoint without logits cannot answer a scoring or generation
+        // request. Select a usable boundary once, before touching live state, so
+        // the report describes the original prompt and the actual prefill offset.
+        let hit = self.restore_best_prefix(gpu, ids, false)?;
+        let logits = if hit == ids.len() {
+            self.live_logits.clone().expect("exact evaluation hits require cached logits")
+        } else {
+            self.prefill_suffix_and_cache(gpu, g, ids, hit, true)?
+        };
+        Ok((logits, hit))
     }
 
     /// Evaluate all `suffixes` sharing `prefix` in packed read-only segmented `GpuPrefill` sub-batches.
@@ -948,13 +1084,9 @@ impl Qwen35MetalEngine {
 
         let mut total_cached = 0usize;
         if !multi_batches.is_empty() {
-            let (hit, saved_l) = self.restore_best_prefix(gpu, prefix, true)?;
+            let hit = self.restore_best_prefix(gpu, prefix, true)?;
             if hit < pos0 {
                 let _ = self.prefill_suffix_and_cache(gpu, g, prefix, hit, false)?;
-            } else {
-                // `run_segmented` overwrites physical KV rows `>= pos0`; keep `live_tokens` exact at `prefix`.
-                self.live_tokens.truncate(pos0);
-                self.live_logits = saved_l;
             }
 
             for batch in multi_batches {
@@ -1236,25 +1368,7 @@ impl Qwen35MetalEngine {
                 (self.dec.read_role(gpu, "logits")?, start)
             }
         } else {
-            let (restored_len, saved_logits) = self.restore_best_prefix(gpu, ids, true)?;
-            if restored_len == ids.len() {
-                if let Some(l) = saved_logits {
-                    (l, restored_len)
-                } else if ids.len() > 1 {
-                    let (r2, _) = self.restore_best_prefix(gpu, &ids[..ids.len() - 1], true)?;
-                    let l = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
-                    (l, r2)
-                } else {
-                    self.invalidate_live();
-                    self.dec.reset_state(gpu)?;
-                    let _ = self.select_or_create_cold_bank();
-                    let l = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
-                    (l, 0)
-                }
-            } else {
-                let l = self.prefill_suffix_and_cache(gpu, g, ids, restored_len, true)?;
-                (l, restored_len)
-            }
+            self.eval_logits(gpu, g, ids)?
         };
 
         let mut pending = sample::sample_penalized(&logits0, &scfg, &mut rng, &presence);
@@ -1269,7 +1383,7 @@ impl Qwen35MetalEngine {
             return Ok((emitted, cached_tokens));
         }
 
-        // Clear `live_tokens` while decoding mutates `dec`; restored to exact `committed_tokens` upon exit!
+        // Unpublish before decode mutates the live recurrent state.
         self.live_tokens.clear();
         self.live_logits = None;
 
@@ -1290,7 +1404,8 @@ impl Qwen35MetalEngine {
         let mut burst_full_streak = 0usize;
         let mut wide_strikes = 0usize;
 
-        if self.dflash.is_some() && !has_pp {
+        let use_dflash = self.dflash.is_some() && !has_pp;
+        if use_dflash {
             // ---- Path A: Hybrid `DFlash + Weaver + ShadowBurst (M <= 16 & Wide M = 64/128)` ----
             let blk_sz = self.dflash.as_ref().unwrap().runner.cfg.block_size.clamp(2, 16);
             if let Some(df) = &mut self.dflash {
@@ -1863,16 +1978,619 @@ impl Qwen35MetalEngine {
             }
         }
 
-        // Record exact live GPU state (`committed_tokens` matches live KV + GDN + DFlash state at `pos`!)
-        // and delta-sync into the active GPU history bank (`~0.2 ms` GPU blit, zero CPU `read_buf`!).
-        if !self.cfg.hunyuan && committed_tokens.len() <= ctx_cap {
-            self.live_tokens = committed_tokens.clone();
-            self.live_logits = None;
-            if committed_tokens.len() > ids.len() {
-                let _ = self.sync_bank_anchor(gpu, &committed_tokens, None);
+        if !self.cfg.hunyuan
+            && committed_tokens.len() <= ctx_cap
+            && let Some(tokens) = decode_checkpoint(
+                committed_tokens,
+                &mut self.active_bank,
+                self.dflash.is_some(),
+                use_dflash,
+            )
+        {
+            if tokens.len() > ids.len() {
+                self.sync_bank_anchor(gpu, &tokens, None)?;
             }
+            self.live_tokens = tokens;
         }
 
         Ok((emitted, cached_tokens))
     }
+}
+
+#[cfg(test)]
+mod history_cache_tests {
+    use super::{common_prefix_len, decode_checkpoint, GpuHistoryBank, GpuHistoryCache, GpuRecAnchor};
+
+    const KV_BYTES: usize = 128;
+    const RECURRENT_BYTES: usize = 64;
+
+    fn anchor(len: usize, id: u32, tick: u64, logits: Option<Vec<f32>>) -> GpuRecAnchor<u32> {
+        GpuRecAnchor {
+            len,
+            ssm: id,
+            conv: id + 100,
+            approx_bytes: RECURRENT_BYTES + logits.as_deref().map_or(0, std::mem::size_of_val),
+            last_logits: logits,
+            last_used_tick: tick,
+        }
+    }
+
+    fn bank(tokens: &[u32], tick: u64, anchors: Vec<GpuRecAnchor<u32>>) -> GpuHistoryBank<u32> {
+        GpuHistoryBank {
+            tokens: tokens.to_vec(),
+            cap_rows: 16,
+            kv_bufs: vec![(tokens[0], tokens[0] + 100)],
+            df_kv_bufs: Vec::new(),
+            anchors,
+            kv_bytes: KV_BYTES,
+            last_used_tick: tick,
+        }
+    }
+
+    fn cache_with(
+        banks: Vec<GpuHistoryBank<u32>>,
+        max_anchors: usize,
+        max_bytes: usize,
+    ) -> GpuHistoryCache<u32> {
+        let mut cache = GpuHistoryCache::new(banks.len(), max_anchors, max_bytes);
+        cache.tick = 100;
+        cache.banks = banks;
+        cache.recompute_bytes();
+        cache
+    }
+
+    #[test]
+    fn failed_allocations_leave_the_only_conversation_restorable() {
+        // A fills the only bank. B would grow both KV arrays and replace A's
+        // recurrent state. Fail each K, V, draft K, draft V, SSM and conv in turn.
+        for fail in 0..6 {
+            let mut a = bank(&[1, 2], 7, vec![anchor(2, 2, 7, Some(vec![2.0]))]);
+            a.df_kv_bufs = vec![(3, 4)];
+            let mut cache = cache_with(vec![a], 2, 1024);
+            let (pin, common) = cache.save_target(None, &[9; 17]).unwrap();
+            let mut attempts = 0;
+            let save = cache.reserve_save(pin, common, 17, (1, 64), (1, 64), (48, 16), Some(4), |_| {
+                let n = attempts;
+                attempts += 1;
+                (n != fail).then_some(99)
+            });
+            assert!(save.is_none());
+            assert_eq!(attempts, fail + 1);
+            assert_eq!(cache.find_best(&[1, 2], false), Some((0, 0, 2)));
+            assert_eq!(cache.find_best(&[9; 18], false), None);
+            let a = &cache.banks[0];
+            assert_eq!(a.tokens, [1, 2]);
+            assert_eq!(a.kv_bufs, [(1, 101)]);
+            assert_eq!(a.df_kv_bufs, [(3, 4)]);
+            assert_eq!((a.cap_rows, a.last_used_tick), (16, 7));
+            assert_eq!((a.anchors[0].ssm, a.anchors[0].conv), (2, 102));
+            assert_eq!(cache.total_bytes, KV_BYTES + RECURRENT_BYTES + 4);
+        }
+    }
+
+    #[test]
+    fn growth_counts_resident_banks_and_reuses_evicted_recurrent_storage() {
+        let mut cache = cache_with(
+            vec![
+                bank(&[1], 1, vec![anchor(1, 1, 1, Some(vec![1.0]))]),
+                bank(&[2], 2, vec![anchor(1, 2, 2, None)]),
+            ],
+            2,
+            2 * (KV_BYTES + RECURRENT_BYTES) + 4 + 2 * KV_BYTES - 1,
+        );
+        // Discarding A before the fallible allocation would appear to fit.
+        let save = cache.reserve_save(1, 1, 17, (1, KV_BYTES), (0, 0), (48, 16), None, |_| {
+            panic!("over budget")
+        });
+        assert!(save.is_none());
+        assert_eq!(cache.find_best(&[1], false), Some((0, 0, 1)));
+        assert_eq!(cache.find_best(&[2, 3], false), Some((1, 0, 1)));
+        cache.max_bytes += 1;
+        let mut allocated = 0;
+        let save = cache
+            .reserve_save(1, 1, 17, (1, KV_BYTES), (0, 0), (48, 16), None, |size| {
+                allocated += size;
+                Some(9)
+            })
+            .unwrap();
+        assert_eq!(allocated, 2 * KV_BYTES);
+        assert_eq!(save.bank, 0);
+        assert_eq!(cache.banks[0].tokens, [2]);
+        assert_eq!((save.anchor.ssm, save.anchor.conv), (1, 101));
+        assert_eq!(save.anchor.last_logits, None);
+        assert_eq!(save.anchor.len, 17);
+    }
+
+    #[test]
+    fn presence_penalty_with_dflash_recovers_only_the_injected_prompt() {
+        let mut prompt = bank(&[1, 2], 1, vec![anchor(2, 2, 1, Some(vec![1.0]))]);
+        prompt.df_kv_bufs = vec![(3, 4)];
+        let cache = cache_with(vec![prompt], 2, 1024);
+        let extension = [1, 2, 3, 4, 5];
+        for (loaded, penalty) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut active = Some((0, 2));
+            let live = decode_checkpoint(extension[..4].to_vec(), &mut active, loaded, loaded && !penalty);
+            if loaded && penalty {
+                assert_eq!(live, None);
+                assert_eq!(active, None);
+                assert_eq!(cache.find_best(&extension, false), Some((0, 0, 2)));
+                assert_eq!(cache.find_best(&extension[..2], false), Some((0, 0, 2)));
+            } else {
+                assert_eq!(live.as_deref(), Some(&extension[..4]));
+                assert_eq!(active, Some((0, 2)));
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_bank_survives_one_and_multiple_earlier_evictions() {
+        for predecessors in [1, 2] {
+            let mut banks: Vec<_> = (0..predecessors)
+                .map(|i| {
+                    bank(
+                        &[i as u32],
+                        i as u64 + 1,
+                        vec![anchor(1, i as u32, 1, None)],
+                    )
+                })
+                .collect();
+            banks.push(bank(&[10], 0, vec![anchor(1, 10, 0, None)]));
+            banks.push(bank(&[20], 10, vec![anchor(1, 20, 10, None)]));
+            let mut cache = cache_with(banks, 4, (2 + predecessors) * (KV_BYTES + RECURRENT_BYTES));
+            let kv_bytes = predecessors * (KV_BYTES + RECURRENT_BYTES);
+            let (bi, ai) = cache
+                .make_room(predecessors, 1, 2, kv_bytes, RECURRENT_BYTES, None, &mut Some((0, 0)))
+                .unwrap();
+            assert_eq!((bi, ai), (0, None));
+            assert_eq!(cache.banks.len(), 2);
+            assert_eq!(cache.banks[bi].kv_bufs[0].0, 10);
+            cache.banks[bi].kv_bytes = kv_bytes;
+            cache.publish_anchor(bi, ai, &[11], anchor(2, 11, 0, None), RECURRENT_BYTES, None);
+            assert_eq!(cache.find_best(&[10, 11], true), Some((0, 1, 2)));
+            assert_eq!(cache.banks[1].anchors[0].ssm, 20);
+            assert_eq!(cache.find_best(&[20, 21], false), Some((1, 0, 1)));
+            assert_eq!(cache.total_bytes + KV_BYTES - RECURRENT_BYTES, cache.max_bytes);
+        }
+    }
+
+    #[test]
+    fn replacement_survives_other_anchor_evictions() {
+        let mut cache = cache_with(
+            vec![
+                bank(&[1], 10, vec![anchor(1, 1, 10, None)]),
+                bank(
+                    &[2, 3, 4],
+                    2,
+                    vec![
+                        anchor(1, 2, 1, None),
+                        anchor(2, 3, 0, None),
+                        anchor(3, 4, 2, Some(vec![4.0; 8])),
+                    ],
+                ),
+            ],
+            4,
+            544,
+        );
+        // Removing the older anchors pays for the logits without changing KV.
+        let (bi, ai) = cache
+            .make_room(1, 2, 2, KV_BYTES, RECURRENT_BYTES, Some(160), &mut Some((0, 0)))
+            .unwrap();
+        assert_eq!((bi, ai), (1, Some(0)));
+        assert_eq!(cache.banks[bi].tokens, [2, 3, 4]);
+        let saved = cache.banks[bi].anchors.remove(ai.unwrap());
+        assert_eq!((saved.ssm, saved.conv), (3, 103));
+        cache.publish_anchor(bi, ai, &[], saved, RECURRENT_BYTES, Some(vec![3.0; 40]));
+        assert_eq!(cache.find_best(&[2, 3, 4], true), Some((1, 0, 2)));
+        assert_eq!(cache.total_bytes, 544);
+
+        // Shrinking logits frees bytes even when the cache is at its byte limit.
+        let (_, ai) = cache
+            .make_room(bi, 2, 2, KV_BYTES, RECURRENT_BYTES, Some(4), &mut Some((0, 0)))
+            .unwrap();
+        let saved = cache.banks[bi].anchors.remove(ai.unwrap());
+        cache.publish_anchor(bi, ai, &[], saved, RECURRENT_BYTES, Some(vec![5.0]));
+        assert_eq!(cache.total_bytes, 388);
+        let (_, ai) = cache
+            .make_room(bi, 2, 2, KV_BYTES, RECURRENT_BYTES, None, &mut Some((0, 0)))
+            .unwrap();
+        let saved = cache.banks[bi].anchors.remove(ai.unwrap());
+        cache.publish_anchor(bi, ai, &[], saved, RECURRENT_BYTES, None);
+        assert_eq!(
+            cache.banks[bi].anchors[0].last_logits.as_deref(),
+            Some(&[5.0][..])
+        );
+        assert_eq!(cache.total_bytes, 388);
+    }
+
+    #[test]
+    fn recomputed_rows_are_not_identical_just_because_the_tokens_match() {
+        let cache = cache_with(
+            vec![bank(&[1, 2, 3, 4], 1, vec![anchor(4, 4, 1, Some(vec![1.0]))])],
+            1,
+            512,
+        );
+        // Cold or partial interior recomputes leave the only tail anchor alone.
+        assert_eq!(cache.save_target(None, &[1, 2]), None);
+        assert_eq!(cache.save_target(Some((0, 1)), &[1, 2]), None);
+        // A cold exact replay needs all rows. A branch shares at most the
+        // restored boundary, even when the token LCP is longer.
+        assert_eq!(cache.save_target(Some((0, 0)), &[1, 2, 3, 4]), Some((0, 0)));
+        assert_eq!(cache.save_target(Some((0, 1)), &[1, 2, 3, 5]), Some((0, 1)));
+        assert_eq!(cache.find_best(&[1, 2, 3, 4, 5], false), Some((0, 0, 4)));
+    }
+
+    #[test]
+    fn interior_anchor_preserves_longer_continuation() {
+        let mut cache = cache_with(
+            vec![bank(&[1, 2, 3], 3, vec![anchor(1, 1, 1, None), anchor(3, 3, 3, Some(vec![1.0]))])],
+            3,
+            512,
+        );
+        let (bi, ai) = cache.make_room(0, 2, 2, KV_BYTES, RECURRENT_BYTES, None, &mut Some((0, 0))).unwrap();
+        cache.publish_anchor(bi, ai, &[], anchor(2, 2, 0, None), RECURRENT_BYTES, None);
+        assert_eq!(cache.find_best(&[1, 2, 3], false), Some((0, 1, 3)));
+        assert_eq!(cache.find_best(&[1, 2, 4], false), Some((0, 2, 2)));
+        assert_eq!(cache.banks[0].tokens, [1, 2, 3]);
+    }
+
+    #[test]
+    fn growth_must_fit_while_both_kv_buffers_are_live() {
+        let mut cache = cache_with(
+            vec![bank(&[1], 1, vec![anchor(1, 1, 1, None)])],
+            2,
+            2 * KV_BYTES + 2 * RECURRENT_BYTES,
+        );
+        assert_eq!(cache.make_room(0, 1, 2, 2 * KV_BYTES, RECURRENT_BYTES, None, &mut Some((0, 0))), None);
+        assert_eq!(cache.find_best(&[1, 2], false), Some((0, 0, 1)));
+        assert_eq!(cache.total_bytes, KV_BYTES + RECURRENT_BYTES);
+    }
+
+    #[test]
+    fn equal_length_on_a_divergent_branch_is_a_new_anchor() {
+        let mut cache = cache_with(
+            vec![bank(
+                &[1, 2],
+                1,
+                vec![anchor(1, 1, 1, None), anchor(2, 2, 2, Some(vec![2.0]))],
+            )],
+            2,
+            2 * RECURRENT_BYTES + KV_BYTES + 4,
+        );
+        let tokens = [1, 3];
+        let common = common_prefix_len(&cache.banks[0].tokens, &tokens);
+        let (bi, ai) = cache
+            .make_room(0, common, tokens.len(), KV_BYTES, RECURRENT_BYTES, None, &mut Some((0, 0)))
+            .unwrap();
+        assert_eq!((bi, ai), (0, None));
+        assert_eq!(cache.banks[0].anchors.len(), 1);
+        cache.publish_anchor(
+            bi,
+            ai,
+            &tokens[common..],
+            anchor(2, 3, 0, None),
+            RECURRENT_BYTES,
+            None,
+        );
+        assert_eq!(cache.find_best(&[1, 2], true), Some((0, 0, 1)));
+        assert_eq!(cache.find_best(&tokens, false), Some((0, 0, 1)));
+        assert_eq!(cache.banks[0].anchors[1].ssm, 3);
+        assert_eq!(cache.total_anchors(), 2);
+        assert_eq!(cache.total_bytes, 256);
+    }
+
+    #[test]
+    fn impossible_saves_leave_every_bank_and_anchor_untouched() {
+        let mut cache = cache_with(
+            vec![
+                bank(&[1], 1, vec![anchor(1, 1, 1, None)]),
+                bank(
+                    &[2, 3],
+                    2,
+                    vec![anchor(1, 2, 2, None), anchor(2, 3, 3, Some(vec![3.0]))],
+                ),
+                bank(&[4], 3, vec![anchor(1, 4, 3, None)]),
+            ],
+            4,
+            700,
+        );
+        let bytes = cache.total_bytes;
+        let cold = cache.bank_for_save(None);
+        assert_eq!(cold, 0);
+        assert_eq!(
+            cache.make_room(cold, 0, 1, 640, RECURRENT_BYTES, None, &mut Some((0, 0))),
+            None
+        );
+        assert_eq!(cache.make_room(1, 1, 2, 600, RECURRENT_BYTES, None, &mut Some((0, 0))), None);
+        assert_eq!(
+            cache.make_room(1, 2, 2, KV_BYTES, RECURRENT_BYTES, Some(512 + 4), &mut Some((0, 0))),
+            None
+        );
+        assert_eq!(cache.banks.len(), 3);
+        assert_eq!(cache.total_bytes, bytes);
+        assert_eq!(cache.total_anchors(), 4);
+        assert_eq!(cache.find_best(&[1, 8], false), Some((0, 0, 1)));
+        assert_eq!(cache.find_best(&[2, 3], false), Some((1, 1, 2)));
+        assert_eq!(
+            cache.banks[1].anchors[1].last_logits.as_deref(),
+            Some(&[3.0][..])
+        );
+        assert_eq!(cache.find_best(&[4, 8], false), Some((2, 0, 1)));
+    }
+
+    #[test]
+    fn anchor_limit_can_evict_a_bank_with_only_one_anchor() {
+        let mut cache = cache_with(
+            vec![
+                bank(&[1], 1, vec![anchor(1, 1, 1, None)]),
+                bank(&[2], 2, vec![anchor(1, 2, 2, None)]),
+            ],
+            2,
+            1024,
+        );
+        let (bi, ai) = cache
+            .make_room(1, 1, 2, KV_BYTES, RECURRENT_BYTES, None, &mut Some((0, 0)))
+            .unwrap();
+        assert_eq!((bi, ai), (0, None));
+        cache.publish_anchor(bi, ai, &[3], anchor(2, 3, 0, None), RECURRENT_BYTES, None);
+        assert_eq!(cache.find_best(&[2, 3], true), Some((0, 1, 2)));
+        assert_eq!(cache.find_best(&[1, 3], true), None);
+        assert_eq!(cache.total_anchors(), 2);
+    }
+}
+
+/// Run on Apple Silicon with QWEN35_GGUF and --ignored --exact. Keep the same
+/// chunk boundaries on both paths so this isolates recovery from GEMM shape.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal and QWEN35_GGUF"]
+fn metal_return_turn_matches_cold_state() -> Result<()> {
+    let path = std::env::var("QWEN35_GGUF")?;
+    let g = Gguf::open(Path::new(&path))?;
+    let gpu = Gpu::new()?;
+    let sc = crate::weight_image::open(&g, &gpu, 16384, 0)?;
+    let mut engine = Qwen35MetalEngine::open(&g, &sc, &gpu, 2048, None, false)?;
+    let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+    let text = tok.tokenize_protocol_segment(include_str!("../../../LICENSE"))?;
+    let b = &text[..128];
+    let c = &text[256..384];
+    let mut extension = b.to_vec();
+    extension.extend_from_slice(&text[128..145]);
+
+    // Start cold and advance the live state. Keep every row, not just the argmax.
+    let mut expected = Vec::new();
+    for end in b.len()..=extension.len() {
+        let (row, hit) = engine.eval_logits(&gpu, &g, &extension[..end])?;
+        assert_eq!(hit, if end == b.len() { 0 } else { end - 1 });
+        assert!(!row.is_empty() && row.iter().all(|x| x.is_finite()));
+        expected.push(row);
+    }
+    let cold_c = engine.eval_logits(&gpu, &g, c)?.0;
+    let check = |actual: &[f32], reference: &[f32], index: usize| {
+        assert_eq!(actual.len(), reference.len());
+        let changed = actual.iter().zip(reference).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert_eq!(changed, 0, "different logits at continuation step {index}");
+    };
+    for predecessors in [1, 2] {
+        engine.invalidate_live();
+        engine.cache = GpuHistoryCache::new(8, 16, 1 << 30);
+        for i in 0..predecessors {
+            let mut a = b.to_vec();
+            a[0] = 100 + i as u32;
+            assert_ne!(a[0], b[0]);
+            assert_eq!(engine.eval_logits(&gpu, &g, &a)?.1, 0);
+        }
+        assert_eq!(engine.eval_logits(&gpu, &g, b)?.1, 0);
+        assert_eq!(engine.eval_logits(&gpu, &g, c)?.1, 0);
+        assert_eq!(engine.cache.banks.len(), predecessors + 2);
+        // Interrupt after selecting B and before running its suffix.
+        {
+            let _cancel = cancel::scope(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            let err = engine.eval_logits(&gpu, &g, &extension[..129]).unwrap_err();
+            assert!(err.to_string().contains("cancelled"));
+        }
+        engine.invalidate_live();
+        // Force removal of all predecessors by limiting anchors to B, C and B'.
+        let prev_bytes = engine.cache.total_bytes;
+        engine.cache.max_anchors = 3;
+        let (first, hit) = engine.eval_logits(&gpu, &g, &extension[..129])?;
+        assert_eq!(hit, b.len());
+        assert_eq!(engine.active_bank, Some((0, 129)));
+        assert_eq!(engine.cache.banks[0].tokens, extension[..129]);
+        assert_eq!(engine.cache.banks[1].tokens, c);
+        assert!(engine.cache.total_bytes <= prev_bytes);
+        assert_eq!(engine.cache.total_anchors(), 3);
+        check(&first, &expected[1], 1);
+        engine.cache.max_anchors = 16;
+        engine.invalidate_live();
+        check(&engine.eval_logits(&gpu, &g, c)?.0, &cold_c, 0);
+        for end in 130..=extension.len() {
+            let (row, hit) = engine.eval_logits(&gpu, &g, &extension[..end])?;
+            assert_eq!(hit, end - 1);
+            assert_eq!(engine.last_prefix_report().restored_tokens, hit);
+            assert_eq!(engine.last_prefix_report().prompt_tokens, end);
+            check(&row, &expected[end - b.len()], end - b.len());
+        }
+    }
+    engine.invalidate_live();
+    engine.cache = GpuHistoryCache::new(1, 2, 1 << 30);
+    check(&engine.eval_logits(&gpu, &g, b)?.0, &expected[0], 0);
+    assert_eq!(engine.prime_prefix(&gpu, &g, &b[..64])?, 0);
+    assert!(engine.active_bank.is_none());
+    assert_eq!(engine.cache.banks[0].tokens, b);
+    let (row, hit) = engine.eval_logits(&gpu, &g, &extension[..129])?;
+    assert_eq!(hit, b.len());
+    check(&row, &expected[1], 1);
+
+    // A primed state has no final logits. Evaluation may only credit a
+    // checkpoint it can use, even on an exact retry.
+    engine.invalidate_live();
+    engine.cache = GpuHistoryCache::new(8, 16, 1 << 30);
+    assert_eq!(engine.prime_prefix(&gpu, &g, b)?, 0);
+    let (row, hit) = engine.eval_logits(&gpu, &g, b)?;
+    assert_eq!(hit, 0);
+    assert_eq!(engine.last_prefix_report().restored_tokens, hit);
+    check(&row, &expected[0], 0);
+    assert_eq!(engine.cache.banks.len(), 1);
+    assert_eq!(engine.eval_logits(&gpu, &g, b)?.1, b.len());
+
+    // An interior checkpoint during a cold logits replay must not redirect
+    // the final save into an unrelated bank.
+    engine.invalidate_live();
+    engine.cache = GpuHistoryCache::new(2, 4, 1 << 30);
+    engine.set_prompt_hints(Default::default());
+    engine.eval_logits(&gpu, &g, c)?;
+    engine.prime_prefix(&gpu, &g, b)?;
+    engine.set_prompt_hints(prefix_cache::PromptHints { pre_gen_end: Some(64), ..Default::default() });
+    assert_eq!(engine.eval_logits(&gpu, &g, b)?.1, 0);
+    assert_eq!(engine.cache.banks[0].tokens, c);
+    assert_eq!(engine.cache.banks[1].tokens, b);
+    assert_eq!(engine.active_bank, Some((1, b.len())));
+    engine.invalidate_live();
+    check(&engine.eval_logits(&gpu, &g, c)?.0, &cold_c, 0);
+    Ok(())
+}
+
+/// Qwen3.5-0.8B return turn. Isolate restoring a bank from changing the
+/// prefill partition at the first turn's pre-scaffold checkpoint.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal and the Qwen3.5-0.8B Q4_K_M QWEN35_GGUF"]
+fn metal_history_matches_split_prefill() -> Result<()> {
+    let path = std::env::var("QWEN35_GGUF")?;
+    let g = Gguf::open(Path::new(&path))?;
+    let gpu = Gpu::new()?;
+    let sc = crate::weight_image::open(&g, &gpu, 16384, 0)?;
+    let mut e = Qwen35MetalEngine::open(&g, &sc, &gpu, 2048, None, false)?;
+    let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+    let fact = "The steam train departs each morning at sunrise and passes through the valley. ";
+    let first = format!(
+        "<|im_start|>user\n{}Summarize the trip in one sentence.<|im_end|>\n<|im_start|>assistant\n",
+        fact.repeat(12)
+    );
+    let turn = "The trip begins in the morning.<|im_end|>\n<|im_start|>user\n\
+                List five landmarks that might be seen along the way.<|im_end|>\n<|im_start|>assistant\n";
+    let scaffold = "<think>\n\n</think>\n\n";
+    let base = tok.encode(&format!("{first}{scaffold}"))?;
+    let ids = tok.encode(&format!("{first}{turn}{scaffold}"))?;
+    assert_eq!((base.len(), ids.len(), common_prefix_len(&base, &ids)), (201, 229, 197));
+    assert_eq!(ids[225..], base[197..]);
+
+    // Only populated rows are defined after a restore. Preserve FP16 state as bytes.
+    type State = [Vec<u8>; 4];
+    let snapshot = |e: &Qwen35MetalEngine, pos: usize| -> Result<State> {
+        let d = &e.dec;
+        let span = pos * e.kv_row_bytes();
+        let mut s = [
+            vec![0; e.ssm_byte_len()], vec![0; e.conv_byte_len()],
+            vec![0; span * d.kv_idx.len()], vec![0; span * d.kv_idx.len()],
+        ];
+        gpu.read_buf(&d.keep[d.i_ssm], &mut s[0])?;
+        gpu.read_buf(&d.keep[d.i_conv_state], &mut s[1])?;
+        for (layer, &(k, v)) in d.kv_idx.iter().enumerate() {
+            let rows = layer * span..(layer + 1) * span;
+            gpu.read_buf(&d.keep[k], &mut s[2][rows.clone()])?;
+            gpu.read_buf(&d.keep[v], &mut s[3][rows])?;
+        }
+        Ok(s)
+    };
+    let changed = |a: &State, b: &State| -> [usize; 4] {
+        std::array::from_fn(|i| {
+            assert_eq!(a[i].len(), b[i].len());
+            a[i].iter().zip(&b[i]).filter(|(x, y)| x != y).count()
+        })
+    };
+
+    // Probe the same draw on each row, but always feed the reference token
+    // to the next M=1 step. No lookup proposal can consume extra RNG draws.
+    const STEPS: usize = 17;
+    let cfg = SampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+    let walk = |e: &Qwen35MetalEngine, forced: &[u32]| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+        let mut rng = Rng::new(947);
+        let mut rows = Vec::new();
+        let mut draws = Vec::new();
+        for i in 0..=STEPS {
+            let logits = e.dec.read_role(&gpu, "logits")?;
+            assert_eq!(logits.len(), e.dec.vocab as usize);
+            assert!(logits.iter().all(|x| x.is_finite()), "nonfinite logits at {i}");
+            let draw = sample::sample(&logits, &cfg, &mut rng);
+            rows.push(logits);
+            draws.push(draw);
+            if i < STEPS {
+                let input = forced.get(i).copied().unwrap_or(draw);
+                e.dec.step(&gpu, &g, input, (ids.len() + i) as u32)?;
+            }
+        }
+        Ok((rows, draws))
+    };
+
+    // Reference uses the same [197, 28, 4] dispatches without any cache code.
+    e.dec.reset_state(&gpu)?;
+    e.pf.run_no_head(&e.dec, &gpu, &g, &ids[..197], 0)?;
+    let prefix = snapshot(&e, 197)?;
+    e.pf.run_no_head(&e.dec, &gpu, &g, &ids[197..225], 197)?;
+    let intermediate = snapshot(&e, 225)?;
+    e.pf.run(&e.dec, &gpu, &g, &ids[225..], 225)?;
+    let prompt = snapshot(&e, ids.len())?;
+    let (reference, forced) = walk(&e, &[])?;
+    let end = snapshot(&e, ids.len() + STEPS)?;
+
+    for mode in ["live", "branch", "bank", "cold-225"] {
+        e.invalidate_live();
+        e.cache = GpuHistoryCache::new(8, 16, 1 << 30);
+        if mode == "cold-225" {
+            e.dec.reset_state(&gpu)?;
+            e.pf.run_no_head(&e.dec, &gpu, &g, &ids[..225], 0)?;
+            eprintln!("cold-225 changed bytes at 225 {:?}", changed(&intermediate, &snapshot(&e, 225)?));
+            e.pf.run(&e.dec, &gpu, &g, &ids[225..], 225)?;
+        } else {
+            if mode == "live" {
+                assert_eq!(e.eval_logits(&gpu, &g, &ids[..197])?.1, 0);
+            } else {
+                assert_eq!(e.eval_logits(&gpu, &g, &base)?.1, 0);
+                if mode == "bank" {
+                    let other = tok.encode("Different session. Next integer after 122 is")?;
+                    assert_eq!(e.eval_logits(&gpu, &g, &other)?.1, 0);
+                    assert_eq!(common_prefix_len(&e.live_tokens, &ids), 0);
+                } else {
+                    // Same-bank branch restores recurrent state but can skip KV.
+                    assert_eq!(e.active_bank, Some((0, base.len())));
+                    assert_eq!(common_prefix_len(&e.live_tokens, &ids), 197);
+                }
+            }
+            let hit = e.restore_best_prefix(&gpu, &ids, false)?;
+            assert_eq!(hit, 197);
+            assert_eq!(e.last_prefix_report().restored_tokens, hit);
+            assert_eq!(changed(&prefix, &snapshot(&e, hit)?), [0; 4], "{mode} restore");
+            e.prefill_suffix_and_cache(&gpu, &g, &ids, hit, true)?;
+        }
+        let before = changed(&prompt, &snapshot(&e, ids.len())?);
+        let (rows, draws) = walk(&e, &forced)?;
+        let after = changed(&end, &snapshot(&e, ids.len() + STEPS)?);
+        let mut max_abs = 0.0f32;
+        let mut counts = Vec::new();
+        for (a, b) in reference.iter().zip(&rows) {
+            let mut count = 0;
+            for (x, y) in a.iter().zip(b) {
+                count += usize::from(x.to_bits() != y.to_bits());
+                max_abs = max_abs.max((x - y).abs());
+            }
+            counts.push(count);
+        }
+        let first = draws.iter().zip(&forced).position(|(a, b)| a != b).map(|i| i + 1);
+        eprintln!("{mode} changed bytes [SSM,conv,K,V] prompt={before:?} end={after:?} \
+                   logits_changed={counts:?} max_abs={max_abs} first_changed_draw_1based={first:?}");
+        // Different prefill chunking is diagnostic. The same schedule is exact.
+        if mode != "cold-225" {
+            assert_eq!(before, [0; 4]);
+            assert_eq!(after, [0; 4]);
+            assert_eq!(counts, vec![0; STEPS + 1]);
+            assert_eq!(first, None);
+            // The pre-think checkpoint has no output head. Force a full
+            // restore to compare all its valid rows with the raw trunk.
+            e.invalidate_live();
+            assert_eq!(e.restore_best_prefix(&gpu, &ids[..225], true)?, 225);
+            assert_eq!(changed(&intermediate, &snapshot(&e, 225)?), [0; 4], "{mode} at 225");
+        }
+    }
+    Ok(())
 }
