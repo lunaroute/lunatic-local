@@ -220,10 +220,15 @@ impl GlDenseW {
                     &keep[out], &keep[out], &keep[out], &keep[out],
                 ];
                 let has_asum = u32::from(asum_ok && self.canon == Canonical::Q4K);
+                // `nr = 2` rows per workgroup doubles the weight reuse on RDNA. On Intel Xe (XMX,
+                // 12 cores) the 8-token verify wants the wider workgroup grid (`nr = 1`: Arc B390
+                // N=8 167 ms vs 188 ms at nr 2, 94 GB/s = DRAM ceiling) while the 16-token verify
+                // needs `nr = 2` (230 ms vs 313 ms at nr 1).
+                let default_nr = if gpu.coop_mat_i8_xmx && batch <= 8 { 1 } else { 2 };
                 let req_nr: u32 = std::env::var("LUNATIC_GLIMMER_NR")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(2);
+                    .unwrap_or(default_nr);
                 let nr = if has_asum == 1 && batch <= 16 && self.rows >= 1024 {
                     match req_nr {
                         4 => 4,
@@ -1745,14 +1750,17 @@ impl GlimmerGpu {
         Ok((logits, reuse))
     }
 
-    /// Streaming multimodal generation. DFlash-2 is skipped for image prompts (the drafter embeds by
-    /// token id); draft-free BurstEdit / prompt-lookup drafting still runs on the text.
+    /// Streaming multimodal generation. An optional DFlash-2 drafter runs on the generated text: the
+    /// image rows reach the target as embeddings, so its KV/taps come from the committed target taps
+    /// (`propose` only embeds generated anchor tokens by id). `serve` passes `None` whenever the
+    /// prompt has a reusable prefix, so a repeated image keeps its image-digest prefix cache.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_stream_mm<F>(
         &mut self,
         g: &Gguf,
         sc: &Sidecar,
         gpu: &Gpu,
+        df2: Option<&mut crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
         segs: &[crate::vision::InputSegment<'_>],
         max_new: usize,
         sample: Option<(&SampleCfg, u64)>,
@@ -1764,7 +1772,7 @@ impl GlimmerGpu {
         F: FnMut(u32) -> bool,
     {
         let (ids, embs) = self.mm_rows(g, segs)?;
-        self.generate_stream_embs(g, sc, gpu, None, &ids, max_new, sample, prediction_tokens, shadow_views, Some(&embs), on_tok)
+        self.generate_stream_embs(g, sc, gpu, df2, &ids, max_new, sample, prediction_tokens, shadow_views, Some(&embs), on_tok)
     }
 
     fn verify_block_logits(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], w: usize) -> Result<()> {
@@ -1857,6 +1865,8 @@ impl GlimmerGpu {
 
         if !has_pp {
             if let Some(df) = df2.as_deref_mut() {
+            let prof = std::env::var_os("LUNATIC_GLIMMER_DFLASH_TIMING").is_some();
+            let t_prefill = std::time::Instant::now();
             let df_reuse = if reuse > 0 && reuse == self.df_prefix_len { reuse } else { 0 };
             self.last_report = prefix_cache::build_simple_report(
                 prompt, df_reuse, std::iter::once(self.hist.as_slice()), false, false, false,
@@ -1867,20 +1877,36 @@ impl GlimmerGpu {
             } else {
                 self.set_pos(df_reuse as u32);
             }
-            df.observe_tokens(gpu, sc, &prompt[df_reuse..])?;
+            // Multimodal prompts carry image-digest ids (an FNV hash mod vocab, not real tokens);
+            // skip the prompt shortlist upload there so they do not consume dynamic shortlist slots
+            // (their KV/taps still reach the drafter through the committed target taps below).
+            if embs.is_none() {
+                df.observe_tokens(gpu, sc, &prompt[df_reuse..])?;
+            }
             let n_taps = df.cfg.target_layers.len();
             let h = self.cfg.n_embd as usize;
             let tap_row_bytes = (n_taps * h * 2) as u64;
 
+            let mut commit_ms = 0.0f64;
+            let mut chunks = 0usize;
             let logits = {
                 let l = self.prefill_embs_with_hook(g, gpu, &prompt[df_reuse..], emb_tail(df_reuse), |tap_buf, chunk, start_pos| {
+                    let tc = std::time::Instant::now();
                     let bytes = chunk as u64 * tap_row_bytes;
                     gpu.run_items(&[Item::Copy(tap_buf, 0, df.taps_buf(), 0, bytes)], 1)?;
                     df.commit_staged_taps(gpu, chunk, start_pos)?;
+                    commit_ms += tc.elapsed().as_secs_f64() * 1e3;
+                    chunks += 1;
                     Ok(())
                 })?;
                 l.to_vec()
             };
+            if prof {
+                eprintln!(
+                    "[df2] prefill {} tok ({} reused): {:.1} ms total, {chunks} chunk(s), drafter commit {commit_ms:.1} ms",
+                    prompt.len() - df_reuse, df_reuse, t_prefill.elapsed().as_secs_f64() * 1e3
+                );
+            }
             let first = if greedy {
                 argmax(&logits)
             } else {
@@ -1945,9 +1971,12 @@ impl GlimmerGpu {
                             .as_ref()
                             .filter(|b| !b.tokens.is_empty())
                             .map(|b| (b.tokens.as_slice(), b.match_len));
+                        let tp = prof.then(std::time::Instant::now);
                         df.propose_tree(
                             gpu, anchor, &anchor_emb, old_pos, w - 1, &policy, true, true, burst_alt, &mut tree,
                         )?;
+                        let propose_ms = tp.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                        let tv = prof.then(std::time::Instant::now);
                         let pred = if w == 8 {
                             let (t8, m8, d8) = pad_df2_tree::<8>(&tree);
                             self.verify_tree8_greedy(g, gpu, &t8, &m8, &d8)?.to_vec()
@@ -1955,7 +1984,14 @@ impl GlimmerGpu {
                             let (t16, m16, d16) = pad_df2_tree::<16>(&tree);
                             self.verify_tree16_greedy(g, gpu, &t16, &m16, &d16)?.to_vec()
                         };
+                        let verify_ms = tv.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                         let (path, accepted_inputs, emitted, bonus) = walk_df2_tree_greedy(&tree, &pred);
+                        if prof {
+                            eprintln!(
+                                "[df2] round w={w} nodes={} propose {propose_ms:.1} ms verify {verify_ms:.1} ms -> {} tok",
+                                tree.tokens.len(), emitted.len()
+                            );
+                        }
                         (path, accepted_inputs, emitted, bonus, true)
                     }
                 } else {
@@ -2041,16 +2077,22 @@ impl GlimmerGpu {
                     }
                 }
                 let n_commit = kept.min(path.len()).max(1);
+                let tc = prof.then(std::time::Instant::now);
                 if is_tree {
                     self.compact_tree_kv(gpu, old_pos, &path[..n_commit], &accepted_inputs[..n_commit])?;
                 } else {
                     self.set_pos(old_pos + n_commit as u32);
                 }
+                let compact_ms = tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                let tc = prof.then(std::time::Instant::now);
                 drafter.push_committed(&accepted_inputs[..n_commit]);
                 let bytes = (n_commit as u64) * tap_row_bytes;
                 gpu.run_items(&[Item::Copy(self.verify_tap_f16_buf(), 0, df.taps_buf(), 0, bytes)], 1)?;
                 df.commit_staged_taps(gpu, n_commit, old_pos)?;
                 df.observe_tokens(gpu, sc, &emitted[..kept])?;
+                if prof {
+                    eprintln!("[df2] post compact {compact_ms:.1} ms commit {:.1} ms", tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3));
+                }
                 anchor = bonus;
                 if stop {
                     break;

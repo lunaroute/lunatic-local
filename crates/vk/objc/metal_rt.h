@@ -209,6 +209,10 @@ int lmtl_submit_runs_gated_finish(
     char* err_out,
     size_t err_cap
 );
+void lmtl_submit_runs_gated_signal(
+    LmtlDevice* dev,
+    uint64_t gate_val
+);
 int lmtl_submit_recorded_pair_async(
     LmtlDevice* dev,
     LmtlRecorded* rec_a,
@@ -221,6 +225,11 @@ int lmtl_wait_cmd(
     LmtlDevice* dev,
     uint64_t ticket,
     double* out_secs,
+    char* err_out,
+    size_t err_cap
+);
+int lmtl_settle_async(
+    LmtlDevice* dev,
     char* err_out,
     size_t err_cap
 );

@@ -1114,14 +1114,44 @@ fn dflash_propose_and_verify_parity() -> Result<()> {
     if drafted.is_kv_q8() {
         drafted.reset();
         drafted.prefill(&gpu_draft, &long_prompt, true, None)?;
+        let sampled_mode = VerifyMode::sampled(!drafted.kv_paged);
         // Recorded width and a dynamically dispatched tail, including their KV handoff.
         for range in [0..8, 8..11] {
-            drafted.run_inner(&gpu_draft, &seq_out[range.clone()], true, VerifyMode::sampled(true))?;
+            drafted.run_inner(&gpu_draft, &seq_out[range.clone()], true, sampled_mode)?;
             let vocab = drafted.logits.len();
             let mut rows = vec![0f32; range.len() * vocab];
             gpu_draft.read_buf(&drafted.buffers[2], bytemuck::cast_slice_mut(&mut rows))?;
             for (i, row) in range.zip(rows.chunks_exact(vocab)) {
-                assert!(row == reference_rows[i], "Q8 sampled verification changed logits at row {i}");
+                if !drafted.kv_paged {
+                    assert!(row == reference_rows[i].as_slice(), "Q8 sampled verification changed logits at row {i}");
+                } else {
+                    let scale = f32::from_bits(drafted.head_params[6]);
+                    let cap = f32::from_bits(drafted.head_params[7]);
+                    let mapped: Vec<f32> = if !drafted.head_is_q4ku && (scale > 0.0 || cap > 0.0) {
+                        row.iter()
+                            .map(|&v| {
+                                let x = if scale > 0.0 { v * scale } else { v };
+                                if cap > 0.0 { cap * (x / cap).tanh() } else { x }
+                            })
+                            .collect()
+                    } else {
+                        row.to_vec()
+                    };
+                    let top_got = mapped.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+                    let top_ref = reference_rows[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+                    let mut esq = 0.0f64;
+                    let mut rsq = 0.0f64;
+                    for (&a, &b) in mapped.iter().zip(&reference_rows[i]) {
+                        let d = (a - b) as f64;
+                        esq += d * d;
+                        rsq += (b as f64) * (b as f64);
+                    }
+                    let rel_rmse = (esq / rsq.max(1e-12)).sqrt();
+                    assert!(
+                        mapped.iter().all(|v| v.is_finite()) && top_got == top_ref && rel_rmse < 0.10,
+                        "Paged INT8 sampled verification diverged at row {i}: top={top_got} vs {top_ref}, rel_rmse={rel_rmse:.5}"
+                    );
+                }
             }
         }
     }
@@ -3052,6 +3082,54 @@ fn glimmer_op24_fused_norm_quant_matches_unfused() -> Result<()> {
 }
 
 #[test]
+#[ignore = "Apple10 NAX q4ku microbenchmark; run on an idle Mac"]
+fn q4ku_projection_bench() -> Result<()> {
+    let gpu = Gpu::new()?;
+    anyhow::ensure!(gpu.has_metal4() && gpu.has_nax(), "requires Metal 4 + Apple10 NAX");
+    let max_n = 1024usize;
+    for (k, m) in [(6656usize, 19968usize), (19968, 6656)] {
+        let raw = make_uniform_q4_k_bytes(k, m, 3);
+        let qw = q4ku::try_repack_slice(&gpu, &raw, k as u32, m as u32, None)?.expect("uniform");
+        let x = upload(&gpu, &vec![0.25f32; max_n * k])?;
+        let codes = gpu.alloc((max_n * k) as u64)?;
+        let scales = gpu.alloc(((k / 64) * max_n * 8) as u64)?;
+        let out = gpu.alloc((max_n * m * 4) as u64)?;
+        let frame = gpu.alloc(16)?;
+        let p_quant = q4ku::bind_quant_act(&gpu, &x, &codes, &scales, &frame)?;
+        let p_mat = q4ku::bind_matmul(&gpu, &qw, &codes, &scales, &out, &out, &frame, k as u32, m as u32, q4ku::Epilogue::None)?;
+        let raw_bytes = (k / 256) * 144 * m;
+        for &n in &[1usize, 8, 16, 32, 64, 256, 512, 1024] {
+            gpu.write_buf(&frame, bytemuck::cast_slice(&[0u32, n as u32, 0, 0]))?;
+            let qp = q4ku::quant_act_params(k as u32, 0, 0, max_n as u32);
+            let mp = q4ku::matmul_params(k as u32, m as u32, 0, 0, max_n as u32, q4ku::Epilogue::None);
+            let mut items = Vec::new();
+            for _ in 0..5 {
+                items.push(q4ku::quant_act_item(&p_quant, &qp, k as u32, n as u32, true));
+                items.push(q4ku::matmul_item(&p_mat, &mp, n as u32, k as u32, m as u32, false, true));
+            }
+            let rec = gpu.record_items(&items)?;
+            for _ in 0..3 { gpu.submit_recorded(&rec)?; }
+            let mut times = [0.0f64; 7];
+            for t in &mut times {
+                let s = Instant::now();
+                gpu.submit_recorded(&rec)?;
+                *t = s.elapsed().as_secs_f64() / 5.0;
+            }
+            times.sort_by(f64::total_cmp);
+            let s = times[times.len() / 2];
+            let tops = (2.0 * (k as f64) * (m as f64) * (n as f64)) / s * 1e-12;
+            eprintln!(
+                "q4ku NAX K={k:5} M={m:5} N={n:4}: {:7.3} ms  {:6.1} GB/s  {:5.2} TOPS",
+                s * 1e3,
+                (raw_bytes as f64) / s * 1e-9,
+                tops
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_tree_kv_op19_matches_ring_wrap() -> Result<()> {
     let Some(gpu) = hardware_gpu(Gpu::new())? else {
         return Ok(());
@@ -4843,6 +4921,154 @@ fn glimmer_multislot_30b_prefill_decode_and_dflash_parity() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "set GLIMMER_GGUF and GLIMMER_DRAFT to verify exact DecodeAhead on vs off parity on 30B"]
+fn glimmer_decode_ahead_on_vs_off_exact_parity() -> Result<()> {
+    let model_path = std::env::var("GLIMMER_GGUF")?;
+    let draft_path = std::env::var("GLIMMER_DRAFT")?;
+    let g = Gguf::open(std::path::Path::new(&model_path))?;
+    // Fixed draft width 15 avoids DraftPacer wall-clock variance so on/off must match bit-for-bit.
+    let (gpu, mut model) = Glimmer::open_opts_slots(
+        &g,
+        8192,
+        Some(std::path::Path::new(&draft_path)),
+        15,
+        false,
+        3,
+        None,
+    )?;
+    assert!(model.decode_ahead.is_some(), "expected DecodeAheadGpu to initialize on resident 30B");
+
+    let tok_words = |words: &[&str]| -> Vec<u32> {
+        words
+            .iter()
+            .filter_map(|s| {
+                let bpe = s.replace(' ', "\u{0120}");
+                g.vocab
+                    .tokens
+                    .iter()
+                    .position(|t| t == &bpe || t == s)
+                    .map(|i| i as u32)
+            })
+            .collect()
+    };
+    let p0 = tok_words(&[
+        "Explain", " how", " merge", " sort", " works", " step", " by", " step",
+        " and", " include", " a", " short", " Python", " function", ".",
+    ]);
+    let p1 = tok_words(&[
+        "Describe", " the", " difference", " between", " a", " hash", " table", " and",
+        " a", " binary", " search", " tree", " in", " plain", " English", ".",
+    ]);
+    let p2 = tok_words(&[
+        "Write", " a", " brief", " summary", " of", " how", " TCP", " congestion",
+        " control", " works", " during", " slow", " start", " and", " loss", ".",
+    ]);
+
+    let reset_all = |m: &mut Glimmer| {
+        m.reset();
+        m.verify_budget = crate::qwen4_spec::VerifyBudget::new();
+        m.lookup_acceptance = crate::qwen4_spec::LookupAcceptance::new();
+    };
+
+    // 1. Single-slot greedy & sampled (T=1.0, fixed seed) exact on-vs-off parity.
+    let scfg = sample::SampleCfg {
+        temp: 1.0,
+        top_p: 0.95,
+        top_k: 64,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+    };
+    for (label, samp) in [("single-greedy", None), ("single-sampled", Some((&scfg, 0x5EED_1234u64)))] {
+        let mut run_once = |ahead: bool| -> Result<Vec<u32>> {
+            reset_all(&mut model);
+            model.set_decode_ahead_override(Some(ahead));
+            let mut out = Vec::new();
+            model.generate(&gpu, &p0, 32, samp, &mut |t| {
+                out.push(t);
+                true
+            })?;
+            Ok(out)
+        };
+        let off = run_once(false)?;
+        let on = run_once(true)?;
+        assert_eq!(on, off, "{label}: DecodeAhead=on diverged from DecodeAhead=off");
+        eprintln!("{label}: 32/32 tokens bit-for-bit identical (DecodeAhead on vs off)!");
+    }
+
+    // 2. Multi-slot 3-stream greedy + slot-drop abort (3 -> 2 slots) + 3-stream sampled exact parity.
+    for (label, sampled) in [("batch-greedy", false), ("batch-sampled", true)] {
+        let mut run_batch = |ahead: bool| -> Result<Vec<Vec<u32>>> {
+            reset_all(&mut model);
+            model.set_decode_ahead_override(Some(ahead));
+            let mut rngs = [sample::Rng::new(11), sample::Rng::new(22), sample::Rng::new(33)];
+            let first = if sampled {
+                let [r0, r1, r2] = &mut rngs;
+                let mut reqs = [
+                    (0usize, p0.as_slice(), Some((&scfg, r0))),
+                    (1, p1.as_slice(), Some((&scfg, r1))),
+                    (2, p2.as_slice(), Some((&scfg, r2))),
+                ];
+                model.prefill_ragged_slots(&gpu, &mut reqs)?.0
+            } else {
+                let mut reqs = [(0usize, p0.as_slice(), None), (1, p1.as_slice(), None), (2, p2.as_slice(), None)];
+                model.prefill_ragged_slots(&gpu, &mut reqs)?.0
+            };
+            let mut out: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+            let mut pos = [p0.len(), p1.len(), p2.len()];
+            let mut cur = first;
+            // 4 rounds with all 3 slots (exercises DecodeAhead hits), then drop slot 1 and run 2 rounds on [0, 2] (exercises safe abort!).
+            for _ in 0..4 {
+                let prod = if sampled {
+                    let [r0, r1, r2] = &mut rngs;
+                    let mut s = [Some((&scfg, r0)), Some((&scfg, r1)), Some((&scfg, r2))];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 1, 2], &cur, &pos, &mut s)?
+                } else {
+                    let mut s = [None, None, None];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 1, 2], &cur, &pos, &mut s)?
+                };
+                for i in 0..3 {
+                    pos[i] += prod[i].len();
+                    out[i].extend_from_slice(&prod[i]);
+                    cur[i] = *prod[i].last().unwrap();
+                }
+            }
+            model.reset_seq_slot(1)?;
+            let mut cur2 = [cur[0], cur[2]];
+            let mut pos2 = [pos[0], pos[2]];
+            for _ in 0..2 {
+                let prod = if sampled {
+                    let [r0, _, r2] = &mut rngs;
+                    let mut s = [Some((&scfg, r0)), Some((&scfg, r2))];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 2], &cur2, &pos2, &mut s)?
+                } else {
+                    let mut s = [None, None];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 2], &cur2, &pos2, &mut s)?
+                };
+                for (j, slot_idx) in [0usize, 2].iter().enumerate() {
+                    pos2[j] += prod[j].len();
+                    out[*slot_idx].extend_from_slice(&prod[j]);
+                    cur2[j] = *prod[j].last().unwrap();
+                }
+            }
+            model.drop_batch_decode_ahead(&gpu)?;
+            Ok(out)
+        };
+        let off = run_batch(false)?;
+        let on = run_batch(true)?;
+        assert_eq!(on, off, "{label}: multi-slot DecodeAhead=on diverged from DecodeAhead=off");
+        eprintln!(
+            "{label}: 3-slot + drop-to-2-slot bit-for-bit identical ({}/{}/{} tokens)!",
+            on[0].len(),
+            on[1].len(),
+            on[2].len()
+        );
+    }
+
+    model.set_decode_ahead_override(None);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "set GLIMMER_GGUF to verify 30B ANE FFN split accuracy and prefill speedup"]
@@ -4889,7 +5115,7 @@ fn glimmer_ane_ffn_parity_and_bench() -> Result<()> {
         let mut items = Vec::new();
         ane.push_stage_weights(l, set, &mut items);
         items.push(model.steps[1].item(n)); // quant_act(norm -> q8_codes)
-        ane.push_rotate_pack(&mut items);
+        ane.push_rotate_pack(0, &mut items);
         let (ready, done) = ane.next_event_pair();
         items.push(Item::SignalEvent(ane.event(), ready));
         let (fused_p, down_p) = ane.layer_gpu_params(l);
@@ -4903,9 +5129,9 @@ fn glimmer_ane_ffn_parity_and_bench() -> Result<()> {
         ));
         items.push(q4ku::matmul_item_prefill(model.steps[base + 7].q4ku.as_ref().unwrap(), down_p, n, ane.hidden, true));
         items.push(Item::WaitEvent(ane.event(), done));
-        ane.push_join(&mut items);
+        ane.push_join(0, &mut items);
         let tk = gpu.run_items_async(&items)?;
-        ane.enqueue_jobs(&[(set, ready, done)])?;
+        ane.enqueue_jobs(&[(set, 0, ready, done)])?;
         gpu.wait_cmd(tk)?;
         ane.finish_and_check(&gpu)?;
         let mut y_joined = vec![0f32; n as usize * h];
@@ -4975,19 +5201,69 @@ fn glimmer_ane_ffn_parity_and_bench() -> Result<()> {
         let minv = v.iter().copied().fold(f32::INFINITY, f32::min);
         eprintln!("  {tag}: top=({}, {:.4}) min={minv:.4} nonfinite={nans}", top.0, top.1);
     };
+    // Helper: run one `model.chunk`-row chunk through 1-chunk `run_chunk_ane` regardless of `ane_units`.
+    let run_1c_ane = |m: &mut Glimmer, ids_c: &[u32], capture_draft: bool| -> Result<()> {
+        let pos = m.history.len();
+        let n = m.chunk;
+        let inp = m.embed_tokens(ids_c)?;
+        gpu.write_buf(&m.buffers[0], bytemuck::cast_slice(&[pos as u32, n, 0, 0]))?;
+        gpu.write_buf(&m.buffers[1], bytemuck::cast_slice(&inp))?;
+        m.run_chunk_ane(&gpu, !capture_draft)?;
+        m.history.extend_from_slice(ids_c);
+        m.oldest = m.oldest.max(m.history.len().saturating_sub(m.swa_ring as usize));
+        m.live_saved_logits = None;
+        Ok(())
+    };
+    let c_us = model.chunk as usize;
+    let has_draft = model.draft.is_some();
     model.reset();
     let t_ane1 = Instant::now();
+    run_1c_ane(&mut model, &prompt[..c_us], false)?;
     let logits_ane1 = model.eval_logits(&gpu, &prompt)?.0;
     let dt_ane1 = t_ane1.elapsed().as_secs_f64();
     summarize("ane1", &logits_ane1);
     model.reset();
     let t_ane = Instant::now();
+    run_1c_ane(&mut model, &prompt[..c_us], false)?;
     let logits_ane = model.eval_logits(&gpu, &prompt)?.0;
     let dt_ane = t_ane.elapsed().as_secs_f64();
     summarize("ane2", &logits_ane);
     assert!(
         model.ane_ffn.as_ref().is_some_and(|a| a.is_active()),
         "ANE FFN split retired during eval_logits"
+    );
+
+    // 1b. Also verify 2-chunk interleaved ANE (`2 x chunk`) directly vs 2x 1-chunk ANE AND vs GPU-only!
+    // Exercise DFlash tap capture (`taps_b` + context encoder) whenever a draft model is loaded.
+    let two_n = 2 * c_us;
+    let prompt2: Vec<u32> = (0..(two_n + 16))
+        .map(|i| 10 + (i % 400) as u32)
+        .collect();
+    model.reset();
+    let t_two_1c = Instant::now();
+    run_1c_ane(&mut model, &prompt2[..c_us], has_draft)?;
+    run_1c_ane(&mut model, &prompt2[c_us..two_n], has_draft)?;
+    let dt_two_1c_2048 = t_two_1c.elapsed().as_secs_f64();
+    let logits_two_1c = model.eval_logits(&gpu, &prompt2)?.0;
+
+    model.reset();
+    let t_two_ane = Instant::now();
+    model.run_two_chunks_ane(&gpu, &prompt2[..two_n], None, has_draft, has_draft)?;
+    let dt_two_ane_2048 = t_two_ane.elapsed().as_secs_f64();
+    let logits_two_ane = model.eval_logits(&gpu, &prompt2)?.0;
+    let drift_2c_vs_1c = logits_two_ane
+        .iter()
+        .zip(&logits_two_1c)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "2-chunk vs 2x1-chunk ANE: max_abs={drift_2c_vs_1c:.6}  2-chunk={dt_two_ane_2048:.3}s ({:.1} ms/L) vs 2x1-chunk={dt_two_1c_2048:.3}s ({:.1} ms/L)",
+        dt_two_ane_2048 * 1000.0 / 52.0,
+        dt_two_1c_2048 * 1000.0 / 52.0,
+    );
+    assert!(
+        model.ane_ffn.as_ref().is_some_and(|a| a.is_active()),
+        "ANE FFN split retired during run_two_chunks_ane"
     );
 
     // 2. Compare against GPU-only prefill by retiring ANE (twice, verify deterministic!).
@@ -5000,6 +5276,39 @@ fn glimmer_ane_ffn_parity_and_bench() -> Result<()> {
     model.reset();
     let logits_gpu2 = model.eval_logits(&gpu, &prompt)?.0;
     summarize("gpu2", &logits_gpu2);
+    model.reset();
+    let t_two_gpu = Instant::now();
+    let logits_two_gpu = model.eval_logits(&gpu, &prompt2)?.0;
+    let dt_two_gpu = t_two_gpu.elapsed().as_secs_f64();
+    {
+        let top_a2 = logits_two_ane.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let top_g2 = logits_two_gpu.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let mut esq2 = 0.0f64;
+        let mut rsq2 = 0.0f64;
+        for (&a, &b) in logits_two_ane.iter().zip(&logits_two_gpu) {
+            let d = (a - b) as f64;
+            esq2 += d * d;
+            rsq2 += (b as f64) * (b as f64);
+        }
+        let rel2 = (esq2 / rsq2.max(1e-12)).sqrt();
+        eprintln!(
+            "2-chunk ANE parity (N={}): top1 ane={} ({:.4}) vs gpu={} ({:.4})  rel_rmse={:.5}  2048-tok ane={:.3}s ({:.1} ms/L) vs gpu2064={:.3}s ({:.2}x)",
+            prompt2.len(),
+            top_a2.0,
+            top_a2.1,
+            top_g2.0,
+            top_g2.1,
+            rel2,
+            dt_two_ane_2048,
+            dt_two_ane_2048 * 1000.0 / 52.0,
+            dt_two_gpu,
+            dt_two_gpu / dt_two_ane_2048,
+        );
+        assert!(logits_two_ane.iter().all(|v| v.is_finite()), "2-chunk ANE logits non-finite");
+        assert_eq!(drift_2c_vs_1c, 0.0, "2-chunk ANE diverged from 2x1-chunk ANE: max_abs={drift_2c_vs_1c}");
+        assert_eq!(top_a2.0, top_g2.0, "2-chunk ANE top-1 mismatch");
+        assert!(rel2 < 0.25, "2-chunk ANE rel_rmse={rel2:.5} too high");
+    }
     let ane_drift = logits_ane1.iter().zip(&logits_ane).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     let gpu_drift = logits_gpu.iter().zip(&logits_gpu2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     eprintln!("Determinism check: ane_drift={ane_drift:.6} gpu_drift={gpu_drift:.6} ane_dt1={dt_ane1:.3}s ane_dt2={dt_ane:.3}s");
@@ -5074,4 +5383,1186 @@ fn resolve_chunk_override_prefers_cli_and_validates() {
     // Without CLI --chunk, falls back to LUNATIC_GLIMMER_CHUNK.
     assert_eq!(resolve_chunk_override(None, Some("128"), 8192, 1).unwrap(), Some(128));
     assert_eq!(resolve_chunk_override(None, None, 8192, 1).unwrap(), None);
+}
+
+fn pack_paged_q8_kv_row(buf: &mut [u8], kv: usize, p_slot: usize, h: usize, k: &[f32; 128], v: &[f32; 128]) {
+    let page = p_slot >> 5;
+    let pt = p_slot & 31;
+    let base = (page * kv + h) * 8320;
+    let ka = k.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+    let va = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+    let kd_h = f16::from_f32((ka / 127.0).min(65504.0));
+    let vd_h = f16::from_f32((va / 127.0).min(65504.0));
+    let k_inv = if kd_h.to_f32() > 0.0 { 1.0 / kd_h.to_f32() } else { 0.0 };
+    let v_inv = if vd_h.to_f32() > 0.0 { 1.0 / vd_h.to_f32() } else { 0.0 };
+    for d in 0..128 {
+        let kq = (k[d] * k_inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+        let vq = (v[d] * v_inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+        buf[base + pt * 128 + d] = kq as u8;
+        buf[base + 4096 + d * 32 + pt] = vq as u8;
+    }
+    buf[base + 8192 + pt * 2..base + 8192 + pt * 2 + 2].copy_from_slice(&kd_h.to_bits().to_le_bytes());
+    buf[base + 8256 + pt * 2..base + 8256 + pt * 2 + 2].copy_from_slice(&vd_h.to_bits().to_le_bytes());
+}
+
+#[test]
+fn kv_paged_q8_write_and_op19_compaction_parity() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let (heads, kv, ring, window) = (32usize, 2usize, 64usize, 0usize);
+    let n = 10usize;
+    let pos0 = 58usize; // straddles ring=64 wrap (slots 58..63, 0..3)
+    let page_bytes = 8320usize;
+    let cache_bytes = (ring / 32) * kv * page_bytes;
+
+    // 1. Single-slot OP 2 (KV_Q8=1, KV_PAGED=1) with normal + zero-vector tokens, verify exact bytes & OP 3 readback.
+    let mut q_in = vec![0f32; n * heads * 128];
+    let mut k_in = vec![0f32; n * kv * 128];
+    let mut v_in = vec![0f32; n * kv * 128];
+    let mut gate_in = vec![0f32; n * heads * 128];
+    for t in 0..n {
+        for h in 0..heads {
+            for d in 0..128 {
+                q_in[(t * heads + h) * 128 + d] = ((t * 13 + h * 7 + d) as f32 * 0.11).sin() * 1.1;
+                gate_in[(t * heads + h) * 128 + d] = ((t * 5 + h * 3 + d) as f32 * 0.07).cos();
+            }
+        }
+        for h in 0..kv {
+            for d in 0..128 {
+                if t == 3 && h == 1 {
+                    // Explicit zero-scale edge case
+                    k_in[(t * kv + h) * 128 + d] = 0.0;
+                    v_in[(t * kv + h) * 128 + d] = 0.0;
+                } else {
+                    k_in[(t * kv + h) * 128 + d] = ((t * 17 + h * 31 + d * 3) as f32 * 0.13).sin() * 1.4;
+                    v_in[(t * kv + h) * 128 + d] = ((t * 23 + h * 11 + d * 5) as f32 * 0.19).cos() * 1.3;
+                }
+            }
+        }
+    }
+    let ones_w = upload(&gpu, &vec![1.0f32; 128])?;
+    let inv_freq = upload(&gpu, &vec![0.0f32; 64])?;
+    let q_buf = upload(&gpu, &q_in)?;
+    let k_buf = upload(&gpu, &k_in)?;
+    let v_buf = upload(&gpu, &v_in)?;
+    let gate_buf = upload(&gpu, &gate_in)?;
+    let cache_buf = upload(&gpu, &vec![0xAAu8; cache_bytes])?;
+    let out_buf = gpu.alloc((n * heads * 128 * 4) as u64)?;
+    let frame_buf = gpu.alloc((FRAME_WORDS * 4) as u64)?;
+    let eps = 1e-6f32;
+    let params = [heads as u32, kv as u32, ring as u32, window as u32, eps.to_bits(), 0, 0, 0];
+    let p2 = pipeline_with_kv_opts(
+        &gpu, 2, 0, &[&q_buf, &k_buf, &v_buf, &ones_w, &ones_w, &cache_buf, &inv_freq, &frame_buf],
+        true, false, true,
+    )?;
+    let p3 = pipeline_with_kv_opts(
+        &gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_buf, &frame_buf],
+        true, false, true,
+    )?;
+    let mut fwords = vec![0u32; FRAME_WORDS as usize];
+    fwords[0] = pos0 as u32;
+    fwords[1] = n as u32;
+    gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+    gpu.run_items(
+        &[Item::Dispatch2(&p2, bytemuck::cast_slice(&params), (heads + kv) as u32, n as u32, true)],
+        1,
+    )?;
+    let mut got_cache = vec![0u8; cache_bytes];
+    gpu.read_buf(&cache_buf, &mut got_cache)?;
+
+    // Verify exact paged INT8 bytes written by OP 2 against CPU quantization after RMSNorm.
+    let mut exp_cache = vec![0xAAu8; cache_bytes];
+    for t in 0..n {
+        let p_slot = (pos0 + t) % ring;
+        for h in 0..kv {
+            let mut kn = [0f32; 128];
+            let mut vn = [0f32; 128];
+            let mut ss = 0f32;
+            for d in 0..128 {
+                let x = k_in[(t * kv + h) * 128 + d];
+                ss += x * x;
+                vn[d] = v_in[(t * kv + h) * 128 + d];
+            }
+            let r = 1.0 / (ss / 128.0 + eps).sqrt();
+            for d in 0..128 {
+                kn[d] = k_in[(t * kv + h) * 128 + d] * r;
+            }
+            pack_paged_q8_kv_row(&mut exp_cache, kv, p_slot, h, &kn, &vn);
+        }
+    }
+    for t in 0..n {
+        let p_slot = (pos0 + t) % ring;
+        let page = p_slot >> 5;
+        let pt = p_slot & 31;
+        for h in 0..kv {
+            let base = (page * kv + h) * page_bytes;
+            let kd_got = f16::from_bits(u16::from_le_bytes([got_cache[base + 8192 + pt * 2], got_cache[base + 8192 + pt * 2 + 1]])).to_f32();
+            let kd_exp = f16::from_bits(u16::from_le_bytes([exp_cache[base + 8192 + pt * 2], exp_cache[base + 8192 + pt * 2 + 1]])).to_f32();
+            let vd_got = f16::from_bits(u16::from_le_bytes([got_cache[base + 8256 + pt * 2], got_cache[base + 8256 + pt * 2 + 1]])).to_f32();
+            let vd_exp = f16::from_bits(u16::from_le_bytes([exp_cache[base + 8256 + pt * 2], exp_cache[base + 8256 + pt * 2 + 1]])).to_f32();
+            assert!((kd_got - kd_exp).abs() <= 1e-3, "OP 2 K_scale mismatch t={t} h={h}: got={kd_got} exp={kd_exp}");
+            assert!((vd_got - vd_exp).abs() <= 1e-3, "OP 2 V_scale mismatch t={t} h={h}: got={vd_got} exp={vd_exp}");
+            for d in 0..128 {
+                let kg = got_cache[base + pt * 128 + d] as i8;
+                let ke = exp_cache[base + pt * 128 + d] as i8;
+                let vg = got_cache[base + 4096 + d * 32 + pt] as i8;
+                let ve = exp_cache[base + 4096 + d * 32 + pt] as i8;
+                assert!((kg as i32 - ke as i32).abs() <= 1, "OP 2 K_i8 mismatch t={t} h={h} d={d}: got={kg} exp={ke}");
+                assert!((vg as i32 - ve as i32).abs() <= 1, "OP 2 V_i8 mismatch t={t} h={h} d={d}: got={vg} exp={ve}");
+            }
+        }
+    }
+
+    // Also check OP 3 reads paged INT8 KV cleanly (use pos0=0 so causal range [0..n) is populated).
+    gpu.write_buf(&q_buf, bytemuck::cast_slice(&q_in))?;
+    fwords[0] = 0;
+    fwords[1] = n as u32;
+    gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+    gpu.run_items(
+        &[
+            Item::Dispatch2(&p2, bytemuck::cast_slice(&params), (heads + kv) as u32, n as u32, true),
+            Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, n as u32, true),
+        ],
+        1,
+    )?;
+    let mut out_gpu = vec![0f32; n * heads * 128];
+    gpu.read_buf(&out_buf, bytemuck::cast_slice_mut(&mut out_gpu))?;
+    assert!(out_gpu.iter().all(|v| v.is_finite()), "OP 3 paged INT8 produced non-finite output");
+    // Verify token 3 with h=1 (zero K/V) and normal tokens against CPU reference on dequantized cache.
+    let mut q_norm = vec![0f32; n * heads * 128];
+    gpu.read_buf(&q_buf, bytemuck::cast_slice_mut(&mut q_norm))?;
+    gpu.read_buf(&cache_buf, &mut got_cache)?;
+    let mut max_op3_err = 0f32;
+    for t in 0..n {
+        for qh in 0..heads {
+            let kvh = qh / (heads / kv);
+            let mut scores = vec![0f32; t + 1];
+            let mut hi = f32::NEG_INFINITY;
+            for j in 0..=t {
+                let base = ((j >> 5) * kv + kvh) * page_bytes;
+                let pt = j & 31;
+                let kd = f16::from_bits(u16::from_le_bytes([got_cache[base + 8192 + pt * 2], got_cache[base + 8192 + pt * 2 + 1]])).to_f32();
+                let mut dot = 0f32;
+                for d in 0..128 {
+                    let qv = q_norm[(t * heads + qh) * 128 + d];
+                    let kv_f = (got_cache[base + pt * 128 + d] as i8) as f32 * kd;
+                    dot += qv * kv_f;
+                }
+                scores[j] = dot / (128f32).sqrt();
+                hi = hi.max(scores[j]);
+            }
+            let mut sum = 0f32;
+            let mut acc = [0f32; 128];
+            for j in 0..=t {
+                let w = (scores[j] - hi).exp();
+                sum += w;
+                let base = ((j >> 5) * kv + kvh) * page_bytes;
+                let pt = j & 31;
+                let vd = f16::from_bits(u16::from_le_bytes([got_cache[base + 8256 + pt * 2], got_cache[base + 8256 + pt * 2 + 1]])).to_f32();
+                for d in 0..128 {
+                    let vv_f = (got_cache[base + 4096 + d * 32 + pt] as i8) as f32 * vd;
+                    acc[d] += w * vv_f;
+                }
+            }
+            for d in 0..128 {
+                let g_val = gate_in[(t * heads + qh) * 128 + d];
+                let exp = (acc[d] / sum) / (1.0 + (-g_val).exp());
+                let got = out_gpu[(t * heads + qh) * 128 + d];
+                max_op3_err = max_op3_err.max((exp - got).abs());
+            }
+        }
+    }
+    assert!(max_op3_err < 1e-4, "OP 3 paged INT8 vs CPU ref max_err={max_op3_err}");
+
+    // 2. OP 19 (KV_Q8=1, KV_PAGED=1) single-slot & multi-slot compaction across ring wrap!
+    let mut comp_init = vec![0u8; cache_bytes];
+    for slot in 0..ring {
+        for h in 0..kv {
+            let mut kv_arr = [0f32; 128];
+            let mut vv_arr = [0f32; 128];
+            for d in 0..128 {
+                kv_arr[d] = ((slot * 37 + h * 19 + d) as f32 * 0.09).sin() * (0.5 + (slot % 7) as f32 * 0.2);
+                vv_arr[d] = ((slot * 41 + h * 23 + d) as f32 * 0.11).cos() * (0.4 + (slot % 5) as f32 * 0.3);
+            }
+            pack_paged_q8_kv_row(&mut comp_init, kv, slot, h, &kv_arr, &vv_arr);
+        }
+    }
+    let comp_buf = upload(&gpu, &comp_init)?;
+    let p19 = pipeline_with_kv_opts(&gpu, 19, 0, &[&comp_buf, &frame_buf], true, false, true)?;
+    let start = 60usize; // wraps across 64 -> slots 60,61,62,63,0,1,2,3,4,5
+    let path = [0usize, 1, 3, 4, 7, 9];
+    let mut f19 = vec![0u32; FRAME_WORDS as usize];
+    f19[0] = start as u32;
+    f19[1] = path.len() as u32;
+    f19[2] = 0; // kv_base
+    f19[3] = ring as u32;
+    for (r, &src) in path.iter().enumerate() {
+        f19[8 + r] = src as u32;
+    }
+    gpu.write_buf(&frame_buf, bytemuck::cast_slice(&f19))?;
+    let p19_params = [256u32, kv as u32, ring as u32, 1u32, 0, 0, 0, 0];
+    gpu.run_items(&[Item::Dispatch2(&p19, bytemuck::cast_slice(&p19_params), 1, 1, true)], 1)?;
+    let mut comp_got = vec![0u8; cache_bytes];
+    gpu.read_buf(&comp_buf, &mut comp_got)?;
+
+    for (r, &src) in path.iter().enumerate() {
+        let src_slot = (start + src) % ring;
+        let dst_slot = (start + r) % ring;
+        let (sp, st) = (src_slot >> 5, src_slot & 31);
+        let (dp, dt) = (dst_slot >> 5, dst_slot & 31);
+        for h in 0..kv {
+            let sb = (sp * kv + h) * page_bytes;
+            let db = (dp * kv + h) * page_bytes;
+            assert_eq!(
+                &comp_got[db + dt * 128..db + (dt + 1) * 128],
+                &comp_init[sb + st * 128..sb + (st + 1) * 128],
+                "OP 19 K_i8 mismatch at r={r} src={src} h={h}"
+            );
+            for d in 0..128 {
+                assert_eq!(
+                    comp_got[db + 4096 + d * 32 + dt],
+                    comp_init[sb + 4096 + d * 32 + st],
+                    "OP 19 V_i8 mismatch at r={r} src={src} h={h} d={d}"
+                );
+            }
+            assert_eq!(
+                &comp_got[db + 8192 + dt * 2..db + 8192 + dt * 2 + 2],
+                &comp_init[sb + 8192 + st * 2..sb + 8192 + st * 2 + 2],
+                "OP 19 K_scale mismatch at r={r} src={src} h={h}"
+            );
+            assert_eq!(
+                &comp_got[db + 8256 + dt * 2..db + 8256 + dt * 2 + 2],
+                &comp_init[sb + 8256 + st * 2..sb + 8256 + st * 2 + 2],
+                "OP 19 V_scale mismatch at r={r} src={src} h={h}"
+            );
+        }
+    }
+
+    // 3. Multi-slot OP 2 (BATCH_META) + multi-slot OP 19 (0xFFFFFFFF) with non-zero kv_base & ring wrap!
+    {
+        let total_rows = 2 * ring; // 2 slots x 64 rows each (slot 0 base=0, slot 1 base=64)
+        let m_bytes = (total_rows / 32) * kv * page_bytes;
+        let bmeta_buf = gpu.alloc((batch::BATCH_META_WORDS as u64) * 4)?;
+        let m_cache = upload(&gpu, &vec![0u8; m_bytes])?;
+        let mn = 6usize; // 3 rows slot 0 (phys 62,63,0 wrap) + 3 rows slot 1 (phys 29,30,31)
+        let mut mq = vec![0f32; mn * heads * 128];
+        let mut mk = vec![0f32; mn * kv * 128];
+        let mut mv = vec![0f32; mn * kv * 128];
+        for t in 0..mn {
+            for h in 0..kv {
+                for d in 0..128 {
+                    mk[(t * kv + h) * 128 + d] = ((t * 23 + h * 17 + d * 3) as f32 * 0.11).sin() * 2.0;
+                    mv[(t * kv + h) * 128 + d] = ((t * 19 + h * 29 + d * 5) as f32 * 0.09).cos() * 1.5;
+                }
+            }
+            for h in 0..heads {
+                for d in 0..128 {
+                    mq[(t * heads + h) * 128 + d] = ((t * 7 + h * 5 + d) as f32 * 0.07).sin();
+                }
+            }
+        }
+        let mq_buf = upload(&gpu, &mq)?;
+        let mk_buf = upload(&gpu, &mk)?;
+        let mv_buf = upload(&gpu, &mv)?;
+        let mrows = [
+            batch::BatchRow { pos: 62, phys_rel: 62, swa_base: 0, glob_base: 0 },
+            batch::BatchRow { pos: 63, phys_rel: 63, swa_base: 0, glob_base: 0 },
+            batch::BatchRow { pos: 64, phys_rel: 0, swa_base: 0, glob_base: 0 },
+            batch::BatchRow { pos: 29, phys_rel: 29, swa_base: ring as u32, glob_base: ring as u32 },
+            batch::BatchRow { pos: 30, phys_rel: 30, swa_base: ring as u32, glob_base: ring as u32 },
+            batch::BatchRow { pos: 31, phys_rel: 31, swa_base: ring as u32, glob_base: ring as u32 },
+        ];
+        let mut bmeta = vec![0u32; batch::BATCH_META_WORDS as usize];
+        let r_u32: &[u32] = bytemuck::cast_slice(&mrows);
+        bmeta[..r_u32.len()].copy_from_slice(r_u32);
+        gpu.write_buf(&bmeta_buf, bytemuck::cast_slice(&bmeta))?;
+        let mut fm = vec![0u32; FRAME_WORDS as usize];
+        fm[0] = 0;
+        fm[1] = mn as u32;
+        fm[2] = 0;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fm))?;
+        let p2_bat = pipeline_with_kv_opts(
+            &gpu,
+            2,
+            0,
+            &[&mq_buf, &mk_buf, &mv_buf, &ones_w, &ones_w, &m_cache, &inv_freq, &frame_buf, &bmeta_buf],
+            true,
+            true,
+            true,
+        )?;
+        let p2_bpar = [heads as u32, kv as u32, ring as u32, 0, f32::to_bits(1e-6), 0, 0, 0];
+        gpu.run_items(&[Item::Dispatch2(&p2_bat, bytemuck::cast_slice(&p2_bpar), (heads + kv) as u32, mn as u32, true)], 1)?;
+        let mut m_got = vec![0u8; m_bytes];
+        gpu.read_buf(&m_cache, &mut m_got)?;
+        for (t, br) in mrows.iter().enumerate() {
+            let abs_slot = (br.glob_base + br.phys_rel) as usize;
+            let (pg, pt) = (abs_slot >> 5, abs_slot & 31);
+            for h in 0..kv {
+                let mut k_slice = &mk[(t * kv + h) * 128..(t * kv + h + 1) * 128];
+                let mut rms_k = (k_slice.iter().map(|x| x * x).sum::<f32>() / 128.0 + 1e-6).sqrt();
+                let mut k_norm = [0f32; 128];
+                for d in 0..128 {
+                    k_norm[d] = k_slice[d] / rms_k;
+                }
+                let _ = (&mut k_slice, &mut rms_k);
+                let mut v_arr = [0f32; 128];
+                v_arr.copy_from_slice(&mv[(t * kv + h) * 128..(t * kv + h + 1) * 128]);
+                let mut exp_page = vec![0u8; page_bytes];
+                pack_paged_q8_kv_row(&mut exp_page, 1, pt, 0, &k_norm, &v_arr);
+                let got_base = (pg * kv + h) * page_bytes;
+                let max_k_diff = (0..128)
+                    .map(|d| (m_got[got_base + pt * 128 + d] as i8 - exp_page[pt * 128 + d] as i8).abs())
+                    .max()
+                    .unwrap();
+                let max_v_diff = (0..128)
+                    .map(|d| (m_got[got_base + 4096 + d * 32 + pt] as i8 - exp_page[4096 + d * 32 + pt] as i8).abs())
+                    .max()
+                    .unwrap();
+                assert!(max_k_diff <= 1 && max_v_diff <= 1, "Multi-slot OP 2 paged INT8 mismatch at t={t} h={h}: k={max_k_diff} v={max_v_diff}");
+            }
+        }
+
+        // Multi-slot OP 19 (0xFFFFFFFF): compact 2 slots simultaneously with distinct kv_base & ring wrap!
+        let mut mcomp_init = vec![0u8; m_bytes];
+        for slot in 0..total_rows {
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                for d in 0..128 {
+                    kv_arr[d] = ((slot * 31 + h * 13 + d) as f32 * 0.07).sin() * (0.6 + (slot % 5) as f32 * 0.2);
+                    vv_arr[d] = ((slot * 29 + h * 17 + d) as f32 * 0.13).cos() * (0.5 + (slot % 7) as f32 * 0.15);
+                }
+                pack_paged_q8_kv_row(&mut mcomp_init, kv, slot, h, &kv_arr, &vv_arr);
+            }
+        }
+        let mcomp_buf = upload(&gpu, &mcomp_init)?;
+        let p19_m = pipeline_with_kv_opts(&gpu, 19, 0, &[&mcomp_buf, &frame_buf], true, false, true)?;
+        let specs: [(usize, usize, &[usize]); 2] = [
+            (0, 61, &[0, 2, 4, 5]),       // slot 0 wraps across 64
+            (ring, 30, &[0, 1, 3, 6]),    // slot 1 crosses page 0 -> page 1 inside base=64
+        ];
+        let mut f19m = vec![0u32; FRAME_WORDS as usize];
+        f19m[0] = 0xFFFF_FFFF;
+        f19m[1] = specs.len() as u32;
+        for (si, &(base, st, pth)) in specs.iter().enumerate() {
+            let off = 8 + si * 24;
+            f19m[off] = st as u32;
+            f19m[off + 1] = pth.len() as u32;
+            f19m[off + 2] = base as u32;
+            f19m[off + 3] = ring as u32;
+            f19m[off + 4] = base as u32;
+            f19m[off + 5] = ring as u32;
+            for (r, &src) in pth.iter().enumerate() {
+                f19m[off + 6 + r] = src as u32;
+            }
+        }
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&f19m))?;
+        let p19m_par = [256u32, kv as u32, ring as u32, 1u32, 0, 0, 0, 0];
+        gpu.run_items(&[Item::Dispatch2(&p19_m, bytemuck::cast_slice(&p19m_par), 1, specs.len() as u32, true)], 1)?;
+        let mut mcomp_got = vec![0u8; m_bytes];
+        gpu.read_buf(&mcomp_buf, &mut mcomp_got)?;
+        for &(base, st, pth) in &specs {
+            for (r, &src) in pth.iter().enumerate() {
+                let src_slot = base + (st + src) % ring;
+                let dst_slot = base + (st + r) % ring;
+                let (sp, spt) = (src_slot >> 5, src_slot & 31);
+                let (dp, dpt) = (dst_slot >> 5, dst_slot & 31);
+                for h in 0..kv {
+                    let sb = (sp * kv + h) * page_bytes;
+                    let db = (dp * kv + h) * page_bytes;
+                    assert_eq!(
+                        &mcomp_got[db + dpt * 128..db + (dpt + 1) * 128],
+                        &mcomp_init[sb + spt * 128..sb + (spt + 1) * 128],
+                        "Multi-slot OP 19 K_i8 mismatch base={base} r={r} h={h}"
+                    );
+                    for d in 0..128 {
+                        assert_eq!(
+                            mcomp_got[db + 4096 + d * 32 + dpt],
+                            mcomp_init[sb + 4096 + d * 32 + spt],
+                            "Multi-slot OP 19 V_i8 mismatch base={base} r={r} h={h} d={d}"
+                        );
+                    }
+                    assert_eq!(
+                        &mcomp_got[db + 8192 + dpt * 2..db + 8192 + dpt * 2 + 2],
+                        &mcomp_init[sb + 8192 + spt * 2..sb + 8192 + spt * 2 + 2],
+                        "Multi-slot OP 19 K_scale mismatch base={base} r={r} h={h}"
+                    );
+                    assert_eq!(
+                        &mcomp_got[db + 8256 + dpt * 2..db + 8256 + dpt * 2 + 2],
+                        &mcomp_init[sb + 8256 + spt * 2..sb + 8256 + spt * 2 + 2],
+                        "Multi-slot OP 19 V_scale mismatch base={base} r={r} h={h}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn attn_nax_kv_paged_q8_op0_op2_op3_parity() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    if !attn_nax::attn_nax_enabled(&gpu) {
+        return Ok(());
+    }
+    let (heads, kv) = (32usize, 2usize);
+    let page_bytes = 8320usize;
+    let frame_buf = gpu.alloc((FRAME_WORDS * 4) as u64)?;
+    let p_out = gpu.alloc((attn_nax::MAX_PARTIAL_SLOTS as u64) * (heads as u64) * 128 * 4)?;
+    let p_stats = gpu.alloc((attn_nax::MAX_PARTIAL_SLOTS as u64) * (heads as u64) * 8)?;
+    let batch_meta_buf = gpu.alloc((batch::BATCH_META_WORDS * 4) as u64)?;
+
+    // 1. Causal ATTN_OP==0 (n=1 short/split, n=16, n=130) & ATTN_OP==2 (n=261, n=300, n=1024)
+    //    across Global & SWA, spiky scores triggering lazy-ref raise, zero/extreme V scales, and NaN-poisoned pages.
+    for &(ring, window, pos0, max_n, split_kv) in &[
+        (512usize, 0usize, 17usize, 1usize, false),
+        (512usize, 0usize, 300usize, 1usize, true),
+        (2048usize, 0usize, 17usize, 261usize, false),
+        (2048usize, 0usize, 0usize, 1024usize, false),
+        (3072usize, 2048usize, 2060usize, 130usize, false),
+        (3072usize, 2048usize, 2060usize, 300usize, false),
+        (3072usize, 2048usize, 2100usize, 1usize, true),
+    ] {
+        let is_local = window != 0;
+        let total = pos0 + max_n;
+        // Poison all bytes with 0xFF (FP16 NaN in scale region!) so any out-of-bounds read produces NaN.
+        let mut cache_raw = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        let start_p = total.saturating_sub(ring);
+        for phys in start_p..total {
+            let (amp, bias) = if phys % 193 == 191 {
+                (2.0f32, 3.0f32)
+            } else if phys % 47 == 41 {
+                (1.5f32, 1.5f32)
+            } else {
+                (0.8f32, 0.0f32)
+            };
+            let p_slot = phys % ring;
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                if phys % 89 == 13 && h == 0 {
+                    // All-zero V edge case (v_scale == 0.0)
+                    for d in 0..128 {
+                        kv_arr[d] = ((phys * 17 + h * 31 + d * 3) as f32 * 0.13).sin() * amp + bias;
+                    }
+                } else {
+                    for d in 0..128 {
+                        kv_arr[d] = ((phys * 17 + h * 31 + d * 3) as f32 * 0.13).sin() * amp + bias;
+                        vv_arr[d] = ((phys * 23 + h * 11 + d * 5) as f32 * 0.19).cos() * 1.2;
+                    }
+                }
+                pack_paged_q8_kv_row(&mut cache_raw, kv, p_slot, h, &kv_arr, &vv_arr);
+            }
+        }
+        let mut q_all = vec![0f32; max_n * heads * 128];
+        let mut gate_all = vec![0f32; max_n * heads * 128];
+        for t in 0..max_n {
+            for h in 0..heads {
+                for d in 0..128 {
+                    q_all[(t * heads + h) * 128 + d] =
+                        ((t * 13 + h * 7 + d) as f32 * 0.11).sin() * 1.2 + 1.0;
+                    gate_all[(t * heads + h) * 128 + d] =
+                        ((t * 5 + h * 3 + d) as f32 * 0.07).cos();
+                }
+            }
+        }
+        let q_buf = upload(&gpu, &q_all)?;
+        let gate_buf = upload(&gpu, &gate_all)?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_ref = gpu.alloc((max_n * heads * 128 * 4) as u64)?;
+        let out_nax = gpu.alloc((max_n * heads * 128 * 4) as u64)?;
+        let params = [heads as u32, kv as u32, ring as u32, window as u32, 0, 0, 0, 0];
+        let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_ref, &frame_buf], true, false, true)?;
+        let nax = attn_nax::TargetAttnNax::new(
+            &gpu, &q_buf, &cache_buf, &gate_buf, &out_nax, &p_out, &p_stats, &frame_buf,
+            true, true, is_local,
+        )?;
+        assert!(nax.supports_segmented(), "paged INT8 TargetAttnNax must support segmented mode");
+        let mut fwords = vec![0u32; FRAME_WORDS as usize];
+        fwords[0] = pos0 as u32;
+        fwords[1] = max_n as u32;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+        gpu.run_items(&[Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, max_n as u32, true)], 1)?;
+        let mut r = vec![0f32; max_n * heads * 128];
+        gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+
+        let mut g_prev: Option<Vec<f32>> = None;
+        for rep in 0..2 {
+            let mut nax_items = Vec::new();
+            nax.push_items(&params, max_n as u32, AttnMode::Causal, split_kv, true, &mut nax_items);
+            gpu.run_items(&nax_items, 1)?;
+            let mut g = vec![0f32; max_n * heads * 128];
+            gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g))?;
+            let max_err = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let drift = g_prev.as_ref().map_or(0.0f32, |p| p.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max));
+            assert!(
+                g.iter().all(|v| v.is_finite()) && max_err < 2.5e-2 && drift == 0.0,
+                "KV_PAGED=1 KV_Q8=1 causal ring={ring} win={window} pos0={pos0} n={max_n} split={split_kv} rep={rep}: max_err={max_err} drift={drift}"
+            );
+            g_prev = Some(g);
+        }
+    }
+
+    // 2. Segmented mode (f.flags=1) permutation invariance (BAT = 0.00000000) on paged INT8!
+    {
+        let (ring, window, prefix_len) = (256usize, 0usize, 70usize);
+        let seg_a = 5usize;
+        let seg_b = 7usize;
+        let total_suf = seg_a + seg_b;
+        let mut cache_ab = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        let mut cache_ba = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        let make_kv = |id: usize, h: usize| -> ([f32; 128], [f32; 128]) {
+            let mut k = [0f32; 128];
+            let mut v = [0f32; 128];
+            for d in 0..128 {
+                k[d] = ((id * 19 + h * 31 + d * 3) as f32 * 0.13).sin();
+                v[d] = ((id * 23 + h * 17 + d * 5) as f32 * 0.17).cos();
+            }
+            (k, v)
+        };
+        for p in 0..prefix_len {
+            for h in 0..kv {
+                let (k, v) = make_kv(p, h);
+                pack_paged_q8_kv_row(&mut cache_ab, kv, p, h, &k, &v);
+                pack_paged_q8_kv_row(&mut cache_ba, kv, p, h, &k, &v);
+            }
+        }
+        for i in 0..seg_a {
+            for h in 0..kv {
+                let (k, v) = make_kv(1000 + i, h);
+                pack_paged_q8_kv_row(&mut cache_ab, kv, prefix_len + i, h, &k, &v);
+                pack_paged_q8_kv_row(&mut cache_ba, kv, prefix_len + seg_b + i, h, &k, &v);
+            }
+        }
+        for i in 0..seg_b {
+            for h in 0..kv {
+                let (k, v) = make_kv(2000 + i, h);
+                pack_paged_q8_kv_row(&mut cache_ab, kv, prefix_len + seg_a + i, h, &k, &v);
+                pack_paged_q8_kv_row(&mut cache_ba, kv, prefix_len + i, h, &k, &v);
+            }
+        }
+        let make_q_row = |id: usize| -> Vec<f32> {
+            (0..heads * 128).map(|i| ((id * 11 + i) as f32 * 0.09).sin()).collect()
+        };
+        let mut q_ab = Vec::new();
+        let mut q_ba = Vec::new();
+        for i in 0..seg_a { q_ab.extend(make_q_row(1000 + i)); }
+        for i in 0..seg_b { q_ab.extend(make_q_row(2000 + i)); }
+        for i in 0..seg_b { q_ba.extend(make_q_row(2000 + i)); }
+        for i in 0..seg_a { q_ba.extend(make_q_row(1000 + i)); }
+        let gate_seg = vec![0.3f32; total_suf * heads * 128];
+        let gate_buf = upload(&gpu, &gate_seg)?;
+        let run_seg = |q_data: &[f32], cache_data: &[u8], first_len: usize, second_len: usize| -> Result<Vec<f32>> {
+            let qb = upload(&gpu, q_data)?;
+            let cb = upload(&gpu, cache_data)?;
+            let ob = gpu.alloc((total_suf * heads * 128 * 4) as u64)?;
+            let nax = attn_nax::TargetAttnNax::new(&gpu, &qb, &cb, &gate_buf, &ob, &p_out, &p_stats, &frame_buf, true, true, false)?;
+            let mut fw = vec![0u32; FRAME_WORDS as usize];
+            fw[0] = prefix_len as u32;
+            fw[1] = total_suf as u32;
+            fw[2] = 1; // Segmented
+            for i in 0..first_len {
+                fw[8 + i] = (prefix_len + i) as u32;
+                fw[264 + i] = 0;
+            }
+            for i in 0..second_len {
+                fw[8 + first_len + i] = (prefix_len + i) as u32;
+                fw[264 + first_len + i] = first_len as u32;
+            }
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fw))?;
+            let params = [heads as u32, kv as u32, ring as u32, window as u32, 0, 0, 0, 0];
+            let mut items = Vec::new();
+            nax.push_items(&params, total_suf as u32, AttnMode::Segmented, false, true, &mut items);
+            gpu.run_items(&items, 1)?;
+            let mut out = vec![0f32; total_suf * heads * 128];
+            gpu.read_buf(&ob, bytemuck::cast_slice_mut(&mut out))?;
+            Ok(out)
+        };
+        let out_ab = run_seg(&q_ab, &cache_ab, seg_a, seg_b)?;
+        let out_ba = run_seg(&q_ba, &cache_ba, seg_b, seg_a)?;
+        let row_len = heads * 128;
+        let bat_a = out_ab[..seg_a * row_len].iter().zip(&out_ba[seg_b * row_len..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let bat_b = out_ab[seg_a * row_len..].iter().zip(&out_ba[..seg_b * row_len]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(bat_a, 0.0, "Segmented paged INT8 BAT A != 0: {bat_a}");
+        assert_eq!(bat_b, 0.0, "Segmented paged INT8 BAT B != 0: {bat_b}");
+    }
+
+    // 3. ATTN_OP==3 single-slot & multi-slot batched Tree verify (Global, 16-node tree, slot_pos = 0, 17, 200)
+    let tree_n = 16usize;
+    let parents: [i32; 16] = [-1, 0, 1, 2, 1, 4, 2, 6, 0, 8, 9, 4, 5, 3, 7, 10];
+    let mut depths = [0u32; 16];
+    let mut anc_masks = [0u32; 16];
+    for k in 0..tree_n {
+        if parents[k] < 0 {
+            depths[k] = 0;
+            anc_masks[k] = 1u32 << k;
+        } else {
+            let p = parents[k] as usize;
+            depths[k] = depths[p] + 1;
+            anc_masks[k] = anc_masks[p] | (1u32 << k);
+        }
+    }
+    let ring = 512usize;
+    for &slot_pos in &[0usize, 17usize, 200usize] {
+        let total = slot_pos + tree_n;
+        let mut cache_raw = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        for phys in 0..total {
+            let (amp, bias) = if phys % 67 == 61 { (2.2f32, 3.0f32) } else { (0.8f32, 0.0f32) };
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                for d in 0..128 {
+                    kv_arr[d] = ((phys * 17 + h * 31 + d * 3) as f32 * 0.13).sin() * amp + bias;
+                    vv_arr[d] = ((phys * 23 + h * 11 + d * 5) as f32 * 0.19).cos() * 1.1;
+                }
+                pack_paged_q8_kv_row(&mut cache_raw, kv, phys, h, &kv_arr, &vv_arr);
+            }
+        }
+        let mut q_all = vec![0f32; tree_n * heads * 128];
+        let mut gate_all = vec![0f32; tree_n * heads * 128];
+        for t in 0..tree_n {
+            for h in 0..heads {
+                for d in 0..128 {
+                    q_all[(t * heads + h) * 128 + d] = ((t * 13 + h * 7 + d) as f32 * 0.11).sin() * 1.2 + 0.8;
+                    gate_all[(t * heads + h) * 128 + d] = ((t * 5 + h * 3 + d) as f32 * 0.07).cos();
+                }
+            }
+        }
+        let q_buf = upload(&gpu, &q_all)?;
+        let gate_buf = upload(&gpu, &gate_all)?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_ref = gpu.alloc((tree_n * heads * 128 * 4) as u64)?;
+        let out_nax = gpu.alloc((tree_n * heads * 128 * 4) as u64)?;
+        let params = [heads as u32, kv as u32, ring as u32, 0u32, 0, 0, 0, 0];
+        let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_ref, &frame_buf], true, false, true)?;
+        let nax = attn_nax::TargetAttnNax::new(
+            &gpu, &q_buf, &cache_buf, &gate_buf, &out_nax, &p_out, &p_stats, &frame_buf,
+            true, true, false,
+        )?;
+        let mut fwords = vec![0u32; FRAME_WORDS as usize];
+        fwords[0] = slot_pos as u32;
+        fwords[1] = tree_n as u32;
+        fwords[2] = 2;
+        for k in 0..tree_n {
+            fwords[8 + k] = slot_pos as u32 + depths[k];
+            fwords[264 + k] = anc_masks[k];
+        }
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+        let mut items = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, tree_n as u32, true)];
+        nax.push_items(&params, tree_n as u32, AttnMode::Tree, false, true, &mut items);
+        gpu.run_items(&items, 1)?;
+        let mut r = vec![0f32; tree_n * heads * 128];
+        let mut g = vec![0f32; tree_n * heads * 128];
+        gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+        gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g))?;
+        let max_err = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            g.iter().all(|v| v.is_finite()) && max_err < 2.5e-2,
+            "ATTN_OP==3 paged INT8 single-slot tree pos={slot_pos}: max_err={max_err}"
+        );
+
+        // Also test ATTN_OP==3 in Causal mode (f.flags=0, n=8) — exercised by recorded verify_cmds on linear prefixes!
+        if slot_pos > 0 {
+            let cn = 8usize;
+            let mut f_c = vec![0u32; FRAME_WORDS as usize];
+            f_c[0] = slot_pos as u32;
+            f_c[1] = cn as u32;
+            f_c[2] = 0; // Causal
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&f_c))?;
+            let mut citems = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, cn as u32, true)];
+            // Push Tree mode so TargetAttnNax dispatches verify_split1 (ATTN_OP==3) while frame has flags=0!
+            nax.push_items(&params, cn as u32, AttnMode::Tree, false, true, &mut citems);
+            gpu.run_items(&citems, 1)?;
+            let mut rc = vec![0f32; cn * heads * 128];
+            let mut gc = vec![0f32; cn * heads * 128];
+            gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut rc))?;
+            gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut gc))?;
+            let cerr = rc.iter().zip(&gc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                gc.iter().all(|v| v.is_finite()) && cerr < 2.5e-2,
+                "ATTN_OP==3 paged INT8 causal pos={slot_pos} n={cn}: max_err={cerr}"
+            );
+        }
+    }
+
+    // Multi-slot ATTN_BATCHED=1 ATTN_OP==3 Global (glob_base = 0 and 256, pos = 17 and 200).
+    {
+        let slot_bases = [0usize, 256usize];
+        let slot_poss = [17usize, 200usize];
+        let total_cache_rows = 512usize;
+        let mut cache_raw = vec![0xFFu8; (total_cache_rows / 32) * kv * page_bytes];
+        let mut q_bat = vec![0f32; 2 * tree_n * heads * 128];
+        let mut gate_bat = vec![0f32; 2 * tree_n * heads * 128];
+        for si in 0..2 {
+            let base_row = slot_bases[si];
+            let spos = slot_poss[si];
+            for phys in 0..(spos + tree_n) {
+                let abs_row = base_row + phys;
+                let (amp, bias) = if phys % 67 == 61 { (2.0f32, 2.8f32) } else { (0.8f32, 0.0f32) };
+                for h in 0..kv {
+                    let mut kv_arr = [0f32; 128];
+                    let mut vv_arr = [0f32; 128];
+                    for d in 0..128 {
+                        kv_arr[d] = ((abs_row * 19 + h * 29 + d * 3) as f32 * 0.13).sin() * amp + bias;
+                        vv_arr[d] = ((abs_row * 23 + h * 11 + d * 5) as f32 * 0.17).cos() * 1.1;
+                    }
+                    pack_paged_q8_kv_row(&mut cache_raw, kv, abs_row, h, &kv_arr, &vv_arr);
+                }
+            }
+            for t in 0..tree_n {
+                let row = si * tree_n + t;
+                for h in 0..heads {
+                    for d in 0..128 {
+                        q_bat[(row * heads + h) * 128 + d] = ((row * 13 + h * 7 + d) as f32 * 0.11).sin() * 1.1 + 0.7;
+                        gate_bat[(row * heads + h) * 128 + d] = ((row * 5 + h * 3 + d) as f32 * 0.07).cos();
+                    }
+                }
+            }
+        }
+        let q_buf = upload(&gpu, &q_bat)?;
+        let gate_buf = upload(&gpu, &gate_bat)?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_bat = gpu.alloc((2 * tree_n * heads * 128 * 4) as u64)?;
+        let nax_bat = attn_nax::TargetAttnNaxBatch::new(
+            &gpu, &q_buf, &cache_buf, &gate_buf, &out_bat, &p_out, &p_stats, &frame_buf, &batch_meta_buf,
+            true, true, false,
+        )?;
+        let mut rows = Vec::new();
+        let mut ancs = Vec::new();
+        let mut tiles = Vec::new();
+        for si in 0..2 {
+            let row0 = (si * tree_n) as u32;
+            let spos = slot_poss[si] as u32;
+            let gbase = slot_bases[si] as u32;
+            for k in 0..tree_n {
+                rows.push(batch::BatchRow { pos: spos + depths[k], phys_rel: spos + k as u32, swa_base: 0, glob_base: gbase });
+                ancs.push(anc_masks[k]);
+            }
+            for local in (0..tree_n).step_by(2) {
+                tiles.push(batch::BatchTile {
+                    row0: row0 + local as u32,
+                    tile_n: 2,
+                    slot_pos: spos,
+                    slot_row0: row0,
+                    slot_n: tree_n as u32,
+                    swa_base: 0,
+                    glob_base: gbase,
+                    flags: 2,
+                });
+            }
+        }
+        let mut bmeta = vec![0u32; batch::BATCH_META_WORDS as usize];
+        let r_u32: &[u32] = bytemuck::cast_slice(&rows);
+        let t_u32: &[u32] = bytemuck::cast_slice(&tiles);
+        bmeta[..r_u32.len()].copy_from_slice(r_u32);
+        bmeta[4096..4096 + ancs.len()].copy_from_slice(&ancs);
+        bmeta[5120..5120 + t_u32.len()].copy_from_slice(t_u32);
+        gpu.write_buf(&batch_meta_buf, bytemuck::cast_slice(&bmeta))?;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&[0u32, (2 * tree_n) as u32, 0, 0]))?;
+        let params_b = [heads as u32, kv as u32, total_cache_rows as u32, 0u32, 0, 0, 0, 0];
+        let mut bitems = Vec::new();
+        nax_bat.push_verify(&params_b, tiles.len() as u32, (2 * tree_n) as u32, true, &mut bitems);
+        gpu.run_items(&bitems, 1)?;
+        let mut got_bat = vec![0f32; 2 * tree_n * heads * 128];
+        gpu.read_buf(&out_bat, bytemuck::cast_slice_mut(&mut got_bat))?;
+
+        for si in 0..2 {
+            let base_row = slot_bases[si];
+            let spos = slot_poss[si];
+            let slice_pages = (spos + tree_n).div_ceil(32);
+            let start_page = base_row >> 5;
+            let sub_cache = upload(&gpu, &cache_raw[start_page * kv * page_bytes..(start_page + slice_pages) * kv * page_bytes])?;
+            let sub_q = upload(&gpu, &q_bat[si * tree_n * heads * 128..(si + 1) * tree_n * heads * 128])?;
+            let sub_g = upload(&gpu, &gate_bat[si * tree_n * heads * 128..(si + 1) * tree_n * heads * 128])?;
+            let out_ref = gpu.alloc((tree_n * heads * 128 * 4) as u64)?;
+            let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&sub_q, &sub_cache, &sub_g, &out_ref, &frame_buf], true, false, true)?;
+            let mut fwords = vec![0u32; FRAME_WORDS as usize];
+            fwords[0] = spos as u32;
+            fwords[1] = tree_n as u32;
+            fwords[2] = 2;
+            for k in 0..tree_n {
+                fwords[8 + k] = spos as u32 + depths[k];
+                fwords[264 + k] = anc_masks[k];
+            }
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+            let par_s = [heads as u32, kv as u32, (slice_pages * 32) as u32, 0u32, 0, 0, 0, 0];
+            gpu.run_items(&[Item::Dispatch2(&p3, bytemuck::cast_slice(&par_s), heads as u32, tree_n as u32, true)], 1)?;
+            let mut r = vec![0f32; tree_n * heads * 128];
+            gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+            let g = &got_bat[si * tree_n * heads * 128..(si + 1) * tree_n * heads * 128];
+            let max_err = r.iter().zip(g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                g.iter().all(|v| v.is_finite()) && max_err < 2.5e-2,
+                "ATTN_OP==3 paged INT8 batched slot={si} glob_base={base_row} pos={spos}: max_err={max_err}"
+            );
+        }
+    }
+
+    // 4. Extreme V-scale stress test in ATTN_OP==2 (v_scale ~ 40 and v_scale ~ 4000 -> must never overflow half!)
+    {
+        let (ring, n) = (512usize, 300usize);
+        let mut cache_raw = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        for phys in 0..n {
+            let v_mag = if phys % 73 == 5 { 500_000.0f32 } else if phys % 29 == 3 { 5_000.0f32 } else { 1.0f32 };
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                for d in 0..128 {
+                    kv_arr[d] = ((phys * 17 + h * 31 + d * 3) as f32 * 0.13).sin() * 1.2 + if phys % 73 == 5 { 2.5 } else { 0.0 };
+                    vv_arr[d] = ((phys * 23 + h * 11 + d * 5) as f32 * 0.19).cos() * v_mag;
+                }
+                pack_paged_q8_kv_row(&mut cache_raw, kv, phys, h, &kv_arr, &vv_arr);
+            }
+        }
+        let q_all: Vec<f32> = (0..n * heads * 128).map(|i| ((i as f32) * 0.07).sin() + 0.5).collect();
+        let gate_all: Vec<f32> = vec![0.5f32; n * heads * 128];
+        let q_buf = upload(&gpu, &q_all)?;
+        let gate_buf = upload(&gpu, &gate_all)?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_ref = gpu.alloc((n * heads * 128 * 4) as u64)?;
+        let out_nax = gpu.alloc((n * heads * 128 * 4) as u64)?;
+        let params = [heads as u32, kv as u32, ring as u32, 0u32, 0, 0, 0, 0];
+        let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_ref, &frame_buf], true, false, true)?;
+        let nax = attn_nax::TargetAttnNax::new(&gpu, &q_buf, &cache_buf, &gate_buf, &out_nax, &p_out, &p_stats, &frame_buf, true, true, false)?;
+        let mut fwords = vec![0u32; FRAME_WORDS as usize];
+        fwords[0] = 0;
+        fwords[1] = n as u32;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+        let mut items = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, n as u32, true)];
+        nax.push_items(&params, n as u32, AttnMode::Causal, false, true, &mut items);
+        gpu.run_items(&items, 1)?;
+        let mut r = vec![0f32; n * heads * 128];
+        let mut g = vec![0f32; n * heads * 128];
+        gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+        gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g))?;
+        let max_ref = r.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        let max_rel = r.iter().zip(&g).map(|(a, b)| (a - b).abs() / max_ref).fold(0.0f32, f32::max);
+        assert!(
+            g.iter().all(|v| v.is_finite()) && max_rel < 2.5e-2,
+            "ATTN_OP==2 extreme v_scale: finite={} max_rel={max_rel}",
+            g.iter().all(|v| v.is_finite())
+        );
+    }
+
+    // 5. Extreme attention-sink p_hi FP32 overflow stress test (s_0 - s_other ~ 115 log2, vsc ~ 8e-5 -> p_hi ~ 2e-37).
+    // Must never compute 127/p_hi = +Inf -> 0 * +Inf = NaN in ATTN_OP==2 or ATTN_OP==3!
+    {
+        let (ring, n) = (512usize, 300usize);
+        let mut cache_raw = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        for phys in 0..n {
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                if phys == 0 {
+                    // dot(Q, K_0) / sqrt(128) / ln(2) ~ 115 log2 units (Q_d = 1.0, K_0_d = 7.05 -> dot/11.3137/0.69315 = 115.0)
+                    kv_arr.fill(7.05f32);
+                    for d in 0..128 {
+                        vv_arr[d] = if d % 2 == 0 { 1.0f32 } else { -0.5f32 };
+                    }
+                } else {
+                    kv_arr.fill(0.0f32);
+                    // Half tokens in each later page have V = 0 (wv == 0), half have quiet V = 0.01 (vsc = 7.87e-5 -> wv ~ 2e-39..3e-37)
+                    if phys % 2 == 0 {
+                        vv_arr.fill(0.01f32);
+                    }
+                }
+                pack_paged_q8_kv_row(&mut cache_raw, kv, phys, h, &kv_arr, &vv_arr);
+            }
+        }
+        let q_all = vec![1.0f32; n * heads * 128];
+        let gate_all = vec![0.0f32; n * heads * 128];
+        let q_buf = upload(&gpu, &q_all)?;
+        let gate_buf = upload(&gpu, &gate_all)?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_ref = gpu.alloc((n * heads * 128 * 4) as u64)?;
+        let out_nax = gpu.alloc((n * heads * 128 * 4) as u64)?;
+        let params = [heads as u32, kv as u32, ring as u32, 0u32, 0, 0, 0, 0];
+        let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_ref, &frame_buf], true, false, true)?;
+        let nax = attn_nax::TargetAttnNax::new(&gpu, &q_buf, &cache_buf, &gate_buf, &out_nax, &p_out, &p_stats, &frame_buf, true, true, false)?;
+        let mut fwords = vec![0u32; FRAME_WORDS as usize];
+        fwords[0] = 0;
+        fwords[1] = n as u32;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+        let mut items = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, n as u32, true)];
+        nax.push_items(&params, n as u32, AttnMode::Causal, false, true, &mut items);
+        gpu.run_items(&items, 1)?;
+        let mut r = vec![0f32; n * heads * 128];
+        let mut g = vec![0f32; n * heads * 128];
+        gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+        gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g))?;
+        let max_err = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            g.iter().all(|v| v.is_finite()) && max_err < 2.5e-2,
+            "ATTN_OP==2 extreme sink p_hi overflow: finite={} max_err={max_err}",
+            g.iter().all(|v| v.is_finite())
+        );
+
+        // Same cache on ATTN_OP==3 (Causal verify at pos=280, n=8)
+        fwords[0] = 280;
+        fwords[1] = 8;
+        fwords[2] = 0;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+        let mut items3 = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, 8, true)];
+        nax.push_items(&params, 8, AttnMode::Tree, false, true, &mut items3);
+        gpu.run_items(&items3, 1)?;
+        let mut r3 = vec![0f32; 8 * heads * 128];
+        let mut g3 = vec![0f32; 8 * heads * 128];
+        gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r3))?;
+        gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g3))?;
+        let err3 = r3.iter().zip(&g3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            g3.iter().all(|v| v.is_finite()) && err3 < 2.5e-2,
+            "ATTN_OP==3 extreme sink p_hi overflow: finite={} max_err={err3}",
+            g3.iter().all(|v| v.is_finite())
+        );
+    }
+
+    // 6. Attention-sink + diffuse quiet-V background on ATTN_OP==0 (catches half(w * vsc) underflow).
+    // Token 0 has s_0 = 13.2877 log2 (exp2 = 10000) & V_0 = 0; tokens 1..512 have s_j = 0 (w_j = 1e-4) & V_j = 0.02
+    // (vsc = 0.02/127 = 1.57e-4 -> w_j * vsc = 1.57e-8 < FP16 min subnormal 5.96e-8!).
+    {
+        let (ring, pos) = (544usize, 512usize);
+        let mut cache_raw = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        for phys in 0..=pos {
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                if phys == 0 {
+                    // dot(Q, K_0) / sqrt(128) / ln(2) = 13.2877 -> K_0_d = 13.2877 * 0.693147 * sqrt(128) / 128 = 0.8140
+                    kv_arr.fill(0.8140f32);
+                } else {
+                    vv_arr.fill(0.02f32);
+                }
+                pack_paged_q8_kv_row(&mut cache_raw, kv, phys, h, &kv_arr, &vv_arr);
+            }
+        }
+        let q_one = vec![1.0f32; heads * 128];
+        let gate_one = vec![0.0f32; heads * 128];
+        let q_buf = upload(&gpu, &q_one)?;
+        let gate_buf = upload(&gpu, &gate_one)?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_ref = gpu.alloc((heads * 128 * 4) as u64)?;
+        let out_nax = gpu.alloc((heads * 128 * 4) as u64)?;
+        let params = [heads as u32, kv as u32, ring as u32, 0u32, 0, 0, 0, 0];
+        let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_ref, &frame_buf], true, false, true)?;
+        let nax = attn_nax::TargetAttnNax::new(&gpu, &q_buf, &cache_buf, &gate_buf, &out_nax, &p_out, &p_stats, &frame_buf, true, true, false)?;
+        let mut fwords = vec![0u32; FRAME_WORDS as usize];
+        fwords[0] = pos as u32;
+        fwords[1] = 1;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+        let mut items = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, 1, true)];
+        nax.push_items(&params, 1, AttnMode::Causal, true, true, &mut items);
+        gpu.run_items(&items, 1)?;
+        let mut r = vec![0f32; heads * 128];
+        let mut g = vec![0f32; heads * 128];
+        gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+        gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g))?;
+        let ref_mag = r.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(ref_mag > 4e-4, "expected non-trivial diffuse background output, got {ref_mag}");
+        let max_rel = r.iter().zip(&g).map(|(a, b)| (a - b).abs() / ref_mag).fold(0.0f32, f32::max);
+        assert!(
+            g.iter().all(|v| v.is_finite()) && max_rel < 5e-2,
+            "ATTN_OP==0 quiet-V diffuse background underflow: ref={ref_mag:.6} max_rel={max_rel:.5}"
+        );
+    }
+
+    // 7. Coverage: ATTN_OP==0 SWA do_tree_blk (direct 32-node aligned + wrapped 16-node) & TargetAttnNaxBatch prefill/decode/SWA verify_direct.
+    {
+        let (window, ring) = (128usize, 160usize);
+        let mut cache_raw = vec![0xFFu8; (ring / 32) * kv * page_bytes];
+        for phys in 0..ring {
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                for d in 0..128 {
+                    kv_arr[d] = ((phys * 17 + h * 29 + d * 3) as f32 * 0.11).sin() * 1.1;
+                    vv_arr[d] = ((phys * 19 + h * 13 + d * 5) as f32 * 0.13).cos() * 0.9;
+                }
+                pack_paged_q8_kv_row(&mut cache_raw, kv, phys, h, &kv_arr, &vv_arr);
+            }
+        }
+        let q_buf = upload(&gpu, &(0..32 * heads * 128).map(|i| ((i as f32) * 0.05).sin()).collect::<Vec<_>>())?;
+        let gate_buf = upload(&gpu, &(0..32 * heads * 128).map(|i| ((i as f32) * 0.03).cos()).collect::<Vec<_>>())?;
+        let cache_buf = upload(&gpu, &cache_raw)?;
+        let out_ref = gpu.alloc((32 * heads * 128 * 4) as u64)?;
+        let out_nax = gpu.alloc((32 * heads * 128 * 4) as u64)?;
+        let params = [heads as u32, kv as u32, ring as u32, window as u32, 0, 0, 0, 0];
+        let p3 = pipeline_with_kv_opts(&gpu, 3, 0, &[&q_buf, &cache_buf, &gate_buf, &out_ref, &frame_buf], true, false, true)?;
+        let nax_swa = attn_nax::TargetAttnNax::new(&gpu, &q_buf, &cache_buf, &gate_buf, &out_nax, &p_out, &p_stats, &frame_buf, true, true, true)?;
+        for &(spos, sn) in &[(32usize, 32usize), (148usize, 16usize)] {
+            let mut fwords = vec![0u32; FRAME_WORDS as usize];
+            fwords[0] = spos as u32;
+            fwords[1] = sn as u32;
+            fwords[2] = 2; // Tree
+            for k in 0..sn {
+                fwords[8 + k] = (spos + k) as u32;
+                fwords[264 + k] = if k == 31 { u32::MAX } else { (1u32 << (k + 1)) - 1 };
+            }
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fwords))?;
+            let mut items = vec![Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, sn as u32, true)];
+            nax_swa.push_items(&params, sn as u32, AttnMode::Tree, false, true, &mut items);
+            gpu.run_items(&items, 1)?;
+            let mut r = vec![0f32; sn * heads * 128];
+            let mut g = vec![0f32; sn * heads * 128];
+            gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut r))?;
+            gpu.read_buf(&out_nax, bytemuck::cast_slice_mut(&mut g))?;
+            let max_err = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                g.iter().all(|v| v.is_finite()) && max_err < 2.5e-2,
+                "ATTN_OP==0 SWA do_tree_blk paged INT8 spos={spos} sn={sn}: max_err={max_err}"
+            );
+        }
+
+        // TargetAttnNaxBatch push_prefill (Global + SWA) & push_decode (Global) for paged INT8.
+        let (b_ring, b_win) = (160usize, 128usize);
+        let tot_rows = 2 * b_ring;
+        let mut b_cache = vec![0xFFu8; (tot_rows / 32) * kv * page_bytes];
+        for r in 0..tot_rows {
+            for h in 0..kv {
+                let mut kv_arr = [0f32; 128];
+                let mut vv_arr = [0f32; 128];
+                for d in 0..128 {
+                    kv_arr[d] = ((r * 23 + h * 17 + d * 3) as f32 * 0.12).sin() * 1.1;
+                    vv_arr[d] = ((r * 13 + h * 29 + d * 7) as f32 * 0.15).cos() * 0.8;
+                }
+                pack_paged_q8_kv_row(&mut b_cache, kv, r, h, &kv_arr, &vv_arr);
+            }
+        }
+        let s_lens = [37usize, 51usize];
+        let tot_n = s_lens[0] + s_lens[1];
+        let bq: Vec<f32> = (0..tot_n * heads * 128).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let bg: Vec<f32> = (0..tot_n * heads * 128).map(|i| ((i as f32) * 0.04).cos()).collect();
+        let bq_buf = upload(&gpu, &bq)?;
+        let bg_buf = upload(&gpu, &bg)?;
+        let bc_buf = upload(&gpu, &b_cache)?;
+        let bout_buf = gpu.alloc((tot_n * heads * 128 * 4) as u64)?;
+        let mut rows = Vec::new();
+        let mut tiles = Vec::new();
+        let mut r0 = 0u32;
+        for (si, &slen) in s_lens.iter().enumerate() {
+            let base = (si * b_ring) as u32;
+            for t in 0..slen {
+                rows.push(batch::BatchRow { pos: t as u32, phys_rel: t as u32, swa_base: base, glob_base: base });
+            }
+            for local in (0..slen).step_by(2) {
+                let tn = (slen - local).min(2) as u32;
+                tiles.push(batch::BatchTile {
+                    row0: r0 + local as u32,
+                    tile_n: tn,
+                    slot_pos: 0,
+                    slot_row0: r0,
+                    slot_n: slen as u32,
+                    swa_base: base,
+                    glob_base: base,
+                    flags: 0,
+                });
+            }
+            r0 += slen as u32;
+        }
+        let mut bmeta = vec![0u32; batch::BATCH_META_WORDS as usize];
+        let r_u32: &[u32] = bytemuck::cast_slice(&rows);
+        let t_u32: &[u32] = bytemuck::cast_slice(&tiles);
+        bmeta[..r_u32.len()].copy_from_slice(r_u32);
+        bmeta[5120..5120 + t_u32.len()].copy_from_slice(t_u32);
+        gpu.write_buf(&batch_meta_buf, bytemuck::cast_slice(&bmeta))?;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&[0u32, tot_n as u32, 0, 0]))?;
+        for &is_local in &[false, true] {
+            let win = if is_local { b_win as u32 } else { 0u32 };
+            let nax_b = attn_nax::TargetAttnNaxBatch::new(
+                &gpu, &bq_buf, &bc_buf, &bg_buf, &bout_buf, &p_out, &p_stats, &frame_buf, &batch_meta_buf,
+                true, true, is_local,
+            )?;
+            let par = [heads as u32, kv as u32, b_ring as u32, win, 0, 0, 0, 0];
+            let mut items = Vec::new();
+            nax_b.push_prefill(&par, tiles.len() as u32, true, &mut items);
+            gpu.run_items(&items, 1)?;
+            let mut got = vec![0f32; tot_n * heads * 128];
+            gpu.read_buf(&bout_buf, bytemuck::cast_slice_mut(&mut got))?;
+            let mut off = 0usize;
+            for (si, &slen) in s_lens.iter().enumerate() {
+                let sp0 = (si * b_ring) >> 5;
+                let sp_cnt = b_ring >> 5;
+                let sub_c = upload(&gpu, &b_cache[sp0 * kv * page_bytes..(sp0 + sp_cnt) * kv * page_bytes])?;
+                let sub_q = upload(&gpu, &bq[off * heads * 128..(off + slen) * heads * 128])?;
+                let sub_g = upload(&gpu, &bg[off * heads * 128..(off + slen) * heads * 128])?;
+                let sub_r = gpu.alloc((slen * heads * 128 * 4) as u64)?;
+                let p3_s = pipeline_with_kv_opts(&gpu, 3, 0, &[&sub_q, &sub_c, &sub_g, &sub_r, &frame_buf], true, false, true)?;
+                let mut fs = vec![0u32; FRAME_WORDS as usize];
+                fs[0] = 0;
+                fs[1] = slen as u32;
+                gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fs))?;
+                gpu.run_items(&[Item::Dispatch2(&p3_s, bytemuck::cast_slice(&par), heads as u32, slen as u32, true)], 1)?;
+                let mut rv = vec![0f32; slen * heads * 128];
+                gpu.read_buf(&sub_r, bytemuck::cast_slice_mut(&mut rv))?;
+                let gv = &got[off * heads * 128..(off + slen) * heads * 128];
+                let err = rv.iter().zip(gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(
+                    gv.iter().all(|v| v.is_finite()) && err < 2.5e-2,
+                    "TargetAttnNaxBatch push_prefill paged INT8 local={is_local} slot={si}: max_err={err}"
+                );
+                off += slen;
+            }
+        }
+        // TargetAttnNaxBatch push_decode (2 slots at pos=73 and pos=140, Global)
+        let d_poss = [73usize, 140usize];
+        let mut drows = Vec::new();
+        let mut dtiles = Vec::new();
+        for (si, &dp) in d_poss.iter().enumerate() {
+            let base = (si * b_ring) as u32;
+            drows.push(batch::BatchRow { pos: dp as u32, phys_rel: dp as u32, swa_base: base, glob_base: base });
+            dtiles.push(batch::BatchTile {
+                row0: si as u32,
+                tile_n: 1,
+                slot_pos: dp as u32,
+                slot_row0: si as u32,
+                slot_n: 1,
+                swa_base: base,
+                glob_base: base,
+                flags: 0,
+            });
+        }
+        let mut dbmeta = vec![0u32; batch::BATCH_META_WORDS as usize];
+        let dr_u32: &[u32] = bytemuck::cast_slice(&drows);
+        let dt_u32: &[u32] = bytemuck::cast_slice(&dtiles);
+        dbmeta[..dr_u32.len()].copy_from_slice(dr_u32);
+        dbmeta[5120..5120 + dt_u32.len()].copy_from_slice(dt_u32);
+        gpu.write_buf(&batch_meta_buf, bytemuck::cast_slice(&dbmeta))?;
+        gpu.write_buf(&frame_buf, bytemuck::cast_slice(&[0u32, 2, 0, 0]))?;
+        let nax_bd = attn_nax::TargetAttnNaxBatch::new(
+            &gpu, &bq_buf, &bc_buf, &bg_buf, &bout_buf, &p_out, &p_stats, &frame_buf, &batch_meta_buf,
+            true, true, false,
+        )?;
+        let dpar = [heads as u32, kv as u32, b_ring as u32, 0, 0, 0, 0, 0];
+        let mut ditems = Vec::new();
+        nax_bd.push_decode(&dpar, 2, 2, true, &mut ditems);
+        gpu.run_items(&ditems, 1)?;
+        let mut dgot = vec![0f32; 2 * heads * 128];
+        gpu.read_buf(&bout_buf, bytemuck::cast_slice_mut(&mut dgot))?;
+        for (si, &dp) in d_poss.iter().enumerate() {
+            let sp0 = (si * b_ring) >> 5;
+            let sp_cnt = b_ring >> 5;
+            let sub_c = upload(&gpu, &b_cache[sp0 * kv * page_bytes..(sp0 + sp_cnt) * kv * page_bytes])?;
+            let sub_q = upload(&gpu, &bq[si * heads * 128..(si + 1) * heads * 128])?;
+            let sub_g = upload(&gpu, &bg[si * heads * 128..(si + 1) * heads * 128])?;
+            let sub_r = gpu.alloc((heads * 128 * 4) as u64)?;
+            let p3_s = pipeline_with_kv_opts(&gpu, 3, 0, &[&sub_q, &sub_c, &sub_g, &sub_r, &frame_buf], true, false, true)?;
+            let mut fs = vec![0u32; FRAME_WORDS as usize];
+            fs[0] = dp as u32;
+            fs[1] = 1;
+            gpu.write_buf(&frame_buf, bytemuck::cast_slice(&fs))?;
+            gpu.run_items(&[Item::Dispatch2(&p3_s, bytemuck::cast_slice(&dpar), heads as u32, 1, true)], 1)?;
+            let mut rv = vec![0f32; heads * 128];
+            gpu.read_buf(&sub_r, bytemuck::cast_slice_mut(&mut rv))?;
+            let gv = &dgot[si * heads * 128..(si + 1) * heads * 128];
+            let err = rv.iter().zip(gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                gv.iter().all(|v| v.is_finite()) && err < 2.5e-2,
+                "TargetAttnNaxBatch push_decode paged INT8 slot={si}: max_err={err}"
+            );
+        }
+    }
+    Ok(())
 }

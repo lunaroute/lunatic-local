@@ -28,6 +28,19 @@ use kernels::hunyuan::*;
 use kernels::inkling::*;
 use kernels::qwen4::*;
 use quant::{dequant_row, Canonical};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+fn hy_kv_snapshot_ident(path: &Path) -> [u64; 3] {
+    let md = std::fs::metadata(path).ok();
+    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
+}
 use sidecar::Sidecar;
 use std::collections::HashMap;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
@@ -838,6 +851,8 @@ pub struct HunyuanGpu {
     cmd_head_logits_m1: RecordedCmd,
     prefill: Option<HyPrefill>,
     i_h: usize,
+    i_kv_pool: usize,
+    kv_slot_bytes: usize,
     i_head_in4: usize,
     i_logits: usize,
     i_argmax: usize,
@@ -852,6 +867,7 @@ pub struct HunyuanGpu {
     live_tokens: Vec<u32>,
     live_exact_logits: Option<(usize, Vec<f32>)>,
     live_exact_greedy: Option<(usize, u32)>,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 impl HunyuanGpu {
@@ -1204,6 +1220,8 @@ impl HunyuanGpu {
             cmd_head_logits_m1,
             prefill,
             i_h,
+            i_kv_pool,
+            kv_slot_bytes: (slot_stride_u32 * 4) as usize,
             i_head_in4,
             i_logits,
             i_argmax,
@@ -1216,7 +1234,147 @@ impl HunyuanGpu {
             live_tokens: Vec::new(),
             live_exact_logits: None,
             live_exact_greedy: None,
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), hy_kv_snapshot_ident(&g.path))),
         })
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, hy_kv_snapshot_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        const MAGIC: u32 = u32::from_le_bytes(*b"HYKS");
+        const VERSION: u32 = 1;
+        let mut w = Vec::with_capacity(8 * 10);
+        let mut put = |v: u64| w.extend_from_slice(&v.to_le_bytes());
+        put(MAGIC as u64 | ((VERSION as u64) << 32));
+        for v in ident.into_iter().chain([
+            self.ctx as u64,
+            self.cfg.n_layer() as u64,
+            self.cfg.head_count_kv as u64,
+            self.cfg.head_dim as u64,
+            self.kv_slot_bytes as u64,
+        ]) {
+            put(v);
+        }
+        w
+    }
+
+    /// Persist live KV `[0..live_tokens.len())` atomically to `<path>`.
+    pub fn save_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let kv_len = self.live_tokens.len();
+        if kv_len < prefix_cache::MIN_ANCHOR_LEN {
+            eprintln!("Hy-MT3: kv snapshot skipped: live prefix ({kv_len} tokens) below minimum");
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let n_layer = self.cfg.n_layer() as u64;
+        let layer_stride = self.ctx as u64 * self.kv_slot_bytes as u64;
+        let layer_bytes = kv_len as u64 * self.kv_slot_bytes as u64;
+        let stage_bytes = layer_bytes.max(16);
+        let stage = gpu.alloc_readback(stage_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        out.write_all(&(kv_len as u64).to_le_bytes())?;
+        out.write_all(bytemuck::cast_slice(&self.live_tokens[..kv_len]))?;
+        for l in 0..n_layer {
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_pool], l * layer_stride, &stage, 0, layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..layer_bytes as usize])?;
+            out.write_all(&buf[..layer_bytes as usize])?;
+        }
+        out.flush()?;
+        drop(out);
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        drop(stage);
+        drop(buf);
+        gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "Hy-MT3: wrote kv snapshot {} ({kv_len} tokens, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            size as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a live KV snapshot saved by the previous process.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        let header = self.kv_snapshot_header(ident);
+        let res = (|| -> Result<usize> {
+            let mut pos = 0usize;
+            let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+                let s = bytes.get(*pos..pos.saturating_add(n)).context("truncated snapshot")?;
+                *pos += n;
+                Ok(s)
+            };
+            ensure!(
+                take(&mut pos, header.len())? == header.as_slice(),
+                "written for a different model, context or KV geometry"
+            );
+            let kv_len = u64::from_le_bytes(take(&mut pos, 8)?.try_into()?) as usize;
+            ensure!(
+                kv_len >= prefix_cache::MIN_ANCHOR_LEN && kv_len <= self.ctx as usize,
+                "invalid kv_len={kv_len} (ctx {})",
+                self.ctx
+            );
+            let live_tokens: Vec<u32> = take(&mut pos, kv_len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let n_layer = self.cfg.n_layer() as usize;
+            let layer_bytes = kv_len * self.kv_slot_bytes;
+            let mut layer_slices = Vec::with_capacity(n_layer);
+            for _ in 0..n_layer {
+                layer_slices.push(take(&mut pos, layer_bytes)?);
+            }
+            ensure!(pos == bytes.len(), "{} trailing bytes", bytes.len() - pos);
+
+            let layer_stride = self.ctx as u64 * self.kv_slot_bytes as u64;
+            for (l, data) in layer_slices.iter().enumerate() {
+                gpu.write_buf_at(&self.keep[self.i_kv_pool], l as u64 * layer_stride, data)?;
+            }
+            self.live_tokens = live_tokens;
+            self.live_exact_logits = None;
+            self.live_exact_greedy = None;
+            Ok(kv_len)
+        })();
+
+        match res {
+            Ok(kv_len) => {
+                eprintln!(
+                    "Hy-MT3: restored kv snapshot {} ({kv_len} tokens, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / (1u64 << 20) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Hy-MT3: kv snapshot {} ignored: {e:#}", path.display());
+                Ok(false)
+            }
+        }
     }
 
     pub fn invalidate_cache(&mut self) {

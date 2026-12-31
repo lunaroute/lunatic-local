@@ -3536,9 +3536,23 @@ pub struct QscSplitRawArgs {
 }
 const _: () = assert!(std::mem::size_of::<QscSplitRawArgs>() == 24);
 
+/// `qsc_apply_presence_penalty_f32`: in-place OpenAI presence penalty on a local vocab shard.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscPresencePenaltyArgs {
+    pub logits: DPtr,
+    pub seen_ids: DPtr,
+    pub n_seen: i32,
+    pub vocab_offset: i32,
+    pub local_vocab: i32,
+    pub penalty: f32,
+}
+const _: () = assert!(std::mem::size_of::<QscPresencePenaltyArgs>() == 32);
+
 impl_kargs!(
     QscGatherSlotsArgs,
     QscSplitRawArgs,
+    QscPresencePenaltyArgs,
     NeuAttnProjArgs, NeuGateRouteArgs, NeuExpandArgs, NeuDepthArgs, NeuRotateArgs, NeuRotOutArgs, NeuNf4Args, NeuNf3Args, NeuNf5Args,
     NeuDenseArgs, NeuCorrectionArgs, NeuNormPairArgs, NeuMsgGateArgs, NeuResidualArgs,
     NeuUpdateKvArgs, NeuAttnDecArgs, NeuAttnPreArgs, NeuExpertGemvArgs, NeuExpertGemmArgs,

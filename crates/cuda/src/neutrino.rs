@@ -3360,23 +3360,30 @@ impl NeutrinoCuda {
                 &NeuRpcReq::DecodeLoop { start_seq },
             )?;
         }
-        let use_spec = self.has_draft() && !sample.is_some_and(|(c, _)| c.temp > 0.0);
+        let sampling = sample.filter(|(c, _)| !c.is_greedy());
+        let use_spec = self.has_draft() && sampling.is_none();
         let loop_res = if use_spec {
             self.speculate(max_new, sink, &mut stats)
         } else {
             let mut rng = sample.map_or(1u64, |(_, seed)| seed);
+            let mut pp = model::sample::PresencePenalty::new(
+                sampling.map_or(0.0, |(c, _)| c.presence_penalty),
+                VOCAB,
+            );
             let mut winners = vec![[0u32; 2]; WINNERS];
             let mut r = Ok(());
             for n in 0..max_new {
-                let tok = match sample {
-                    Some((cfg, _)) if cfg.temp > 0.0 => match self.scores() {
-                        Ok(logits) => crate::runner::sample_host_logits(&logits, cfg, &mut rng),
+                let tok = match sampling {
+                    Some((cfg, _)) => match self.scores() {
+                        Ok(mut logits) => {
+                            crate::runner::sample_host_logits_with_presence(&mut logits, cfg, &mut rng, &pp)
+                        }
                         Err(e) => {
                             r = Err(e);
                             break;
                         }
                     },
-                    _ => match self.sync_read("candidates", 0, &mut winners) {
+                    None => match self.sync_read("candidates", 0, &mut winners) {
                         Ok(()) => best_winners(&winners),
                         Err(e) => {
                             r = Err(e);
@@ -3384,6 +3391,7 @@ impl NeutrinoCuda {
                         }
                     },
                 };
+                pp.record(tok);
                 let go_on = sink(tok);
                 if !go_on || self.pos == self.ctx_len || n + 1 == max_new {
                     break;

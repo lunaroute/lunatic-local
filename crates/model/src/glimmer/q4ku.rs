@@ -77,6 +77,31 @@ pub(super) fn use_unsplit_decode(k: u32, m: u32) -> bool {
     m >= 8192 && k <= 8192
 }
 
+pub(super) fn bind_matmul_prefill_only(
+    gpu: &Gpu,
+    w: &Buf,
+    codes: &Buf,
+    scales: &Buf,
+    out: &Buf,
+    aux: &Buf,
+    frame: &Buf,
+    ep: Epilogue,
+) -> Result<Pipe> {
+    let e = ep.id();
+    let bufs = [w, codes, scales, out, aux, frame];
+    q4ku_pipe(gpu, 3, e, 2, 1, 128, &bufs)
+}
+
+pub(super) fn matmul_prefill_pipe_item<'a>(
+    pipe: &'a Pipe,
+    params: &'a [u32; 8],
+    n: u32,
+    m: u32,
+    barrier: bool,
+) -> Item<'a> {
+    Item::Dispatch2(pipe, bytemuck::cast_slice(params), m.div_ceil(64), n.div_ceil(32), barrier)
+}
+
 pub(super) fn bind_matmul(
     gpu: &Gpu,
     w: &Buf,

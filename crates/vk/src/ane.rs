@@ -73,9 +73,12 @@ unsafe extern "C" {
     ) -> *mut LaneHandoff;
     fn lane_handoff_destroy(h: *mut LaneHandoff);
     fn lane_handoff_event(h: *mut LaneHandoff) -> *mut LmtlEvent;
+    fn lane_handoff_event_lane(h: *mut LaneHandoff, lane: u32) -> *mut LmtlEvent;
     fn lane_handoff_next(h: *mut LaneHandoff) -> u64;
-    fn lane_handoff_enqueue(
+    fn lane_handoff_next_lane(h: *mut LaneHandoff, lane: u32) -> u64;
+    fn lane_handoff_enqueue_lane(
         h: *mut LaneHandoff,
+        lane: u32,
         prog: *mut LaneProgram,
         bind: *mut LaneBinding,
         wait_val: u64,
@@ -357,8 +360,16 @@ impl AneHandoff {
         SharedEventRef::from_raw(unsafe { lane_handoff_event(self.raw) })
     }
 
+    pub fn event_lane(&self, lane: usize) -> SharedEventRef<'_> {
+        SharedEventRef::from_raw(unsafe { lane_handoff_event_lane(self.raw, (lane & 1) as u32) })
+    }
+
     pub fn next_value(&self) -> u64 {
         unsafe { lane_handoff_next(self.raw) }
+    }
+
+    pub fn next_value_lane(&self, lane: usize) -> u64 {
+        unsafe { lane_handoff_next_lane(self.raw, (lane & 1) as u32) }
     }
 
     pub fn enqueue(
@@ -368,10 +379,22 @@ impl AneHandoff {
         wait_val: u64,
         signal_val: u64,
     ) -> Result<()> {
+        self.enqueue_lane(0, prog, bind, wait_val, signal_val)
+    }
+
+    pub fn enqueue_lane(
+        &self,
+        lane: usize,
+        prog: &AneProgram,
+        bind: &AneBinding,
+        wait_val: u64,
+        signal_val: u64,
+    ) -> Result<()> {
         let mut err = [0 as c_char; 512];
         let rc = unsafe {
-            lane_handoff_enqueue(
+            lane_handoff_enqueue_lane(
                 self.raw,
+                (lane & 1) as u32,
                 prog.raw,
                 bind.raw,
                 wait_val,

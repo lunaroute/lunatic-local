@@ -158,3 +158,75 @@ fn submit_runs_gated_makes_between_writes_visible_and_handles_errors() -> anyhow
     assert!(read(&dst_cpu)?.iter().all(|&v| v == 0x1357_9BDF));
     Ok(())
 }
+
+#[test]
+fn submit_runs_gated_async_chains_tail_and_preserves_allocators() -> anyhow::Result<()> {
+    let Ok(gpu) = vk::Gpu::new() else {
+        eprintln!("skipping: no Metal GPU");
+        return Ok(());
+    };
+    let [pre_buf, cpu_buf, dst_pre, dst_cpu, tail_out] = [
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+    ];
+    let pre_cmd = gpu.record_items(&[
+        Item::Fill(&pre_buf, 0, BYTES, 0x0A0B_0C0D, true),
+    ])?;
+    let post_cmd = gpu.record_items(&[
+        Item::Copy(&pre_buf, 0, &dst_pre, 0, BYTES),
+        Item::Copy(&cpu_buf, 0, &dst_cpu, 0, BYTES),
+    ])?;
+    // Slow tail: repeated copies + final copy of `dst_cpu` -> `tail_out` so `wait_cmd(main_tk)`
+    // returns while `tail_tk` is still executing on GPU, AND Metal 4 allocator slot 1 is never clobbered.
+    let mut tail_items = Vec::new();
+    for _ in 0..32 {
+        tail_items.push(Item::Copy(&dst_pre, 0, &tail_out, 0, BYTES));
+    }
+    tail_items.push(Item::Copy(&dst_cpu, 0, &tail_out, 0, BYTES));
+    let tail_cmd = gpu.record_items(&tail_items)?;
+
+    let read = |buf: &vk::Buf| -> anyhow::Result<Vec<u32>> {
+        let mut v = vec![0u32; WORDS];
+        gpu.read_buf(buf, bytemuck::cast_slice_mut(&mut v))?;
+        Ok(v)
+    };
+    let zero = vec![0u32; WORDS];
+    for round in 0u32..8 {
+        let sentinel = 0x55AA_0000u32 | round;
+        let payload = vec![sentinel; WORDS];
+        gpu.write_buf(&pre_buf, bytemuck::cast_slice(&zero))?;
+        gpu.write_buf(&cpu_buf, bytemuck::cast_slice(&zero))?;
+        gpu.write_buf(&dst_pre, bytemuck::cast_slice(&zero))?;
+        gpu.write_buf(&dst_cpu, bytemuck::cast_slice(&zero))?;
+        gpu.write_buf(&tail_out, bytemuck::cast_slice(&zero))?;
+
+        let main_tk = gpu.submit_runs_gated_async(
+            &[Run::whole(&pre_cmd)],
+            &[Run::whole(&post_cmd)],
+            || -> anyhow::Result<()> {
+                gpu.write_buf(&cpu_buf, bytemuck::cast_slice(&payload))
+            },
+        )?;
+        let tail_tk = gpu.submit_runs_async(&[Run::whole(&tail_cmd)])?;
+        let main_secs = gpu.wait_cmd(main_tk)?;
+        assert!(main_secs > 0.0, "round {round}: main_secs={main_secs}");
+        assert!(read(&dst_pre)?.iter().all(|&v| v == 0x0A0B_0C0D));
+        assert!(read(&dst_cpu)?.iter().all(|&v| v == sentinel));
+        let tail_secs = gpu.wait_cmd(tail_tk)?;
+        assert!(tail_secs > 0.0, "round {round}: tail_secs={tail_secs}");
+        assert!(read(&tail_out)?.iter().all(|&v| v == sentinel));
+    }
+
+    // Error inside `between` drains cleanly and leaves the queue healthy.
+    let err = gpu.submit_runs_gated_async(
+        &[Run::whole(&pre_cmd)],
+        &[Run::whole(&post_cmd)],
+        || -> anyhow::Result<()> { anyhow::bail!("injected error") },
+    );
+    assert!(err.is_err());
+    gpu.settle_async()?;
+    Ok(())
+}

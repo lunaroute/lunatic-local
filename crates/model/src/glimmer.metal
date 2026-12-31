@@ -58,6 +58,24 @@ inline float4 kv_paged_v(device const half4 *cache, uint phys, uint kv_heads, ui
     ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8192u + 4096u + ulong(i) * 128u + ulong(phys & 31u);
     return float4(float(ch[base]), float(ch[base + 32u]), float(ch[base + 64u]), float(ch[base + 96u]));
 }
+#elif KV_PAGED && KV_Q8
+// 32-token paged INT8 KV layout: [ring/32, kv_heads, K_i8[32][128] (4096B) + V_i8[128][32] (4096B) + K_scale[32] (64B) + V_scale[32] (64B)] = 8320 B/page/head.
+inline float4 kv_paged_q8_k(device const uint *cache, uint phys, uint kv_heads, uint kvh, uint i) {
+    device const int8_t *cb = reinterpret_cast<device const int8_t *>(cache);
+    ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8320u;
+    ulong pt = ulong(phys & 31u);
+    float kd = float(*reinterpret_cast<device const half *>(cb + base + 8192u + pt * 2u));
+    char4 kq = *reinterpret_cast<device const char4 *>(cb + base + pt * 128u + ulong(i) * 4u);
+    return float4(kq) * kd;
+}
+inline float4 kv_paged_q8_v(device const uint *cache, uint phys, uint kv_heads, uint kvh, uint i) {
+    device const int8_t *cb = reinterpret_cast<device const int8_t *>(cache);
+    ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8320u;
+    ulong pt = ulong(phys & 31u);
+    float vd = float(*reinterpret_cast<device const half *>(cb + base + 8256u + pt * 2u));
+    ulong vb = base + 4096u + ulong(i) * 128u + pt;
+    return float4(float(cb[vb]), float(cb[vb + 32u]), float(cb[vb + 64u]), float(cb[vb + 96u])) * vd;
+}
 #endif
 
 // Specialize mixed GGUF layouts at pipeline creation.
@@ -113,6 +131,13 @@ inline float iq_scale(device const uchar *block,uint sub) {
     uint s=(block[(QTYPE==17 ? 66 : 74)+sub/2]>>(4*(sub%2)))&15;
     return d*(0.125f+0.25f*s);
 #endif
+}
+inline float4 unpack4(device const uchar *block, uint offset) {
+    uint group = offset >> 3u;
+    uint sub = offset >> 4u;
+    float4 lo, hi;
+    iq_unpack(block, group, lo, hi);
+    return iq_scale(block, sub) * (((offset & 4u) != 0u) ? hi : lo);
 }
 #elif QTYPE == 10
 inline float4 unpack4(device const uchar *block,uint offset) {
@@ -217,6 +242,19 @@ inline void q4_pair(device const uchar *block, uint pair,
     uint2 z = pair<2 ? b&63u : (c>>4) | ((b>>6)<<4);
     scale = dm.x * float2(d);
     bias = dm.y * float2(z);
+}
+inline float4 unpack4(device const uchar *block, uint offset) {
+    uint pair = offset >> 6u;
+    uint in_pair = offset & 63u;
+    uint hi_half = in_pair >> 5u;
+    uint col = in_pair & 31u;
+    float2 scale, bias;
+    q4_pair(block, pair, scale, bias);
+    uint codes = *reinterpret_cast<device const uint *>(block + 16u + pair * 32u + col);
+    uint nibs = hi_half ? ((codes >> 4u) & 0x0f0f0f0fu) : (codes & 0x0f0f0f0fu);
+    float s = hi_half ? scale.y : scale.x;
+    float b = hi_half ? bias.y : bias.x;
+    return float4(as_type<uchar4>(nibs)) * s - b;
 }
 #endif
 
@@ -763,7 +801,30 @@ kernel void main0(device float4 *q [[buffer(0)]], device const float4 *k [[buffe
         x.xz=a*cos(angle)-b*sin(angle); x.yw=b*cos(angle)+a*sin(angle);
     }
     if (key) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+        float4 vx = v[idx];
+        float ka = simd_max(max(max(abs(x.x), abs(x.y)), max(abs(x.z), abs(x.w))));
+        float va = simd_max(max(max(abs(vx.x), abs(vx.y)), max(abs(vx.z), abs(vx.w))));
+        half kd_h = half(min(ka / 127.f, 65504.f)), vd_h = half(min(va / 127.f, 65504.f));
+        float k_inv = kd_h > 0.h ? (1.f / float(kd_h)) : 0.f;
+        float v_inv = vd_h > 0.h ? (1.f / float(vd_h)) : 0.f;
+        char4 kq = char4(rint(clamp(x * k_inv, -127.f, 127.f)));
+        char4 vq = char4(rint(clamp(vx * v_inv, -127.f, 127.f)));
+        device int8_t *cb = reinterpret_cast<device int8_t *>(cache);
+        ulong page = ulong(phys_slot >> 5u);
+        ulong pt = ulong(phys_slot & 31u);
+        ulong base = (page * ulong(p.m) + ulong(h)) * 8320u;
+        *reinterpret_cast<device char4 *>(cb + base + pt * 128u + ulong(i) * 4u) = kq;
+        ulong vb = base + 4096u + ulong(i) * 128u + pt;
+        cb[vb] = vq.x;
+        cb[vb + 32u] = vq.y;
+        cb[vb + 64u] = vq.z;
+        cb[vb + 96u] = vq.w;
+        if (i == 0u) {
+            *reinterpret_cast<device half *>(cb + base + 8192u + pt * 2u) = kd_h;
+            *reinterpret_cast<device half *>(cb + base + 8256u + pt * 2u) = vd_h;
+        }
+#elif KV_Q8
         float4 vx = v[idx];
         float ka = max(max(abs(x.x), abs(x.y)), max(abs(x.z), abs(x.w)));
         float va = max(max(abs(vx.x), abs(vx.y)), max(abs(vx.z), abs(vx.w)));
@@ -828,7 +889,13 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     if (f.flags == 2u) {
         uint anc = f_ext[264u + g.y];
         for (uint j=begin+sg;j<f.pos;j+=8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_Q8
             uint slot=((j%p.ring)*p.m+kvh)*68u;
             uint blk=i>>3u;
             float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
@@ -854,7 +921,13 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         for (uint c=sg;c<f.n;c+=8u) {
             if (((anc >> c) & 1u) == 0u || f_ext[8u + c] < begin) continue;
             uint phys = f.pos + c;
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_Q8
             uint slot=((phys%p.ring)*p.m+kvh)*68u;
             uint blk=i>>3u;
             float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
@@ -882,7 +955,13 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         uint end=p.scale!=0.f ? f.pos+f.n-1 : pos;
         for (uint j=begin+sg;j<=end;j+=8) {
             uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_Q8
             uint slot=((phys%p.ring)*p.m+kvh)*68u;
             uint blk=i>>3u;
             float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
@@ -955,7 +1034,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         sum[hl] = 0.f;
     }
     for (uint j = begin + split * 8u + sg; j <= end; j += SPLITS * 8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+        float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+        float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+#elif KV_Q8
         uint slot = ((j % p.ring) * p.m + kvh) * 68u;
         uint blk = i >> 3u;
         float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1063,7 +1145,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     if (f.flags == 2u) {
         uint anc = f_ext[264u + g.y];
         for (uint j = begin + sg; j < f.pos; j += 8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+#elif KV_Q8
             uint slot = ((j % p.ring) * p.m + kvh) * 68u;
             uint blk = i >> 3u;
             float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1090,7 +1175,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         for (uint c = sg; c < f.n; c += 8u) {
             if (((anc >> c) & 1u) == 0u || f_ext[8u + c] < begin) continue;
             uint phys = f.pos + c;
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+#elif KV_Q8
             uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
             uint blk = i >> 3u;
             float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1117,7 +1205,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     } else {
         for (uint j = begin + sg; j <= pos; j += 8u) {
             uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+#elif KV_Q8
             uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
             uint blk = i >> 3u;
             float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1204,7 +1295,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         s1[hl] = 0.f;
     }
     for (uint j = begin0 + sg; j <= end; j += 8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+        float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+        float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+#elif KV_Q8
         uint slot = ((j % p.ring) * p.m + kvh) * 68u;
         uint blk = i >> 3u;
         float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1323,7 +1417,37 @@ kernel void main0(device uint *cache [[buffer(0)]],
         ring = (f_ext[3u] != 0u) ? f_ext[3u] : p.ring;
         path_off = 8u;
     }
-#if KV_PAGED
+#if KV_PAGED && KV_Q8
+    device int8_t *cb = reinterpret_cast<device int8_t *>(cache);
+    uint kv_heads = p.m;
+    bool is_v = col >= 128u;
+    uint d = is_v ? (col - 128u) : col;
+    for (uint r = 1u; r < len; ++r) {
+        uint src = f_ext[path_off + r];
+        if (src == r) continue;
+        ulong src_slot = ulong(kv_base) + ulong((start + src) % ring);
+        ulong dst_slot = ulong(kv_base) + ulong((start + r) % ring);
+        ulong sp = src_slot >> 5u, st = src_slot & 31u;
+        ulong dp = dst_slot >> 5u, dt = dst_slot & 31u;
+        for (uint h = 0u; h < kv_heads; ++h) {
+            ulong s_base = (sp * ulong(kv_heads) + ulong(h)) * 8320u;
+            ulong d_base = (dp * ulong(kv_heads) + ulong(h)) * 8320u;
+            if (!is_v) {
+                cb[d_base + dt * 128u + ulong(d)] = cb[s_base + st * 128u + ulong(d)];
+                if (d == 0u) {
+                    *reinterpret_cast<device half *>(cb + d_base + 8192u + dt * 2u) =
+                        *reinterpret_cast<device half *>(cb + s_base + 8192u + st * 2u);
+                }
+            } else {
+                cb[d_base + 4096u + ulong(d) * 32u + dt] = cb[s_base + 4096u + ulong(d) * 32u + st];
+                if (d == 0u) {
+                    *reinterpret_cast<device half *>(cb + d_base + 8256u + dt * 2u) =
+                        *reinterpret_cast<device half *>(cb + s_base + 8256u + st * 2u);
+                }
+            }
+        }
+    }
+#elif KV_PAGED
     device half *ch = reinterpret_cast<device half *>(cache);
     uint kv_heads = p.m;
     bool is_v = col >= 128u;
@@ -1355,5 +1479,182 @@ kernel void main0(device uint *cache [[buffer(0)]],
             cache[src_slot * stride + ulong(col)];
     }
 #endif
+}
+#elif OP == 25
+// Device-driven KV compaction metadata prep: translates `SpecVerifierGpu` `SpecLaneOut`
+// directly into `compact_frame_buf` (`OP 19` single-slot or multi-slot layout) so `OP 19`
+// compacts all Target+Draft KV rings inside `main_cmd` with zero CPU round-trip.
+// Params: p.k = n_lanes (1..=4), p.m = is_batch (0 = single-slot, 1 = multi-slot).
+// Grid: (1, 1), 32 threads/TG.
+struct SpecLaneOut {
+    uint retained_count;
+    uint accepted_count;
+    uint next_anchor;
+    uint stopped;
+    uint retained_rows[32];
+    uint output_tokens[32];
+};
+struct DecodeAheadLaneCfg {
+    uint start_pos;
+    uint swa_base;
+    uint swa_ring;
+    uint glob_base;
+    uint glob_ring;
+    uint draft_w;
+    uint max_ver_n;
+    uint pad0;
+};
+kernel void main0(device const SpecLaneOut *lanes_out [[buffer(0)]],
+                  device const DecodeAheadLaneCfg *cfgs [[buffer(1)]],
+                  device uint *compact_frame [[buffer(2)]],
+                  constant Params &p [[buffer(3)]],
+                  uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    if (p.m == 0u) {
+        uint start = cfgs[0].start_pos;
+        uint len = min(lanes_out[0].retained_count, 32u);
+        bool need = false;
+        for (uint r = 1u; r < len; ++r) {
+            if (lanes_out[0].retained_rows[r] != r) { need = true; break; }
+        }
+        compact_frame[0u] = start;
+        compact_frame[1u] = need ? len : 1u;
+        compact_frame[2u] = 0u;
+        compact_frame[3u] = 0u;
+        if (need) {
+            for (uint r = 0u; r < len; ++r) {
+                compact_frame[8u + r] = lanes_out[0].retained_rows[r];
+            }
+        }
+    } else {
+        uint n_lanes = min(p.k, 4u);
+        compact_frame[0u] = 0xFFFFFFFFu;
+        compact_frame[1u] = n_lanes;
+        for (uint j = 0u; j < n_lanes; ++j) {
+            uint base = 8u + j * 24u;
+            uint len = min(lanes_out[j].retained_count, 18u);
+            bool need = false;
+            for (uint r = 1u; r < len; ++r) {
+                if (lanes_out[j].retained_rows[r] != r) { need = true; break; }
+            }
+            compact_frame[base + 0u] = cfgs[j].start_pos;
+            compact_frame[base + 1u] = need ? len : 1u;
+            compact_frame[base + 2u] = cfgs[j].swa_base;
+            compact_frame[base + 3u] = cfgs[j].swa_ring;
+            compact_frame[base + 4u] = cfgs[j].glob_base;
+            compact_frame[base + 5u] = cfgs[j].glob_ring;
+            if (need) {
+                for (uint r = 0u; r < len; ++r) {
+                    compact_frame[base + 6u + r] = lanes_out[j].retained_rows[r];
+                }
+            }
+        }
+    }
+}
+#elif OP == 26
+// Device-driven `DecodeAhead` draft input + frame/batch_meta prep.
+// Dequantizes `[next_anchor]` from zero-copy mmap `token_embd.weight` and fills `[MASK, ...]`
+// rows from `mask_emb`, writing `frame` (`buffers[0]`), `x_out` (`buffers[1]`), and (when
+// `is_batch != 0`) `batch_meta` (`BatchRow` + `BatchTile`) directly on GPU.
+// Params: p.k = H, p.m = vocab, p.ring = n_lanes, p.window = is_batch,
+//         as_type<uint>(p.eps) = emb_row_bytes, as_type<uint>(p.theta) = draft_w.
+// Grid: (ceil((H / 4) / 256), n_lanes * draft_w), 256 threads/TG.
+struct SpecLaneOut {
+    uint retained_count;
+    uint accepted_count;
+    uint next_anchor;
+    uint stopped;
+    uint retained_rows[32];
+    uint output_tokens[32];
+};
+struct DecodeAheadLaneCfg {
+    uint start_pos;
+    uint swa_base;
+    uint swa_ring;
+    uint glob_base;
+    uint glob_ring;
+    uint draft_w;
+    uint max_ver_n;
+    uint pad0;
+};
+kernel void main0(device const uchar *emb_table [[buffer(0)]],
+                  device const float *mask_emb [[buffer(1)]],
+                  device const SpecLaneOut *lanes_out [[buffer(2)]],
+                  device const DecodeAheadLaneCfg *cfgs [[buffer(3)]],
+                  device uint *frame [[buffer(4)]],
+                  device float *x_out [[buffer(5)]],
+                  device uint *batch_meta [[buffer(6)]],
+                  constant Params &p [[buffer(7)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    uint h = p.k;
+    uint h4 = h >> 2u;
+    uint vocab = p.m;
+    uint n_lanes = p.ring;
+    uint is_batch = p.window;
+    uint row_bytes = as_type<uint>(p.eps);
+    uint draft_w = as_type<uint>(p.theta);
+    uint total_rows = n_lanes * draft_w;
+
+    if (gid.x == 0u && gid.y == 0u) {
+        if (is_batch == 0u) {
+            uint pos_next = cfgs[0].start_pos + lanes_out[0].retained_count;
+            frame[0u] = pos_next;
+            frame[1u] = draft_w;
+            frame[2u] = 0u;
+            frame[3u] = 0u;
+        } else {
+            frame[0u] = 0u;
+            frame[1u] = total_rows;
+            frame[2u] = 3u;
+            frame[3u] = draft_w;
+            uint tile_idx = 0u;
+            for (uint l = 0u; l < n_lanes; ++l) {
+                uint pos_next = cfgs[l].start_pos + lanes_out[l].retained_count;
+                uint swa_base = cfgs[l].swa_base;
+                uint row0 = l * draft_w;
+                for (uint k = 0u; k < draft_w; ++k) {
+                    uint p_k = pos_next + k;
+                    uint r_off = (row0 + k) * 4u;
+                    batch_meta[r_off + 0u] = p_k;
+                    batch_meta[r_off + 1u] = p_k;
+                    batch_meta[r_off + 2u] = swa_base;
+                    batch_meta[r_off + 3u] = 0u;
+                }
+                uint loc = 0u;
+                while (loc < draft_w) {
+                    uint tn = min(draft_w - loc, 8u);
+                    uint t_off = 5120u + tile_idx * 8u;
+                    batch_meta[t_off + 0u] = row0 + loc;
+                    batch_meta[t_off + 1u] = tn;
+                    batch_meta[t_off + 2u] = pos_next;
+                    batch_meta[t_off + 3u] = row0;
+                    batch_meta[t_off + 4u] = draft_w;
+                    batch_meta[t_off + 5u] = swa_base;
+                    batch_meta[t_off + 6u] = 0u;
+                    batch_meta[t_off + 7u] = 0u;
+                    tile_idx++;
+                    loc += tn;
+                }
+            }
+        }
+    }
+
+    uint idx4 = gid.x;
+    uint row = gid.y;
+    if (idx4 >= h4 || row >= total_rows) return;
+    uint lane = row / draft_w;
+    uint local_r = row - lane * draft_w;
+    device float4 *dst = reinterpret_cast<device float4 *>(x_out) + ulong(row) * ulong(h4) + ulong(idx4);
+    if (local_r == 0u) {
+        uint tok = lanes_out[lane].next_anchor;
+        if (tok >= vocab) tok = 0u;
+        uint elem = idx4 << 2u;
+        uint blk_idx = elem >> 8u;
+        uint blk_off = elem & 255u;
+        device const uchar *block = emb_table + ulong(tok) * ulong(row_bytes) + ulong(blk_idx) * ulong(BLOCK_BYTES);
+        *dst = unpack4(block, blk_off);
+    } else {
+        *dst = reinterpret_cast<device const float4 *>(mask_emb)[idx4];
+    }
 }
 #endif

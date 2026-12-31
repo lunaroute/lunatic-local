@@ -119,17 +119,26 @@ pub(crate) struct Lanes {
     sel_h: Buf,
     cmd: RecordedCmd,
     steps: Vec<Step>,
+    /// Index in `steps` where the draft head (`sel_h` + `lm_head` + `topk`) begins, so `DecodeAhead`
+    /// can run commit + 5 draft layers before shortlist updates and queue head separately when needed.
+    head_start: usize,
     /// The recording's other buffers.
     _scratch: Vec<Buf>,
 }
 
 const FRAME_STRIDE: u64 = 256;
 
-/// The runs of `steps` that take part. A barrier in front of steps left out moves on to the next one taken.
-fn select<'a>(cmd: &'a RecordedCmd, steps: &[Step], takes_part: impl Fn(When) -> bool) -> Vec<Run<'a>> {
+/// The runs of `steps[from..to]` that take part. A barrier in front of steps left out moves on to the next one taken.
+fn select_range<'a>(
+    cmd: &'a RecordedCmd,
+    steps: &[Step],
+    from: usize,
+    to: usize,
+    takes_part: impl Fn(When) -> bool,
+) -> Vec<Run<'a>> {
     let mut runs: Vec<Run> = Vec::new();
     let mut barrier = true;
-    for (i, step) in (0u32..).zip(steps) {
+    for (i, step) in (from as u32..).zip(&steps[from..to]) {
         barrier |= step.barrier;
         if !takes_part(step.when) {
             continue;
@@ -141,6 +150,11 @@ fn select<'a>(cmd: &'a RecordedCmd, steps: &[Step], takes_part: impl Fn(When) ->
         barrier = false;
     }
     runs
+}
+
+/// The runs of `steps` that take part. A barrier in front of steps left out moves on to the next one taken.
+fn select<'a>(cmd: &'a RecordedCmd, steps: &[Step], takes_part: impl Fn(When) -> bool) -> Vec<Run<'a>> {
+    select_range(cmd, steps, 0, steps.len(), takes_part)
 }
 
 impl Lanes {
@@ -629,12 +643,19 @@ impl Lanes {
 
         let mut steps = Vec::new();
         let mut order: Vec<Dispatch> = Vec::new();
+        let mut head_start = None;
         for (phase_name, phase) in draft {
+            if head_start.is_none()
+                && matches!(phase_name, "sel_h+pack_prop" | "sel_h+q8" | "lm_head+sel_h")
+            {
+                head_start = Some(steps.len());
+            }
             for (i, dispatch) in phase.into_iter().enumerate() {
                 steps.push(Step { when: dispatch.when, barrier: i == 0, phase_name });
                 order.push(dispatch);
             }
         }
+        let head_start = head_start.unwrap_or(steps.len());
         let items: Vec<Item> = order
             .iter()
             .zip(&steps)
@@ -643,7 +664,7 @@ impl Lanes {
         let cmd = gpu.record_items(&items)?;
         let mut scratch = vec![ctx, ctx_f16, res, sub, norm, norm_prop, norm_q8, norm_sa, conv, dynk, q, kk, v, noise, attn, gate, up, mid, logits, part_vals, part_ids, ring_partials];
         scratch.extend(ctx_kv);
-        Ok(Self { tap_rows, taps, commit_frames, rings, slots, sel_h, cmd, steps, _scratch: scratch })
+        Ok(Self { tap_rows, taps, commit_frames, rings, slots, sel_h, cmd, steps, head_start, _scratch: scratch })
     }
 }
 
@@ -684,6 +705,141 @@ impl Qwen4DFlash2Gpu {
     /// Save `lane`'s rings as `append_save_kv_items` does the single-lane ones.
     pub fn append_lane_save<'a>(&'a self, lane: usize, dst: &'a Buf, items: &mut Vec<Item<'a>>) {
         items.push(Item::Copy(&self.lanes().rings[lane], 0, dst, 0, self.lane_ring_bytes()));
+    }
+
+    /// Multi-lane `commit_frames` buffer (`tap_rows * 256 B`) written by GPU `q4_da_draft_prep`.
+    pub fn lane_commit_frames_buf(&self) -> &Buf {
+        &self.lanes().commit_frames
+    }
+
+    /// Multi-lane slot frame buffers (`slots[0..n].frame`) written by GPU `q4_da_draft_prep`.
+    pub fn lane_slot_frame_bufs(&self) -> Vec<&Buf> {
+        self.lanes().slots.iter().map(|s| &s.frame).collect()
+    }
+
+    /// Multi-lane slot anchor embedding buffers (`slots[0..n].anchor`) written by GPU `q4_da_draft_prep`.
+    pub fn lane_slot_anchor_bufs(&self) -> Vec<&Buf> {
+        self.lanes().slots.iter().map(|s| &s.anchor).collect()
+    }
+
+    /// Select multi-lane `DecodeAhead` tail runs (device-driven tap commit across `tap_ranges` =
+    /// `[(lane, first_row, width)]` + 5 draft layers for `slot_lanes`, plus draft head when `include_head`).
+    pub fn lanes_da_tail_runs<'a>(
+        &'a self,
+        tap_ranges: &[(usize, usize, usize)],
+        slot_lanes: &[usize],
+        include_head: bool,
+    ) -> Result<Vec<Run<'a>>> {
+        let l = self.lanes.as_ref().context("DFlash2 lanes are not enabled")?;
+        let mut lane_of_row = [None; PREFILL_NAX_TOKENS as usize];
+        let mut commit_end = 0usize;
+        for &(lane, first_row, width) in tap_ranges {
+            ensure!(
+                lane < l.rings.len() && first_row + width <= l.tap_rows,
+                "invalid DA tap range: lane={lane} first={first_row} width={width}"
+            );
+            if width > 0 {
+                commit_end = commit_end.max(first_row + width);
+            }
+            for row in first_row..first_row + width {
+                ensure!(lane_of_row[row].replace(lane).is_none(), "DA tap row {row} committed twice");
+            }
+        }
+        ensure!(slot_lanes.len() <= l.slots.len(), "too many DA draft slots {}", slot_lanes.len());
+        let to = if include_head { l.steps.len() } else { l.head_start };
+        Ok(select_range(&l.cmd, &l.steps, 0, to, |when| match when {
+            When::CommitLe8 => commit_end > 0 && commit_end <= 8,
+            When::CommitLe16 => commit_end > 8 && commit_end <= 16,
+            When::CommitGt16 => commit_end > 16,
+            When::TapRow { row, lane } => lane_of_row[row] == Some(lane),
+            When::Drafting(n) => slot_lanes.len() == n,
+            When::Slot(slot) => slot < slot_lanes.len(),
+            When::SlotLane { slot, lane } => slot_lanes.get(slot) == Some(&lane),
+        }))
+    }
+
+    /// Select multi-lane `DecodeAhead` deferred draft head runs (`sel_h + lm_head + topk16`) for `n_drafting` slots.
+    pub fn lanes_da_head_runs<'a>(&'a self, n_drafting: usize) -> Result<Vec<Run<'a>>> {
+        let l = self.lanes.as_ref().context("DFlash2 lanes are not enabled")?;
+        ensure!(n_drafting > 0 && n_drafting <= l.slots.len(), "invalid DA head slot count {n_drafting}");
+        Ok(select_range(&l.cmd, &l.steps, l.head_start, l.steps.len(), |when| match when {
+            When::Drafting(n) => n == n_drafting,
+            When::Slot(slot) => slot < n_drafting,
+            _ => false,
+        }))
+    }
+
+    /// Read back completed multi-lane Top-16 candidates & selector hidden states into `trees`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_lanes_draft_with_lookup(
+        &mut self,
+        gpu: &Gpu,
+        slot_to_job: &[(usize, usize)],
+        drafts: &[LaneDraft],
+        lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: &[bool],
+        trees: &mut [Df2DraftTree],
+    ) -> Result<()> {
+        let l = self.lanes.as_ref().context("DFlash2 lanes are not enabled")?;
+        ensure!(drafts.len() == trees.len(), "{} drafts for {} trees", drafts.len(), trees.len());
+        for (d, tree) in drafts.iter().zip(trees.iter_mut()) {
+            tree.clear_with_root(d.anchor_tok);
+        }
+        let mut active_trees: Vec<Option<&mut Df2DraftTree>> = trees.iter_mut().map(Some).collect();
+        let mut jobs: Vec<(usize, &LaneDraft, usize, bool, &mut Df2DraftTree)> = Vec::with_capacity(slot_to_job.len());
+        for (s, &(idx, max_k)) in slot_to_job.iter().enumerate() {
+            ensure!(idx < drafts.len(), "slot_to_job index {idx} out of bounds for {} drafts", drafts.len());
+            let tree = active_trees[idx].take().context("duplicate job index in slot_to_job")?;
+            let eff_k = max_k.min(drafts[idx].max_drafts);
+            if eff_k > 0 {
+                let sampled = lookup_sampled.get(idx).copied().unwrap_or_else(|| drafts[idx].stoch.is_some());
+                jobs.push((s, &drafts[idx], eff_k, sampled, tree));
+            }
+        }
+
+        // Choosing the drafts takes the CPU about 0.06 ms a lane. Threads save overlap on 3 lanes.
+        let grow = &|(s, d, max_k, sampled, tree): (usize, &LaneDraft, usize, bool, &mut Df2DraftTree)| -> Result<()> {
+            let n = (self.cfg.block_size - 1) * self.cfg.selector_top_k;
+            let n_h = self.cfg.block_size * self.cfg.selector_rank;
+            let (mut top_vals, mut top_ids, mut sel_h) = (vec![0.0f32; n], vec![0u32; n], vec![0.0f32; n_h]);
+            gpu.read_buf(&l.slots[s].top_vals, bytemuck::cast_slice_mut(&mut top_vals))?;
+            gpu.read_buf(&l.slots[s].top_ids, bytemuck::cast_slice_mut(&mut top_ids))?;
+            gpu.read_buf_at(&l.sel_h, (s * n_h * 4) as u64, bytemuck::cast_slice_mut(&mut sel_h))?;
+            let rows = Proposals { top_vals: &top_vals, top_ids: &top_ids, sel_h: &sel_h };
+            let (mut chain, mut probs) = (Vec::new(), Vec::new());
+            self.walk(rows, d.anchor_tok, &mut chain, Some(&mut probs));
+            let mut drng = d.stoch.map(|(_, seed)| Rng::new(seed));
+            let stoch = d.stoch.zip(drng.as_mut()).map(|((cfg, _), rng)| (cfg, rng));
+            self.grow_tree_with_stoch(
+                rows,
+                &chain,
+                &probs,
+                max_k,
+                d.policy,
+                d.verify_all,
+                true,
+                d.burst_alt,
+                lookup_acc,
+                sampled,
+                stoch,
+                tree,
+            );
+            Ok(())
+        };
+        if jobs.len() <= 1 {
+            if let Some(job) = jobs.into_iter().next() {
+                grow(job)?;
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let mut jobs = jobs.into_iter();
+                let first = jobs.next();
+                let others: Vec<_> = jobs.map(|job| scope.spawn(move || grow(job))).collect();
+                first.map_or(Ok(()), grow)?;
+                others.into_iter().try_for_each(|t| t.join().expect("a tree"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Launch `before`, commit the taps in `commits`, and run the GPU draft forward for `anchors` asynchronously
@@ -774,52 +930,7 @@ impl Qwen4DFlash2Gpu {
         trees: &mut [Df2DraftTree],
     ) -> Result<f64> {
         let secs = gpu.wait_cmd(pending.ticket)?;
-        let l = self.lanes.as_ref().context("DFlash2 lanes are not enabled")?;
-        ensure!(drafts.len() == trees.len(), "{} drafts for {} trees", drafts.len(), trees.len());
-        for (d, tree) in drafts.iter().zip(trees.iter_mut()) {
-            tree.clear_with_root(d.anchor_tok);
-        }
-        let mut active_trees: Vec<Option<&mut Df2DraftTree>> = trees.iter_mut().map(Some).collect();
-        let mut jobs: Vec<(usize, &LaneDraft, usize, bool, &mut Df2DraftTree)> = Vec::with_capacity(pending.slot_to_job.len());
-        for (s, &(idx, max_k)) in pending.slot_to_job.iter().enumerate() {
-            ensure!(idx < drafts.len(), "PendingLanesDraft job index {idx} out of bounds for {} drafts", drafts.len());
-            let tree = active_trees[idx].take().context("duplicate job index in PendingLanesDraft")?;
-            let eff_k = max_k.min(drafts[idx].max_drafts);
-            if eff_k > 0 {
-                let sampled = lookup_sampled.get(idx).copied().unwrap_or_else(|| drafts[idx].stoch.is_some());
-                jobs.push((s, &drafts[idx], eff_k, sampled, tree));
-            }
-        }
-
-        // Choosing the drafts takes the CPU about 0.06 ms a lane. Threads save overlap on 3 lanes.
-        let grow = &|(s, d, max_k, sampled, tree): (usize, &LaneDraft, usize, bool, &mut Df2DraftTree)| -> Result<()> {
-            let n = (self.cfg.block_size - 1) * self.cfg.selector_top_k;
-            let n_h = self.cfg.block_size * self.cfg.selector_rank;
-            let (mut top_vals, mut top_ids, mut sel_h) = (vec![0.0f32; n], vec![0u32; n], vec![0.0f32; n_h]);
-            gpu.read_buf(&l.slots[s].top_vals, bytemuck::cast_slice_mut(&mut top_vals))?;
-            gpu.read_buf(&l.slots[s].top_ids, bytemuck::cast_slice_mut(&mut top_ids))?;
-            gpu.read_buf_at(&l.sel_h, (s * n_h * 4) as u64, bytemuck::cast_slice_mut(&mut sel_h))?;
-            let rows = Proposals { top_vals: &top_vals, top_ids: &top_ids, sel_h: &sel_h };
-            let (mut chain, mut probs) = (Vec::new(), Vec::new());
-            self.walk(rows, d.anchor_tok, &mut chain, Some(&mut probs));
-            let mut drng = d.stoch.map(|(_, seed)| Rng::new(seed));
-            let stoch = d.stoch.zip(drng.as_mut()).map(|((cfg, _), rng)| (cfg, rng));
-            self.grow_tree_with_stoch(rows, &chain, &probs, max_k, d.policy, d.verify_all, true, d.burst_alt, lookup_acc, sampled, stoch, tree);
-            Ok(())
-        };
-        if jobs.len() <= 1 {
-            if let Some(job) = jobs.into_iter().next() {
-                grow(job)?;
-            }
-        } else {
-            std::thread::scope(|scope| {
-                let mut jobs = jobs.into_iter();
-                let first = jobs.next();
-                let others: Vec<_> = jobs.map(|job| scope.spawn(move || grow(job))).collect();
-                first.map_or(Ok(()), grow)?;
-                others.into_iter().try_for_each(|t| t.join().expect("a tree"))
-            })?;
-        }
+        self.read_lanes_draft_with_lookup(gpu, &pending.slot_to_job, drafts, lookup_acc, lookup_sampled, trees)?;
         Ok(secs)
     }
 

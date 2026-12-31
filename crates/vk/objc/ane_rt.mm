@@ -287,11 +287,11 @@ struct HandoffJob {
 };
 
 struct HandoffState {
-    LmtlEvent* event = nullptr;
+    LmtlEvent* events[2] = {nullptr, nullptr};
     uint32_t timeout_ms = 2000;
     std::mutex mu;
     std::condition_variable cv;
-    uint64_t next_val = 0;
+    uint64_t next_vals[2] = {0, 0};
     uint64_t next_job = 0;
     std::chrono::steady_clock::time_point last_report{};
     std::unordered_map<uint64_t, HandoffJob> jobs;
@@ -304,8 +304,10 @@ struct HandoffState {
             retired = true;
             reason = std::move(why);
         }
-        if (event) {
-            lmtl_event_signal_cpu(event, next_val);
+        for (int i = 0; i < 2; ++i) {
+            if (events[i]) {
+                lmtl_event_signal_cpu(events[i], next_vals[i]);
+            }
         }
         cv.notify_all();
     }
@@ -642,49 +644,67 @@ extern "C" void lane_binding_destroy(LaneBinding* bind) {
 }
 
 extern "C" LaneHandoff* lane_handoff_create(LmtlDevice* dev, uint32_t timeout_ms, char* err_out, size_t err_cap) {
-    LmtlEvent* ev = lmtl_event_create(dev, err_out, err_cap);
-    if (!ev) return nullptr;
+    LmtlEvent* ev0 = lmtl_event_create(dev, err_out, err_cap);
+    if (!ev0) return nullptr;
+    LmtlEvent* ev1 = lmtl_event_create(dev, err_out, err_cap);
+    if (!ev1) {
+        lmtl_event_destroy(ev0);
+        return nullptr;
+    }
     auto* h = new LaneHandoff();
     h->state = std::make_shared<HandoffState>();
-    h->state->event = ev;
+    h->state->events[0] = ev0;
+    h->state->events[1] = ev1;
     h->state->timeout_ms = timeout_ms ? timeout_ms : 2000u;
     return h;
 }
 
 extern "C" void lane_handoff_destroy(LaneHandoff* h) {
     if (!h) return;
-    LmtlEvent* ev = nullptr;
+    LmtlEvent* ev0 = nullptr;
+    LmtlEvent* ev1 = nullptr;
     {
         std::unique_lock<std::mutex> lk(h->state->mu);
         h->state->retire_locked("handoff destroyed");
         h->state->jobs.clear();
         h->state->cv.wait_for(lk, std::chrono::milliseconds(h->state->timeout_ms),
                               [&] { return h->state->outstanding.empty(); });
-        ev = h->state->event;
-        h->state->event = nullptr;
+        ev0 = h->state->events[0];
+        ev1 = h->state->events[1];
+        h->state->events[0] = nullptr;
+        h->state->events[1] = nullptr;
     }
-    if (ev) {
-        lmtl_event_destroy(ev);
-    }
+    if (ev0) lmtl_event_destroy(ev0);
+    if (ev1) lmtl_event_destroy(ev1);
     delete h;
 }
 
-extern "C" LmtlEvent* lane_handoff_event(LaneHandoff* h) {
-    return h ? h->state->event : nullptr;
+extern "C" LmtlEvent* lane_handoff_event_lane(LaneHandoff* h, uint32_t lane) {
+    return h ? h->state->events[lane & 1u] : nullptr;
 }
 
-extern "C" uint64_t lane_handoff_next(LaneHandoff* h) {
+extern "C" LmtlEvent* lane_handoff_event(LaneHandoff* h) {
+    return lane_handoff_event_lane(h, 0);
+}
+
+extern "C" uint64_t lane_handoff_next_lane(LaneHandoff* h, uint32_t lane) {
     if (!h) return 0;
+    uint32_t l = lane & 1u;
     std::lock_guard<std::mutex> lk(h->state->mu);
-    uint64_t v = ++h->state->next_val;
-    if (h->state->retired && h->state->event) {
-        lmtl_event_signal_cpu(h->state->event, v);
+    uint64_t v = ++h->state->next_vals[l];
+    if (h->state->retired && h->state->events[l]) {
+        lmtl_event_signal_cpu(h->state->events[l], v);
     }
     return v;
 }
 
-extern "C" int lane_handoff_enqueue(
+extern "C" uint64_t lane_handoff_next(LaneHandoff* h) {
+    return lane_handoff_next_lane(h, 0);
+}
+
+extern "C" int lane_handoff_enqueue_lane(
     LaneHandoff* h,
+    uint32_t lane,
     LaneProgram* prog,
     LaneBinding* bind,
     uint64_t wait_val,
@@ -700,19 +720,20 @@ extern "C" int lane_handoff_enqueue(
         set_err(err_out, err_cap, "ANE binding does not belong to program");
         return -1;
     }
+    uint32_t l = lane & 1u;
     auto st = h->state;
     uint64_t job_id = 0;
     LmtlEvent* ev = nullptr;
     {
         std::lock_guard<std::mutex> lk(st->mu);
-        st->next_val = std::max(st->next_val, std::max(wait_val, signal_val));
+        st->next_vals[l] = std::max(st->next_vals[l], std::max(wait_val, signal_val));
         job_id = ++st->next_job;
         if (st->retired) {
             st->jobs.emplace(job_id, HandoffJob{HandoffPhase::Failed});
             set_err(err_out, err_cap, st->reason.c_str());
             return -1;
         }
-        ev = st->event;
+        ev = st->events[l];
         st->jobs.emplace(job_id, HandoffJob{HandoffPhase::Queued});
         st->outstanding.insert(job_id);
     }
@@ -810,6 +831,18 @@ extern "C" int lane_handoff_enqueue(
             return -1;
         }
     }
+}
+
+extern "C" int lane_handoff_enqueue(
+    LaneHandoff* h,
+    LaneProgram* prog,
+    LaneBinding* bind,
+    uint64_t wait_val,
+    uint64_t signal_val,
+    char* err_out,
+    size_t err_cap
+) {
+    return lane_handoff_enqueue_lane(h, 0, prog, bind, wait_val, signal_val, err_out, err_cap);
 }
 
 extern "C" int lane_handoff_finish(LaneHandoff* h, double* out_total_ms, char* err_out, size_t err_cap) {

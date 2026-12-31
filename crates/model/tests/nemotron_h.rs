@@ -1074,3 +1074,54 @@ fn nemotron_h_multi_bank_m4_and_burst_parity() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn nemotron_h_kv_snapshot_round_trip() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else { return Ok(()); };
+    let tmp = tempfile::tempdir()?;
+    let p_dense = tmp.path().join("nh_kvsnap_dense.gguf");
+    let p_moe = tmp.path().join("nh_kvsnap_moe.gguf");
+    build_dense_gguf(&p_dense, Canonical::Q8)?;
+    build_moe_gguf(&p_moe, Canonical::Q8, 320, true)?;
+
+    for (label, path, has_mtp) in [("dense", &p_dense, false), ("moe_mtp", &p_moe, true)] {
+        let g = Gguf::open(path)?;
+        let sp = path.with_extension("qsc");
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = Sidecar::open(&sp)?;
+        let cfg = NemotronHConfig::from_gguf(&g)?;
+        let snap = tmp.path().join(format!("nh_{label}.kv"));
+
+        let p1: Vec<u32> = (0..24).map(|i| 10 + (i * 7) % 240).collect();
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&[29, 31, 37, 41, 43, 47]);
+
+        let mut e1 = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 256, None)?;
+        e1.set_kv_snapshot(Some(snap.clone()), path);
+        assert_eq!(e1.has_mtp(), has_mtp);
+        let _ = e1.prime_prefix(&gpu, &p1, true)?;
+        let _ = e1.generate_greedy(&gpu, &p1, 4, has_mtp)?;
+        assert!(e1.save_kv_snapshot(&gpu)?, "[{label}] save_kv_snapshot returned false");
+        assert_eq!(e1.reusable_prefix_len(&p2, false), p1.len(), "[{label}] expected in-mem reusable prefix");
+        let (in_mem, hit1) = e1.eval_logits(&gpu, &p2)?;
+        drop(e1);
+
+        let mut e2 = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 256, None)?;
+        e2.set_kv_snapshot(Some(snap.clone()), path);
+        assert!(e2.restore_kv_snapshot(&gpu)?, "[{label}] restore_kv_snapshot returned false");
+        assert_eq!(e2.reusable_prefix_len(&p2, false), p1.len(), "[{label}] restored prefix_len mismatch");
+        let (restored, hit2) = e2.eval_logits(&gpu, &p2)?;
+        assert_eq!(hit1, hit2, "[{label}] restored hit mismatch");
+        let max_diff = in_mem.iter().zip(&restored).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "[{label}] NemotronH kv_snapshot max_diff={max_diff}");
+
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        let mut e3 = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 256, None)?;
+        e3.set_kv_snapshot(Some(snap), path);
+        assert!(!e3.restore_kv_snapshot(&gpu)?, "[{label}] corrupt snapshot should be ignored");
+    }
+
+    Ok(())
+}

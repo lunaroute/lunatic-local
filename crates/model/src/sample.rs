@@ -7,6 +7,10 @@ pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self { Self(seed.max(1)) }
+    #[inline]
+    pub fn state(&self) -> u64 { self.0 }
+    #[inline]
+    pub fn set_state(&mut self, state: u64) { self.0 = state.max(1); }
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
@@ -17,6 +21,11 @@ impl Rng {
     }
     pub fn next_f64(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64) / (1u64 << 53) as f64
+    }
+    /// Exact 24-bit uniform draw in `[0, 1)`, bit-identical to GPU `xorshift64_next_f32`.
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0f32 / ((1u32 << 24) as f32))
     }
 }
 
@@ -95,6 +104,11 @@ impl PresencePenalty {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.penalty != 0.0 && !self.seen_ids.is_empty()
+    }
+
+    #[inline]
+    pub fn seen_ids(&self) -> &[u32] {
+        &self.seen_ids
     }
 
     #[inline]
@@ -200,6 +214,201 @@ pub fn target_distribution_from_sorted_top(
         .take_while(|&&(v, id)| v.is_finite() && id != u32::MAX)
         .count();
     finalize_top_k(&sorted_top[..valid_end], cfg)
+}
+
+/// Deterministic IEEE-754 `f32` natural log for normal `x > 0.0` (`<= 2 ULP` accuracy across normal `f32`),
+/// written solely with bit-ops, `mul_add` (`fma`), and IEEE-754 division so CPU and Metal GPU
+/// (`spec_gpu.metal`, compiled with `MTLMathModeSafe`) execute the exact same operations.
+#[inline]
+pub fn ln_pos_f32(x: f32) -> f32 {
+    const SQRT2: f32 = 1.41421356_f32;
+    const LN2_HI: f32 = 0.693145751953125_f32; // 0x3f317200
+    const LN2_LO: f32 = 1.428606765330187e-6_f32; // 0x35bfbe8e
+    let bits = x.to_bits();
+    let mut e = ((bits >> 23) as i32) - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    if m >= SQRT2 {
+        m *= 0.5_f32;
+        e += 1;
+    }
+    let r = (m - 1.0_f32) / (m + 1.0_f32);
+    let r2 = r * r;
+    let mut poly = r2.mul_add(0.14285715_f32, 0.2_f32);
+    poly = r2.mul_add(poly, 0.33333334_f32);
+    poly = r2.mul_add(poly, 1.0_f32);
+    let ln_m = (2.0_f32 * r) * poly;
+    let ef = e as f32;
+    ef.mul_add(LN2_HI, ef.mul_add(LN2_LO, ln_m))
+}
+
+/// Deterministic IEEE-754 `f32` `exp(x)` for `x <= 0.0` (`<= 2 ULP` accuracy across `[-87.3, 0]`),
+/// matching `spec_gpu.metal` bit-for-bit across CPU and Metal GPU.
+#[inline]
+pub fn exp_neg_f32(x: f32) -> f32 {
+    const INV_LN2: f32 = 1.4426950408889634_f32;
+    const LN2_HI: f32 = 0.693145751953125_f32;
+    const LN2_LO: f32 = 1.428606765330187e-6_f32;
+    if !x.is_finite() {
+        return if x.is_nan() || x < 0.0_f32 { 0.0_f32 } else { 1.0_f32 };
+    }
+    if x >= 0.0_f32 {
+        return 1.0_f32;
+    }
+    if x <= -87.33654_f32 {
+        return 0.0_f32;
+    }
+    let kf = x.mul_add(INV_LN2, -0.5_f32).trunc();
+    let k = kf as i32;
+    let r = kf.mul_add(-LN2_HI, x);
+    let r = kf.mul_add(-LN2_LO, r);
+    let mut p = r.mul_add(1.3888889e-3_f32, 8.333334e-3_f32);
+    p = r.mul_add(p, 4.1666668e-2_f32);
+    p = r.mul_add(p, 1.6666667e-1_f32);
+    p = r.mul_add(p, 0.5_f32);
+    p = r.mul_add(p, 1.0_f32);
+    p = r.mul_add(p, 1.0_f32);
+    let scale = f32::from_bits(((k + 127) as u32) << 23);
+    scale * p
+}
+
+/// Deterministic per-(key, token) Exp(1) draw in `f32` using SplitMix64 mixing (bit-identical
+/// between CPU `sample.rs` and Metal GPU `spec_gpu.metal`). Uses `-ln(1 - u)` with a small-`u`
+/// Taylor branch so small exponential draws (the winning Gumbel-Max scores) retain full precision.
+#[inline]
+pub fn gumbel_exp_f32(key: u64, token: u32) -> f32 {
+    let mut z = key ^ u64::from(token).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let bits = (z >> 32) as u32;
+    let u = ((bits as f32) + 0.5_f32) * (1.0_f32 / 4294967296.0_f32);
+    if u < 9.765625e-4_f32 {
+        let u2 = u * u;
+        u2.mul_add(u * 0.33333334_f32, u2.mul_add(0.5_f32, u))
+    } else {
+        let v = (1.0_f32 - u).max(2.9802322e-8_f32);
+        -ln_pos_f32(v)
+    }
+}
+
+/// Deterministic per-(key, token) Exp(1) draw using SplitMix64 mixing (`f64` wrapper over
+/// [`gumbel_exp_f32`] so CPU coupled draft selectors and GPU verifiers share identical draws).
+#[inline]
+pub fn gumbel_exp(key: u64, token: u32) -> f64 {
+    f64::from(gumbel_exp_f32(key, token))
+}
+
+#[inline]
+pub fn is_sampled_temp_f32(temp: f32) -> bool {
+    if !(temp >= f32::MIN_POSITIVE && temp.is_finite()) {
+        return false;
+    }
+    let inv_t = 1.0_f32 / temp;
+    inv_t.is_finite() && inv_t >= f32::MIN_POSITIVE
+}
+
+/// Exact Gumbel-Max sample from pre-sorted top-K `(logit, token_id)` pairs using `key`, computed
+/// in deterministic IEEE-754 `f32` bit-for-bit identical to Metal GPU `spec_gpu.metal`.
+pub fn sample_gumbel_with_key(sorted_top: &[(f32, u32)], cfg: &SampleCfg, key: u64) -> u32 {
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
+    let mut n = sorted_top
+        .iter()
+        .take(k)
+        .take_while(|&&(v, id)| v.is_finite() && id != u32::MAX)
+        .count();
+    if n == 0 {
+        return 0;
+    }
+    if !is_sampled_temp_f32(cfg.temp) {
+        return sorted_top[0].1;
+    }
+    let max_v = sorted_top[0].0;
+    let inv_t = 1.0_f32 / cfg.temp;
+    let mut w = [0.0_f32; MAX_K];
+    for i in 0..n {
+        w[i] = exp_neg_f32((sorted_top[i].0 - max_v) * inv_t);
+    }
+    if cfg.min_p > 0.0 {
+        let floor_w = w[0] * cfg.min_p;
+        let mut keep = 1usize;
+        while keep < n && w[keep] >= floor_w {
+            keep += 1;
+        }
+        n = keep;
+    }
+    let mut sum = 0.0_f32;
+    for i in 0..n {
+        sum += w[i];
+    }
+    if cfg.top_p < 1.0 && sum > 0.0 {
+        let thresh = cfg.top_p * sum;
+        let mut cum = 0.0_f32;
+        let mut keep = n;
+        for j in 0..n {
+            cum += w[j];
+            if cum >= thresh {
+                keep = j + 1;
+                break;
+            }
+        }
+        n = keep.min(n).max(1);
+    }
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_id = sorted_top[0].1;
+    for i in 0..n {
+        let wi = w[i];
+        if !(wi > 0.0_f32) {
+            continue;
+        }
+        let id = sorted_top[i].1;
+        let sc = wi / gumbel_exp_f32(key, id);
+        if sc > best_score || (sc == best_score && id < best_id) {
+            best_score = sc;
+            best_id = id;
+        }
+    }
+    best_id
+}
+
+/// Exact Gumbel-Max sample from pre-sorted top-K `(logit, token_id)` pairs, advancing `rng` once.
+pub fn sample_gumbel_from_top_k(sorted_top: &[(f32, u32)], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+    if !is_sampled_temp_f32(cfg.temp) {
+        return sample_gumbel_with_key(sorted_top, cfg, 0);
+    }
+    let key = rng.next_u64();
+    sample_gumbel_with_key(sorted_top, cfg, key)
+}
+
+/// Exact Gumbel-Max sample from full vocabulary `logits`, advancing `rng` once.
+/// Bit-for-bit identical to `sample_gumbel_from_top_k` on the exact same distribution.
+pub fn sample_gumbel(logits: &[f32], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+    if !is_sampled_temp_f32(cfg.temp) {
+        return argmax(logits);
+    }
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    let mut rest = 0;
+    while top.len() < k && rest < logits.len() {
+        if logits[rest].is_finite() {
+            top.push((logits[rest], rest as u32));
+        }
+        rest += 1;
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (b, block) in logits[rest..].chunks(64).enumerate() {
+        let floor = top[k - 1].0;
+        if !block.iter().fold(false, |any, &v| any | (v > floor)) {
+            continue;
+        }
+        for (j, &v) in block.iter().enumerate() {
+            if v > top[k - 1].0 && v.is_finite() {
+                top[k - 1] = (v, (rest + b * 64 + j) as u32);
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+        }
+    }
+    let key = rng.next_u64();
+    sample_gumbel_with_key(&top, cfg, key)
 }
 
 /// Sample one token from pre-sorted top-K `(logit, token_id)` pairs (e.g. extracted on GPU).
@@ -1325,6 +1534,60 @@ pub fn verify_draft_tree_relaxed(
                 walk_drafts(tokens, parents, greedy_pred)
             }
         }
+    }
+}
+
+/// Exact Leviathan/Chen speculative rejection sampling for a stochastic draft distribution
+/// `(draft_ids, draft_probs)` produced by `target_distribution(draft_logits, cfg)`:
+/// - Accepts `draft_tok` with probability `min(1, p(draft_tok) / q(draft_tok))`.
+/// - On rejection, draws from normalized `max(p - q, 0)`.
+/// Returns `(accepted, emitted_token)` with marginal distribution equal to `sample(target_logits, cfg)`.
+pub fn verify_draft_token_f32(
+    target_logits: &[f32],
+    draft_tok: u32,
+    draft_ids: &[u32],
+    draft_probs: &[f32],
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+) -> (bool, u32) {
+    if cfg.temp <= 0.0 {
+        let win = argmax(target_logits);
+        return (win == draft_tok, win);
+    }
+    let (p_ids, p_probs) = target_distribution(target_logits, cfg);
+    if p_ids.is_empty() {
+        return (draft_tok == 0, 0);
+    }
+    let p_d = p_ids
+        .iter()
+        .position(|&id| id == draft_tok)
+        .map(|i| p_probs[i])
+        .unwrap_or(0.0);
+    let q_d = draft_ids
+        .iter()
+        .position(|&id| id == draft_tok)
+        .map(|i| draft_probs[i])
+        .unwrap_or(0.0);
+    if q_d > 0.0 && (p_d >= q_d || rng.next_f64() < f64::from(p_d) / f64::from(q_d)) {
+        return (true, draft_tok);
+    }
+    let res: Vec<f32> = p_ids
+        .iter()
+        .zip(&p_probs)
+        .map(|(&id, &p)| {
+            let q = draft_ids
+                .iter()
+                .position(|&did| did == id)
+                .map(|j| draft_probs[j])
+                .unwrap_or(0.0);
+            (p - q).max(0.0)
+        })
+        .collect();
+    let res_sum: f64 = res.iter().map(|&w| f64::from(w)).sum();
+    if res_sum > 0.0 {
+        (false, draw_from_probs(&p_ids, &res, rng))
+    } else {
+        (false, draw_from_probs(&p_ids, &p_probs, rng))
     }
 }
 
@@ -2742,5 +3005,101 @@ mod tests {
         pp.record(t1);
         let t2 = sample_penalized(&logits, &cfg, &mut rng, &pp);
         assert_eq!(t2, 1);
+    }
+
+    #[test]
+    fn sample_gumbel_matches_distribution_and_top_k_exact() {
+        let mut logits = vec![-10.0f32; 256];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.27).sin() * 3.5;
+        }
+        logits[5] = 4.2;
+        logits[19] = 4.2;
+        logits[77] = f32::NAN;
+
+        let mut sorted: Vec<(f32, u32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (v, i as u32))
+            .collect();
+        sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        sorted.truncate(MAX_K);
+
+        let cfgs = [
+            SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.85, min_p: 0.05, presence_penalty: 0.0 },
+        ];
+        for cfg in &cfgs {
+            let mut rng_a = Rng::new(0xCAFE_BABE);
+            let mut rng_b = Rng::new(0xCAFE_BABE);
+            for _ in 0..64 {
+                let ta = sample_gumbel(&logits, cfg, &mut rng_a);
+                let tb = sample_gumbel_from_top_k(&sorted, cfg, &mut rng_b);
+                assert_eq!(ta, tb, "gumbel full vs top_k mismatch for cfg={cfg:?}");
+                assert_eq!(rng_a.0, rng_b.0, "gumbel RNG drift for cfg={cfg:?}");
+            }
+        }
+
+        // Exact categorical distribution check over 120k trials (total variation < 0.008).
+        let small = [2.4f32, 2.0, 1.4, 0.7, -0.3, -1.2];
+        let cfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        let (ids, probs) = target_distribution(&small, &cfg);
+        let mut counts = vec![0usize; small.len()];
+        let trials = 120_000usize;
+        let mut rng = Rng::new(1234567);
+        for _ in 0..trials {
+            let t = sample_gumbel(&small, &cfg, &mut rng) as usize;
+            counts[t] += 1;
+        }
+        let mut expected = vec![0.0f64; small.len()];
+        for (&id, &p) in ids.iter().zip(&probs) {
+            expected[id as usize] = f64::from(p);
+        }
+        let tv: f64 = counts
+            .iter()
+            .zip(&expected)
+            .map(|(&c, &e)| ((c as f64 / trials as f64) - e).abs())
+            .sum::<f64>()
+            * 0.5;
+        assert!(tv < 0.008, "Gumbel-Max TV distance {tv:.5} exceeded 0.008 (counts={counts:?}, expected={expected:?})");
+    }
+
+    #[test]
+    fn verify_draft_token_f32_matches_target_distribution() {
+        let target_logits = [2.2f32, 1.8, 1.2, 0.7, 0.0, -0.8, -2.5, -5.0];
+        let cases = [
+            // Mismatched draft distribution with overlapping nucleus
+            ([0.5f32, 2.5, 1.5, 0.2, 1.1, -0.5, -1.0, -3.0], SampleCfg { temp: 0.9, top_k: 6, top_p: 0.92, min_p: 0.0, presence_penalty: 0.0 }),
+            // Draft favors low-probability / min_p-filtered tokens
+            ([-3.0f32, -2.0, -1.0, 0.0, 1.0, 2.0, 2.5, 3.0], SampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.1, presence_penalty: 0.0 }),
+            // Disjoint support between draft and target
+            ([-10.0f32, -10.0, -10.0, -10.0, -10.0, -10.0, 2.0, 2.5], SampleCfg { temp: 0.8, top_k: 4, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 }),
+        ];
+        let trials = 100_000usize;
+        for (ci, (draft_logits, cfg)) in cases.iter().enumerate() {
+            let (t_ids, t_probs) = target_distribution(&target_logits, cfg);
+            let mut target_pdf = [0.0f64; 8];
+            for (&id, &p) in t_ids.iter().zip(&t_probs) {
+                target_pdf[id as usize] = f64::from(p);
+            }
+            let (d_ids, d_probs) = target_distribution(draft_logits, cfg);
+            let mut counts = [0usize; 8];
+            let mut rng = Rng::new(0xD042_0001u64 + ci as u64);
+            for _ in 0..trials {
+                let dtok = draw_from_probs(&d_ids, &d_probs, &mut rng);
+                let (_, tok) = verify_draft_token_f32(&target_logits, dtok, &d_ids, &d_probs, cfg, &mut rng);
+                counts[tok as usize] += 1;
+            }
+            let tvd: f64 = (0..8)
+                .map(|i| (counts[i] as f64 / trials as f64 - target_pdf[i]).abs())
+                .sum::<f64>()
+                * 0.5;
+            assert!(
+                tvd < 0.01,
+                "case {ci}: empirical TVD {tvd:.5} too large ({counts:?} vs {target_pdf:?})"
+            );
+        }
     }
 }

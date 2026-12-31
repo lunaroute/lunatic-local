@@ -5713,6 +5713,95 @@ fn qwen4_spec_reject_default_on_is_deterministic_and_preserves_state() -> Result
     Ok(())
 }
 
+/// Criterion E62 (single-lane): `LUNATIC_DECODE_AHEAD=1` and `LUNATIC_DECODE_AHEAD=0` produce
+/// bit-for-bit identical tokens and final GPU state on both greedy and sampled (`T=1.0`, fixed
+/// seed, `spec_reject=true`) runs, including stop tokens, prediction bursts, and early sink cancel.
+#[test]
+#[cfg(target_os = "macos")]
+fn qwen4_decode_ahead_single_lane_matches_legacy_greedy_and_sampled_bit_for_bit() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use model::sample::SampleCfg;
+    let exact = EnvRestore::set(&[
+        ("QWEN4_EXACT_VERIFY", Some("1")),
+        ("LUNATIC_MTL_MATH", Some("safe")),
+        ("LUNATIC_SPEC_REJECT", None),
+        ("LUNATIC_DECODE_AHEAD", Some("1")),
+    ]);
+    let Some((gpu, tmp, mut eng_da)) = toy_engine_with_drafter("lunatic_qwen4_da_single_a", 1e-3)? else {
+        return Ok(());
+    };
+    let Some((gpu_b, tmp_b, mut eng_ref)) = toy_engine_with_drafter("lunatic_qwen4_da_single_b", 1e-3)? else {
+        return Ok(());
+    };
+    drop(exact);
+    assert!(eng_da.decode_ahead_active(), "DecodeAhead must be initialized on eng_da");
+    let sc_a = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let sc_b = Sidecar::open(&tmp_b.join("toy.qsc"))?;
+    let prompt = toy_tokens(28, 17, 5);
+    let cfg = SampleCfg { temp: 1.0, top_k: 20, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
+
+    let run_one = |eng: &mut Qwen4Gpu,
+                   g: &Gpu,
+                   sc: &Sidecar,
+                   da_val: &str,
+                   sample: Option<(&SampleCfg, u64)>,
+                   max_new: usize,
+                   quit_at: usize,
+                   stops: &[u32],
+                   pred: Option<&[u32]>|
+     -> Result<(Vec<u32>, Vec<f32>, usize)> {
+        let _env = EnvRestore::set(&[
+            ("LUNATIC_DECODE_AHEAD", Some(da_val)),
+            ("LUNATIC_DFLASH_ALWAYS", Some("1")),
+            ("LUNATIC_VERIFY_ROWS", Some("all")),
+        ]);
+        eng.reset_state(g)?;
+        eng.set_stop_tokens(stops);
+        let mut out = Vec::new();
+        let st = eng.generate_stream_spec(g, Some(sc), &prompt, max_new, 7, sample, pred, &[], &mut |t| {
+            out.push(t);
+            out.len() < quit_at && !stops.contains(&t)
+        })?;
+        eng.set_stop_tokens(&[]);
+        let pos = (prompt.len() + out.len() - 1) as u32;
+        eng.step(g, *out.last().unwrap(), pos)?;
+        let (_, lg, _) = eng.step_logits(g, 19, pos + 1)?;
+        Ok((out, lg, st.accepted))
+    };
+
+    // 1. Greedy (plain, with prediction hint, with stop token, and with custom early sink stop).
+    let (g_da, g_lg_da, g_acc) = run_one(&mut eng_da, &gpu, &sc_a, "1", None, 24, usize::MAX, &[], None)?;
+    let (g_ref, g_lg_ref, _) = run_one(&mut eng_ref, &gpu_b, &sc_b, "0", None, 24, usize::MAX, &[], None)?;
+    assert_eq!(g_da, g_ref, "single-lane greedy DA=1 vs DA=0 reply mismatch");
+    assert_eq!(g_lg_da, g_lg_ref, "single-lane greedy DA=1 vs DA=0 state mismatch");
+
+    let stop_tok = g_ref[7];
+    let (gs_da, gs_lg_da, _) = run_one(&mut eng_da, &gpu, &sc_a, "1", None, 24, usize::MAX, &[stop_tok], Some(&g_ref))?;
+    let (gs_ref, gs_lg_ref, _) = run_one(&mut eng_ref, &gpu_b, &sc_b, "0", None, 24, usize::MAX, &[stop_tok], Some(&g_ref))?;
+    assert_eq!(gs_da, gs_ref, "single-lane greedy stop+prediction DA=1 vs DA=0 mismatch");
+    assert_eq!(gs_lg_da, gs_lg_ref, "single-lane greedy stop+prediction state mismatch");
+
+    let (ge_da, ge_lg_da, _) = run_one(&mut eng_da, &gpu, &sc_a, "1", None, 24, 5, &[], Some(&g_ref))?;
+    let (ge_ref, ge_lg_ref, _) = run_one(&mut eng_ref, &gpu_b, &sc_b, "0", None, 24, 5, &[], Some(&g_ref))?;
+    assert_eq!(ge_da, ge_ref, "single-lane greedy early-sink DA=1 vs DA=0 mismatch");
+    assert_eq!(ge_lg_da, ge_lg_ref, "single-lane greedy early-sink state mismatch");
+
+    // 2. Sampled `T=1.0, top_k=20, top_p=0.95, min_p=0.02` across 6 fixed seeds.
+    let mut sampled_acc = 0usize;
+    for seed in 1..=6u64 {
+        let max_new = 14 + (seed as usize % 7);
+        let (s_da, s_lg_da, acc) = run_one(&mut eng_da, &gpu, &sc_a, "1", Some((&cfg, seed)), max_new, usize::MAX, &[], None)?;
+        let (s_ref, s_lg_ref, _) = run_one(&mut eng_ref, &gpu_b, &sc_b, "0", Some((&cfg, seed)), max_new, usize::MAX, &[], None)?;
+        assert_eq!(s_da, s_ref, "single-lane T=1.0 seed={seed} DA=1 vs DA=0 reply mismatch");
+        assert_eq!(s_lg_da, s_lg_ref, "single-lane T=1.0 seed={seed} DA=1 vs DA=0 state mismatch");
+        sampled_acc += acc;
+    }
+    eprintln!("qwen4_decode_ahead_single_lane: greedy_acc={g_acc}, sampled_acc={sampled_acc}");
+    std::fs::remove_dir_all(tmp)?;
+    std::fs::remove_dir_all(tmp_b)?;
+    Ok(())
+}
+
 /// Generation that runs into the context end commits the last round before its single-token tail. HTTP requests never get
 /// there: their budget ends with the context.
 #[test]

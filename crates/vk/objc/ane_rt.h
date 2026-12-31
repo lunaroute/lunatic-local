@@ -57,12 +57,25 @@ LaneBinding* lane_binding_create(
 void lane_binding_destroy(LaneBinding* bind);
 
 // Shared-event handoff with per-job watchdog timer and fail-safe retirement.
+// Supports 2 independent monotonic event lanes (`lane` = 0 or 1) for 2-chunk interleaved ANE FFN.
 LaneHandoff* lane_handoff_create(LmtlDevice* dev, uint32_t timeout_ms, char* err_out, size_t err_cap);
 void lane_handoff_destroy(LaneHandoff* h);
 LmtlEvent* lane_handoff_event(LaneHandoff* h);
+LmtlEvent* lane_handoff_event_lane(LaneHandoff* h, uint32_t lane);
 uint64_t lane_handoff_next(LaneHandoff* h);
+uint64_t lane_handoff_next_lane(LaneHandoff* h, uint32_t lane);
 int lane_handoff_enqueue(
     LaneHandoff* h,
+    LaneProgram* prog,
+    LaneBinding* bind,
+    uint64_t wait_val,
+    uint64_t signal_val,
+    char* err_out,
+    size_t err_cap
+);
+int lane_handoff_enqueue_lane(
+    LaneHandoff* h,
+    uint32_t lane,
     LaneProgram* prog,
     LaneBinding* bind,
     uint64_t wait_val,

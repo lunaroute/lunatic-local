@@ -1138,6 +1138,8 @@ kernel void main0(
         bool dyn_pos = (pc.a0 & 1u) != 0u;
         bool normal_rope = (pc.a0 & 2u) != 0u;
         uint start_pos = dyn_pos ? b5u[0] : pc.a4;
+        if (dyn_pos && start_pos == 0xFFFFFFFFu) return;
+        if ((pc.a0 & 4u) != 0u && row >= b5u[1]) return;
         uint pos = start_pos + row;
         uint slot = pos % win;
         uint kv_off = (row * nkv + kh) * hd;

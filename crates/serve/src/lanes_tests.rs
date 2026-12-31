@@ -166,6 +166,7 @@ impl Server {
 
     fn send_as(&self, prompt: &[u32], max_new: usize, change: impl FnOnce(&mut QueuedGenReq)) -> Client {
         let (tx, rx) = unbounded_channel();
+        let tx = crate::status::JobSender::untracked(tx);
         let mut c = Client {
             prompt: prompt.to_vec(),
             max_new,
@@ -505,6 +506,7 @@ fn a_panic_with_the_engine_is_told_to_all_whose_replies_it_cuts() {
 fn requests_that_lanes_still_hold_at_the_end_are_told() {
     let request = || {
         let (tx, _) = unbounded_channel();
+        let tx = crate::status::JobSender::untracked(tx);
         let error = Arc::new(Mutex::new(None));
         let item = QueuedGenReq {
             ids: vec![1; 50],
@@ -678,6 +680,7 @@ fn short_chat_does_not_starve_during_long_lane_admit() {
 
 fn dummy_req(len: usize) -> (QueuedGenReq, UnboundedReceiver<u32>) {
     let (tx, rx) = unbounded_channel();
+        let tx = crate::status::JobSender::untracked(tx);
     let req = QueuedGenReq {
         ids: (0..len).map(|i| (i % 100) as u32 + 1).collect(),
         mm: None,
@@ -860,6 +863,7 @@ fn batched_cold_burst_admits_all_lanes_and_matches_target() {
         let mut q = s.queue.lock().unwrap();
         for p in &prompts {
             let (tx, rx) = unbounded_channel();
+            let tx = crate::status::JobSender::untracked(tx);
             let c = Client {
                 prompt: p.clone(),
                 max_new: 80,
@@ -956,6 +960,7 @@ fn admit_batch_max_new_zero_preserves_own_prefix_report() {
         let mut q = s.queue.lock().unwrap();
         for (p, max_new) in [(&p0, 0usize), (&p1, 32usize)] {
             let (tx, rx) = unbounded_channel();
+            let tx = crate::status::JobSender::untracked(tx);
             let c = Client {
                 prompt: p.clone(),
                 max_new,

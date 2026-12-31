@@ -73,6 +73,9 @@ layout(binding = 0) readonly buffer B0 { float v[]; } gproj;
 layout(binding = 1) readonly buffer B1 { float v[]; } conv_w;
 layout(binding = 2) buffer B2 { float v[]; } tail;
 layout(binding = 3) buffer B3 { float v[]; } outb;
+#if defined(SNAP_HIST)
+layout(binding = 4) buffer B4 { float v[]; } tail_hist;
+#endif
 
 void main() {
     uint c = gl_GlobalInvocationID.x;
@@ -90,6 +93,14 @@ void main() {
             float acc = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
             outb.v[t * cd + c] = d2_silu(acc);
             h0 = h1; h1 = h2; h2 = x;
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                uint base = t * 3u * cd + c;
+                tail_hist.v[base + 0u * cd] = h0;
+                tail_hist.v[base + 1u * cd] = h1;
+                tail_hist.v[base + 2u * cd] = h2;
+            }
+#endif
         }
         tail.v[0u * cd + c] = h0;
         tail.v[1u * cd + c] = h1;
@@ -104,6 +115,15 @@ void main() {
                 acc += conv_w.v[c * f.conv_kernel + i] * s;
             }
             outb.v[t * cd + c] = d2_silu(acc);
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                uint base = t * hist * cd + c;
+                for (uint j = 0u; j < hist; ++j) {
+                    uint p = t + 1u + j;
+                    tail_hist.v[base + j * cd] = p < hist ? tail.v[p * cd + c] : gproj.v[(p - hist) * ps + c];
+                }
+            }
+#endif
         }
         for (uint j = 0u; j < hist; ++j) {
             uint p = f.num_tokens + j;
@@ -165,6 +185,10 @@ layout(binding = 2) readonly buffer B2 { float v[]; } beta;
 layout(binding = 3) buffer B3 { float v[]; } state;
 layout(binding = 3) buffer B3v4 { vec4 v[]; } state4;
 layout(binding = 4) buffer B4 { float v[]; } ob;
+#if defined(SNAP_HIST)
+layout(binding = 5) buffer B5 { float v[]; } state_hist;
+layout(binding = 5) buffer B5v4 { vec4 v[]; } state_hist4;
+#endif
 
 shared vec4 sm_kq[64];
 shared float sm_v[96];
@@ -230,6 +254,15 @@ void main() {
                       + (dot(s4r, q4) + dot(s5r, q5) + dot(s6r, q6) + dot(s7r, q7));
             acc += subgroupShuffleXor(acc, 1u);
             if (sub2 == 0u) { ob.v[t * vd + row_id] = acc * scale; }
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                uint sh40 = (t * vd + row_id) * 16u + sub2;
+                state_hist4.v[sh40 + 0u]  = s0r; state_hist4.v[sh40 + 2u]  = s1r;
+                state_hist4.v[sh40 + 4u]  = s2r; state_hist4.v[sh40 + 6u]  = s3r;
+                state_hist4.v[sh40 + 8u]  = s4r; state_hist4.v[sh40 + 10u] = s5r;
+                state_hist4.v[sh40 + 12u] = s6r; state_hist4.v[sh40 + 14u] = s7r;
+            }
+#endif
             if (t + 1u < f.num_tokens) { barrier(); }
         }
 
@@ -263,6 +296,12 @@ void main() {
             float acc = 0.0;
             for (uint i = 0u; i < dk; ++i) { acc += s_loc[i] * conv.v[qh + i]; }
             ob.v[t * vd + h * dv + c] = acc * scale;
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                uint sh0 = (t * vd + gid) * dk;
+                for (uint i = 0u; i < dk; ++i) { state_hist.v[sh0 + i] = s_loc[i]; }
+            }
+#endif
         }
         for (uint i = 0u; i < dk; ++i) { state.v[sg_base + i] = s_loc[i]; }
     } else {
@@ -282,6 +321,12 @@ void main() {
             float acc = 0.0;
             for (uint i = 0u; i < dk; ++i) { acc += state.v[sg_base + i] * conv.v[qh + i]; }
             ob.v[t * vd + h * dv + c] = acc * scale;
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                uint sh0 = (t * vd + gid) * dk;
+                for (uint i = 0u; i < dk; ++i) { state_hist.v[sh0 + i] = state.v[sg_base + i]; }
+            }
+#endif
         }
     }
 }

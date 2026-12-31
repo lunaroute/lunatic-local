@@ -230,6 +230,10 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn lmtl_submit_runs_gated_signal(
+        dev: *mut LmtlDevice,
+        gate_val: u64,
+    );
     fn lmtl_submit_recorded_pair_async(
         dev: *mut LmtlDevice,
         rec_a: *mut LmtlRecorded,
@@ -242,6 +246,11 @@ unsafe extern "C" {
         dev: *mut LmtlDevice,
         ticket: u64,
         out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_settle_async(
+        dev: *mut LmtlDevice,
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
@@ -1635,6 +1644,95 @@ impl Gpu {
         wait_res
     }
 
+    /// Like [`Self::submit_runs_gated`], but signals the gate after `between` completes and returns
+    /// the in-flight [`crate::GpuCmdTicket`] without waiting for `post`, so a speculative `DecodeAhead`
+    /// tail command buffer can be queued immediately on the next async ring slot before `wait_cmd`.
+    pub fn submit_runs_gated_async<F, E>(
+        &self,
+        pre: &[Run],
+        post: &[Run],
+        between: F,
+    ) -> Result<crate::GpuCmdTicket>
+    where
+        F: FnOnce() -> std::result::Result<(), E>,
+        E: Into<anyhow::Error>,
+    {
+        let has_pre = pre.iter().any(|r| r.count > 0);
+        let has_post = post.iter().any(|r| r.count > 0);
+        if !has_pre {
+            between().map_err(Into::into)?;
+            return self.submit_runs_async(post);
+        }
+        if !has_post {
+            let tk = self.submit_runs_async(pre)?;
+            if let Err(e) = between() {
+                let _ = self.wait_cmd(tk);
+                return Err(e.into());
+            }
+            return Ok(tk);
+        }
+        self.ensure_imports_resident("Metal")?;
+        let raw_pre: Vec<LmtlRun> = pre
+            .iter()
+            .map(|r| LmtlRun { rec: r.cmd.raw, first: r.first, count: r.count, barrier: r.barrier as u32 })
+            .collect();
+        let raw_post: Vec<LmtlRun> = post
+            .iter()
+            .map(|r| LmtlRun { rec: r.cmd.raw, first: r.first, count: r.count, barrier: r.barrier as u32 })
+            .collect();
+        let mut gate_val = 0u64;
+        let mut tk = 0u64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_runs_gated_start(
+                self.dev.raw,
+                raw_pre.as_ptr(),
+                raw_pre.len(),
+                raw_post.as_ptr(),
+                raw_post.len(),
+                &mut gate_val,
+                &mut tk,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            bail!("Metal submit_runs_gated_start failed: {}", err_from_buf(&err));
+        }
+        struct AsyncGateGuard<'a> {
+            gpu: &'a Gpu,
+            gate_val: u64,
+            ticket: u64,
+            armed: bool,
+        }
+        impl Drop for AsyncGateGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut secs = 0.0f64;
+                    let mut err = [0 as c_char; 1024];
+                    unsafe {
+                        lmtl_submit_runs_gated_finish(
+                            self.gpu.dev.raw,
+                            self.gate_val,
+                            self.ticket,
+                            &mut secs,
+                            err.as_mut_ptr(),
+                            err.len(),
+                        );
+                    }
+                }
+            }
+        }
+        let mut guard = AsyncGateGuard { gpu: self, gate_val, ticket: tk, armed: true };
+        if let Err(e) = between() {
+            drop(guard);
+            return Err(e.into());
+        }
+        guard.armed = false;
+        unsafe { lmtl_submit_runs_gated_signal(self.dev.raw, gate_val) };
+        Ok(crate::GpuCmdTicket(tk))
+    }
+
     pub fn wait_cmd(&self, ticket: crate::GpuCmdTicket) -> Result<f64> {
         if ticket.0 == 0 {
             return Ok(0.0);
@@ -1648,6 +1746,17 @@ impl Gpu {
             bail!("Metal wait_cmd failed: {}", err_from_buf(&err));
         }
         Ok(secs)
+    }
+
+    /// Wait for all currently in-flight asynchronous Metal submissions to finish before mutating
+    /// shared buffers or dropping speculative tail work.
+    pub fn settle_async(&self) -> Result<()> {
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe { lmtl_settle_async(self.dev.raw, err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            bail!("Metal settle_async failed: {}", err_from_buf(&err));
+        }
+        Ok(())
     }
 
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {

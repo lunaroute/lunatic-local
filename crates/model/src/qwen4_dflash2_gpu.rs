@@ -565,9 +565,10 @@ impl Df2W {
         let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
         keep.push(cb);
         let ci = keep.len() - 1;
-        // Intel Xe XMX packs uniform Q4_K params into `Q4_MM_Q4K_UNIFORM`; on AMD RDNA 3/3.5
-        // (`coop_mat_i8_rdna3`), keep canonical Q4_K so `propose` and `commit` stay on Wave32 `gemv_kq`.
-        let xe_uniform_q4k = glimmer && !gpu.coop_mat_i8_rdna3 && e.canonical == Canonical::Q4K;
+        // AMD RDNA 3/3.5 (`coop_mat_i8_rdna3`) and Intel Xe2/Xe3 (`coop_mat_i8_xmx`) keep canonical
+        // Q4_K so `propose` runs the batched dp4a `gemm_kq` kernels (~90 GB/s at M = 16 tokens vs
+        // ~38 GB/s for `qwen4_mm` Q4_K uniform); `Q4_MM_Q4K_UNIFORM` stays for the Metal engine.
+        let xe_uniform_q4k = glimmer && !gpu.coop_mat_i8_rdna3 && !gpu.coop_mat_i8_xmx && e.canonical == Canonical::Q4K;
         let pi = if e.params_len > 0 {
             let pb = if xe_uniform_q4k {
                 #[cfg(target_os = "linux")]
@@ -1086,11 +1087,20 @@ pub struct Qwen4DFlash2Gpu {
     // Pre-recorded single-submit `propose_block8` command buffer!
     pub(crate) cmd_propose: RecordedCmd,
     #[cfg(target_os = "macos")]
+    pub(crate) propose_head_start: u32,
+    #[cfg(target_os = "macos")]
     pub(crate) propose_labels: Vec<&'static str>,
     // Pre-recorded small-N (`1..=8`) verify tap-commit command buffers!
     cmd_commit_small: Vec<Option<RecordedCmd>>,
+    // Pre-recorded dynamic-count (`Q4_OP_DF2_KV_COMMIT` flag bit 2) DecodeAhead tap-commit commands (`<=8`, `<=16`).
+    #[cfg(target_os = "macos")]
+    cmd_da_commit_8: Option<RecordedCmd>,
+    #[cfg(target_os = "macos")]
+    cmd_da_commit_16: Option<RecordedCmd>,
     // Pre-recorded interleaved commit+propose command buffers (`1..=bs`) on M5+ Metal.
     pub(crate) cmd_propose_commit: Vec<Option<RecordedCmd>>,
+    #[cfg(target_os = "macos")]
+    cmd_da_commit_propose_8: Option<(RecordedCmd, u32)>,
     #[cfg(target_os = "macos")]
     pub(crate) propose_commit_labels: Vec<Vec<&'static str>>,
     // Key buffer indices in `keep`
@@ -1931,6 +1941,48 @@ impl Qwen4DFlash2Gpu {
                 .collect();
             cmd_commit_small.push(Some(gpu.record_items(&items)?));
         }
+        #[cfg(target_os = "macos")]
+        let (cmd_da_commit_8, cmd_da_commit_16) = {
+            let build_da_commit = |n_rows: usize| -> Result<Option<RecordedCmd>> {
+                if n_rows == 0 || n_rows > max_commit {
+                    return Ok(None);
+                }
+                let n32 = n_rows as u32;
+                let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(2 + 3 * lws.len());
+                let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(2 + 3 * lws.len());
+                let pc_fc = PcQ4Mm { m: w_fc.rows, n: n32, k: w_fc.k, split_k: 1, hc: 1 };
+                pushes.push(bytemuck::bytes_of(&pc_fc).to_vec());
+                meta.push((p_fc_sm, w_fc.rows.div_ceil(64), n32.div_ceil(bn_commit_sm), 1, false));
+                pushes.push(q4_op_push(PF_OP_RMS_NORM_F16, h as u32, 0, 0, 0, 0, cfg.rms_eps, 0.0));
+                meta.push((p_enc_norm, 1, n32, 1, true));
+                let da_kvc_flags = kv_commit_flags | 4u32;
+                for cl in &commit_layers {
+                    let pc_kv = PcQ4Mm { m: cl.k_rows, n: n32, k: cl.k_k, split_k: 1, hc: 1 };
+                    pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
+                    meta.push((cl.p_k_sm, cl.k_rows.div_ceil(64), n32.div_ceil(bn_commit_sm), 1, true));
+                    pushes.push(bytemuck::bytes_of(&pc_kv).to_vec());
+                    meta.push((cl.p_v_sm, cl.k_rows.div_ceil(64), n32.div_ceil(bn_commit_sm), 1, false));
+                    pushes.push(q4_op_push(
+                        Q4_OP_DF2_KV_COMMIT,
+                        da_kvc_flags,
+                        nkv as u32,
+                        hd as u32,
+                        win as u32,
+                        0,
+                        cfg.rms_eps,
+                        cfg.rope_base,
+                    ));
+                    meta.push((cl.p_kv_commit, nkv as u32, n32, 1, true));
+                }
+                let items: Vec<Item> = meta
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &(pi, gx, gy, gz, bar))| Item::Dispatch3(&pipes[pi], &pushes[idx], gx, gy, gz, bar))
+                    .collect();
+                Ok(Some(gpu.record_items(&items)?))
+            };
+            (build_da_commit(8)?, build_da_commit(16)?)
+        };
         let i_ctx_k_views_start = keep.len();
         keep.extend(ctx_k_views);
         let i_ctx_v_views_start = keep.len();
@@ -1944,7 +1996,7 @@ impl Qwen4DFlash2Gpu {
             && !matches!(std::env::var("LUNATIC_DFLASH2_SINGLE_NAX").ok().as_deref(), Some("0" | "false" | "off"));
         let mut used_single_nax = false;
         let mut used_fused_nax = false;
-        let (cmd_propose, cmd_propose_commit, propose_labels, propose_commit_labels) = {
+        let (cmd_propose, propose_head_start, cmd_propose_commit, cmd_da_commit_propose_8, propose_labels, propose_commit_labels) = {
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(96);
             let mut labels: Vec<&'static str> = Vec::with_capacity(96);
@@ -2031,9 +2083,9 @@ impl Qwen4DFlash2Gpu {
                         return Ok(());
                     }
                 }
-                // On AMD RDNA 3 / 3.5, coalesced Wave32 dp4a `gemv_kq` (M=bs, CONTIG=1) is 3-4x faster
-                // than FP16 `qwen4_mm_wmma` for K-quant (Q4_K etc.) weights!
-                if gpu.coop_mat_i8_rdna3 {
+                // On AMD RDNA 3 / 3.5 and Intel Xe2/Xe3, coalesced dp4a `gemv_kq` (M=bs, CONTIG=1) is
+                // 3-4x faster than FP16 `qwen4_mm` / `qwen4_mm_wmma` for K-quant (Q4_K etc.) weights!
+                if gpu.coop_mat_i8_rdna3 || gpu.coop_mat_i8_xmx {
                     if let Some((kq_fmt, cb, pb)) = kq_layout(w.fmt) {
                         if w.k % 256 == 0 {
                             let has_asum = u32::from(w.fmt == Q4_MM_Q4K);
@@ -2062,7 +2114,11 @@ impl Qwen4DFlash2Gpu {
                                 false
                             };
                             let nb = w.k / 256;
-                            let nr = if has_asum == 1 && bs32 <= 8 && w.rows >= 1024 { 2u32 } else { 1u32 };
+                            // `nr = 2` wins at the 16-token propose batch on both RDNA and Xe (Arc B390:
+                            // propose 28 ms vs 35 ms at nr 1; the 8/16-token verify path in `glimmer_gpu.rs`
+                            // defaults to nr 1 on Xe instead, 166 ms vs 188 ms).
+                            let nr_max = if gpu.coop_mat_i8_xmx { 16 } else { 8 };
+                            let nr = if has_asum == 1 && bs32 <= nr_max && w.rows >= 1024 { 2u32 } else { 1u32 };
                             let bufs = [
                                 &keep[w.ci], &keep[w.pi], &keep[i_blk_q8], &keep[i_blk_sa],
                                 &keep[y_idx], &keep[y_idx], &keep[y_idx], &keep[y_idx],
@@ -2085,7 +2141,7 @@ impl Qwen4DFlash2Gpu {
                             labels.push(label);
                             return Ok(());
                         }
-                    } else if (w.fmt == Q4_MM_Q8 || w.fmt == Q4_MM_IQ4XS) && w.k % 256 == 0 {
+                    } else if gpu.coop_mat_i8_rdna3 && (w.fmt == Q4_MM_Q8 || w.fmt == Q4_MM_IQ4XS) && w.k % 256 == 0 {
                         let need_q8 = bar || last_q8_src != Some((x_idx, w.k, 0));
                         let mm_bar = if need_q8 {
                             let pq = push_pipe(
@@ -2670,6 +2726,7 @@ impl Qwen4DFlash2Gpu {
             }
 
             // 3. `selector_hidden` + Shortlist LM head in parallel -> TOPK16 on proposal rows `1..bs`!
+            let propose_head_start = meta.len() as u32;
             let metal_q8_lm = cfg!(target_os = "macos")
                 && lm_fmt == Q4_MM_Q8
                 && bs32 == 8
@@ -2995,6 +3052,7 @@ impl Qwen4DFlash2Gpu {
             // On M5+ Metal, also pre-record interleaved `cmd_propose_commit[1..=bs]` overlapping tap commit
             // with layer 0..N-1 pre-attention phases (zero extra barriers; hides L1..4 K/V commit completely).
             let mut cmd_propose_commit: Vec<Option<RecordedCmd>> = std::iter::repeat_with(|| None).take(bs + 1).collect();
+            let mut cmd_da_commit_propose_8: Option<(RecordedCmd, u32)> = None;
             let mut propose_commit_labels: Vec<Vec<&'static str>> = vec![Vec::new(); bs + 1];
             if enable_single_nax && parallel_kv_commit && !lws.is_empty() && bn == 8 {
                 #[cfg(target_os = "macos")]
@@ -3218,10 +3276,56 @@ impl Qwen4DFlash2Gpu {
                         .collect();
                     cmd_propose_commit[n] = Some(gpu.record_items(&items_pc)?);
                     propose_commit_labels[n] = l_all;
+                    #[cfg(target_os = "macos")]
+                    if n == bs && bs == 8 {
+                        let da_kvc_push = q4_op_push(
+                            Q4_OP_DF2_KV_COMMIT,
+                            kv_commit_flags | 4u32,
+                            nkv as u32,
+                            hd as u32,
+                            win as u32,
+                            0,
+                            cfg.rms_eps,
+                            cfg.rope_base,
+                        );
+                        let mut da_p_all = p_all;
+                        for (idx, lbl) in propose_commit_labels[n].iter().enumerate() {
+                            if *lbl == "commit_kv_ring" {
+                                da_p_all[idx] = da_kvc_push.clone();
+                            }
+                        }
+                        let mut da_head_start = 0u32;
+                        let mut seen_meta = 0usize;
+                        for i in 0..meta.len() {
+                            if i == propose_head_start as usize {
+                                da_head_start = seen_meta as u32;
+                                break;
+                            }
+                            seen_meta += 1;
+                            let next_i = i + 1;
+                            for &(at, _, _, _) in &extra {
+                                if at == next_i {
+                                    seen_meta += 1;
+                                }
+                            }
+                        }
+                        let items_da: Vec<Item> = m_all
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &(pi, gx, gy, gz, bar))| {
+                                Item::Dispatch3(&pipes[pi], &da_p_all[idx], gx, gy, gz, bar)
+                            })
+                            .collect();
+                        cmd_da_commit_propose_8 = Some((gpu.record_items(&items_da)?, da_head_start));
+                    }
                 }
             }
-            (cmd_propose, cmd_propose_commit, labels, propose_commit_labels)
+            let _ = &cmd_da_commit_propose_8;
+            let _ = propose_head_start;
+            (cmd_propose, propose_head_start, cmd_propose_commit, cmd_da_commit_propose_8, labels, propose_commit_labels)
         };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (propose_head_start, cmd_da_commit_propose_8);
         used_single_nax |= used_fused_nax;
 
         Ok(Self {
@@ -3265,9 +3369,17 @@ impl Qwen4DFlash2Gpu {
             commit_layers,
             cmd_propose,
             #[cfg(target_os = "macos")]
+            propose_head_start,
+            #[cfg(target_os = "macos")]
             propose_labels,
             cmd_commit_small,
+            #[cfg(target_os = "macos")]
+            cmd_da_commit_8,
+            #[cfg(target_os = "macos")]
+            cmd_da_commit_16,
             cmd_propose_commit,
+            #[cfg(target_os = "macos")]
+            cmd_da_commit_propose_8,
             #[cfg(target_os = "macos")]
             propose_commit_labels,
             i_taps_f16,
@@ -3299,6 +3411,129 @@ impl Qwen4DFlash2Gpu {
 
     pub fn taps_buf(&self) -> &Buf {
         &self.keep[self.i_taps_f16]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn commit_frame_buf(&self) -> &Buf {
+        &self.keep[self.i_commit_frame]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn propose_frame_buf(&self) -> &Buf {
+        &self.keep[self.i_propose_frame]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn has_shortlist(&self) -> bool {
+        self.shortlist.is_some()
+    }
+
+    /// Runs for single-lane `DecodeAhead` tail (`tap_commit + 5 draft layers`, plus head when `include_head`).
+    #[cfg(target_os = "macos")]
+    pub fn da_tail_runs(&self, max_n_kept: usize, include_head: bool) -> Option<Vec<vk::Run<'_>>> {
+        if max_n_kept <= 8 {
+            if let Some((ref cmd, head_start)) = self.cmd_da_commit_propose_8 {
+                let count = if include_head { cmd.n_steps() } else { head_start };
+                return Some(vec![vk::Run { cmd, first: 0, count, barrier: true }]);
+            }
+            if let Some(ref c8) = self.cmd_da_commit_8 {
+                let count = if include_head { self.cmd_propose.n_steps() } else { self.propose_head_start };
+                return Some(vec![
+                    vk::Run::whole(c8),
+                    vk::Run { cmd: &self.cmd_propose, first: 0, count, barrier: true },
+                ]);
+            }
+            None
+        } else if max_n_kept <= 16 {
+            let c16 = self.cmd_da_commit_16.as_ref()?;
+            let count = if include_head { self.cmd_propose.n_steps() } else { self.propose_head_start };
+            Some(vec![
+                vk::Run::whole(c16),
+                vk::Run { cmd: &self.cmd_propose, first: 0, count, barrier: true },
+            ])
+        } else {
+            None
+        }
+    }
+
+    /// Run for single-lane `DecodeAhead` tap-commit-only tail (e.g. during copy bursts or final turn).
+    #[cfg(target_os = "macos")]
+    pub fn da_commit_only_run(&self, max_n_kept: usize) -> Option<vk::Run<'_>> {
+        if max_n_kept <= 8 {
+            self.cmd_da_commit_8.as_ref().map(vk::Run::whole)
+        } else if max_n_kept <= 16 {
+            self.cmd_da_commit_16.as_ref().map(vk::Run::whole)
+        } else {
+            None
+        }
+    }
+
+    /// Runs for single-lane `DecodeAhead` deferred draft head (`sel_h + lm_head + topk16`) when `tail` ran layers only.
+    #[cfg(target_os = "macos")]
+    pub fn da_head_runs(&self, max_n_kept: usize) -> Option<Vec<vk::Run<'_>>> {
+        if max_n_kept <= 8 {
+            if let Some((ref cmd, head_start)) = self.cmd_da_commit_propose_8 {
+                let count = cmd.n_steps().saturating_sub(head_start);
+                return Some(vec![vk::Run { cmd, first: head_start, count, barrier: true }]);
+            }
+        }
+        let count = self.cmd_propose.n_steps().saturating_sub(self.propose_head_start);
+        Some(vec![vk::Run { cmd: &self.cmd_propose, first: self.propose_head_start, count, barrier: true }])
+    }
+
+    /// Read back single-lane Top-16 candidates & selector hidden states (after GPU completion) and grow
+    /// the rooted draft tree with optional stochastic rejection proposals.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_propose_and_grow_tree(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        max_drafts: usize,
+        policy: &DraftPolicy,
+        verify_all: bool,
+        allow_tree: bool,
+        burst_alt: Option<(&[u32], usize)>,
+        lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: bool,
+        stoch: Option<(&SampleCfg, &mut Rng)>,
+        out_tree: &mut Df2DraftTree,
+    ) -> Result<()> {
+        let steps = self.cfg.block_size.saturating_sub(1).min(7);
+        let max_k = if steps == 0 {
+            0
+        } else if allow_tree {
+            max_drafts.min(15)
+        } else {
+            max_drafts.min(steps)
+        };
+        out_tree.clear_with_root(anchor_tok);
+        if max_k == 0 {
+            return Ok(());
+        }
+        gpu.read_buf(&self.keep[self.i_top_vals], bytemuck::cast_slice_mut(&mut self.top_vals_host))?;
+        gpu.read_buf(&self.keep[self.i_top_ids], bytemuck::cast_slice_mut(&mut self.top_ids_host))?;
+        gpu.read_buf(&self.keep[self.i_sel_h_out], bytemuck::cast_slice_mut(&mut self.sel_h_host))?;
+
+        let mut lin_block = Vec::with_capacity(self.cfg.block_size);
+        let mut lin_probs = Vec::with_capacity(self.cfg.block_size);
+        let rows = Proposals { top_vals: &self.top_vals_host, top_ids: &self.top_ids_host, sel_h: &self.sel_h_host };
+        self.walk(rows, anchor_tok, &mut lin_block, Some(&mut lin_probs));
+        self.grow_tree_with_stoch(
+            rows,
+            &lin_block,
+            &lin_probs,
+            max_k,
+            policy,
+            verify_all,
+            allow_tree,
+            burst_alt,
+            lookup_acc,
+            lookup_sampled,
+            stoch,
+            out_tree,
+        );
+        Ok(())
     }
 
     pub fn ring_bytes(&self) -> u64 {

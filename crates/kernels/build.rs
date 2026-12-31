@@ -8,7 +8,7 @@ const OWNED: &[&str] = &[
     "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
     "nemotron_decision_ops", "nemotron_decision_attn",
     "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk", "pee_mm_generic",
-    "voice_id_ops", "voice_id_fbank",
+    "voice_id_ops", "voice_id_fbank", "caramel_vk", "caramel_voc", "caramel_xmx", "caramel_wmma",
 ];
 
 // Shaders with a native `.metal` port: the `LUNATIC_*_NATIVE=0` fallback blob
@@ -93,6 +93,12 @@ fn main() {
     let mut dory_variants: Vec<(String, Vec<String>)> = Vec::new();
     for op in [1, 2, 3, 4, 5, 10, 11, 14] {
         dory_variants.push((format!("op{op}"), vec![format!("-DOP={op}")]));
+    }
+    for op in [1, 3] {
+        dory_variants.push((
+            format!("op{op}_snaphist"),
+            vec![format!("-DOP={op}"), "-DSNAP_HIST=1".to_string()],
+        ));
     }
     for wf in [0, 1, 2] {
         for nr in [1, 2] {

@@ -1960,3 +1960,143 @@ fn tight_variable_widths_match_single_conversation() -> Result<()> {
     }
     Ok(())
 }
+
+/// Criterion E62 (3-lane batches): `LUNATIC_DECODE_AHEAD=1` and `LUNATIC_DECODE_AHEAD=0` produce
+/// bit-for-bit identical replies and finish reasons across greedy, sampled (`T=1.0`, fixed seed),
+/// and mixed 3-lane batches with staggered lane arrival/departure.
+#[test]
+fn decode_ahead_3_lane_matches_legacy_greedy_and_sampled_bit_for_bit() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let mut r = Rng(0xDECA_DE01_2026_1230);
+    let p0 = r.tokens(36);
+    let p1 = r.tokens(74); // sparse (> short_limit)
+    let p2 = r.tokens(52);
+    let p3 = r.tokens(88); // joins after one of the first 3 lanes ends
+    let cfg_t1 = SampleCfg { temp: 1.0, top_k: 20, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
+    let cfg_t07 = SampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
+
+    let run_batch = |da_val: &str, reqs: &[LaneRequest<'_>], wait: &[usize]| -> Result<Vec<Reply>> {
+        let prev = std::env::var_os("LUNATIC_DECODE_AHEAD");
+        unsafe { std::env::set_var("LUNATIC_DECODE_AHEAD", da_val) };
+        let res = (|| -> Result<Vec<Reply>> {
+            let mut eng = s.engine(1024, true, 4, 3)?;
+            if da_val == "1" {
+                assert!(eng.decode_ahead_active(), "DecodeAhead must be initialized when LUNATIC_DECODE_AHEAD=1");
+            }
+            serve(&s, &mut eng, reqs, wait, 3)
+        })();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LUNATIC_DECODE_AHEAD", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_DECODE_AHEAD") },
+        }
+        res
+    };
+
+    // 1. Greedy 3-lane batch + 4th newcomer joining mid-flight.
+    let greedy_reqs = [
+        request(&p0, 22),
+        request(&p1, 16),
+        request(&p2, 26),
+        request(&p3, 18),
+    ];
+    let g_da = run_batch("1", &greedy_reqs, &[0, 0, 0, 2])?;
+    let g_ref = run_batch("0", &greedy_reqs, &[0, 0, 0, 2])?;
+    for i in 0..greedy_reqs.len() {
+        assert_eq!(g_da[i].toks, g_ref[i].toks, "3-lane greedy req {i}: DA=1 vs DA=0 reply mismatch");
+        assert_eq!(g_da[i].end, g_ref[i].end, "3-lane greedy req {i}: DA=1 vs DA=0 end mismatch");
+    }
+
+    // 2. Sampled T=1.0 3-lane batch + 4th newcomer joining mid-flight.
+    let sampled_reqs = [
+        LaneRequest { sample: Some((&cfg_t1, 101)), ..request(&p0, 20) },
+        LaneRequest { sample: Some((&cfg_t1, 202)), ..request(&p1, 15) },
+        LaneRequest { sample: Some((&cfg_t1, 303)), ..request(&p2, 24) },
+        LaneRequest { sample: Some((&cfg_t1, 404)), ..request(&p3, 16) },
+    ];
+    let s_da = run_batch("1", &sampled_reqs, &[0, 0, 0, 2])?;
+    let s_ref = run_batch("0", &sampled_reqs, &[0, 0, 0, 2])?;
+    for i in 0..sampled_reqs.len() {
+        assert_eq!(s_da[i].toks, s_ref[i].toks, "3-lane T=1.0 req {i}: DA=1 vs DA=0 reply mismatch");
+        assert_eq!(s_da[i].end, s_ref[i].end, "3-lane T=1.0 req {i}: DA=1 vs DA=0 end mismatch");
+    }
+
+    // 3. Mixed batch (greedy + T=1.0 + T=0.7) exercising Q4_DA_OP==3 per-lane mode switching.
+    let mixed_reqs = [
+        request(&p0, 20),
+        LaneRequest { sample: Some((&cfg_t1, 555)), ..request(&p1, 20) },
+        LaneRequest { sample: Some((&cfg_t07, 777)), ..request(&p2, 20) },
+    ];
+    let m_da = run_batch("1", &mixed_reqs, &[0, 0, 0])?;
+    let m_ref = run_batch("0", &mixed_reqs, &[0, 0, 0])?;
+    for i in 0..mixed_reqs.len() {
+        assert_eq!(m_da[i].toks, m_ref[i].toks, "3-lane mixed req {i}: DA=1 vs DA=0 reply mismatch");
+        assert_eq!(m_da[i].end, m_ref[i].end, "3-lane mixed req {i}: DA=1 vs DA=0 end mismatch");
+    }
+
+    // 4. Multi-lane `set_lane_stops` + custom early-sink stop (`need_exact_rewind`) with sibling lanes still active.
+    let stop_tok = g_ref[0].toks[g_ref[0].toks.len().min(6) - 1];
+    let run_stop_and_rewind = |da_val: &str| -> Result<(Vec<Vec<u32>>, Vec<u32>)> {
+        let prev = std::env::var_os("LUNATIC_DECODE_AHEAD");
+        unsafe { std::env::set_var("LUNATIC_DECODE_AHEAD", da_val) };
+        let res = (|| -> Result<(Vec<Vec<u32>>, Vec<u32>)> {
+            let mut eng = s.engine(1024, true, 4, 3)?;
+            if da_val == "1" {
+                assert!(eng.decode_ahead_active(), "DecodeAhead must be active in stop/rewind test");
+            }
+            let reqs = [
+                request(&p0, 24),
+                LaneRequest { sample: Some((&cfg_t1, 808)), ..request(&p1, 18) },
+                request(&p2, 22),
+            ];
+            let mut toks = vec![Vec::new(); 3];
+            let mut lane_ids = [0usize; 3];
+            for (idx, req) in reqs.iter().enumerate() {
+                let adm = eng.lane_admit(&s.gpu, Some(&s.toy.sc), req, &mut |_| Ok(true))?;
+                let Admission::Lane(l) = adm.outcome else { anyhow::bail!("expected lane admission") };
+                lane_ids[idx] = l;
+                if let Some(f) = adm.first {
+                    toks[idx].push(f);
+                }
+            }
+            // Lane 0 uses GPU `set_lane_stops`; lane 2 uses custom sink stop after 5 tokens (not in `stops` -> `need_exact_rewind`)!
+            eng.set_lane_stops(lane_ids[0], &[stop_tok]);
+            let mut active = [true; 3];
+            while active.iter().any(|&a| a) {
+                let ended = eng.lanes_round(&s.gpu, Some(&s.toy.sc), &mut |l, tok| {
+                    let idx = lane_ids.iter().position(|&id| id == l).unwrap();
+                    toks[idx].push(tok);
+                    if idx == 0 && tok == stop_tok {
+                        return false;
+                    }
+                    if idx == 2 && toks[idx].len() >= 5 {
+                        return false;
+                    }
+                    true
+                })?;
+                for (l, _) in ended {
+                    let idx = lane_ids.iter().position(|&id| id == l).unwrap();
+                    active[idx] = false;
+                }
+            }
+            // Verify lane 2's rewound `GenEnd` prefix checkpoint is exact by continuing from `p2 + toks[2]`.
+            let mut cont_prompt = p2.clone();
+            cont_prompt.extend_from_slice(&toks[2]);
+            let mut cont = Vec::new();
+            let _ = eng.generate_stream_spec(&s.gpu, Some(&s.toy.sc), &cont_prompt, 8, 7, None, None, &[], &mut |t| {
+                cont.push(t);
+                true
+            })?;
+            Ok((toks, cont))
+        })();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LUNATIC_DECODE_AHEAD", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_DECODE_AHEAD") },
+        }
+        res
+    };
+    let (st_da, cont_da) = run_stop_and_rewind("1")?;
+    let (st_ref, cont_ref) = run_stop_and_rewind("0")?;
+    assert_eq!(st_da, st_ref, "3-lane set_lane_stops + early-sink stop mismatch DA=1 vs DA=0");
+    assert_eq!(cont_da, cont_ref, "3-lane post-need_exact_rewind continuation mismatch DA=1 vs DA=0");
+    Ok(())
+}

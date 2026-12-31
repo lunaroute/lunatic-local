@@ -45,7 +45,7 @@ fn compile_pipe(
     bufs: &[&Buf],
 ) -> Result<Pipe> {
     let q8 = u32::from(kv_q8);
-    let pg = u32::from(kv_paged && !kv_q8);
+    let pg = u32::from(kv_paged);
     let loc = u32::from(is_local);
     let gt = u32::from(gated);
     let bt = u32::from(batched);
@@ -64,16 +64,34 @@ pub(super) struct TargetAttnNax {
     verify_split1: Pipe,        // M=32, SPLITS=4 (SWA) or 8 (Global, tunable) (N=2..32 Tree verify)
     verify_split2: Pipe,        // Reduce for verify_split1
     prefill: Pipe,              // M=32, SPLITS=1 exact online softmax (N=33..256 Causal)
-    prefill_fast: Option<Pipe>, // M=32, SPLITS=1 ATTN_OP=2 lazy-reference fast prefill (N > 256, FP16 KV_PAGED=1)
+    prefill_fast: Option<Pipe>, // M=32, SPLITS=1 ATTN_OP=2 lazy-reference fast prefill (N > 256, KV_PAGED=1)
     decode_splits: u32,
     verify_splits: u32,
     kv_q8: bool,
+    kv_paged: bool,
 }
 
 impl TargetAttnNax {
     pub(super) fn supports_segmented(&self) -> bool {
-        !self.kv_q8
+        !self.kv_q8 || self.kv_paged
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_prefill_fast(
+        gpu: &Gpu,
+        q: &Buf,
+        cache: &Buf,
+        gate: &Buf,
+        out: &Buf,
+        frame: &Buf,
+        kv_q8: bool,
+        kv_paged: bool,
+        is_local: bool,
+    ) -> Result<Pipe> {
+        let direct = [q, cache, gate, out, frame];
+        let op = if kv_paged { 2 } else { 0 };
+        compile_pipe(gpu, op, kv_q8, kv_paged, if kv_paged { is_local } else { false }, 16, 32, 1, true, false, &direct)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         gpu: &Gpu,
@@ -93,14 +111,14 @@ impl TargetAttnNax {
         let direct = [q, cache, gate, out, frame];
         let s1 = [q, cache, p_out, p_stats, frame];
         let s2 = [p_out, p_stats, gate, out, frame];
-        let prefill_fast = if !kv_q8 && kv_paged {
-            Some(compile_pipe(gpu, 2, false, true, is_local, 16, 32, 1, true, false, &direct)?)
+        let prefill_fast = if kv_paged {
+            Some(compile_pipe(gpu, 2, kv_q8, true, is_local, 16, 32, 1, true, false, &direct)?)
         } else {
             None
         };
         // SWA (window=2048) runs faster with exact ATTN_OP=0 (no initial raise or scalar tree loop);
         // Global layers (up to 256K) use lean zero-cross_kv ATTN_OP=3.
-        let verify_op = if !kv_q8 && kv_paged && !is_local { 3 } else { 0 };
+        let verify_op = if kv_paged && !is_local { 3 } else { 0 };
         Ok(Self {
             decode_short: compile_pipe(gpu, 0, kv_q8, kv_paged, false, 16, 16, 1, true, false, &direct)?,
             decode_split1: compile_pipe(gpu, 0, kv_q8, kv_paged, false, 16, 16, decode_splits, true, false, &s1)?,
@@ -112,6 +130,7 @@ impl TargetAttnNax {
             decode_splits,
             verify_splits,
             kv_q8,
+            kv_paged,
         })
     }
 
@@ -127,7 +146,7 @@ impl TargetAttnNax {
         let heads = params[0];
         let kv_heads = params[1];
         if mode == super::AttnMode::Segmented {
-            debug_assert!(!self.kv_q8, "Segmented TargetAttnNax is FP16-KV only");
+            debug_assert!(self.supports_segmented(), "Segmented TargetAttnNax requires FP16 or paged INT8 KV");
             // One token per TG (M=16, SPLITS=1) guarantees exact per-token determinism
             // (BAT = 0.00000000 across segment permutations and bit-identical 2-token decode).
             out.push(Item::Dispatch2(
@@ -164,7 +183,7 @@ impl TargetAttnNax {
                     barrier,
                 ));
             }
-        } else if n <= 32 && mode == super::AttnMode::Causal && !self.kv_q8 {
+        } else if n <= 32 && mode == super::AttnMode::Causal && (!self.kv_q8 || self.kv_paged) {
             // For non-speculative short prompt tails (n <= 32, FP16 KV), use 1 token/TG (SPLITS=1)
             // so `eval_logits` and `eval_logits_batch` (Segmented) execute identical reductions
             // (zero INT8 q4ku rounding divergence across 52 layers).
@@ -268,10 +287,11 @@ pub(super) struct TargetAttnNaxBatch {
     verify_split1: Pipe, // M=32, SPLITS=verify_splits (up to 2 toks/TG per tile, total_rows <= 48)
     verify_split2: Pipe, // Reduce for verify_split1
     verify_direct: Pipe, // M=32, SPLITS=1 (SWA batched tree-verify fast path when num_tiles*kv >= 20)
-    prefill: Pipe,       // M=32, SPLITS=1 (ragged multi-slot Causal prefill, ATTN_OP=2 when FP16 KV_PAGED=1)
+    prefill: Pipe,       // M=32, SPLITS=1 (ragged multi-slot Causal prefill, ATTN_OP=2 when KV_PAGED=1)
     decode_splits: u32,
     verify_splits: u32,
     kv_q8: bool,
+    kv_paged: bool,
 }
 
 impl TargetAttnNaxBatch {
@@ -295,8 +315,8 @@ impl TargetAttnNaxBatch {
         let direct = [q, cache, gate, out, frame, batch_meta];
         let s1 = [q, cache, p_out, p_stats, frame, batch_meta];
         let s2 = [p_out, p_stats, gate, out, frame];
-        let prefill_op = if !kv_q8 && kv_paged { 2 } else { 0 };
-        let verify_op = if !kv_q8 && kv_paged && !is_local { 3 } else { 0 };
+        let prefill_op = if kv_paged { 2 } else { 0 };
+        let verify_op = if kv_paged && !is_local { 3 } else { 0 };
         Ok(Self {
             decode_split1: compile_pipe(gpu, 0, kv_q8, kv_paged, false, 16, 16, decode_splits, true, true, &s1)?,
             decode_split2: compile_pipe(gpu, 1, false, false, false, 16, 16, decode_splits, true, false, &s2)?,
@@ -307,6 +327,7 @@ impl TargetAttnNaxBatch {
             decode_splits,
             verify_splits,
             kv_q8,
+            kv_paged,
         })
     }
 
@@ -349,7 +370,7 @@ impl TargetAttnNaxBatch {
         let is_local = params[3] != 0;
         // For SWA layers (window=2048), once num_tiles * kv_heads >= 20 TGs we already saturate
         // all GPU cores: direct SPLITS=1 avoids 39 Pass-2 reductions & partial DRAM round-trips.
-        if is_local && !self.kv_q8 && num_tiles * kv_heads >= 20 {
+        if is_local && (!self.kv_q8 || self.kv_paged) && num_tiles * kv_heads >= 20 {
             out.push(Item::Dispatch2(
                 &self.verify_direct,
                 bytemuck::cast_slice(params),

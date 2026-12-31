@@ -20,6 +20,7 @@ pub mod qwen4_chat;
 pub mod qwen35_chat;
 pub mod responses;
 pub mod slice;
+pub mod status;
 
 #[cfg(feature = "cuda")]
 fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
@@ -3371,7 +3372,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let nh = model::nemotron_h_gpu::NemotronHGpu::new(
+                let mut nh = model::nemotron_h_gpu::NemotronHGpu::new(
                     &g,
                     &cfg,
                     &sc,
@@ -3379,6 +3380,9 @@ impl Engine {
                     ctx,
                     ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
                 )?;
+                if let Err(e) = nh.restore_kv_snapshot(&gpu) {
+                    eprintln!("NemotronH: kv snapshot restore failed: {e:#}");
+                }
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -3438,7 +3442,9 @@ impl Engine {
                 } else {
                     model::dory2::Dory2Quant::from_lookup(&lookup)?
                 };
-                let mut engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                let mut engine = model::dory2_gpu::Dory2Gpu::new_with_quant_and_spec(
+                    &gpu, &g, &sc, opts, quant, n_draft != 0,
+                )?;
                 if let Err(e) = engine.restore_kv_snapshot(&gpu) {
                     eprintln!("Dory2: kv snapshot restore failed: {e:#}");
                 }
@@ -3505,7 +3511,10 @@ impl Engine {
                 {
                     let hcfg = model::Config::from_gguf(&g)?;
                     anyhow::ensure!(ctx <= hcfg.ctx_len, "Hy-MT3 context exceeds {} tokens", hcfg.ctx_len);
-                    let hy = model::hunyuan_gpu::HunyuanGpu::new(&g, &hcfg, &sc, &gpu, ctx)?;
+                    let mut hy = model::hunyuan_gpu::HunyuanGpu::new(&g, &hcfg, &sc, &gpu, ctx)?;
+                    if let Err(e) = hy.restore_kv_snapshot(&gpu) {
+                        eprintln!("Hy-MT3: kv snapshot restore failed: {e:#}");
+                    }
                     (ModelGraph::Hunyuan(Box::new(hy)), stops)
                 }
             } else if cfg!(target_os = "macos") && arch == "qwen35" {
@@ -3739,10 +3748,11 @@ impl Engine {
                     if let ModelGraph::Dory2(d) = graph {
                         let q = d.quant();
                         let w8 = if d.is_w8a8() { "+w8a8" } else { "" };
+                        let spec = if d.has_loop_drafter() { ", loop-spec q4_1" } else { "" };
                         if q == model::dory2::Dory2Quant::Bf16 {
-                            return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
+                            return format!("{rt} (dory2/per_loop{spec}, {} loops, max {})", d.default_loops(), d.max_loops());
                         }
-                        return format!("{rt} (dory2/per_loop, {}{w8}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
+                        return format!("{rt} (dory2/per_loop, {}{w8}{spec}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
                     }
                     return rt.into();
                 }
@@ -3931,6 +3941,9 @@ impl Engine {
                 ModelGraph::GlimmerVk(gl, df2) => gl.save_kv_snapshot(gpu, df2.as_ref()),
                 ModelGraph::Dory2(d2) => d2.save_kv_snapshot(gpu),
                 ModelGraph::Flint(fl) => fl.save_kv_snapshot(gpu),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(hy) => hy.save_kv_snapshot(gpu),
+                ModelGraph::NemotronH(nh, _) => nh.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
@@ -3998,14 +4011,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { .. } => true,
             #[cfg(feature = "cuda")]
-            Backend::Cuda { graph, .. } => matches!(
-                graph,
-                CudaGraph::Engine(_)
-                    | CudaGraph::Glimmer(_)
-                    | CudaGraph::NemotronH { .. }
-                    | CudaGraph::Hunyuan(_)
-                    | CudaGraph::Dory2(_)
-            ),
+            Backend::Cuda { .. } => true,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -4404,11 +4410,22 @@ impl Engine {
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(gl, _) => {
+                    ModelGraph::GlimmerVk(gl, df2) => {
                         let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
                         mm_cached = gl.reusable_prefix_len_mm(g.as_ref().expect("gguf"), &segs)?;
                         publish_cached_out(cached_out, mm_cached);
-                        gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
+                        // DFlash-2 for a fresh prompt (an image prompt shares only the ~48-token chat
+                        // template with history); a repeated image keeps its image-digest prefix
+                        // cache, which the drafter would have to re-prefill.
+                        let prompt_tokens: usize = segs
+                            .iter()
+                            .map(|s| match s {
+                                model::vision::InputSegment::Text(t) => t.len(),
+                                model::vision::InputSegment::Image(i) => i.n_tokens,
+                            })
+                            .sum();
+                        let draft = if mm_cached * 2 < prompt_tokens { df2.as_mut() } else { None };
+                        gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, draft, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
                     }
                     #[cfg(target_os = "macos")]
                     ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
@@ -4750,6 +4767,15 @@ impl Engine {
             Backend::Cuda { graph, .. } => graph.set_prompt_hints(hints),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
+        }
+    }
+
+    /// Supply stop token IDs for single-lane speculative GPU verification (`Qwen4` `DecodeAhead`).
+    pub fn set_stop_tokens(&mut self, stops: &[u32]) {
+        let _ = stops;
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut self.backend {
+            q4.set_stop_tokens(stops);
         }
     }
 
@@ -5553,7 +5579,7 @@ pub struct QueuedGenReq {
     pub stops: Vec<u32>,
     /// Request-owned compact scores, retained across prefill and decode yields.
     pub scores: Option<logprobs::Capture>,
-    pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    pub tx: status::JobSender,
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
     /// A batch caller: an eval, a replay, a companion side call, anything that is not a person waiting.
@@ -5821,6 +5847,59 @@ fn hunyuan_cuda_translation() -> Result<()> {
     };
     assert_eq!(upto_eos(&again), upto_eos(&cold));
     assert_eq!(hit_again, prefix.len());
+    Ok(())
+}
+
+/// Hy-MT3-1.8B Vulkan `--kv-snapshot` round-trip: save live KV after prefill, reload into a
+/// fresh `Engine`, verify `cached_tokens` and exact logit parity, and ignore corrupt headers.
+#[cfg(all(not(target_os = "macos"), feature = "vulkan"))]
+#[test]
+#[ignore = "set HY_MT3_GGUF to Tencent's Q4_K_M or Q8_0 checkpoint after running lunatic-local sidecar build"]
+fn hunyuan_vulkan_kv_snapshot_round_trip() -> Result<()> {
+    let path = std::env::var("HY_MT3_GGUF")?;
+    let tmp = tempfile::tempdir()?;
+    let snap = tmp.path().join("hy.kv");
+    let mut eng1 = Engine::open(Path::new(&path), 1024)?;
+    let prompt1 = eng1.render_for_model(None, &[("user".into(),
+        "将以下文本翻译成英语,注意只需要输出翻译后的结果,不要额外解释:\n\n今天天气真好。".into())]);
+    let p1 = eng1.tok.encode(&prompt1)?;
+    assert!(p1.len() >= 16);
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&p1[p1.len() - 4..]);
+
+    let in_mem = {
+        let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng1.backend else {
+            panic!("hunyuan-dense must load as ModelGraph::Hunyuan on Vulkan")
+        };
+        let g = g.as_ref().expect("gguf");
+        hy.set_kv_snapshot(Some(snap.clone()), Path::new(&path));
+        let _ = hy.eval_logits(gpu, g, &p1)?;
+        assert!(hy.save_kv_snapshot(gpu)?, "save_kv_snapshot returned false");
+        let (logits, hit) = hy.eval_logits(gpu, g, &p2)?;
+        assert_eq!(hit, p1.len());
+        logits
+    };
+    drop(eng1);
+
+    let mut eng2 = Engine::open(Path::new(&path), 1024)?;
+    {
+        let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng2.backend else {
+            panic!("hunyuan-dense must load as ModelGraph::Hunyuan on Vulkan")
+        };
+        let g = g.as_ref().expect("gguf");
+        hy.set_kv_snapshot(Some(snap.clone()), Path::new(&path));
+        assert!(hy.restore_kv_snapshot(gpu)?, "restore_kv_snapshot returned false");
+        let (restored, hit) = hy.eval_logits(gpu, g, &p2)?;
+        assert_eq!(hit, p1.len());
+        let max_diff = in_mem.iter().zip(&restored).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "Hy-MT3 kv_snapshot max_diff={max_diff}");
+
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        hy.invalidate_cache();
+        assert!(!hy.restore_kv_snapshot(gpu)?, "corrupt snapshot should be ignored");
+    }
     Ok(())
 }
 
@@ -6399,8 +6478,11 @@ fn clear_cancel_flag(eng: &mut Engine) {
 
 /// The engine or the worker is gone, and with it the queue. To its client, a reply that had begun must not look complete.
 fn drop_queue(queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>) {
-    for r in queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..).filter(|r| r.slice.is_some()) {
-        set_gen_error(&r.error_out, CUT_SHORT);
+    for r in queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        r.tx.mark_failed();
+        if r.slice.is_some() {
+            set_gen_error(&r.error_out, CUT_SHORT);
+        }
     }
 }
 
@@ -6484,7 +6566,7 @@ fn drive_batched_slots(
         max_new: usize,
         stops: Vec<u32>,
         error_out: Option<Arc<Mutex<Option<String>>>>,
-        tx: tokio::sync::mpsc::UnboundedSender<u32>,
+        tx: status::JobSender,
     }
     let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
     let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
@@ -7088,6 +7170,7 @@ pub fn drain_generation_queue(
                     Ok(n)
                 })();
                 clear_cancel_flag(&mut eng);
+            eng.set_stop_tokens(&[]);
                 let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
                 eprintln!(
                     "{}",
@@ -7113,6 +7196,7 @@ pub fn drain_generation_queue(
                 continue;
             }
             eng.set_prompt_hints(item.prompt_hints.clone());
+            eng.set_stop_tokens(&item.stops);
             // Decode slices: once this segment has written a slice, step aside for a waiter that can start soon.
             // The tokens written so far join the prompt and the request rejoins the queue (below).
             let slice_q = if can_park && !item.slice.is_some_and(|c| c.hold) { slice_tokens } else { 0 };
@@ -7163,6 +7247,7 @@ pub fn drain_generation_queue(
             #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
             let _ = (may_join, ctx, from_mem_alone);
             clear_cancel_flag(&mut eng);
+            eng.set_stop_tokens(&[]);
             let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
             seg.cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
             // The first segment's report is the request's: later ones find their own reply in the cache.
@@ -7232,7 +7317,7 @@ pub fn drain_generation_queue(
                     sample: Option<(model::sample::SampleCfg, model::sample::Rng)>,
                     stops: Vec<u32>,
                     error_out: Option<Arc<Mutex<Option<String>>>>,
-                    tx: tokio::sync::mpsc::UnboundedSender<u32>,
+                    tx: status::JobSender,
                     cancel: Arc<std::sync::atomic::AtomicBool>,
                 }
                 let slot_ctx_cap = gl.slot_ctx_cap();
@@ -7564,7 +7649,7 @@ pub fn drain_generation_queue(
                 sample: Option<(cuda::CudaSampleCfg, u64)>,
                 stops: Vec<u32>,
                 error_out: Option<Arc<Mutex<Option<String>>>>,
-                tx: tokio::sync::mpsc::UnboundedSender<u32>,
+                tx: status::JobSender,
             }
             let slot_ctx_cap = runner.slot_ctx_cap();
             let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
@@ -7747,7 +7832,7 @@ pub fn drain_generation_queue(
                     }
                     let batch_n = active.len();
                     let mut next_active = Vec::with_capacity(batch_n);
-                    let mut deferred_finals: Vec<(tokio::sync::mpsc::UnboundedSender<u32>, Option<u32>, usize)> = Vec::new();
+                    let mut deferred_finals: Vec<(status::JobSender, Option<u32>, usize)> = Vec::new();
                     for (mut st, toks) in active.into_iter().zip(multi_preds) {
                         let mut valid_toks = Vec::with_capacity(toks.len());
                         let mut done = false;
@@ -7879,6 +7964,7 @@ mod queue_order_tests {
 
     fn req(agent: &str, n: usize) -> (QueuedGenReq, tokio::sync::mpsc::UnboundedReceiver<u32>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::status::JobSender::untracked(tx);
         let r = QueuedGenReq {
             ids: vec![1; n],
             mm: None,

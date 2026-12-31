@@ -547,6 +547,7 @@ impl Lanes {
                         r.finish();
                     }
                     Admission::Lane(lane) => {
+                        q4.set_lane_stops(lane, &r.item.stops);
                         r.lane = lane;
                         self.running.push(r);
                     }
@@ -706,6 +707,7 @@ impl Lanes {
                             r.finish();
                         }
                         Admission::Lane(lane) => {
+                            q4.set_lane_stops(lane, &r.item.stops);
                             r.lane = lane;
                             self.running.push(r);
                         }

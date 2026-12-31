@@ -69,12 +69,20 @@ FBANK = {
     "std_norm": False,
 }
 
-# Milestone D fills the calibrated operating point (see recipes/voice-id/README.md#5-calibration-milestone-d--pending-external-datasets):
-# {"accept_threshold": float, "ambiguity_margin": float, "min_speech_ms": int, "overlap_threshold": float}
-# It stays None until tools/voice_id_reference/eval_voice_id.py runs on LibriSpeech + VoxConverse/AMI;
-# without it, identify / identify_speakers fail closed with `model_uncalibrated` unless the caller
-# supplies BOTH accept_threshold and ambiguity_margin.
-OPERATING_POINT = None
+# Milestone D calibrated operating point (see recipes/voice-id/README.md#6-calibration-milestone-d):
+# Validated on LibriSpeech (dev/test-clean + dev/test-other, 146 speakers, 10,751-10,977 probes)
+# and AMI Meeting Corpus (12 held-out meetings, 47 diarized tracks, N=50 gallery):
+#   - 1:1 EER 0.830% (3-clip centroid) / 1.342% (1-clip)
+#   - Open-set 1:N at N=50: false-ID 0.679% (3-clip, 94.32% recall) / 0.368% (1-clip, 87.72% recall),
+#     0.000% wrong-ID, 95.5% probe coverage
+#   - AMI diarized N=50: 47/47 (100.0%) accuracy (3-clip) / 44/47 (93.6%) (1-clip), 0/47 LOTO false-ID
+# For larger galleries (N >= 100), pass tighter accept_threshold overrides (e.g. 0.55).
+OPERATING_POINT = {
+    "accept_threshold": 0.50,
+    "ambiguity_margin": 0.10,
+    "min_speech_ms": 1000,
+    "overlap_threshold": 0.3,
+}
 
 REQUIRED_TENSORS = [
     "blocks.0.conv.conv.weight",

@@ -1942,6 +1942,7 @@ fn rtxpro6000_96gib_policies() {
 
 /// Real-checkpoint 5-invariant test + Q=8 speedup benchmark for `InklingCuda::eval_logits_batch`.
 /// Run with: `INK_TEST_DIR=models/Inkling-2-Mini cargo test --release --locked --no-default-features --features cuda -p cuda --test kernels_smoke inkling_real_eval_logits_batch_invariants -- --ignored --nocapture`
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore]
 fn inkling_real_eval_logits_batch_invariants() -> Result<()> {

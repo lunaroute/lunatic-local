@@ -173,56 +173,71 @@ def match_embedding(probe, speech_ms, candidates, accept_threshold, ambiguity_ma
 
 def verification_metrics(genuine_scores, impostor_scores, threshold=None):
     """EER (minimum |FAR - FRR| over observed scores) plus FAR/FRR at `threshold` if given."""
-    genuine = [float(s) for s in genuine_scores]
-    impostor = [float(s) for s in impostor_scores]
-    out = {"genuine_trials": len(genuine), "impostor_trials": len(impostor)}
-    if genuine and impostor:
-        best = None
-        for t in sorted(set(genuine) | set(impostor)):
-            far = sum(1 for s in impostor if s >= t) / len(impostor)
-            frr = sum(1 for s in genuine if s < t) / len(genuine)
-            key = (abs(far - frr), far + frr, t)
-            if best is None or key < best[0]:
-                best = (key, t, far, frr)
-        _, t, far, frr = best
+    g = np.sort(np.asarray(genuine_scores, dtype=np.float64))
+    imp = np.sort(np.asarray(impostor_scores, dtype=np.float64))
+    out = {"genuine_trials": int(g.size), "impostor_trials": int(imp.size)}
+    if g.size and imp.size:
+        thresholds = np.unique(np.concatenate([g, imp]))
+        # far = fraction of impostor >= t; frr = fraction of genuine < t
+        fars = (imp.size - np.searchsorted(imp, thresholds, side="left")) / imp.size
+        frrs = np.searchsorted(g, thresholds, side="left") / g.size
+        diffs = np.abs(fars - frrs)
+        sums = fars + frrs
+        best_i = int(np.lexsort((thresholds, sums, diffs))[0])
+        t = float(thresholds[best_i])
+        far = float(fars[best_i])
+        frr = float(frrs[best_i])
         out.update({"eer": (far + frr) / 2.0, "eer_threshold": t, "eer_far": far, "eer_frr": frr})
     else:
         out.update({"eer": None, "eer_threshold": None, "eer_far": None, "eer_frr": None})
-    if threshold is not None and genuine and impostor:
-        out["far"] = sum(1 for s in impostor if s >= threshold) / len(impostor)
-        out["frr"] = sum(1 for s in genuine if s < threshold) / len(genuine)
+    if threshold is not None and g.size and imp.size:
+        out["far"] = float((imp >= threshold).mean())
+        out["frr"] = float((g < threshold).mean())
     else:
         out["far"] = out["frr"] = None
     return out
 
 
-def open_set_metrics(records, accept_threshold, ambiguity_margin, min_speech_ms):
-    """Open-set 1:N recall / wrong-ID / ambiguity / false-ID over precomputed probe records."""
-    usable = [r for r in records if r["speech_ms"] >= min_speech_ms]
-    genuine = [r for r in usable if r["genuine"]]
-    unknown = [r for r in usable if not r["genuine"]]
-    correct = wrong = ambiguous = unknown_matched = 0
-    for r in genuine:
-        outcome, cid = match_from_top(r["top1"], r["top1_id"], r["top2"],
-                                      accept_threshold, ambiguity_margin, r["speech_ms"], min_speech_ms)
-        if outcome == "matched":
-            if cid == r["true_id"]:
-                correct += 1
-            else:
-                wrong += 1
-        elif outcome == "ambiguous":
-            ambiguous += 1
-    for r in unknown:
-        outcome, _cid = match_from_top(r["top1"], r["top1_id"], r["top2"],
-                                       accept_threshold, ambiguity_margin, r["speech_ms"], min_speech_ms)
-        if outcome == "matched":
-            unknown_matched += 1
-    n_genuine = len(genuine)
-    n_unknown = len(unknown)
+def _records_to_arrays(records):
+    n = len(records)
+    return (
+        np.fromiter((r["speech_ms"] for r in records), dtype=np.int64, count=n),
+        np.fromiter((r["top1"] for r in records), dtype=np.float64, count=n),
+        np.fromiter((r["top2"] is not None for r in records), dtype=bool, count=n),
+        np.fromiter((r["top2"] if r["top2"] is not None else -np.inf for r in records),
+                    dtype=np.float64, count=n),
+        np.fromiter((r["genuine"] for r in records), dtype=bool, count=n),
+        np.fromiter((r["top1_id"] == r["true_id"] for r in records), dtype=bool, count=n),
+    )
+
+
+def _open_set_metrics_arrays(arrs, accept_threshold, ambiguity_margin, min_speech_ms):
+    speech, top1, has_top2, top2, genuine, same_id = arrs
+    n = speech.size
+    if n == 0:
+        return {
+            "genuine_probes": 0, "unknown_probes": 0, "insufficient_audio": 0,
+            "correct": 0, "recall": None, "wrong_id_rate": None,
+            "ambiguous_rate": None, "false_id_rate": None,
+        }
+    usable = speech >= min_speech_ms
+    insufficient = int(n - int(usable.sum()))
+    above = usable & (top1 >= accept_threshold)
+    ambig = above & has_top2 & ((top1 - top2) < ambiguity_margin)
+    matched = above & ~ambig
+
+    u_gen = usable & genuine
+    u_unk = usable & ~genuine
+    n_genuine = int(u_gen.sum())
+    n_unknown = int(u_unk.sum())
+    correct = int((matched & u_gen & same_id).sum())
+    wrong = int((matched & u_gen & ~same_id).sum())
+    ambiguous = int((ambig & u_gen).sum())
+    unknown_matched = int((matched & u_unk).sum())
     return {
         "genuine_probes": n_genuine,
         "unknown_probes": n_unknown,
-        "insufficient_audio": len(records) - len(usable),
+        "insufficient_audio": insufficient,
         "correct": correct,
         "recall": correct / n_genuine if n_genuine else None,
         "wrong_id_rate": wrong / n_genuine if n_genuine else None,
@@ -231,30 +246,84 @@ def open_set_metrics(records, accept_threshold, ambiguity_margin, min_speech_ms)
     }
 
 
+def open_set_metrics(records, accept_threshold, ambiguity_margin, min_speech_ms):
+    """Open-set 1:N recall / wrong-ID / ambiguity / false-ID over precomputed probe records."""
+    if not records:
+        return {
+            "genuine_probes": 0, "unknown_probes": 0, "insufficient_audio": 0,
+            "correct": 0, "recall": None, "wrong_id_rate": None,
+            "ambiguous_rate": None, "false_id_rate": None,
+        }
+    return _open_set_metrics_arrays(_records_to_arrays(records),
+                                    accept_threshold, ambiguity_margin, min_speech_ms)
+
+
 def open_set_records(enrolled, probes, size, trials, seed, scoring="centroid", max_probes=None):
     """Precompute `(top1, top1_id, top2)` probe records for gallery size `size` over `trials` subsets."""
     enrolled_ids = list(enrolled)
     gallery_size = min(size, len(enrolled_ids))
     rng = random.Random(seed * 1_000_003 + gallery_size)
     n_trials = 1 if gallery_size >= len(enrolled_ids) else max(1, trials)
+
+    # Precompute unit embeddings once instead of re-normalizing per probe x candidate x trial.
+    probe_units = np.stack([unit(p["embedding"]) for p in probes], axis=0)
+    if scoring == "centroid":
+        cand_mat = {}
+        for cid, embs in enrolled.items():
+            c = candidate_centroid(embs)
+            cand_mat[cid] = c
+    elif scoring == "max_sample":
+        cand_samples = {cid: np.stack([unit(e) for e in embs], axis=0) for cid, embs in enrolled.items()}
+    else:
+        raise ValueError(f"unknown scoring {scoring!r}")
+
     records = []
+    n_probes = len(probes)
     for _ in range(n_trials):
         subset = rng.sample(enrolled_ids, gallery_size)
         subset_set = set(subset)
-        candidates = [(cid, enrolled[cid]) for cid in subset]
-        trial_probes = probes
-        if max_probes is not None and len(probes) > max_probes:
-            trial_probes = rng.sample(probes, max_probes)
-        for probe in trial_probes:
-            ranked = ranked_scores(probe["embedding"], candidates, scoring)
-            top1, top1_id, top2 = ranked_summary(ranked)
+        if max_probes is not None and n_probes > max_probes:
+            p_idx = rng.sample(range(n_probes), max_probes)
+        else:
+            p_idx = list(range(n_probes))
+        P = probe_units[p_idx]  # [M, D]
+        if scoring == "centroid":
+            C = np.zeros((gallery_size, P.shape[1]), dtype=np.float64)
+            zero_mask = np.zeros(gallery_size, dtype=bool)
+            for j, cid in enumerate(subset):
+                if cand_mat[cid] is None:
+                    zero_mask[j] = True
+                else:
+                    C[j] = cand_mat[cid]
+            scores = np.clip(P @ C.T, -1.0, 1.0)
+            if zero_mask.any():
+                scores[:, zero_mask] = -1.0
+        else:
+            scores = np.full((len(p_idx), gallery_size), -1.0, dtype=np.float64)
+            for j, cid in enumerate(subset):
+                s = np.clip(P @ cand_samples[cid].T, -1.0, 1.0)
+                scores[:, j] = np.maximum(s.max(axis=1), -1.0)
+
+        # Stable descending order on score (ties broken by lowest candidate index, matching ranked_scores).
+        top1_j = np.argmax(scores, axis=1)
+        row_arange = np.arange(len(p_idx))
+        top1_vals = scores[row_arange, top1_j]
+        if gallery_size >= 2:
+            masked = scores.copy()
+            masked[row_arange, top1_j] = -np.inf
+            top2_vals = np.max(masked, axis=1)
+        else:
+            top2_vals = None
+
+        for k, pi in enumerate(p_idx):
+            probe = probes[pi]
             records.append({
                 "genuine": probe["speaker"] in subset_set,
                 "true_id": probe["speaker"],
                 "speech_ms": probe["speech_ms"],
-                "top1": top1,
-                "top1_id": top1_id,
-                "top2": top2,
+                "top1": float(top1_vals[k]),
+                "top1_id": subset[int(top1_j[k])],
+                "top2": float(top2_vals[k]) if top2_vals is not None else None,
             })
     return records
 
@@ -283,10 +352,12 @@ def recommend_operating_point(records_by_size, target_far=DEFAULT_TARGET_FAR,
     eval_size = max(local_sizes)
     records = records_by_size[eval_size]
     min_speech_ms = choose_min_speech_ms(records, min_speech_grid, min_coverage)
+    arrs = _records_to_arrays(records) if records else None
     candidates = []
     for accept in accept_grid:
         for margin in margin_grid:
-            m = open_set_metrics(records, accept, margin, min_speech_ms)
+            m = (_open_set_metrics_arrays(arrs, accept, margin, min_speech_ms)
+                 if arrs is not None else open_set_metrics(records, accept, margin, min_speech_ms))
             candidates.append({"accept_threshold": accept, "ambiguity_margin": margin,
                                "min_speech_ms": min_speech_ms, "metrics": m})
     usable = [c for c in candidates if c["metrics"]["false_id_rate"] is not None

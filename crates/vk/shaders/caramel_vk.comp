@@ -1,0 +1,449 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Caramel-2 Vulkan compute kernels (FP32 activations + BF16 weights widened in-kernel, FP32
+// accumulation), a direct port of the Metal engine's op table (`crates/model/src/caramel.metal`).
+// One shader module for every op: `OP` (specialization constant 0) selects the op, constant 1 is
+// the workgroup size. Fixed bindings, every op passes the same 4 buffers:
+//   0: A  — the FP32 activation arena (`float[]`),
+//   1..3: B1/B2/B3 — typeless `uint[]` views of the op's weights / f32 tables / u32 aux buffers
+//         (f32 values via `uintBitsToFloat`, BF16 weights as `uint16` pairs in `B1`).
+// Ops (ids match `COps` in `crates/model/src/caramel_vk/mod.rs`):
+//   0 Linear (F32 x . BF16 W^T: m=1 8-row GEMV + 16-lane subgroup shuffle reduce, else a 32x32
+//     double-buffered BK=32 tile, 128 threads, vec4 weight / vec2 token shared reads; on Intel XMX
+//     `compile_op` swaps this op for `caramel_xmx.comp`), 1 RMSNorm (F32 out), 2 RoPE (rotate-half,
+//     q/k), 3 KV write, 4 causal attention over the KV cache (32-thread workgroup per row x 2 heads,
+//     16 threads per head, subgroup-xor dot, single-pass online softmax), 5 SwiGLU, 6 Add, 7 SiLU,
+//   8 FSQ, 9 flow update, 10 SeqBuild, 11 Concat2, 12 Embed, 13 BuildRows, 14 Concat2Rows,
+//   15 CopyStrided. Vocoder ops 16..20 live in `caramel_voc.comp` (no shared memory).
+// Linear bindings: W4 = the BF16 weight buffer as a vec4 view, X4 = the arena as a vec4 view.
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint OP = 0u;
+layout(constant_id = 1) const uint WG = 256u;
+
+layout(binding = 0) buffer A0 { float A[]; };
+layout(binding = 1) buffer A1 { uint B1[]; };
+layout(binding = 2) buffer A2 { uint B2[]; };
+layout(binding = 3) buffer A3 { uint B3[]; };
+layout(binding = 4) buffer A4 { vec4 W4[]; }; // vec4 view of the f32 weight buffer (vocoder ops)
+layout(binding = 5) buffer A5 { vec4 X4[]; }; // vec4 view of the f32 arena (vocoder ops)
+
+layout(push_constant) uniform PC {
+    uint n0;
+    uint n1;
+    uint n2;
+    uint n3;
+    uint n4;
+    uint n5;
+    uint o0;
+    uint o1;
+    uint o2;
+    uint o3;
+    uint o4;
+    float f0;
+    float f1;
+} p;
+
+// Linear shared tiles: [stage][kk][...]; BK = 32, 32 output rows x 8 tokens (4 token pairs),
+// weights striped by 4-row groups (stride 9), activation token pairs (stride 5).
+shared vec4 shw4[2u * 32u * 9u];
+shared vec2 shx2[2u * 32u * 17u];
+shared float shred[512u];
+shared float shatt[128u];
+
+const float NEG_INF = -3.4028235e38;
+const uint BK = 32u;
+
+float bfw(uint i) {
+    uint w = B1[i >> 1u];
+    return uintBitsToFloat(((i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u)) << 16u);
+}
+float bf16f(uint bits) { return uintBitsToFloat(bits << 16u); }
+float ld1(uint i) { return uintBitsToFloat(B1[i]); }
+float ld2(uint i) { return uintBitsToFloat(B2[i]); }
+void st1(uint i, float v) { B1[i] = floatBitsToUint(v); }
+void st2(uint i, float v) { B2[i] = floatBitsToUint(v); }
+float silu_f(float x) { return x / (1.0 + exp(-x)); }
+
+// One BK = 32 block of a 32-row x 32-token tile into shared `stage` (128-thread workgroup).
+// Weights: thread t owns one (4-row group, 2-column pair) = 2 bf16 per row: 4 uint loads,
+// 2 aligned vec4 shared stores. Activations: thread t owns one (token pair, 4-column quad):
+// 2 vec4 loads, 4 aligned vec2 shared stores.
+void car_tile_load(uint stage, uint k0, uint K, uint N, uint M, uint r_base, uint n_base, uint xs, uint xoff) {
+    uint t = gl_LocalInvocationIndex;
+    uint wg = t >> 4u;        // 0..7 row group
+    uint wc = t & 15u;        // 0..15 -> kk = wc*2, gk = k0 + wc*2
+    uint gk = k0 + wc * 2u;
+    vec4 w0 = vec4(0.0), w1 = vec4(0.0);
+    if (gk + 2u <= K) {
+        uint wi = gk >> 1u;
+        uint r = r_base + wg * 4u;
+        uint kh = K >> 1u;
+        uint a0 = (r + 0u < N) ? B1[(r + 0u) * kh + wi] : 0u;
+        uint a1 = (r + 1u < N) ? B1[(r + 1u) * kh + wi] : 0u;
+        uint a2 = (r + 2u < N) ? B1[(r + 2u) * kh + wi] : 0u;
+        uint a3 = (r + 3u < N) ? B1[(r + 3u) * kh + wi] : 0u;
+        w0 = vec4(bf16f(a0 & 0xFFFFu), bf16f(a1 & 0xFFFFu), bf16f(a2 & 0xFFFFu), bf16f(a3 & 0xFFFFu));
+        w1 = vec4(bf16f(a0 >> 16u), bf16f(a1 >> 16u), bf16f(a2 >> 16u), bf16f(a3 >> 16u));
+    } else if (gk < K) {
+        uint r = r_base + wg * 4u;
+        for (uint q = 0u; q < 4u; ++q) {
+            if (r + q < N) w0[q] = bfw((r + q) * K + gk);
+        }
+    }
+    shw4[stage * 288u + (wc * 2u) * 9u + wg] = w0;
+    shw4[stage * 288u + (wc * 2u + 1u) * 9u + wg] = w1;
+    // activations: pair = t >> 3 (0..15), col = t & 7 (0..7) -> gk = k0 + col*4
+    uint pair = t >> 3u;
+    uint col = t & 7u;
+    uint tok0 = n_base + pair * 2u;
+    uint xk = k0 + col * 4u;
+    vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+    if (tok0 < M) {
+        if (xk + 4u <= K) {
+            x0 = X4[(xoff + tok0 * xs + xk) >> 2u];
+            if (tok0 + 1u < M) x1 = X4[(xoff + (tok0 + 1u) * xs + xk) >> 2u];
+        } else {
+            for (uint j = 0u; j < 4u; ++j) {
+                if (xk + j < K) {
+                    x0[j] = A[xoff + tok0 * xs + xk + j];
+                    if (tok0 + 1u < M) x1[j] = A[xoff + (tok0 + 1u) * xs + xk + j];
+                }
+            }
+        }
+    }
+    uint xb = stage * 544u + pair;
+    for (uint j = 0u; j < 4u; ++j) shx2[xb + (col * 4u + j) * 17u] = vec2(x0[j], x1[j]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    if (OP == 0u) {
+        // ---- Linear: out[M][N] = x[M][K] . W[N][K]^T (+ bias at A[o2], accumulate on n3 bit 1) ----
+        uint K = p.n0, N = p.n1, M = p.n2;
+        bool has_bias = (p.n3 & 1u) != 0u;
+        bool accum = (p.n3 & 2u) != 0u;
+        if (M == 1u) {
+            // 8 output rows per 128-thread workgroup, 16 threads per row; each step reads one
+            // vec4 of BF16 pairs (8 weights) from W4 and two vec4 of activations from X4; the
+            // 16-lane row dot is a subgroup xor reduction.
+            uint lr = t >> 4u;
+            uint lane = t & 15u;
+            uint r0 = gl_WorkGroupID.x * 8u + lr;
+            uint k8 = K & ~7u;
+            float acc = 0.0;
+            if (r0 < N) {
+                uint wrow = r0 * (K >> 1u);
+                for (uint c = lane * 8u; c < k8; c += 128u) {
+                    uvec4 wv = floatBitsToUint(W4[(wrow + (c >> 1u)) >> 2u]);
+                    uint xw = (p.o0 + c) >> 2u;
+                    vec4 xa = X4[xw];
+                    vec4 xb = X4[xw + 1u];
+                    acc += bf16f(wv.x & 0xFFFFu) * xa.x + bf16f(wv.x >> 16u) * xa.y
+                         + bf16f(wv.y & 0xFFFFu) * xa.z + bf16f(wv.y >> 16u) * xa.w
+                         + bf16f(wv.z & 0xFFFFu) * xb.x + bf16f(wv.z >> 16u) * xb.y
+                         + bf16f(wv.w & 0xFFFFu) * xb.z + bf16f(wv.w >> 16u) * xb.w;
+                }
+                for (uint c = k8 + lane; c < K; c += 16u) {
+                    acc += bfw(r0 * K + c) * A[p.o0 + c];
+                }
+            }
+            acc += subgroupShuffleXor(acc, 1u);
+            acc += subgroupShuffleXor(acc, 2u);
+            acc += subgroupShuffleXor(acc, 4u);
+            acc += subgroupShuffleXor(acc, 8u);
+            if (lane == 0u && r0 < N) {
+                float v = acc + (has_bias ? A[p.o2 + r0] : 0.0);
+                uint oi = p.o1 + r0;
+                A[oi] = accum ? A[oi] + v : v;
+            }
+            return;
+        }
+        // Tiled GEMM (WG 128): 32 output rows x 32 tokens, BK = 32 double-buffered, vec4 weight /
+        // vec2 token shared reads, 4 rows x 2 tokens = 8 accumulators per thread; one barrier per
+        // 32-k block (loads for block i + 1 are issued before block i's FMAs).
+        uint r_base = gl_WorkGroupID.x * 32u;
+        uint n_base = gl_WorkGroupID.y * 32u;
+        uint rg = t >> 4u;  // 0..7 -> rows rg*4 .. +3
+        uint tg = t & 15u;  // 0..15 -> tokens tg*2, tg*2+1
+        vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+        uint nblk = (K + BK - 1u) / BK;
+        car_tile_load(0u, 0u, K, N, M, r_base, n_base, p.n4, p.o0);
+        for (uint i = 0u; i < nblk; ++i) {
+            barrier();
+            if (i + 1u < nblk) car_tile_load((i + 1u) & 1u, (i + 1u) * BK, K, N, M, r_base, n_base, p.n4, p.o0);
+            uint bw = (i & 1u) * 288u + rg;
+            uint bx = (i & 1u) * 544u + tg;
+            for (uint kk = 0u; kk < BK; ++kk) {
+                vec4 w = shw4[bw + kk * 9u];
+                vec2 x = shx2[bx + kk * 17u];
+                a0 += w.x * x;
+                a1 += w.y * x;
+                a2 += w.z * x;
+                a3 += w.w * x;
+            }
+        }
+        float accv[8];
+        accv[0] = a0.x; accv[1] = a0.y;
+        accv[2] = a1.x; accv[3] = a1.y;
+        accv[4] = a2.x; accv[5] = a2.y;
+        accv[6] = a3.x; accv[7] = a3.y;
+        for (uint q = 0u; q < 4u; ++q) {
+            uint row = r_base + rg * 4u + q;
+            if (row >= N) continue;
+            float bv = has_bias ? A[p.o2 + row] : 0.0;
+            for (uint j = 0u; j < 2u; ++j) {
+                uint tok = n_base + tg * 2u + j;
+                if (tok >= M) continue;
+                float v = accv[q * 2u + j] + bv;
+                uint oi = p.o1 + tok * p.n5 + row;
+                A[oi] = accum ? A[oi] + v : v;
+            }
+        }
+        return;
+    }
+    if (OP == 1u) {
+        // ---- RMSNorm (F32 out; n3 bit 0: out at o1 instead of in place) ----
+        uint H = p.n0;
+        uint g = gl_WorkGroupID.x;
+        if (g >= p.n2 || t >= 256u) return;
+        uint base = p.o0 + g * H;
+        float ss = 0.0;
+        for (uint i = t; i < H; i += 256u) ss += A[base + i] * A[base + i];
+        shred[t] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s) shred[t] += shred[t + s];
+            barrier();
+        }
+        float inv = inversesqrt(shred[0] / float(H) + p.f0);
+        uint dst_off = ((p.n3 & 1u) != 0u) ? p.o1 : p.o0;
+        uint dbase = dst_off + g * H;
+        for (uint i = t; i < H; i += 256u) A[dbase + i] = A[base + i] * inv * bfw(i);
+        return;
+    }
+    if (OP == 2u) {
+        // ---- RoPE (rotate-half): q [M][2048] at o0, k [M][256] at o1, positions U (B3) ----
+        uint g = gl_WorkGroupID.x;
+        uint m = g / 18u;
+        uint h = g % 18u;
+        if (t >= 64u) return;
+        uint row = B3[p.o2 + m];
+        uint vbase = (h < 16u) ? (p.o0 + m * 2048u + h * 128u) : (p.o1 + m * 256u + (h - 16u) * 128u);
+        float a = A[vbase + t];
+        float b = A[vbase + t + 64u];
+        float cs = ld1(row * 128u + t);
+        float sn = ld2(row * 128u + t);
+        A[vbase + t] = a * cs - b * sn;
+        A[vbase + t + 64u] = b * cs + a * sn;
+        return;
+    }
+    if (OP == 3u) {
+        // ---- KV write: rows [M][256] (A at o0/o1) -> B1[o2], B2[o3] at slot U (B3)[o4] ----
+        uint g = gl_WorkGroupID.x;
+        uint n2 = max(p.n2, 1u);
+        uint blk = (g / n2) * p.n1;
+        uint slot = B3[p.o4 + g];
+        for (uint s = t; s < 256u; s += WG) {
+            st1(p.o2 + blk + slot * 256u + s, A[p.o0 + g * 256u + s]);
+            st2(p.o3 + blk + slot * 256u + s, A[p.o1 + g * 256u + s]);
+        }
+        return;
+    }
+    if (OP == 4u) {
+        // ---- Causal attention over the cache: one 32-thread workgroup per (row, 2 heads) ----
+        // 16 threads per head (sub = t & 15) each own 8 of the 128 head dims; the dot product is a
+        // 16-lane subgroup xor reduction (no shared memory, no barriers) and softmax runs online in
+        // a single pass. Bindings: W4 = K cache (vec4 view), X4 = V cache (vec4 view), A = arena.
+        uint g = gl_WorkGroupID.x;
+        uint m = g >> 3u;
+        uint h = (g & 7u) * 2u + (t >> 4u);
+        uint sub = t & 15u;
+        uint kh = h >> 3u;
+        uint n2 = max(p.n2, 1u);
+        uint blk = (m / n2) * p.n1;
+        uint kc = p.o1 + blk;
+        uint vc = p.o3 + blk;
+        uint n = B3[p.o4 + m] + 1u;
+        float scale = 0.08838834764831845;
+        uint qb = p.o0 + m * 2048u + h * 128u + sub * 8u;
+        vec4 q0 = vec4(A[qb], A[qb + 1u], A[qb + 2u], A[qb + 3u]);
+        vec4 q1 = vec4(A[qb + 4u], A[qb + 5u], A[qb + 6u], A[qb + 7u]);
+        uint kb0 = (kc + kh * 128u + sub * 8u) >> 2u;
+        uint vb0 = (vc + kh * 128u + sub * 8u) >> 2u;
+        float mx = NEG_INF;
+        float l = 0.0;
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint j = 0u; j < n; ++j) {
+            uint k4 = kb0 + j * 64u;
+            vec4 k0 = W4[k4];
+            vec4 k1 = W4[k4 + 1u];
+            float d = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w
+                    + q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w;
+            d += subgroupShuffleXor(d, 1u);
+            d += subgroupShuffleXor(d, 2u);
+            d += subgroupShuffleXor(d, 4u);
+            d += subgroupShuffleXor(d, 8u);
+            float s = d * scale;
+            float e;
+            if (s > mx) {
+                float sc = exp(mx - s);
+                l *= sc;
+                a0 *= sc;
+                a1 *= sc;
+                mx = s;
+                e = 1.0;
+            } else {
+                e = exp(s - mx);
+            }
+            l += e;
+            uint v4 = vb0 + j * 64u;
+            a0 += e * X4[v4];
+            a1 += e * X4[v4 + 1u];
+        }
+        float inv = 1.0 / l;
+        uint ob = p.o2 + m * 2048u + h * 128u + sub * 8u;
+        vec4 o0 = a0 * inv;
+        vec4 o1 = a1 * inv;
+        A[ob + 0u] = o0.x; A[ob + 1u] = o0.y; A[ob + 2u] = o0.z; A[ob + 3u] = o0.w;
+        A[ob + 4u] = o1.x; A[ob + 5u] = o1.y; A[ob + 6u] = o1.z; A[ob + 7u] = o1.w;
+        return;
+    }
+    if (OP == 5u) {
+        // ---- SwiGLU: A[o2] = silu(A[o0]) * A[o1] ----
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0 * p.n1) A[p.o2 + i] = silu_f(A[p.o0 + i]) * A[p.o1 + i];
+        return;
+    }
+    if (OP == 6u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0 * p.n1) A[p.o0 + i] += A[p.o1 + i];
+        return;
+    }
+    if (OP == 7u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0) A[p.o0 + i] = silu_f(A[p.o0 + i]);
+        return;
+    }
+    if (OP == 8u) {
+        // ---- FSQ: bf16(round(tanh(x) * s) / s), round half away from zero like Rust f32::round ----
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0) {
+            float s = p.f0;
+            float z = tanh(A[p.o0 + i]) * s;
+            float r = sign(z) * floor(abs(z) + 0.5);
+            float v = clamp(r / s, -1.0, 1.0);
+            uint u = floatBitsToUint(v);
+            A[p.o0 + i] = uintBitsToFloat((u + 0x7FFFu + ((u >> 16u) & 1u)) & 0xFFFF0000u);
+        }
+        return;
+    }
+    if (OP == 9u) {
+        // ---- Flow update per take: x -= dt * (neg*st + w * (pos - neg*st)) ----
+        uint g = gl_WorkGroupID.x;
+        if (t >= 256u) return;
+        uint xr = p.o0 + g * 256u;
+        uint pr = p.o1 + g * p.n1 + p.n5;
+        uint nr = p.o1 + (p.n0 + g) * p.n1 + p.n5;
+        float pn = A[pr + t] * A[nr + t];
+        float nn = A[nr + t] * A[nr + t];
+        shred[t] = pn;
+        shred[t + 256u] = nn;
+        barrier();
+        if (t == 0u) {
+            float a = 0.0;
+            float b = 0.0;
+            for (uint i = 0u; i < 256u; ++i) {
+                a += shred[i];
+                b += shred[i + 256u];
+            }
+            shred[0] = a / (b + 1e-8);
+        }
+        barrier();
+        uint j = (p.n3 >= 0x80000000u) ? (p.n3 - 0x80000000u) : B1[p.n3];
+        float st = shred[0];
+        float w = A[p.n4 + 2u * j];
+        float dt = A[p.n4 + 2u * j + 1u];
+        float base = A[nr + t] * st;
+        A[xr + t] -= dt * (base + w * (A[pr + t] - base));
+        return;
+    }
+    if (OP == 10u) {
+        // ---- SeqBuild: flow input rows [B][11][H] from mu/t_emb/cond/xp ----
+        uint g = gl_WorkGroupID.x;
+        uint H = p.n1;
+        uint r = g / 11u;
+        uint tok = g % 11u;
+        uint b = (r < p.n0) ? r : r - p.n0;
+        uint d = p.o0 + g * H;
+        for (uint i = t; i < H; i += WG) {
+            float v = 0.0;
+            if (tok < 2u) {
+                if (r < p.n0) v = A[p.o1 + (b * 2u + tok) * H + i];
+            } else if (tok == 2u) {
+                uint j = (p.n3 >= 0x80000000u) ? (p.n3 - 0x80000000u) : B1[p.n3];
+                v = A[p.o2 + j * H + i];
+            } else if (tok < 7u) {
+                v = A[p.o3 + (b * 4u + tok - 3u) * H + i];
+            } else {
+                v = A[p.o4 + (b * 4u + tok - 7u) * H + i];
+            }
+            A[d + i] = v;
+        }
+        return;
+    }
+    if (OP == 11u) {
+        // ---- Concat2: dst [n0+n1][n2] = a (o0) | b (o1) ----
+        uint g = gl_WorkGroupID.x;
+        uint src = (g < p.n0) ? (p.o0 + g * p.n2) : (p.o1 + (g - p.n0) * p.n2);
+        uint d = p.o2 + g * p.n2;
+        for (uint i = t; i < p.n2; i += WG) A[d + i] = A[src + i];
+        return;
+    }
+    if (OP == 12u) {
+        // ---- Embed: A[o0][g][n0] = row U(B2)[o1 + g] of the BF16 table B1 ----
+        uint g = gl_WorkGroupID.x;
+        uint row = B2[p.o1 + g];
+        uint o = p.o0 + g * p.n0;
+        for (uint i = t; i < p.n0; i += WG) A[o + i] = bfw(row * p.n0 + i);
+        return;
+    }
+    if (OP == 13u) {
+        // ---- BuildRows: per-take row build [B][n1][H] ----
+        uint g = gl_WorkGroupID.x;
+        uint b = g / p.n1;
+        uint tok = g % p.n1;
+        uint H = p.n3;
+        uint src = (tok < p.n0) ? (p.o2 + tok * H)
+                                : (p.o3 + (b * (p.n1 - p.n0) + (tok - p.n0)) * H);
+        uint d = p.o0 + g * H;
+        for (uint i = t; i < H; i += WG) A[d + i] = A[src + i];
+        return;
+    }
+    if (OP == 14u) {
+        // ---- Concat2Rows: dst[row][2H] = [a[row] | c[row]] ----
+        uint idx = gl_GlobalInvocationID.x;
+        uint per_row = (p.n1 + 255u) / 256u;
+        uint row = idx / (2u * per_row);
+        if (row >= p.n0) return;
+        uint part = (idx / per_row) % 2u;
+        uint k = (idx % per_row) * 256u;
+        uint src = (part == 0u) ? (p.o0 + row * p.n1) : (p.o1 + row * p.n1);
+        uint d = p.o2 + row * p.n1 * 2u + part * p.n1;
+        for (uint i = k; i < min(k + 256u, p.n1); ++i) A[d + i] = A[src + i];
+        return;
+    }
+    if (OP == 15u) {
+        // ---- CopyStrided: per-take strided copy (n3 bit 31 selects src/dst aux row) ----
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx < p.n0 * p.n1) {
+            uint b = idx / p.n1;
+            uint i = idx % p.n1;
+            uint sel_src = 0u;
+            uint sel_dst = 0u;
+            if (p.n3 < 0x80000000u) sel_src = B1[p.n3];
+            else if (p.n3 < 0xFFFFFFFFu) sel_dst = B1[p.n3 - 0x80000000u];
+            A[p.o0 + (b * p.o2 + sel_dst) * p.n1 + i] = A[p.o1 + (b * p.o3 + sel_src) * p.n1 + i];
+        }
+        return;
+}
+}

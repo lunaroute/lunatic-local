@@ -24,10 +24,11 @@ fn variant(header: &str, engine: Op13Engine) -> Result<(&'static [u8], u32, u32)
         })
     };
     let op = get("OP").ok_or_else(|| anyhow!("dory2 shader header names no OP"))?;
+    let snap = get("SNAP_HIST").unwrap_or(0) != 0;
     Ok(match op {
-        1 => (spv!("op1"), 256, 32),
+        1 => (if snap { spv!("op1_snaphist") } else { spv!("op1") }, 256, 32),
         2 => (spv!("op2"), 128, 32),
-        3 => (spv!("op3"), 64, 32),
+        3 => (if snap { spv!("op3_snaphist") } else { spv!("op3") }, 64, 32),
         4 => (spv!("op4"), 256, 32),
         5 => (spv!("op5"), 256, 32),
         10 => (spv!("op10"), 256, 32),

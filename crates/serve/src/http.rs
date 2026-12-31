@@ -140,15 +140,18 @@ impl SseSender {
     }
 }
 
-/// pre-rendered SSE lines -> streaming response body (marks `cancel = true` immediately when Hyper drops the stream!)
+/// pre-rendered SSE lines -> streaming response body (marks `cancel = true` if Hyper drops the stream before EOF)
 struct SseStream {
     rx: mpsc::Receiver<String>,
     cancel: Arc<AtomicBool>,
+    finished: bool,
 }
 
 impl Drop for SseStream {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        if !self.finished {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -162,7 +165,10 @@ impl futures_core::Stream for SseStream {
             std::task::Poll::Ready(Some(s)) => {
                 std::task::Poll::Ready(Some(Ok(Frame::data(Bytes::from(s)))))
             }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Ready(None) => {
+                self.finished = true;
+                std::task::Poll::Ready(None)
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -178,7 +184,7 @@ fn sse_channel(cancel: Arc<AtomicBool>) -> (SseSender, Response<Body>) {
     let resp = Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        .body(StreamBody::new(SseStream { rx, cancel }).boxed())
+        .body(StreamBody::new(SseStream { rx, cancel, finished: false }).boxed())
         .unwrap();
     (sender, resp)
 }
@@ -206,6 +212,8 @@ struct SrvCtx {
     /// `--default-temperature 0` keeps the previous greedy behaviour.
     default_temperature: f32,
     queue: Mutex<VecDeque<QueuedGenReq>>,
+    /// Server-lifetime request counters, reported by `/status`.
+    status: Arc<crate::status::StatusCounters>,
     worker_active: AtomicBool,
     /// Set if the generation worker unwinds. The engine mutex is poisoned by then and
     /// the server can never recover without a restart, so `/health` must report failure.
@@ -277,6 +285,7 @@ impl SrvCtx {
             default_effort,
             default_temperature,
             queue: Mutex::new(VecDeque::new()),
+            status: Arc::new(crate::status::StatusCounters::default()),
             worker_active: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
@@ -869,6 +878,32 @@ fn health_body(model: &str, vision: bool, started_ms: u128) -> Value {
     json!({ "status": "ok", "model": model, "vision": vision, "started_ms": started_ms })
 }
 
+/// `/status`: server-lifetime counters for queued generation requests (`/v1/completions`,
+/// `/v1/chat/completions`, `/v1/responses`, `/v1/messages`). `decode_tokens` are the tokens sent
+/// after the first in each reply; `decode_wall_ms` is the wall time between the first and the
+/// last token sent (prefill and the first token excluded, as in the `lunatic: done` log line).
+fn status_json(model: &str, started_ms: u128, s: crate::status::StatusSnapshot) -> Value {
+    json!({
+        "status": "ok",
+        "model": model,
+        "started_ms": started_ms,
+        "requests": {
+            "submitted": s.submitted,
+            "completed": s.completed,
+            "cancelled": s.cancelled,
+            "failed": s.failed,
+        },
+        "metrics": {
+            "decode_tokens": s.decode_tokens,
+            "decode_wall_ms": s.decode_wall_ms,
+        },
+    })
+}
+
+fn status_body(ctx: &SrvCtx) -> Value {
+    status_json(&ctx.model_name, ctx.started_ms, ctx.status.snapshot())
+}
+
 fn unhealthy_health_body(model: &str, vision: bool, started_ms: u128) -> Value {
     json!({
         "status": "unhealthy",
@@ -959,6 +994,7 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
                 Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms)))
             }
         }
+        ("GET", "/status") | ("GET", "/v1/status") => Ok(full_json(status_body(&ctx))),
         ("GET", "/v1/models") | ("GET", "/models") => {
             Ok(full_json(format_models_list_from_meta(ctx.model_meta())))
         }
@@ -2361,6 +2397,7 @@ fn enqueue_prepared(
         drop(tx);
         return Ok((job, rx));
     }
+    let tx = crate::status::JobSender::new(tx, ctx.status.clone(), Some(error.clone()), cancel.clone());
     ctx.queue.lock().unwrap().push_back(QueuedGenReq {
         ids: prepared.ids,
         mm: prepared.mm,
@@ -7949,6 +7986,25 @@ pub(crate) mod tests {
             "one placeholder per counted image: {prompt}"
         );
     }
+
+    #[test]
+    fn status_reports_request_outcomes_and_decode_accounting() {
+        let s = crate::status::StatusSnapshot {
+            submitted: 3,
+            completed: 2,
+            cancelled: 1,
+            failed: 0,
+            decode_tokens: 511,
+            decode_wall_ms: 7300,
+        };
+        let v = status_json("m", 1_797_350_000_123, s);
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["model"], "m");
+        assert_eq!(v["started_ms"], 1_797_350_000_123u64);
+        assert_eq!(v["requests"], json!({"submitted": 3, "completed": 2, "cancelled": 1, "failed": 0}));
+        assert_eq!(v["metrics"], json!({"decode_tokens": 511, "decode_wall_ms": 7300}));
+    }
+
 }
 
 #[cfg(test)]

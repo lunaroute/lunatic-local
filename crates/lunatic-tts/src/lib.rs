@@ -320,12 +320,15 @@ enum BackendEngine {
     Cuda(Box<cuda::Qwen3TtsCuda>),
 }
 
-/// The Caramel-2 engine: Metal on Apple Silicon (`gpu` feature), NVIDIA CUDA (`cuda` feature),
-/// or the CPU engine elsewhere / when `load_cpu` was requested.
+/// The Caramel-2 engine: Metal on Apple Silicon (`gpu` feature), Vulkan on Linux `gpu` builds
+/// (AMD RDNA / Intel Arc), NVIDIA CUDA (`cuda` feature), or the CPU engine elsewhere / when
+/// `load_cpu` was requested.
 pub enum CaramelBackend {
     Cpu(Box<model::caramel::cpu::CaramelCpu>),
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     Metal(Box<model::caramel_gpu::CaramelGpu>),
+    #[cfg(all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")))]
+    Vulkan(Box<model::caramel_vk::CaramelVk>),
     #[cfg(feature = "cuda")]
     Cuda(Box<cuda::CaramelCuda>),
 }
@@ -339,6 +342,8 @@ impl CaramelBackend {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::encode(e, text, tone),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Self::Metal(e) => model::caramel_gpu::CaramelGpu::encode(e, text, tone),
+            #[cfg(all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")))]
+            Self::Vulkan(e) => model::caramel_vk::CaramelVk::encode(e, text, tone),
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => e.encode(text, tone),
         }
@@ -348,6 +353,8 @@ impl CaramelBackend {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::generate(e, req),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Self::Metal(e) => model::caramel_gpu::CaramelGpu::generate(e, req),
+            #[cfg(all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")))]
+            Self::Vulkan(e) => model::caramel_vk::CaramelVk::generate(e, req),
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => e.generate(req),
         }
@@ -357,6 +364,8 @@ impl CaramelBackend {
             Self::Cpu(e) => model::caramel::cpu::CaramelCpu::stream(e, req, on_chunk),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Self::Metal(e) => model::caramel_gpu::CaramelGpu::stream(e, req, on_chunk),
+            #[cfg(all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")))]
+            Self::Vulkan(e) => model::caramel_vk::CaramelVk::stream(e, req, on_chunk),
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => e.stream(req, on_chunk),
         }
@@ -407,7 +416,14 @@ impl TtsEngine {
             let engine = cuda::CaramelCuda::load(dir, device)?;
             return Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Cuda(Box::new(engine))) });
         }
-        #[cfg(not(any(all(feature = "gpu", target_os = "macos"), feature = "cuda")))]
+        #[cfg(all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")))]
+        {
+            let _ = device;
+            let gpu = vk::Gpu::new()?;
+            let engine = model::caramel_vk::CaramelVk::load(gpu, dir)?;
+            return Ok(Self { info, tokenizer: tok, inner: BackendEngine::Caramel(CaramelBackend::Vulkan(Box::new(engine))) });
+        }
+        #[cfg(not(any(all(feature = "gpu", target_os = "macos"), all(feature = "gpu", not(target_os = "macos"), not(feature = "cuda")), feature = "cuda")))]
         {
             let _ = device;
             let engine = model::caramel::cpu::CaramelCpu::load(dir)?;

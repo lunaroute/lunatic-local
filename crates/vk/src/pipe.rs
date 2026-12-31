@@ -1039,6 +1039,26 @@ impl Gpu {
         Ok(start.elapsed().as_secs_f64())
     }
 
+    /// Wait for all currently in-flight asynchronous Vulkan submissions to finish.
+    pub fn settle_async(&self) -> Result<()> {
+        let pending_ids: Vec<u64> = {
+            let streams = self.streams.lock().unwrap();
+            streams.slots.iter().filter_map(|s| s.pending.as_ref().map(|p| p.0)).collect()
+        };
+        let mut first_err: Option<anyhow::Error> = None;
+        for id in pending_ids {
+            if let Err(e) = self.wait_cmd(crate::GpuCmdTicket(id)) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {
         unsafe {
             let alloc_info = vk::CommandBufferAllocateInfo::default()

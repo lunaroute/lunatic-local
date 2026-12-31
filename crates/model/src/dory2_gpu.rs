@@ -21,12 +21,15 @@
 
 use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::dory2::{
-    dory2_memory_bytes, gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Quant,
-    Dory2Visit, DORY2_ANCHOR_RING, DORY2_LAST_LOOP_UNSUPPORTED, L2_EPS,
+    dory2_memory_bytes, dory2_memory_bytes_quant, gdp_dims, tensor_f32, Dory2CondTables, Dory2Config, Dory2KvMode,
+    Dory2LayerKind, Dory2Quant, Dory2Visit, DORY2_ANCHOR_RING, DORY2_LAST_LOOP_UNSUPPORTED, L2_EPS,
 };
 pub(crate) use crate::dory2::{build_cond_table, CondOffK, LayerOff};
 pub use crate::dory2::{Dory2Opts, DORY2_DEFAULT_CHUNK};
-use crate::sample::{accept_or_resample_f32, argmax, sample as sample_tok, sample_penalized, PresencePenalty, Rng, SampleCfg};
+use crate::sample::{
+    accept_or_resample_f32, argmax, draw_from_probs, sample as sample_tok, sample_penalized,
+    target_distribution, verify_draft_token_f32, PresencePenalty, Rng, SampleCfg,
+};
 use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use kernels::nemotron_h::{nh_op_push, pipe_nh_attn, pipe_nh_op, PcNhAttn, NH_OP_KV_WRITE};
@@ -209,6 +212,26 @@ impl Dory2Kernels {
         self.bind(gpu, GdpOp::Conv, &[gproj, conv_w, tail, out])
     }
 
+    /// OP 1 with per-token tail history snapshots for speculative verification.
+    pub(crate) fn conv_snap(
+        &self,
+        gpu: &Gpu,
+        gproj: &Buf,
+        conv_w: &Buf,
+        tail: &Buf,
+        out: &Buf,
+        tail_hist: &Buf,
+    ) -> Result<Dory2Op> {
+        let pipe = dory2_pipe(
+            gpu,
+            "#define OP 1\n#define SNAP_HIST 1\n",
+            &[gproj, conv_w, tail, out, tail_hist],
+            std::mem::size_of::<GdpFrame>() as u32,
+            256,
+        )?;
+        Ok(Dory2Op { pipe, op: GdpOp::Conv })
+    }
+
     /// OP 2. L2-normalises every key and query head of `conv` (OP 1's
     /// output) in place, and from `gproj`'s trailing `a` (`val_heads`) and `b`
     /// (`m·val_heads`) columns plus `ssm_a` and `dt_bias` writes `decay = exp(g)`
@@ -232,6 +255,27 @@ impl Dory2Kernels {
     /// (`n × val_heads·val_dim`).
     pub(crate) fn recur(&self, gpu: &Gpu, conv: &Buf, decay: &Buf, beta: &Buf, state: &Buf, o: &Buf) -> Result<Dory2Op> {
         self.bind(gpu, GdpOp::Recur, &[conv, decay, beta, state, o])
+    }
+
+    /// OP 3 with per-token state history snapshots for speculative verification.
+    pub(crate) fn recur_snap(
+        &self,
+        gpu: &Gpu,
+        conv: &Buf,
+        decay: &Buf,
+        beta: &Buf,
+        state: &Buf,
+        o: &Buf,
+        state_hist: &Buf,
+    ) -> Result<Dory2Op> {
+        let pipe = dory2_pipe(
+            gpu,
+            "#define OP 3\n#define SNAP_HIST 1\n",
+            &[conv, decay, beta, state, o, state_hist],
+            std::mem::size_of::<GdpFrame>() as u32,
+            64,
+        )?;
+        Ok(Dory2Op { pipe, op: GdpOp::Recur })
     }
 
     /// OP 4. `out = rmsnorm_groups(o ⊙ silu(z)) ⊙ norm_w`, `key_heads` groups
@@ -278,6 +322,53 @@ impl GdpStateBufs {
         [
             Item::Copy(&self.state, 0, &dst.state, 0, self.state.size),
             Item::Copy(&self.conv_tail, 0, &dst.conv_tail, 0, self.conv_tail.size),
+        ]
+    }
+}
+
+/// Number of per-token GDP history snapshots stored during a verification batch
+/// (`MAX_VERIFY - 1`; the last token's state stays in the live buffer).
+const SPEC_HIST_SLOTS: usize = MAX_VERIFY - 1;
+
+fn gdp_state_pair_bytes(cfg: &Dory2Config) -> (u64, u64) {
+    let state_bytes = (cfg.gdp_val_heads * cfg.gdp_val_dim * cfg.gdp_key_dim * 4) as u64;
+    let tail_bytes = (cfg.gdp_conv_kernel.saturating_sub(1) * cfg.conv_dim() * 4) as u64;
+    (state_bytes, tail_bytes)
+}
+
+fn spec_hist_bytes(cfg: &Dory2Config, max_loops: usize) -> u64 {
+    let (sb, tb) = gdp_state_pair_bytes(cfg);
+    (cfg.gdp_instances(max_loops) as u64) * (SPEC_HIST_SLOTS as u64) * (sb + tb)
+}
+
+fn loop_spec_scratch_bytes(cfg: &Dory2Config, max_loops: usize) -> u64 {
+    let (sb, tb) = gdp_state_pair_bytes(cfg);
+    let per_visit = (SPEC_HIST_SLOTS as u64) * (sb + tb);
+    let total_visits = (cfg.gdp_instances(max_loops) + cfg.gdp_instances(1)) as u64;
+    total_visits * per_visit
+}
+
+/// Per-token DeltaProduct rollback buffers for one visit during speculative verification.
+struct GdpHistBufs {
+    state_hist: Buf,
+    tail_hist: Buf,
+    state_bytes: u64,
+    tail_bytes: u64,
+}
+
+impl GdpHistBufs {
+    fn new(gpu: &Gpu, cfg: &Dory2Config) -> Result<Self> {
+        let (state_bytes, tail_bytes) = gdp_state_pair_bytes(cfg);
+        let state_hist = gpu.alloc(((SPEC_HIST_SLOTS as u64) * state_bytes).max(16))?;
+        let tail_hist = gpu.alloc(((SPEC_HIST_SLOTS as u64) * tail_bytes).max(16))?;
+        Ok(Self { state_hist, tail_hist, state_bytes, tail_bytes })
+    }
+
+    fn restore_slot_items<'a>(&'a self, slot: usize, dst: &'a GdpStateBufs) -> [Item<'a>; 2] {
+        debug_assert!(slot < SPEC_HIST_SLOTS);
+        [
+            Item::Copy(&self.state_hist, slot as u64 * self.state_bytes, &dst.state, 0, self.state_bytes),
+            Item::Copy(&self.tail_hist, slot as u64 * self.tail_bytes, &dst.conv_tail, 0, self.tail_bytes),
         ]
     }
 }
@@ -850,25 +941,29 @@ impl Scratch {
         let vd = hv * c.gdp_val_dim;
         let max_k = d.max(c.adapter_rank).max(c.n_ff).max(qd).max(vd);
         let n_head_max = cap.min(MAX_VERIFY).max(1);
+        // Pad f16 activation inputs to a multiple of MAX_VERIFY so BN=8 MPP verify
+        // dispatches stay on the full static-width path without reading past the buffer.
+        let mm_cap = cap.next_multiple_of(MAX_VERIFY);
+        let head_cap = if cap >= 2 { n_head_max.next_multiple_of(MAX_VERIFY) } else { 1 };
         let f = |len: usize| alloc_f32(gpu, cap * len);
-        let fh = |len: usize| alloc_dec32_pf16(gpu, cap, len);
+        let fh_mm = |len: usize| alloc_dec32_pf16(gpu, mm_cap, len);
         Ok(Self {
             x: f(d)?,
             h_in: f(d)?,
             s: f(d)?,
             y: f(d)?,
-            y16: gpu.alloc((cap * d * 2).max(16) as u64)?,
-            xl: fh(d)?,
+            y16: gpu.alloc((mm_cap * d * 2).max(16) as u64)?,
+            xl: fh_mm(d)?,
             su: f(d)?,
-            ad: fh(c.adapter_rank)?,
-            hbuf: fh(c.n_ff)?,
+            ad: fh_mm(c.adapter_rank)?,
+            hbuf: fh_mm(c.n_ff)?,
             nz_idx: alloc_f32(gpu, c.n_ff)?,
             nz_val: alloc_f32(gpu, c.n_ff)?,
             nz_cnt: alloc_f32(gpu, 4)?,
             q: f(qd)?,
             k: f(kvd)?,
             v: f(kvd)?,
-            att16: gpu.alloc((cap * qd * 2).max(16) as u64)?,
+            att16: gpu.alloc((mm_cap * qd * 2).max(16) as u64)?,
             att32: alloc_f32(gpu, qd)?,
             part_o: alloc_f32(gpu, ATTN_SPLIT_K as usize * qd)?,
             part_ml: alloc_f32(gpu, ATTN_SPLIT_K as usize * c.n_head * 2)?,
@@ -879,11 +974,11 @@ impl Scratch {
             decay: f(hv)?,
             beta: f(m * hv)?,
             o: f(vd)?,
-            pre: fh(vd)?,
-            xq8: gpu.alloc(if alloc_w8a8 { (cap.max(MAX_VERIFY) * max_k).max(16) as u64 } else { 16 })?,
-            xsc: alloc_f32(gpu, if alloc_w8a8 { cap.max(MAX_VERIFY) * (max_k / 32).max(1) } else { 4 })?,
+            pre: fh_mm(vd)?,
+            xq8: gpu.alloc(if alloc_w8a8 { (mm_cap * max_k).max(16) as u64 } else { 16 })?,
+            xsc: alloc_f32(gpu, if alloc_w8a8 { mm_cap * (max_k / 32).max(1) } else { 4 })?,
             hn: alloc_f32(gpu, d)?,
-            hn16: gpu.alloc((n_head_max * d * 2).max(16) as u64)?,
+            hn16: gpu.alloc((head_cap * d * 2).max(16) as u64)?,
             // Read back to the CPU on every step: use HOST_CACHED memory on UMA APUs (RADV WC reads are ~0.25 GB/s).
             logits: gpu.alloc_readback((n_head_max * c.n_vocab * 4).max(16) as u64)?,
         })
@@ -1064,10 +1159,186 @@ pub struct Dory2Gpu {
     w8a8_active: bool,
     /// Pre-recorded `M = 1` decode command buffer for the current `loops`.
     decode_cmd: Option<RecordedCmd>,
-    /// Lazy snapshot buffers for multi-token speculative batch rollback (`BurstEdit`).
+    /// Pre-recorded `M = 1` decode command buffer without head norm / logits projection.
+    decode_no_head_cmd: Option<RecordedCmd>,
+    /// Lazy snapshot buffers for multi-token speculative batch rollback (`BurstEdit` fallback).
     spec_snap: Vec<GdpStateBufs>,
+    /// Lazy per-token GDP history snapshots and bound `SNAP_HIST` pipelines.
+    spec_hist: Vec<GdpHistBufs>,
+    visit_gdp_snap: Vec<Option<VisitGdp>>,
+    /// Optional 1-loop Q4_1 self-speculative drafter.
+    loop_draft: Option<LoopDrafter>,
     spec_gov: SpecGovernor,
     kv_snapshot: Option<(PathBuf, [u64; 3])>,
+}
+
+struct LoopDrafter {
+    engine: Box<Dory2Gpu>,
+    snaps: Vec<Vec<GdpStateBufs>>,
+    logits_buf: Vec<f32>,
+    /// Unbiased geometric-round EWMA of accepted vs verified (`min(accepted + 1, proposed)`) tokens.
+    acc_ewma: f32,
+    chk_ewma: f32,
+    pause_steps: usize,
+}
+
+type DraftItem = (u32, Option<(Vec<u32>, Vec<f32>)>);
+
+impl LoopDrafter {
+    fn new(engine: Box<Dory2Gpu>) -> Self {
+        let n_vocab = engine.cfg.n_vocab;
+        Self {
+            engine,
+            snaps: Vec::with_capacity(SPEC_HIST_SLOTS),
+            logits_buf: vec![0.0; n_vocab],
+            acc_ewma: 9.0,
+            chk_ewma: 10.0,
+            pause_steps: 0,
+        }
+    }
+
+    fn reset_controller(&mut self) {
+        self.acc_ewma = 9.0;
+        self.chk_ewma = 10.0;
+        self.pause_steps = 0;
+    }
+
+    fn choose_k(&mut self, loops: usize, room: usize) -> Option<usize> {
+        if room == 0 {
+            return None;
+        }
+        if self.pause_steps > 0 {
+            self.pause_steps -= 1;
+            if self.pause_steps == 0 {
+                // Re-probe after pausing so acceptance recovery doesn't stall permanently.
+                self.chk_ewma = 6.0;
+                self.acc_ewma = match loops {
+                    2 => 5.1,
+                    3 => 4.6,
+                    _ => 4.4,
+                };
+            }
+            return None;
+        }
+        let p = self.acc_ewma / self.chk_ewma.max(1e-3);
+        let k = if loops >= 4 {
+            if p >= 0.78 {
+                7
+            } else if p >= 0.68 {
+                4
+            } else {
+                self.pause_steps = 6;
+                return None;
+            }
+        } else if loops == 3 {
+            if p >= 0.82 {
+                7
+            } else if p >= 0.74 {
+                4
+            } else {
+                self.pause_steps = 6;
+                return None;
+            }
+        } else if p >= 0.84 {
+            7
+        } else {
+            self.pause_steps = 6;
+            return None;
+        };
+        Some(k.min(room))
+    }
+
+    fn record_round(&mut self, accepted: usize, proposed: usize) {
+        if proposed == 0 {
+            return;
+        }
+        let checked = (accepted + 1).min(proposed) as f32;
+        self.acc_ewma = 0.85 * self.acc_ewma + accepted as f32;
+        self.chk_ewma = 0.85 * self.chk_ewma + checked;
+    }
+
+    fn sync_to_history(&mut self, gpu: &Gpu, target_history: &[u32], hints: &PromptHints) -> Result<()> {
+        if self.engine.history == target_history {
+            return Ok(());
+        }
+        if target_history.len() == self.engine.history.len() + 1 && target_history.starts_with(&self.engine.history) {
+            return self.engine.step_no_logits(gpu, *target_history.last().unwrap());
+        }
+        let anchored = self.engine.history.is_empty();
+        self.engine.set_prompt_hints(hints.clone());
+        let start = self.engine.begin(gpu, target_history, true)?;
+        if start < target_history.len() {
+            self.engine.prefill_from(gpu, target_history, start, anchored, false)?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_slot(&mut self, gpu: &Gpu, slot: usize) -> Result<()> {
+        debug_assert!(slot < SPEC_HIST_SLOTS);
+        while self.snaps.len() <= slot {
+            self.snaps.push(Vec::new());
+        }
+        let visits = self.engine.cfg.gdp_instances(self.engine.loops);
+        while self.snaps[slot].len() < visits {
+            self.snaps[slot].push(GdpStateBufs::new(gpu, &self.engine.cfg)?);
+        }
+        let items: Vec<Item> = self.engine.gdp_states[..visits]
+            .iter()
+            .zip(&self.snaps[slot][..visits])
+            .flat_map(|(live, snap)| live.copy_items(snap))
+            .collect();
+        gpu.run_items(&items, 1)?;
+        Ok(())
+    }
+
+    fn draft_k(
+        &mut self,
+        gpu: &Gpu,
+        cur_tok: u32,
+        k: usize,
+        mut sample: Option<(&SampleCfg, &mut Rng)>,
+    ) -> Result<Vec<DraftItem>> {
+        let mut out = Vec::with_capacity(k);
+        let mut input = cur_tok;
+        for i in 0..k {
+            self.engine.step_into(gpu, input, &mut self.logits_buf)?;
+            let item = match sample.as_mut() {
+                Some((cfg, rng)) if cfg.temp > 0.0 => {
+                    let (q_ids, q_probs) = target_distribution(&self.logits_buf, cfg);
+                    let dtok = if q_ids.is_empty() { 0 } else { draw_from_probs(&q_ids, &q_probs, *rng) };
+                    (dtok, Some((q_ids, q_probs)))
+                }
+                _ => (argmax(&self.logits_buf), None),
+            };
+            let dtok = item.0;
+            out.push(item);
+            if STOP_IDS.contains(&dtok) || i + 1 == k {
+                break;
+            }
+            // Save post-`batch[..=i]` state before advancing the drafter with `dtok`.
+            self.snapshot_slot(gpu, i)?;
+            input = dtok;
+        }
+        Ok(out)
+    }
+
+    fn rollback_to_prefix(&mut self, gpu: &Gpu, target_history: &[u32], step_idx: usize, actual_k: usize) -> Result<()> {
+        debug_assert!(step_idx < actual_k);
+        if step_idx + 1 == actual_k {
+            debug_assert_eq!(self.engine.history, target_history);
+            return Ok(());
+        }
+        let visits = self.engine.cfg.gdp_instances(self.engine.loops);
+        let items: Vec<Item> = self.snaps[step_idx][..visits]
+            .iter()
+            .zip(&self.engine.gdp_states[..visits])
+            .flat_map(|(snap, live)| snap.copy_items(live))
+            .collect();
+        self.engine.history.clear();
+        gpu.run_items(&items, 1)?;
+        self.engine.history.extend_from_slice(target_history);
+        Ok(())
+    }
 }
 
 impl Dory2Gpu {
@@ -1076,6 +1347,17 @@ impl Dory2Gpu {
     }
 
     pub fn new_with_quant(gpu: &Gpu, g: &Gguf, qsc: &Sidecar, opts: Dory2Opts, quant: Dory2Quant) -> Result<Self> {
+        Self::new_with_quant_and_spec(gpu, g, qsc, opts, quant, true)
+    }
+
+    pub fn new_with_quant_and_spec(
+        gpu: &Gpu,
+        g: &Gguf,
+        qsc: &Sidecar,
+        opts: Dory2Opts,
+        quant: Dory2Quant,
+        allow_loop_spec: bool,
+    ) -> Result<Self> {
         let disable_mpp = cfg!(not(target_os = "macos"))
             || std::env::var("LUNATIC_ENABLE_NAX").ok().as_deref() == Some("0");
         let w8a8_override = match std::env::var("LUNATIC_DORY_W8A8").ok().as_deref() {
@@ -1083,7 +1365,7 @@ impl Dory2Gpu {
             Some("1") => Some(true),
             _ => None,
         };
-        Self::new_with_flags(gpu, g, qsc, opts, quant, w8a8_override, disable_mpp)
+        Self::new_with_flags_inner(gpu, g, qsc, opts, quant, w8a8_override, disable_mpp, allow_loop_spec)
     }
 
     #[doc(hidden)]
@@ -1095,6 +1377,20 @@ impl Dory2Gpu {
         quant: Dory2Quant,
         w8a8_override: Option<bool>,
         disable_mpp: bool,
+    ) -> Result<Self> {
+        Self::new_with_flags_inner(gpu, g, qsc, opts, quant, w8a8_override, disable_mpp, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_flags_inner(
+        gpu: &Gpu,
+        g: &Gguf,
+        qsc: &Sidecar,
+        opts: Dory2Opts,
+        quant: Dory2Quant,
+        w8a8_override: Option<bool>,
+        disable_mpp: bool,
+        allow_loop_spec: bool,
     ) -> Result<Self> {
         if opts.kv_mode == Dory2KvMode::LastLoop {
             bail!(DORY2_LAST_LOOP_UNSUPPORTED);
@@ -1437,7 +1733,11 @@ impl Dory2Gpu {
             p_compact_nz,
             w8a8_active: use_w8a8,
             decode_cmd: None,
+            decode_no_head_cmd: None,
             spec_snap: Vec::new(),
+            spec_hist: Vec::new(),
+            visit_gdp_snap: Vec::new(),
+            loop_draft: None,
             spec_gov: SpecGovernor::new(),
             kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
                 .ok()
@@ -1445,8 +1745,50 @@ impl Dory2Gpu {
                 .map(|s| (PathBuf::from(s), d2_kv_snapshot_ident(&g.path))),
         };
         (e.schedule, e.visit_gdp) = e.bind_schedule(gpu, e.loops)?;
-        e.decode_cmd = Some(e.record_decode(gpu)?);
+        e.decode_cmd = Some(e.record_decode(gpu, true)?);
+        e.decode_no_head_cmd = Some(e.record_decode(gpu, false)?);
         e.reset_state(gpu)?;
+        {
+            let auto_loop_spec = allow_loop_spec
+                && std::env::var("LUNATIC_DORY_NO_LOOP_SPEC").ok().as_deref() != Some("1")
+                && quant == Dory2Quant::Bf16
+                && opts.max_loops >= 2
+                && cap >= MAX_VERIFY;
+            if auto_loop_spec {
+                let target_bytes = dory2_memory_bytes(&e.cfg, opts.ctx, opts.max_loops);
+                let draft_bytes = dory2_memory_bytes_quant(&e.cfg, opts.ctx, 1, Dory2Quant::Q4_1);
+                let snap_bytes = loop_spec_scratch_bytes(&e.cfg, opts.max_loops);
+                let headroom = 2u64 << 30;
+                let need = target_bytes
+                    .saturating_add(draft_bytes)
+                    .saturating_add(snap_bytes)
+                    .saturating_add(headroom);
+                if need <= gpu.device_local_heap_bytes() {
+                    let draft_opts = Dory2Opts {
+                        ctx: opts.ctx,
+                        loops: 1,
+                        max_loops: 1,
+                        kv_mode: opts.kv_mode,
+                        chunk: opts.chunk,
+                    };
+                    match Dory2Gpu::new_with_flags_inner(
+                        gpu,
+                        g,
+                        qsc,
+                        draft_opts,
+                        Dory2Quant::Q4_1,
+                        Some(false),
+                        disable_mpp,
+                        false,
+                    ) {
+                        Ok(d) => e.loop_draft = Some(LoopDrafter::new(Box::new(d))),
+                        Err(err) => {
+                            eprintln!("lunatic-local: dory2 q4_1 loop drafter skipped: {err:#}");
+                        }
+                    }
+                }
+            }
+        }
         Ok(e)
     }
 
@@ -1760,9 +2102,9 @@ impl Dory2Gpu {
         Ok((schedule, visit_gdp))
     }
 
-    fn record_decode(&self, gpu: &Gpu) -> Result<RecordedCmd> {
+    fn record_decode(&self, gpu: &Gpu, want_logits: bool) -> Result<RecordedCmd> {
         let mut cmds = Vec::with_capacity(16 * self.schedule.len());
-        self.encode(&mut cmds, 1, true)?;
+        self.encode(&mut cmds, 1, want_logits)?;
         let frame = GdpFrame::new(&self.cfg, 1, false);
         let items: Vec<Item> = cmds
             .iter()
@@ -1773,6 +2115,10 @@ impl Dory2Gpu {
             })
             .collect();
         gpu.record_items(&items)
+    }
+
+    pub fn has_loop_drafter(&self) -> bool {
+        self.loop_draft.is_some()
     }
 
     pub fn loops(&self) -> usize {
@@ -1827,9 +2173,13 @@ impl Dory2Gpu {
         let prev_sched = std::mem::replace(&mut self.schedule, schedule);
         let prev_vgdp = std::mem::replace(&mut self.visit_gdp, visit_gdp);
         self.loops = loops;
-        match self.record_decode(gpu) {
-            Ok(cmd) => self.decode_cmd = Some(cmd),
-            Err(err) => {
+        match (self.record_decode(gpu, true), self.record_decode(gpu, false)) {
+            (Ok(cmd), Ok(no_head)) => {
+                self.decode_cmd = Some(cmd);
+                self.decode_no_head_cmd = Some(no_head);
+                self.visit_gdp_snap.clear();
+            }
+            (Err(err), _) | (_, Err(err)) => {
                 self.loops = prev_loops;
                 self.schedule = prev_sched;
                 self.visit_gdp = prev_vgdp;
@@ -1850,6 +2200,9 @@ impl Dory2Gpu {
             items.extend(st.zero_items());
         }
         gpu.run_items(&items, 1)?;
+        if let Some(ld) = self.loop_draft.as_mut() {
+            ld.engine.reset_state(gpu)?;
+        }
         Ok(())
     }
 
@@ -1936,9 +2289,9 @@ impl Dory2Gpu {
         Ok((emitted, start))
     }
 
-    /// As [`Self::generate_stream`], accelerating code/tool edits and `"prediction"` requests
-    /// via zero-VRAM `ShadowBurstDrafter` + `M <= 8` `BN = 8` MPP / M5 NAX batch verification
-    /// (greedy & `T > 0` Leviathan/Chen rejection sampling; `LUNATIC_NO_BURST=1` opts out).
+    /// As [`Self::generate_stream`], accelerating generation via zero-VRAM `ShadowBurstDrafter`
+    /// (`BurstEdit` / `"prediction"`) and, on Metal with sufficient headroom, a 1-loop `q4_1`
+    /// self-speculative drafter (`LUNATIC_NO_BURST=1` / `LUNATIC_DORY_NO_LOOP_SPEC=1` opt out).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_stream_spec(
         &mut self,
@@ -1950,14 +2303,16 @@ impl Dory2Gpu {
         shadow_views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
-        let burst_on = !sample.is_some_and(|(sc, _)| sc.has_presence_penalty())
+        let has_presence = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
+        let burst_on = !has_presence
             && self.cap >= MAX_VERIFY
             && std::env::var("LUNATIC_NO_BURST").ok().as_deref() != Some("1")
             && (self.quant != Dory2Quant::Q4_1
                 || gpu.has_nax()
                 || prediction_tokens.is_some()
                 || !shadow_views.is_empty());
-        if !burst_on {
+        let loop_spec_on = !has_presence && self.has_loop_drafter() && self.loops >= 2 && self.cap >= MAX_VERIFY;
+        if !burst_on && !loop_spec_on {
             return self.generate_stream(gpu, ids, max_new, sample, sink);
         }
         ensure!(!ids.is_empty(), "empty prompt");
@@ -1973,103 +2328,229 @@ impl Dory2Gpu {
         let mut emitted = 0usize;
         let v = self.cfg.n_vocab;
 
-        loop {
-            let cur_tok = match (sample, rng.as_mut()) {
-                (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(&logits, cfg, r),
-                _ => argmax(&logits),
-            };
-            emitted += 1;
-            if !sink(cur_tok) || STOP_IDS.contains(&cur_tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
-                break;
-            }
+        let mut cur_tok = match (sample, rng.as_mut()) {
+            (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(&logits, cfg, r),
+            _ => argmax(&logits),
+        };
+        emitted += 1;
+        if !sink(cur_tok) || STOP_IDS.contains(&cur_tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
+            return Ok((emitted, start));
+        }
 
-            let pos0 = self.history.len();
-            let room = (self.opts.ctx - pos0 - 1).min(max_new - emitted).min(MAX_VERIFY - 1);
-            let proposal = if room >= 1 {
-                drafter.propose(cur_tok, room).filter(|p| self.spec_gov.allow_spec(p))
-            } else {
-                None
-            };
+        let mut loop_draft = self.loop_draft.take();
+        let loop_spec_allowed = if let Some(ld) = loop_draft.as_mut() {
+            ld.reset_controller();
+            let gen_budget = (max_new - emitted).min(self.opts.ctx.saturating_sub(self.history.len()));
+            let draft_missing = self.history.len().saturating_sub(ld.engine.reusable_prefix_len(&self.history));
+            loop_spec_on
+                && gen_budget > 4
+                && draft_missing <= gen_budget.saturating_mul(8 * (self.loops - 1))
+        } else {
+            false
+        };
+        let use_snap_hist = loop_spec_on
+            || dory2_memory_bytes_quant(&self.cfg, self.opts.ctx, self.opts.max_loops, self.quant)
+                .saturating_add(spec_hist_bytes(&self.cfg, self.opts.max_loops))
+                .saturating_add(512u64 << 20)
+                <= gpu.device_local_heap_bytes();
 
-            let Some(prop) = proposal else {
-                let t0 = std::time::Instant::now();
-                self.step_into(gpu, cur_tok, &mut logits)?;
-                self.spec_gov.record_plain_step(t0.elapsed().as_secs_f64() * 1e3);
-                drafter.push_committed(&[cur_tok]);
-                continue;
-            };
+        let mut burst_cooldown = 0usize;
 
-            let drafts = &prop.tokens;
-            let k = drafts.len();
-            let mut batch = Vec::with_capacity(1 + k);
-            batch.push(cur_tok);
-            batch.extend_from_slice(drafts);
+        let loop_res = (|| -> Result<()> {
+            loop {
+                let pos0 = self.history.len();
+                let room = (self.opts.ctx - pos0 - 1).min(max_new - emitted).min(MAX_VERIFY - 1);
 
-            self.drop_anchors_beyond(pos0);
-            self.snapshot_spec_state(gpu)?;
-            let t0 = std::time::Instant::now();
-            let all_logits = match self.run_verify_raw(gpu, &batch) {
-                Ok(l) => l,
-                Err(e) => {
-                    self.history.clear();
-                    return Err(e);
+                // When loop-spec is active on non-prediction requests, let BurstEdit preempt
+                // only for strong verbatim matches (>= 5 tokens) instead of short coincidences.
+                let min_burst_len = if loop_spec_allowed && prediction_tokens.is_none() { 5 } else { 1 };
+                let burst_prop = if burst_on && room >= 1 {
+                    drafter
+                        .propose(cur_tok, room)
+                        .filter(|p| self.spec_gov.allow_spec(p) && p.tokens.len() >= min_burst_len)
+                } else {
+                    None
+                };
+
+                let loop_drafts = if burst_prop.is_none() && loop_spec_allowed && room >= 1 {
+                    if burst_cooldown > 0 {
+                        burst_cooldown -= 1;
+                        None
+                    } else if let Some(ld) = loop_draft.as_mut() {
+                        if let Some(k) = ld.choose_k(self.loops, room) {
+                            ld.sync_to_history(gpu, &self.history, &self.hints)?;
+                            let d_sample = match (sample, rng.as_mut()) {
+                                (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => Some((cfg, r)),
+                                _ => None,
+                            };
+                            Some(ld.draft_k(gpu, cur_tok, k, d_sample)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let has_spec = burst_prop.is_some() || loop_drafts.as_ref().is_some_and(|d| !d.is_empty());
+
+                if !has_spec {
+                    let t0 = std::time::Instant::now();
+                    self.step_into(gpu, cur_tok, &mut logits)?;
+                    self.spec_gov.record_plain_step(t0.elapsed().as_secs_f64() * 1e3);
+                    drafter.push_committed(&[cur_tok]);
+                    cur_tok = match (sample, rng.as_mut()) {
+                        (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(&logits, cfg, r),
+                        _ => argmax(&logits),
+                    };
+                    emitted += 1;
+                    if !sink(cur_tok) || STOP_IDS.contains(&cur_tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
+                        break;
+                    }
+                    continue;
                 }
-            };
 
-            let mut accepted = 0usize;
-            let mut corr_tok = 0u32;
-            let mut stopped_in_burst = false;
-            for (i, &dtok) in drafts.iter().enumerate() {
-                let row = &all_logits[i * v..(i + 1) * v];
-                let (ok, repl) = match (sample, rng.as_mut()) {
-                    (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => accept_or_resample_f32(row, dtok, cfg, r),
-                    _ => {
-                        let w = argmax(row);
-                        (w == dtok, w)
+                let used_loop_spec = burst_prop.is_none();
+
+                let mut batch = Vec::with_capacity(MAX_VERIFY);
+                batch.push(cur_tok);
+                if let Some(ref prop) = burst_prop {
+                    batch.extend_from_slice(&prop.tokens);
+                } else if let Some(ref ld_toks) = loop_drafts {
+                    for &(dt, _) in ld_toks {
+                        batch.push(dt);
+                    }
+                }
+                let actual_k = batch.len() - 1;
+
+                self.drop_anchors_beyond(pos0);
+                let t0 = std::time::Instant::now();
+                let all_logits = if use_snap_hist {
+                    match self.run_verify_raw_snap(gpu, &batch) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            self.history.clear();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    self.snapshot_spec_state(gpu)?;
+                    match self.run_verify_raw(gpu, &batch) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            self.history.clear();
+                            return Err(e);
+                        }
                     }
                 };
-                if !ok {
-                    corr_tok = repl;
-                    break;
-                }
-                accepted += 1;
-                emitted += 1;
-                if !sink(dtok) || STOP_IDS.contains(&dtok) || emitted >= max_new || (pos0 + i + 1) >= self.opts.ctx {
-                    // `dtok` (`batch[i + 1]`) is the final emitted token; keep `batch[..=i]` in the lane.
-                    self.restore_spec_state(gpu)?;
-                    self.feed(gpu, &batch[..=i], &[], false)?;
-                    stopped_in_burst = true;
-                    break;
-                }
-            }
-            if stopped_in_burst {
-                break;
-            }
 
-            let step_ms = t0.elapsed().as_secs_f64() * 1e3;
-            self.spec_gov.record_spec_step(step_ms, 1 + accepted);
-
-            if accepted == k {
-                self.history.extend_from_slice(&batch);
-                logits.copy_from_slice(&all_logits[k * v..(k + 1) * v]);
-                drafter.record_outcome(&prop, k, argmax(&logits));
-                drafter.push_committed(&batch);
-            } else {
-                self.restore_spec_state(gpu)?;
-                drafter.record_outcome(&prop, accepted, corr_tok);
-                drafter.push_committed(&batch[..=accepted]);
-                emitted += 1;
-                if !sink(corr_tok) || STOP_IDS.contains(&corr_tok) || emitted >= max_new || (pos0 + accepted + 1) >= self.opts.ctx {
-                    self.feed(gpu, &batch[..=accepted], &[], false)?;
+                let mut accepted = 0usize;
+                let mut corr_tok = 0u32;
+                let mut stopped_in_burst = false;
+                for i in 0..actual_k {
+                    let dtok = batch[i + 1];
+                    let row = &all_logits[i * v..(i + 1) * v];
+                    let (ok, repl) = match (sample, rng.as_mut()) {
+                        (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => {
+                            if used_loop_spec {
+                                let q = loop_drafts.as_ref().unwrap()[i].1.as_ref().unwrap();
+                                verify_draft_token_f32(row, dtok, &q.0, &q.1, cfg, r)
+                            } else {
+                                accept_or_resample_f32(row, dtok, cfg, r)
+                            }
+                        }
+                        _ => {
+                            let w = argmax(row);
+                            (w == dtok, w)
+                        }
+                    };
+                    if !ok {
+                        corr_tok = repl;
+                        break;
+                    }
+                    accepted += 1;
+                    emitted += 1;
+                    if !sink(dtok) || STOP_IDS.contains(&dtok) || emitted >= max_new || (pos0 + i + 1) >= self.opts.ctx {
+                        // `dtok` (`batch[i + 1]`) is the final emitted token; keep `batch[..=i]` in the lane.
+                        if use_snap_hist {
+                            self.restore_spec_hist(gpu, i, &batch[..=i])?;
+                        } else {
+                            self.restore_spec_state(gpu)?;
+                            self.feed(gpu, &batch[..=i], &[], false)?;
+                        }
+                        if used_loop_spec {
+                            if let Some(ld) = loop_draft.as_mut() {
+                                ld.rollback_to_prefix(gpu, &self.history, i, actual_k)?;
+                            }
+                        }
+                        stopped_in_burst = true;
+                        break;
+                    }
+                }
+                if stopped_in_burst {
                     break;
                 }
-                let mut advance = Vec::with_capacity(accepted + 2);
-                advance.extend_from_slice(&batch[..=accepted]);
-                advance.push(corr_tok);
-                drafter.push_committed(&[corr_tok]);
-                logits = self.feed(gpu, &advance, &[], true)?.context("spec replay produced no logits")?;
+
+                let step_ms = t0.elapsed().as_secs_f64() * 1e3;
+                if burst_prop.is_some() {
+                    self.spec_gov.record_spec_step(step_ms, 1 + accepted);
+                    if accepted >= 4 {
+                        burst_cooldown = 1;
+                    }
+                }
+
+                if accepted == actual_k {
+                    self.history.extend_from_slice(&batch);
+                    if used_loop_spec {
+                        if let Some(ld) = loop_draft.as_mut() {
+                            ld.record_round(actual_k, actual_k);
+                        }
+                    }
+                    let bonus_row = &all_logits[actual_k * v..(actual_k + 1) * v];
+                    let bonus_tok = match (sample, rng.as_mut()) {
+                        (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => sample_tok(bonus_row, cfg, r),
+                        _ => argmax(bonus_row),
+                    };
+                    if let Some(ref prop) = burst_prop {
+                        drafter.record_outcome(prop, actual_k, bonus_tok);
+                    }
+                    drafter.push_committed(&batch);
+                    emitted += 1;
+                    if !sink(bonus_tok) || STOP_IDS.contains(&bonus_tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
+                        break;
+                    }
+                    cur_tok = bonus_tok;
+                } else {
+                    if use_snap_hist {
+                        self.restore_spec_hist(gpu, accepted, &batch[..=accepted])?;
+                    } else {
+                        self.restore_spec_state(gpu)?;
+                        self.feed(gpu, &batch[..=accepted], &[], false)?;
+                    }
+                    if used_loop_spec {
+                        if let Some(ld) = loop_draft.as_mut() {
+                            ld.rollback_to_prefix(gpu, &self.history, accepted, actual_k)?;
+                            ld.record_round(accepted, actual_k);
+                        }
+                    }
+                    if let Some(ref prop) = burst_prop {
+                        drafter.record_outcome(prop, accepted, corr_tok);
+                    }
+                    drafter.push_committed(&batch[..=accepted]);
+                    emitted += 1;
+                    if !sink(corr_tok) || STOP_IDS.contains(&corr_tok) || emitted >= max_new || self.history.len() >= self.opts.ctx {
+                        break;
+                    }
+                    cur_tok = corr_tok;
+                }
             }
-        }
+            Ok(())
+        })();
+
+        self.loop_draft = loop_draft;
+        loop_res?;
         Ok((emitted, start))
     }
 
@@ -2098,7 +2579,80 @@ impl Dory2Gpu {
         Ok(())
     }
 
+    /// Lazily allocate per-token GDP history snapshots and bind `SNAP_HIST` pipelines.
+    fn ensure_spec_hist(&mut self, gpu: &Gpu) -> Result<()> {
+        let visits = self.cfg.gdp_instances(self.loops);
+        while self.spec_hist.len() < visits {
+            self.spec_hist.push(GdpHistBufs::new(gpu, &self.cfg)?);
+        }
+        let need_bind = self.visit_gdp_snap.len() != self.gdp_states.len()
+            || self.schedule.iter().any(|v| {
+                matches!(self.layers[v.layer].mixer, MixerG::Gdp(_)) && self.visit_gdp_snap[v.slot].is_none()
+            });
+        if need_bind {
+            let mut vgdp: Vec<Option<VisitGdp>> = (0..self.gdp_states.len()).map(|_| None).collect();
+            for v in &self.schedule {
+                if let MixerG::Gdp(w) = &self.layers[v.layer].mixer {
+                    let st = &self.gdp_states[v.slot];
+                    let sh = &self.spec_hist[v.slot];
+                    let sc = &self.sc;
+                    vgdp[v.slot] = Some(VisitGdp {
+                        conv: self.kernels.conv_snap(gpu, &sc.gproj, &w.conv_w, &st.conv_tail, &sc.conv, &sh.tail_hist)?,
+                        recur: self.kernels.recur_snap(gpu, &sc.conv, &sc.decay, &sc.beta, &st.state, &sc.o, &sh.state_hist)?,
+                    });
+                }
+            }
+            self.visit_gdp_snap = vgdp;
+        }
+        Ok(())
+    }
+
+    fn restore_spec_hist(&mut self, gpu: &Gpu, slot: usize, add_tokens: &[u32]) -> Result<()> {
+        ensure!(slot < SPEC_HIST_SLOTS, "GDP history slot {slot} out of range 0..{SPEC_HIST_SLOTS}");
+        let visits = self.cfg.gdp_instances(self.loops);
+        let items: Vec<Item> = self.spec_hist[..visits]
+            .iter()
+            .zip(&self.gdp_states[..visits])
+            .flat_map(|(hist, live)| hist.restore_slot_items(slot, live))
+            .collect();
+        let mut next_hist = std::mem::take(&mut self.history);
+        gpu.run_items(&items, 1)?;
+        next_hist.extend_from_slice(add_tokens);
+        self.history = next_hist;
+        Ok(())
+    }
+
+    /// Run a `2..=MAX_VERIFY` verification batch while saving per-token GDP snapshots
+    /// into `self.spec_hist[0..ids.len()-1]`, without modifying `self.history`.
+    fn run_verify_raw_snap(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
+        self.ensure_spec_hist(gpu)?;
+        let n = ids.len();
+        ensure!((2..=MAX_VERIFY).contains(&n) && n <= self.cap, "verify batch {n} outside 2..={}", self.cap.min(MAX_VERIFY));
+        self.check_ids(ids)?;
+        let pos0 = self.history.len() as u32;
+        gpu.write_buf(&self.sc.x, bytemuck::cast_slice(&self.embed(ids)))?;
+        gpu.write_buf(&self.sc.frame, bytemuck::cast_slice(&[pos0, 0, 0, 0]))?;
+        let seg = [0u32, n as u32, 0, pos0, pos0, pos0 + n as u32, pos0, 0];
+        gpu.write_buf(&self.sc.segs, bytemuck::cast_slice(&seg))?;
+        let mut cmds = Vec::with_capacity(16 * self.schedule.len());
+        self.encode_rows(&mut cmds, n, n, true)?;
+        let frame = GdpFrame::new(&self.cfg, n, true);
+        let items: Vec<Item> = cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::D(p, push, gx, gy, gz, bar) => Item::Dispatch3(p, push, *gx, *gy, *gz, *bar),
+                Cmd::Gdp(op) => op.item(&frame),
+                Cmd::Copy(src, dst, len) => Item::Copy(src, 0, dst, 0, *len),
+            })
+            .collect();
+        run_batch(gpu, &items, n)?;
+        let mut logits = vec![0f32; n * self.cfg.n_vocab];
+        gpu.read_buf_at(&self.sc.logits, 0, bytemuck::cast_slice_mut(&mut logits))?;
+        Ok(logits)
+    }
+
     /// Run a `2..=MAX_VERIFY` verification batch without modifying `self.history`, returning all `m * n_vocab` logits.
+    #[allow(dead_code)]
     fn run_verify_raw(&self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
         let n = ids.len();
         ensure!((2..=MAX_VERIFY).contains(&n) && n <= self.cap, "verify batch {n} outside 2..={}", self.cap.min(MAX_VERIFY));
@@ -2109,7 +2663,7 @@ impl Dory2Gpu {
         let seg = [0u32, n as u32, 0, pos0, pos0, pos0 + n as u32, pos0, 0];
         gpu.write_buf(&self.sc.segs, bytemuck::cast_slice(&seg))?;
         let mut cmds = Vec::with_capacity(16 * self.schedule.len());
-        self.encode_rows(&mut cmds, n, n)?;
+        self.encode_rows(&mut cmds, n, n, false)?;
         let frame = GdpFrame::new(&self.cfg, n, true);
         let items: Vec<Item> = cmds
             .iter()
@@ -2420,6 +2974,24 @@ impl Dory2Gpu {
         Ok(())
     }
 
+    fn step_no_logits(&mut self, gpu: &Gpu, tok: u32) -> Result<()> {
+        self.check_ids(&[tok])?;
+        self.drop_anchors_beyond(self.history.len());
+        let pos0 = self.history.len() as u32;
+        let r = (|| -> Result<()> {
+            gpu.write_buf(&self.sc.x, bytemuck::cast_slice(&self.embed(&[tok])))?;
+            gpu.write_buf(&self.sc.frame, bytemuck::cast_slice(&[pos0, 0, 0, 0]))?;
+            let rec = self.decode_no_head_cmd.as_ref().context("decode no-head graph not recorded")?;
+            gpu.submit_recorded(rec)?;
+            Ok(())
+        })();
+        match &r {
+            Ok(()) => self.history.push(tok),
+            Err(_) => self.history.clear(),
+        }
+        r
+    }
+
     fn check_ids(&self, ids: &[u32]) -> Result<()> {
         self.check_vocab(ids)?;
         ensure!(
@@ -2600,10 +3172,10 @@ impl Dory2Gpu {
 
     /// The whole forward for a batch of `n` tokens, in the design doc's order.
     fn encode<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, want_logits: bool) -> Result<()> {
-        self.encode_rows(cmds, n, usize::from(want_logits))
+        self.encode_rows(cmds, n, usize::from(want_logits), false)
     }
 
-    fn encode_rows<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, logit_rows: usize) -> Result<()> {
+    fn encode_rows<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, n: usize, logit_rows: usize, record_hist: bool) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
         // Outputs feeding the batched multiply are clamped to the f16 range;
@@ -2614,7 +3186,7 @@ impl Dory2Gpu {
         let bytes = (n * d * 4) as u64;
 
         for _ in 0..c.n_input {
-            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp)?;
+            self.encode_layer(cmds, *visits.next().unwrap(), None, n, clamp, record_hist)?;
         }
         cmds.push(Cmd::Copy(&self.sc.x, &self.sc.h_in, bytes));
         cmds.push(Cmd::Copy(&self.sc.x, &self.sc.s, bytes));
@@ -2635,7 +3207,7 @@ impl Dory2Gpu {
             };
             Self::row_op(cmds, &self.p_entry, push);
             for lc in &lo.layers {
-                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp)?;
+                self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp, record_hist)?;
             }
             self.mat(cmds, &self.state_update, n, 0, 0);
             let prior = if k == 0 { 1.0 } else { 0.0 };
@@ -2643,7 +3215,7 @@ impl Dory2Gpu {
         }
         cmds.push(Cmd::Copy(&self.sc.s, &self.sc.x, bytes));
         for lc in &ck.output {
-            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp)?;
+            self.encode_layer(cmds, *visits.next().unwrap(), Some(lc), n, clamp, record_hist)?;
         }
         debug_assert!(visits.next().is_none());
         if logit_rows == 1 {
@@ -2668,6 +3240,7 @@ impl Dory2Gpu {
         cond: Option<&LayerOff>,
         n: usize,
         clamp: u32,
+        record_hist: bool,
     ) -> Result<()> {
         let c = &self.cfg;
         let d = c.n_embd;
@@ -2718,7 +3291,12 @@ impl Dory2Gpu {
             }
             MixerG::Gdp(w) => {
                 self.mat(cmds, &w.proj, n, 0, 0);
-                let vg = self.visit_gdp.get(visit.slot).and_then(Option::as_ref).with_context(|| {
+                let vg = if record_hist {
+                    self.visit_gdp_snap.get(visit.slot).and_then(Option::as_ref)
+                } else {
+                    self.visit_gdp.get(visit.slot).and_then(Option::as_ref)
+                };
+                let vg = vg.with_context(|| {
                     let (slot, layer) = (visit.slot, visit.layer);
                     format!("DeltaProduct visit {slot} (layer {layer}) has no bound ops at {} loops", self.loops)
                 })?;
@@ -3012,6 +3590,92 @@ mod kernel_tests {
         let d = max_abs_diff("state", &second.0, &state).max(max_abs_diff("conv_tail", &second.1, &tail));
         println!("snapshot_restores: max abs diff vs CPU after 5 tokens {d:e}");
         assert!(d <= TOL, "snapshot_restores: diff vs CPU {d}");
+    }
+
+    /// Verify that `SNAP_HIST` slots `0..7` from a single 8-token `OP 1` + `OP 3` dispatch are
+    /// bit-identical to running prefixes of length `1..8`, on both toy (`dk=8, dv=4`) and real
+    /// (`dk=64, dv=32, hv=96`) DeltaProduct shapes.
+    #[test]
+    fn gdp_snap_hist_matches_prefix_bit_for_bit() {
+        let Some(gpu) = maybe_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (toy, toy_w) = toy_cfg_and_weights(dir.path());
+        let mut rng = Rng(99);
+        let (real, real_w) = real_cfg_and_weights(&toy, &mut rng);
+        let k = Dory2Kernels::new(&gpu).unwrap();
+
+        for (label, cfg, w, is_toy) in [("toy", &toy, &toy_w, true), ("real", &real, &real_w, false)] {
+            let n = MAX_VERIFY;
+            let (s_len, t_len) = state_lens(cfg);
+            let init_state = rng.vec(s_len, 0.3);
+            let init_tail = rng.vec(t_len, 1.0);
+            let proj: Vec<GdpProjF32> = (0..n)
+                .map(|_| if is_toy { cpu_gdp_project(w, &rng.vec(cfg.n_embd, 1.0)) } else { random_proj(cfg, &mut rng) })
+                .collect();
+
+            let mut gproj_v = Vec::with_capacity(n * gdp_proj_stride(cfg));
+            for p in &proj {
+                gproj_v.extend_from_slice(&p.v);
+                gproj_v.extend_from_slice(&p.k);
+                gproj_v.extend_from_slice(&p.q);
+                gproj_v.extend_from_slice(&p.z);
+                gproj_v.extend_from_slice(&p.a);
+                gproj_v.extend_from_slice(&p.b);
+            }
+            let hv = cfg.gdp_val_heads;
+            let vd = hv * cfg.gdp_val_dim;
+            let m = cfg.gdp_householder;
+            let gproj = upload(&gpu, &gproj_v);
+            let conv_w = upload(&gpu, &w.conv);
+            let ssm_a = upload(&gpu, &w.ssm_a);
+            let dt_bias = upload(&gpu, &w.dt_bias);
+            let norm_w = upload(&gpu, &w.norm);
+
+            let live_snap = GdpStateBufs::new(&gpu, cfg).unwrap();
+            let hist = GdpHistBufs::new(&gpu, cfg).unwrap();
+            gpu.write_buf(&live_snap.state, bytemuck::cast_slice(&init_state)).unwrap();
+            gpu.write_buf(&live_snap.conv_tail, bytemuck::cast_slice(&init_tail)).unwrap();
+            let conv = nan_buf(&gpu, n * cfg.conv_dim());
+            let decay = nan_buf(&gpu, n * hv);
+            let beta = nan_buf(&gpu, n * m * hv);
+            let o = nan_buf(&gpu, n * vd);
+            let out = nan_buf(&gpu, n * vd);
+            let ops_snap = vec![
+                k.conv_snap(&gpu, &gproj, &conv_w, &live_snap.conv_tail, &conv, &hist.tail_hist).unwrap(),
+                k.prep(&gpu, &conv, &gproj, &ssm_a, &dt_bias, &decay, &beta).unwrap(),
+                k.recur_snap(&gpu, &conv, &decay, &beta, &live_snap.state, &o, &hist.state_hist).unwrap(),
+                k.gate_norm(&gpu, &o, &gproj, &norm_w, &out).unwrap(),
+            ];
+            let frame_n = GdpFrame::new(cfg, n, false);
+            let items_snap: Vec<Item> = ops_snap.iter().map(|op| op.item(&frame_n)).collect();
+            gpu.run_items(&items_snap, 1).unwrap();
+
+            for slot in 0..SPEC_HIST_SLOTS {
+                let len = slot + 1;
+                let restored = GdpStateBufs::new(&gpu, cfg).unwrap();
+                gpu.run_items(&hist.restore_slot_items(slot, &restored), 1).unwrap();
+
+                let ref_st = GdpStateBufs::new(&gpu, cfg).unwrap();
+                gpu.write_buf(&ref_st.state, bytemuck::cast_slice(&init_state)).unwrap();
+                gpu.write_buf(&ref_st.conv_tail, bytemuck::cast_slice(&init_tail)).unwrap();
+                let r_ref = rig(&gpu, &k, cfg, w, &proj[..len], &ref_st);
+                r_ref.run(&gpu);
+
+                assert_eq!(
+                    read(&gpu, &restored.state, s_len),
+                    read(&gpu, &ref_st.state, s_len),
+                    "{label}: slot {slot} state mismatch vs {len}-token run"
+                );
+                assert_eq!(
+                    read(&gpu, &restored.conv_tail, t_len),
+                    read(&gpu, &ref_st.conv_tail, t_len),
+                    "{label}: slot {slot} conv_tail mismatch vs {len}-token run"
+                );
+            }
+        }
     }
 
     /// On Intel Xe2/Xe3 XMX (`f16_m == 8`), verify OP 13 across all three weight formats (`BF16`,

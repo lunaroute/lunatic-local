@@ -994,3 +994,139 @@ fn speculative_burst_edit_matches_plain_decode_on_hit_and_partial_reject() {
     assert_eq!(e_part.reusable_prefix_len(&follow), ids.len() + want.len() - 1);
 }
 
+#[test]
+fn loop_spec_greedy_parity_across_loops_and_followup_turn() {
+    use model::dory2::Dory2Quant;
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let ids = prompt();
+
+    // `allow_loop_spec = false` cleanly disables the drafter.
+    let e_off = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, opts(2, 4, 32), Dory2Quant::Bf16, false).unwrap();
+    assert!(!e_off.has_loop_drafter(), "allow_loop_spec=false must disable loop drafter");
+
+    for loops in [2usize, 3, 4] {
+        let mut e_ref = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, opts(loops, 4, 32), Dory2Quant::Bf16, false).unwrap();
+        let (want, _) = generate(&mut e_ref, &gpu, &ids, 20, None);
+        assert_eq!(want.len(), 20);
+
+        let mut e_spec = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, opts(loops, 4, 32), Dory2Quant::Bf16, true).unwrap();
+        assert!(e_spec.has_loop_drafter(), "loop drafter should auto-enable on toy BF16 loops={loops}");
+        let mut got = Vec::new();
+        let (n_got, _) = e_spec
+            .generate_stream_spec(&gpu, &ids, 20, None, None, &[], &mut |tok| {
+                got.push(tok);
+                true
+            })
+            .unwrap();
+        assert_eq!(n_got, 20);
+        assert_eq!(got, want, "loops={loops}: loop-spec greedy diverged from plain decode");
+        assert_eq!(e_spec.n_tokens(), ids.len() + want.len() - 1);
+
+        // Next-turn continuation must reuse the lane history and produce matching logits!
+        let follow = cat(&cat(&ids, &want), &[25, 26]);
+        let (l_ref, r_ref) = e_ref.eval_logits(&gpu, &follow).unwrap();
+        let (l_spec, r_spec) = e_spec.eval_logits(&gpu, &follow).unwrap();
+        assert_eq!(r_spec, r_ref, "loops={loops}: follow-up reuse mismatch");
+        let diff = max_abs_diff(&l_ref, &l_spec);
+        assert!(diff < 0.05, "loops={loops}: follow-up logit diff {diff:e} too large");
+    }
+}
+
+#[test]
+fn loop_spec_early_stops_loop_switch_and_sampling() {
+    use model::dory2::Dory2Quant;
+    let Some(gpu) = maybe_gpu() else { return };
+    let t = toy();
+    let ids = prompt();
+
+    // 1. sink returns false at various cut points, plus max_new caps.
+    let mut e_ref = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, opts(4, 4, 32), Dory2Quant::Bf16, false).unwrap();
+    let (want_full, _) = generate(&mut e_ref, &gpu, &ids, 18, None);
+    for cut in [1usize, 2, 3, 5, 7, 11] {
+        let mut e_spec = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, opts(4, 4, 32), Dory2Quant::Bf16, true).unwrap();
+        let mut got = Vec::new();
+        let (n, _) = e_spec
+            .generate_stream_spec(&gpu, &ids, 18, None, None, &[], &mut |tok| {
+                got.push(tok);
+                got.len() < cut
+            })
+            .unwrap();
+        assert_eq!(n, cut);
+        assert_eq!(got, &want_full[..cut], "sink cut={cut} diverged");
+        assert_eq!(e_spec.n_tokens(), ids.len() + cut - 1, "sink cut={cut} history length");
+    }
+
+    // 2. EOS token inside a speculative batch stops immediately with exact history.
+    for eos in [2u32, 11u32] {
+        let tb = toy_biased(eos, 100.0);
+        let mut eb = Dory2Gpu::new_with_quant_and_spec(&gpu, &tb.g, &tb.sc, opts(4, 4, 32), Dory2Quant::Bf16, true).unwrap();
+        let mut got = Vec::new();
+        let (n, _) = eb
+            .generate_stream_spec(&gpu, &ids, 16, None, None, &[], &mut |tok| {
+                got.push(tok);
+                true
+            })
+            .unwrap();
+        assert_eq!(got, vec![eos], "eos={eos} must stop on first emitted EOS");
+        assert_eq!(n, 1);
+        assert_eq!(eb.n_tokens(), ids.len());
+    }
+
+    // 3. Context boundary hit inside verify batch.
+    let small_ctx = ids.len() + 5;
+    let o_small = Dory2Opts { ctx: small_ctx, loops: 4, max_loops: 4, kv_mode: Dory2KvMode::PerLoop, chunk: 32 };
+    let mut e_ref_ctx = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, o_small, Dory2Quant::Bf16, false).unwrap();
+    let (want_ctx, _) = generate(&mut e_ref_ctx, &gpu, &ids, 64, None);
+    let mut e_spec_ctx = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, o_small, Dory2Quant::Bf16, true).unwrap();
+    let mut got_ctx = Vec::new();
+    let (n_ctx, _) = e_spec_ctx
+        .generate_stream_spec(&gpu, &ids, 64, None, None, &[], &mut |tok| {
+            got_ctx.push(tok);
+            true
+        })
+        .unwrap();
+    assert_eq!(n_ctx, 6, "ctx - ids.len() + 1 = 6 tokens emitted");
+    assert_eq!(got_ctx, want_ctx, "ctx boundary output diverged");
+    assert_eq!(e_spec_ctx.n_tokens(), small_ctx);
+
+    // 4. Loop switching (4 -> 1 -> 2) with drafter attached + T > 0 sampling.
+    let mut e = Dory2Gpu::new_with_quant_and_spec(&gpu, &t.g, &t.sc, opts(4, 4, 32), Dory2Quant::Bf16, true).unwrap();
+    let scfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+    for target_loops in [4usize, 1, 2] {
+        e.set_loops(&gpu, target_loops).unwrap();
+        let mut got = Vec::new();
+        let (n, _) = e
+            .generate_stream_spec(&gpu, &ids, 16, Some((&scfg, 42 + target_loops as u64)), None, &[], &mut |tok| {
+                got.push(tok);
+                true
+            })
+            .unwrap();
+        assert!((1..=16).contains(&n), "sampled loops={target_loops}: n={n}");
+        if n < 16 {
+            assert!(matches!(got.last(), Some(2 | 11)), "sampled loops={target_loops}: stopped early without EOS: {got:?}");
+        }
+        assert_eq!(e.n_tokens(), ids.len() + n - 1, "sampled loops={target_loops} history length");
+        assert!(got.iter().all(|&tok| (tok as usize) < t.cfg.n_vocab));
+        // Confirm follow-up eval_logits stays finite and reuses live state.
+        let follow = cat(&cat(&ids, &got), &[20]);
+        let (lg, reused) = e.eval_logits(&gpu, &follow).unwrap();
+        assert_eq!(reused, ids.len() + n - 1);
+        assert!(lg.iter().all(|x| x.is_finite()));
+    }
+
+    // 5. Non-zero presence_penalty disables both BurstEdit and loop-spec, matching generate_stream.
+    let pcfg = SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 1.5 };
+    e.set_loops(&gpu, 4).unwrap();
+    let (want_pp, _) = generate(&mut e, &gpu, &ids, 16, Some((&pcfg, 7)));
+    let mut got_pp = Vec::new();
+    let (n_pp, _) = e
+        .generate_stream_spec(&gpu, &ids, 16, Some((&pcfg, 7)), None, &[], &mut |tok| {
+            got_pp.push(tok);
+            true
+        })
+        .unwrap();
+    assert_eq!(n_pp, want_pp.len());
+    assert_eq!(got_pp, want_pp, "presence_penalty must fall back to generate_stream identically");
+}
+

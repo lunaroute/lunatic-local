@@ -6,9 +6,10 @@ use crate::sample::{self, Rng, SampleCfg};
 use vk::{Gpu, Item};
 
 use super::dflash::{
-    verify_tree_greedy, verify_tree_sampled_top64, TopPair, TreeConfig,
-    VerifyMode, MASK, RANK, TOP64,
+    coupled_gumbel_enabled, verify_tree_greedy, verify_tree_gumbel_top64,
+    verify_tree_sampled_top64, TopPair, TreeConfig, VerifyMode, MASK, MAX_STEPS, RANK, TOP64,
 };
+use crate::qwen4_spec::{BudgetLabel, VerifyBudget};
 use super::{Glimmer, Projection, Step, WINDOW};
 
 pub(super) const MAX_METAL_SLOTS: usize = 4;
@@ -67,8 +68,12 @@ pub(super) fn choose_batch_ctx(
     } else {
         g.primary_mapping().0.len() as u64 + draft_bytes
     };
-    let row_b: u64 = if kv_q8 { 2 * 68 * 4 } else { 2 * 128 * 4 };
-    let swa_ring = u64::from(ctx.min(WINDOW + chunk));
+    let swa_ring_u32 = ctx.min(WINDOW + chunk);
+    let paged = (!kv_q8 || super::attn_nax::attn_nax_enabled(gpu))
+        && ctx.is_multiple_of(32)
+        && swa_ring_u32.is_multiple_of(32);
+    let row_b = super::kv_row_bytes(kv_q8, paged);
+    let swa_ring = u64::from(swa_ring_u32);
     let slot0_glob = 13u64 * u64::from(ctx) * row_b;
     let all_swa = (slots as u64) * 39u64 * swa_ring * row_b;
     let all_draft_swa = if draft_bytes > 0 {
@@ -193,6 +198,7 @@ impl Glimmer {
 
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
         ensure!(slot < self.n_slots, "invalid Glimmer slot {slot} >= {}", self.n_slots);
+        self.batch_ahead_invalidated = true;
         if slot == 0 {
             self.invalidate_live_c1();
         }
@@ -268,6 +274,7 @@ impl Glimmer {
         gpu: &Gpu,
         jobs: &[(usize, usize, Vec<usize>, usize)],
     ) -> Result<()> {
+        self.drop_batch_decode_ahead(gpu)?;
         let mut active_jobs: Vec<&(usize, usize, Vec<usize>, usize)> = Vec::with_capacity(jobs.len());
         for job in jobs {
             let (_, _, ref path, emitted) = *job;
@@ -296,7 +303,11 @@ impl Glimmer {
                 frame[base + 6 + r] = src as u32;
             }
         }
-        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
+        let cfb = self
+            .compact_frame_buf
+            .as_ref()
+            .context("compact_tree_kv_batch requires compact_frame_buf")?;
+        gpu.write_buf(cfb, bytemuck::cast_slice(&frame))?;
         let idx = n_jobs - 1;
         if self.batch_compact_cmds[idx].is_none() {
             let mut items = Vec::with_capacity(self.compact_kv_pipes.len());
@@ -346,7 +357,13 @@ impl Glimmer {
                 apply_softcap_inplace(row, scale, cap);
             }
             let tok = match samp {
-                Some((cfg, rng)) if cfg.temp > 0.0 => sample::sample(row, cfg, rng),
+                Some((cfg, rng)) if cfg.temp > 0.0 => {
+                    if coupled_gumbel_enabled() {
+                        sample::sample_gumbel(row, cfg, rng)
+                    } else {
+                        sample::sample(row, cfg, rng)
+                    }
+                }
                 _ => sample::argmax(row),
             };
             out.push(tok);
@@ -363,6 +380,7 @@ impl Glimmer {
         gpu: &Gpu,
         reqs: &mut [(usize, &[u32], Option<(&SampleCfg, &mut Rng)>)],
     ) -> Result<(Vec<u32>, Vec<usize>)> {
+        self.drop_batch_decode_ahead(gpu)?;
         if reqs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -537,6 +555,7 @@ impl Glimmer {
         positions: &[usize],
         samples: &mut [Option<(&SampleCfg, &mut Rng)>],
     ) -> Result<Vec<u32>> {
+        self.drop_batch_decode_ahead(gpu)?;
         let b = slot_ids.len();
         if b == 0 {
             return Ok(Vec::new());
@@ -699,76 +718,154 @@ impl Glimmer {
         let total_draft_rows = b * draft_w;
         let total_ver_rows = b * tree_size;
 
-        if let Some(ref mut d) = self.draft {
-            d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
-        }
+        let pending_ahead = self.pending_batch_ahead.take();
+        let was_invalidated = std::mem::replace(&mut self.batch_ahead_invalidated, false);
+        let ahead_hit = !was_invalidated
+            && pending_ahead.as_ref().is_some_and(|p| {
+                p.slot_ids == slot_ids
+                    && p.positions == positions
+                    && p.anchors == toks
+                    && p.draft_w == draft_w
+                    && !self.draft.as_ref().unwrap().shortlist_needs_reset()
+            });
         self.invalidate_live_c1();
 
-        // 1. Batched Draft propose (`B * draft_w <= 48` rows).
-        let bytes = self.hidden / self.emb_type.block_elems() as usize
-            * self.emb_type.block_bytes() as usize;
-        let emb_data = self.emb_slice();
-        let mut mask_row = vec![0f32; self.hidden];
-        {
-            let m_start = (MASK as usize) * bytes;
-            quant::dequant_row(self.emb_type, &emb_data[m_start..m_start + bytes], &mut mask_row);
-        }
-        let mut draft_inputs = vec![0f32; total_draft_rows * self.hidden];
-        let mut d_rows = Vec::with_capacity(total_draft_rows);
-        let mut d_tiles = Vec::with_capacity(b * 2);
-        for i in 0..b {
-            let slot = slot_ids[i];
-            let pos = positions[i] as u32;
-            let row0 = (i * draft_w) as u32;
-            let swa_base = self.slot_swa_base(slot);
-            let a_start = (toks[i] as usize) * bytes;
-            let dst0 = (i * draft_w) * self.hidden;
-            quant::dequant_row(
-                self.emb_type,
-                &emb_data[a_start..a_start + bytes],
-                &mut draft_inputs[dst0..dst0 + self.hidden],
-            );
-            for k in 1..draft_w {
-                let dst = (i * draft_w + k) * self.hidden;
-                draft_inputs[dst..dst + self.hidden].copy_from_slice(&mask_row);
+        // 1. Batched Draft propose (`B * draft_w <= 48` rows) — skip entirely on `DecodeAhead` hit!
+        let (ppr, gate_buf, pairs_buf) = if ahead_hit {
+            let p = pending_ahead.unwrap();
+            if p.includes_head {
+                gpu.wait_cmd(p.ticket)?;
+            } else {
+                let d_rows_u32 = total_draft_rows as u32;
+                let need_obs = !p.deferred_observed.is_empty()
+                    || !toks
+                        .iter()
+                        .all(|&t| self.draft.as_ref().unwrap().has_shortlist_token(t));
+                // Ensure `batch_head_cmds[d_rows_u32]` is recorded.
+                if let Some(da) = self.decode_ahead.as_mut() {
+                    if !da.batch_head_cmds.contains_key(&d_rows_u32) {
+                        let d = self.draft.as_ref().unwrap();
+                        let d_proj = Projection::for_rows(d_rows_u32);
+                        let mut items = Vec::with_capacity(8);
+                        for s in d.propose_head_batch_slice() {
+                            items.push(s.item_with_projection(d_rows_u32, d_proj));
+                        }
+                        items.push(
+                            d.shortlist_step_batch_ref()
+                                .item_with_projection(d_rows_u32, d_proj),
+                        );
+                        da.batch_head_cmds.insert(d_rows_u32, gpu.record_items(&items)?);
+                    }
+                }
+                if !need_obs {
+                    let head_tk = {
+                        let head_cmd = self
+                            .decode_ahead
+                            .as_ref()
+                            .unwrap()
+                            .batch_head_cmds
+                            .get(&d_rows_u32)
+                            .unwrap();
+                        gpu.submit_recorded_async(head_cmd)?
+                    };
+                    if let Err(err) = gpu.wait_cmd(p.ticket) {
+                        let _ = gpu.settle_async();
+                        return Err(err);
+                    }
+                    gpu.wait_cmd(head_tk)?;
+                } else {
+                    gpu.wait_cmd(p.ticket)?;
+                    if !p.deferred_observed.is_empty() {
+                        self.observe_draft_tokens(gpu, &p.deferred_observed)?;
+                    }
+                    self.observe_draft_tokens(gpu, toks)?;
+                    let head_cmd = self
+                        .decode_ahead
+                        .as_ref()
+                        .unwrap()
+                        .batch_head_cmds
+                        .get(&d_rows_u32)
+                        .unwrap();
+                    gpu.submit_recorded(head_cmd)?;
+                }
             }
-            for k in 0..draft_w {
-                let p = pos + k as u32;
-                d_rows.push(BatchRow {
-                    pos: p,
-                    phys_rel: p,
-                    swa_base,
-                    glob_base: 0,
-                });
+            let d = self.draft.as_ref().unwrap();
+            (d.pairs_per_row(), d.gate_buf(), d.pairs_buf())
+        } else {
+            if let Some(p) = pending_ahead {
+                gpu.wait_cmd(p.ticket)?;
+                if !p.deferred_observed.is_empty()
+                    && !self.draft.as_ref().is_some_and(|d| d.shortlist_needs_reset())
+                {
+                    self.observe_draft_tokens(gpu, &p.deferred_observed)?;
+                }
             }
-            // DraftAttnNaxBatch uses M=32, GQA=4 -> 8 tokens/TG.
-            let mut local = 0usize;
-            while local < draft_w {
-                let tn = (draft_w - local).min(8) as u32;
-                d_tiles.push(BatchTile {
-                    row0: row0 + local as u32,
-                    tile_n: tn,
-                    slot_pos: pos,
-                    slot_row0: row0,
-                    slot_n: draft_w as u32,
-                    swa_base,
-                    glob_base: 0,
-                    flags: 0,
-                });
-                local += tn as usize;
+            if let Some(ref mut d) = self.draft {
+                d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
             }
-        }
+            let bytes = self.hidden / self.emb_type.block_elems() as usize
+                * self.emb_type.block_bytes() as usize;
+            let emb_data = self.emb_slice();
+            let mut mask_row = vec![0f32; self.hidden];
+            {
+                let m_start = (MASK as usize) * bytes;
+                quant::dequant_row(self.emb_type, &emb_data[m_start..m_start + bytes], &mut mask_row);
+            }
+            let mut draft_inputs = vec![0f32; total_draft_rows * self.hidden];
+            let mut d_rows = Vec::with_capacity(total_draft_rows);
+            let mut d_tiles = Vec::with_capacity(b * 2);
+            for i in 0..b {
+                let slot = slot_ids[i];
+                let pos = positions[i] as u32;
+                let row0 = (i * draft_w) as u32;
+                let swa_base = self.slot_swa_base(slot);
+                let a_start = (toks[i] as usize) * bytes;
+                let dst0 = (i * draft_w) * self.hidden;
+                quant::dequant_row(
+                    self.emb_type,
+                    &emb_data[a_start..a_start + bytes],
+                    &mut draft_inputs[dst0..dst0 + self.hidden],
+                );
+                for k in 1..draft_w {
+                    let dst = (i * draft_w + k) * self.hidden;
+                    draft_inputs[dst..dst + self.hidden].copy_from_slice(&mask_row);
+                }
+                for k in 0..draft_w {
+                    let p = pos + k as u32;
+                    d_rows.push(BatchRow {
+                        pos: p,
+                        phys_rel: p,
+                        swa_base,
+                        glob_base: 0,
+                    });
+                }
+                // DraftAttnNaxBatch uses M=32, GQA=4 -> 8 tokens/TG.
+                let mut local = 0usize;
+                while local < draft_w {
+                    let tn = (draft_w - local).min(8) as u32;
+                    d_tiles.push(BatchTile {
+                        row0: row0 + local as u32,
+                        tile_n: tn,
+                        slot_pos: pos,
+                        slot_row0: row0,
+                        slot_n: draft_w as u32,
+                        swa_base,
+                        glob_base: 0,
+                        flags: 0,
+                    });
+                    local += tn as usize;
+                }
+            }
 
-        let d_meta = pack_batch_meta(&d_rows, &[], &d_tiles);
-        gpu.write_buf(&self.buffers[meta_buf], bytemuck::cast_slice(&d_meta))?;
-        // f.flags = 3, f.n_segs = draft_w tells OP 8 dynamic conv not to cross slot boundaries!
-        gpu.write_buf(
-            &self.buffers[0],
-            bytemuck::cast_slice(&[0u32, total_draft_rows as u32, 3u32, draft_w as u32]),
-        )?;
-        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&draft_inputs))?;
+            let d_meta = pack_batch_meta(&d_rows, &[], &d_tiles);
+            gpu.write_buf(&self.buffers[meta_buf], bytemuck::cast_slice(&d_meta))?;
+            // f.flags = 3, f.n_segs = draft_w tells OP 8 dynamic conv not to cross slot boundaries!
+            gpu.write_buf(
+                &self.buffers[0],
+                bytemuck::cast_slice(&[0u32, total_draft_rows as u32, 3u32, draft_w as u32]),
+            )?;
+            gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&draft_inputs))?;
 
-        let (ppr, gate_buf, pairs_buf) = {
             let d_num_tiles = d_tiles.len() as u32;
             let d_key = (total_draft_rows as u32, d_num_tiles);
             if !self.batch_draft_cmds.contains_key(&d_key) {
@@ -809,8 +906,27 @@ impl Glimmer {
         gpu.read_buf(&self.buffers[pairs_buf], bytemuck::cast_slice_mut(&mut all_pairs))?;
 
         // 2. Build one calibrated tree per active slot (in parallel across CPU cores when b >= 2).
+        let coupled = coupled_gumbel_enabled();
         let tree_cfg = TreeConfig::from_env();
         let d = self.draft.as_ref().unwrap();
+        let slot_gumbels: Vec<Option<(f32, [u64; MAX_STEPS])>> = samples
+            .iter()
+            .map(|s| {
+                if !coupled {
+                    return None;
+                }
+                match s {
+                    Some((cfg, rng)) if cfg.temp > 0.0 => {
+                        let mut tr = (*rng).clone();
+                        let keys: [u64; MAX_STEPS] = std::array::from_fn(|_| tr.next_u64());
+                        Some((cfg.temp, keys))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let acc_greedy = self.verify_budget.acceptance(false);
+        let acc_sampled = self.verify_budget.acceptance(true);
         let trees: Vec<_> = if b >= 2 {
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..b)
@@ -819,7 +935,26 @@ impl Glimmer {
                         let g_slice = &all_gates[i * draft_w * RANK..(i + 1) * draft_w * RANK];
                         let p_slice = &all_pairs[(i * draft_w + 1) * ppr..(i + 1) * draft_w * ppr];
                         let cfg_ref = &tree_cfg;
-                        s.spawn(move || d.tree_select(tok, draft_w, tree_size, ppr, g_slice, p_slice, cfg_ref))
+                        let gk = slot_gumbels[i].as_ref();
+                        let acc_ref = if gk.is_some() { &acc_sampled } else { &acc_greedy };
+                        s.spawn(move || {
+                            if coupled {
+                                d.tree_select_coupled(
+                                    tok,
+                                    draft_w,
+                                    tree_size,
+                                    ppr,
+                                    g_slice,
+                                    p_slice,
+                                    cfg_ref,
+                                    acc_ref,
+                                    gk.map(|(t, k)| (*t, k)),
+                                    None,
+                                )
+                            } else {
+                                d.tree_select(tok, draft_w, tree_size, ppr, g_slice, p_slice, cfg_ref)
+                            }
+                        })
                     })
                     .collect();
                 handles.into_iter().map(|h| h.join().expect("tree_select thread")).collect()
@@ -827,7 +962,25 @@ impl Glimmer {
         } else {
             let g_slice = &all_gates[..draft_w * RANK];
             let p_slice = &all_pairs[ppr..draft_w * ppr];
-            vec![d.tree_select(toks[0], draft_w, tree_size, ppr, g_slice, p_slice, &tree_cfg)]
+            let gk = slot_gumbels[0].as_ref();
+            let acc_ref = if gk.is_some() { &acc_sampled } else { &acc_greedy };
+            let t = if coupled {
+                d.tree_select_coupled(
+                    toks[0],
+                    draft_w,
+                    tree_size,
+                    ppr,
+                    g_slice,
+                    p_slice,
+                    &tree_cfg,
+                    acc_ref,
+                    gk.map(|(t, k)| (*t, k)),
+                    None,
+                )
+            } else {
+                d.tree_select(toks[0], draft_w, tree_size, ppr, g_slice, p_slice, &tree_cfg)
+            };
+            vec![t]
         };
         for tr in &trees {
             ensure!(tr.tokens.len() == tree_size, "unexpected batch tree size {}", tr.tokens.len());
@@ -892,6 +1045,271 @@ impl Glimmer {
         let trunk_end = self.steps.len() - self.head_steps;
         let v_num_tiles = v_tiles.len() as u32;
         let mode_id: u8 = if mode == VerifyMode::Greedy { 0 } else { 1 };
+        let any_pp = samples
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|(c, _)| c.has_presence_penalty()));
+        let can_gpu_vc = self.use_decode_ahead() && (all_greedy || coupled) && !any_pp;
+
+        if can_gpu_vc {
+            let mut lanes_in = Vec::with_capacity(b);
+            let mut cfgs = Vec::with_capacity(b);
+            for i in 0..b {
+                let slot = slot_ids[i];
+                let mut lane = crate::spec_gpu::SpecLaneIn::default();
+                lane.row_offset = (i * tree_size) as u32;
+                lane.set_tree(&trees[i].tokens, &trees[i].parents);
+                lane.max_retained = tree_size as u32;
+                if all_greedy {
+                    lane.input_mode = crate::spec_gpu::SPEC_INPUT_WINNERS;
+                } else {
+                    lane.input_mode = crate::spec_gpu::SPEC_INPUT_TOP64;
+                    if let Some((cfg, rng)) = samples[i].as_ref() {
+                        if cfg.temp > 0.0 {
+                            lane.set_sample_cfg(cfg);
+                            lane.fill_rng_keys(rng);
+                        } else {
+                            lane.set_sample_cfg(&SampleCfg::greedy());
+                        }
+                    } else {
+                        lane.set_sample_cfg(&SampleCfg::greedy());
+                    }
+                }
+                lanes_in.push(lane);
+                cfgs.push(super::DecodeAheadLaneCfg {
+                    start_pos: positions[i] as u32,
+                    swa_base: self.slot_swa_base(slot),
+                    swa_ring: self.swa_ring,
+                    glob_base: self.slot_glob_base(slot),
+                    glob_ring: self.slot_glob_ring(slot),
+                    draft_w: draft_w as u32,
+                    max_ver_n: tree_size as u32,
+                    pad0: 0,
+                });
+            }
+
+            let cap = self.slot_ctx_cap();
+            let swa_ring_us = self.swa_ring as usize;
+            let max_span = if self.ctx > WINDOW as usize {
+                swa_ring_us.saturating_sub(WINDOW as usize - 1)
+            } else {
+                swa_ring_us
+            };
+            let draft_ahead_env = !matches!(
+                std::env::var("LUNATIC_GLIMMER_DRAFT_AHEAD").ok().as_deref(),
+                Some("0" | "false" | "off")
+            );
+            let can_queue_tail = draft_ahead_env
+                && (tree_size + draft_w <= max_span)
+                && positions.iter().all(|&pos| pos + tree_size + draft_w <= cap)
+                && !self.draft.as_ref().unwrap().shortlist_needs_reset();
+
+            let vc_key = (total_ver_rows as u32, v_num_tiles, mode_id, b as u32);
+            let d_num_tiles = (b * draft_w.div_ceil(8)) as u32;
+            let tail_key = (b as u32, draft_w as u32, d_num_tiles);
+            let hidden_u32 = self.hidden as u32;
+            let vocab_u32 = vocab as u32;
+            {
+                let da = self.decode_ahead.as_mut().unwrap();
+                if !da.batch_verify_commit.contains_key(&vc_key) {
+                    let d = self.draft.as_ref().unwrap();
+                    let v_proj = Projection::for_rows(total_ver_rows as u32);
+                    let spec_push = crate::spec_gpu::SpecVerifierGpu::push_bytes(b as u32);
+                    let op25_push: [u32; 8] = [b as u32, 1, 0, 0, 0, 0, 0, 0];
+                    let mut items = Vec::with_capacity(trunk_end + self.compact_kv_pipes.len() + 68);
+                    push_batch_steps(
+                        &self.steps[..trunk_end],
+                        total_ver_rows as u32,
+                        v_num_tiles,
+                        BatchAttnKind::Verify,
+                        v_proj,
+                        &mut items,
+                    );
+                    for s in d.verify_head_slice(mode) {
+                        items.push(s.item_with_projection(total_ver_rows as u32, v_proj));
+                    }
+                    push_batch_steps(
+                        d.encode_slice(),
+                        total_ver_rows as u32,
+                        v_num_tiles,
+                        BatchAttnKind::Verify,
+                        v_proj,
+                        &mut items,
+                    );
+                    items.push(da.verifier.item(&spec_push, b as u32, true));
+                    items.push(Item::Dispatch2(
+                        &da.commit_prep_pipe,
+                        bytemuck::cast_slice(&op25_push),
+                        1,
+                        1,
+                        true,
+                    ));
+                    for (ci, (pipe, params, gx, _)) in self.compact_kv_pipes.iter().enumerate() {
+                        items.push(Item::Dispatch2(
+                            pipe,
+                            bytemuck::cast_slice(params),
+                            *gx,
+                            b as u32,
+                            ci == 0,
+                        ));
+                    }
+                    da.batch_verify_commit.insert(vc_key, gpu.record_items(&items)?);
+                }
+                if can_queue_tail && !da.batch_tail_cmds.contains_key(&tail_key) {
+                    let d = self.draft.as_ref().unwrap();
+                    let d_proj = Projection::for_rows(total_draft_rows as u32);
+                    let gx_prep = (hidden_u32 / 4).div_ceil(256);
+                    let op26_push: [u32; 8] = [
+                        hidden_u32,
+                        vocab_u32,
+                        b as u32,
+                        1,
+                        da.emb_row_bytes,
+                        draft_w as u32,
+                        0,
+                        0,
+                    ];
+                    let mut items = Vec::with_capacity(132);
+                    items.push(Item::Dispatch2(
+                        &da.draft_prep_pipe,
+                        bytemuck::cast_slice(&op26_push),
+                        gx_prep,
+                        total_draft_rows as u32,
+                        true,
+                    ));
+                    let after_prep = items.len();
+                    for layer in d.layers_slice() {
+                        push_batch_steps(
+                            layer,
+                            total_draft_rows as u32,
+                            d_num_tiles,
+                            BatchAttnKind::Verify,
+                            d_proj,
+                            &mut items,
+                        );
+                    }
+                    if let Some(first_layer_item) = items.get_mut(after_prep) {
+                        super::force_item_barrier(first_layer_item);
+                    }
+                    for s in d.output_slice() {
+                        items.push(s.item_with_projection(total_draft_rows as u32, d_proj));
+                    }
+                    if da.tail_includes_head {
+                        for s in d.propose_head_batch_slice() {
+                            items.push(s.item_with_projection(total_draft_rows as u32, d_proj));
+                        }
+                        items.push(
+                            d.shortlist_step_batch_ref()
+                                .item_with_projection(total_draft_rows as u32, d_proj),
+                        );
+                    }
+                    da.batch_tail_cmds.insert(tail_key, gpu.record_items(&items)?);
+                }
+            }
+
+            let (main_tk, tail_tk, tail_inc_head) = {
+                let da = self.decode_ahead.as_ref().unwrap();
+                da.verifier.write_lanes(gpu, &lanes_in)?;
+                gpu.write_buf_at(&da.cfg_buf, 0, bytemuck::cast_slice(&cfgs))?;
+                let vc_cmd = da.batch_verify_commit.get(&vc_key).unwrap();
+                let main_tk = gpu.submit_recorded_async(vc_cmd)?;
+                let tail_tk = if can_queue_tail {
+                    let tail_cmd = da.batch_tail_cmds.get(&tail_key).unwrap();
+                    match gpu.submit_recorded_async(tail_cmd) {
+                        Ok(tk) => Some(tk),
+                        Err(err) => {
+                            let _ = gpu.settle_async();
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
+                (main_tk, tail_tk, da.tail_includes_head)
+            };
+
+            if let Err(err) = gpu.wait_cmd(main_tk) {
+                let _ = gpu.settle_async();
+                return Err(err);
+            }
+            let outs = match self.decode_ahead.as_ref().unwrap().verifier.read_outputs(gpu, b) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = gpu.settle_async();
+                    return Err(err);
+                }
+            };
+
+            let mut out_tokens: Vec<Vec<u32>> = Vec::with_capacity(b);
+            let mut observed: Vec<u32> = Vec::with_capacity(total_ver_rows);
+            let mut total_acc = 0usize;
+            let mut budget_lanes: Vec<(bool, Vec<BudgetLabel>)> = Vec::with_capacity(b);
+            let mut next_positions = Vec::with_capacity(b);
+            let mut next_anchors = Vec::with_capacity(b);
+
+            for (i, (out, samp)) in outs.iter().zip(samples.iter_mut()).enumerate() {
+                let emitted = out.retained_count as usize;
+                let accepted = out.accepted_count as usize;
+                let last = out.next_anchor;
+                let lane_sampled = matches!(samp, Some((cfg, _)) if sample::is_sampled_temp_f32(cfg.temp));
+                if let Some((cfg, rng)) = samp.as_mut() {
+                    if sample::is_sampled_temp_f32(cfg.temp) {
+                        for _ in 0..emitted {
+                            rng.next_u64();
+                        }
+                    }
+                }
+                let produced = out.output_tokens[..emitted].to_vec();
+                let path_us: Vec<usize> = out.retained_rows[..emitted]
+                    .iter()
+                    .map(|&r| r as usize)
+                    .collect();
+                if coupled {
+                    let (active, p8) = trees[i].active_len_and_parents_u8();
+                    let labels = VerifyBudget::tree_labels(
+                        &trees[i].tokens[..active],
+                        &p8[..active],
+                        &trees[i].raw_probs[..active],
+                        &trees[i].caps[..active],
+                        &path_us[1..emitted],
+                        last,
+                    );
+                    budget_lanes.push((lane_sampled, labels));
+                }
+                total_acc += accepted;
+                observed.extend_from_slice(&produced);
+                next_positions.push(positions[i] + emitted);
+                next_anchors.push(last);
+                out_tokens.push(produced);
+            }
+            if !budget_lanes.is_empty() {
+                let refs: Vec<(bool, &[BudgetLabel])> = budget_lanes
+                    .iter()
+                    .map(|(s, v)| (*s, v.as_slice()))
+                    .collect();
+                self.verify_budget.observe(&refs);
+            }
+            let has_dyn_sl = if let Some(ref mut d) = self.draft {
+                d.add_batch_stats(b, total_acc, b * (tree_size - 1));
+                d.has_dynamic_shortlist()
+            } else {
+                false
+            };
+            if let Some(t_tk) = tail_tk {
+                self.pending_batch_ahead = Some(super::PendingBatchAhead {
+                    ticket: t_tk,
+                    slot_ids: slot_ids.to_vec(),
+                    positions: next_positions,
+                    anchors: next_anchors,
+                    draft_w,
+                    includes_head: tail_inc_head,
+                    deferred_observed: if has_dyn_sl { observed } else { Vec::new() },
+                });
+            } else {
+                self.observe_draft_tokens(gpu, &observed)?;
+            }
+            return Ok(out_tokens);
+        }
+
         let v_key = (total_ver_rows as u32, v_num_tiles, mode_id);
         let (winners_buf, top64_buf_idx) = {
             if !self.batch_verify_cmds.contains_key(&v_key) {
@@ -932,13 +1350,15 @@ impl Glimmer {
         let mut compact_jobs: Vec<(usize, usize, Vec<usize>, usize)> = Vec::new();
         let mut total_acc = 0usize;
 
+        let mut budget_lanes: Vec<(bool, Vec<BudgetLabel>)> = Vec::with_capacity(b);
+
         if all_greedy {
             let mut winners = vec![0u32; total_ver_rows];
             gpu.read_buf(&self.buffers[winners_buf], bytemuck::cast_slice_mut(&mut winners))?;
             for i in 0..b {
                 let row0 = i * tree_size;
                 let mut produced = Vec::with_capacity(tree_size);
-                let (path, emitted, accepted, _last, _stop) = verify_tree_greedy(
+                let (path, emitted, accepted, last, _stop) = verify_tree_greedy(
                     &trees[i],
                     |k| Ok(winners[row0 + k]),
                     &mut |tok| {
@@ -946,6 +1366,18 @@ impl Glimmer {
                         true
                     },
                 )?;
+                if coupled {
+                    let (active, p8) = trees[i].active_len_and_parents_u8();
+                    let labels = VerifyBudget::tree_labels(
+                        &trees[i].tokens[..active],
+                        &p8[..active],
+                        &trees[i].raw_probs[..active],
+                        &trees[i].caps[..active],
+                        &path[1..emitted],
+                        last,
+                    );
+                    budget_lanes.push((false, labels));
+                }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);
                 compact_jobs.push((slot_ids[i], positions[i], path[..emitted].to_vec(), emitted));
@@ -960,12 +1392,20 @@ impl Glimmer {
                 let row0 = i * tree_size;
                 let slice = &top64[row0 * TOP64..(row0 + tree_size) * TOP64];
                 let mut produced = Vec::with_capacity(tree_size);
-                let (path, emitted, accepted, _last, _stop) = match samp {
+                let lane_sampled = matches!(samp, Some((cfg, _)) if cfg.temp > 0.0);
+                let (path, emitted, accepted, last, _stop) = match samp {
                     Some((cfg, rng)) if cfg.temp > 0.0 => {
-                        verify_tree_sampled_top64(&trees[i], slice, cfg, rng, &mut |tok| {
-                            produced.push(tok);
-                            true
-                        })?
+                        if coupled {
+                            verify_tree_gumbel_top64(&trees[i], slice, cfg, rng, &mut |tok| {
+                                produced.push(tok);
+                                true
+                            })?
+                        } else {
+                            verify_tree_sampled_top64(&trees[i], slice, cfg, rng, &mut |tok| {
+                                produced.push(tok);
+                                true
+                            })?
+                        }
                     }
                     _ => verify_tree_greedy(
                         &trees[i],
@@ -979,11 +1419,30 @@ impl Glimmer {
                         },
                     )?,
                 };
+                if coupled {
+                    let (active, p8) = trees[i].active_len_and_parents_u8();
+                    let labels = VerifyBudget::tree_labels(
+                        &trees[i].tokens[..active],
+                        &p8[..active],
+                        &trees[i].raw_probs[..active],
+                        &trees[i].caps[..active],
+                        &path[1..emitted],
+                        last,
+                    );
+                    budget_lanes.push((lane_sampled, labels));
+                }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);
                 compact_jobs.push((slot_ids[i], positions[i], path[..emitted].to_vec(), emitted));
                 out_tokens.push(produced);
             }
+        }
+        if !budget_lanes.is_empty() {
+            let refs: Vec<(bool, &[BudgetLabel])> = budget_lanes
+                .iter()
+                .map(|(s, v)| (*s, v.as_slice()))
+                .collect();
+            self.verify_budget.observe(&refs);
         }
 
         self.compact_tree_kv_batch(gpu, &compact_jobs)?;

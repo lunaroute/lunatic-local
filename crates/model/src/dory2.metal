@@ -74,7 +74,12 @@ kernel void main0(
     device const float* conv_w [[buffer(1)]],
     device float* tail [[buffer(2)]],
     device float* out [[buffer(3)]],
+#if defined(SNAP_HIST)
+    device float* tail_hist [[buffer(4)]],
+    constant GdpFrame& f [[buffer(5)]],
+#else
     constant GdpFrame& f [[buffer(4)]],
+#endif
     uint gid [[thread_position_in_grid]]
 ) {
     uint c = gid;
@@ -92,6 +97,14 @@ kernel void main0(
             float acc = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
             out[ulong(t) * cd + c] = d2_silu(acc);
             h0 = h1; h1 = h2; h2 = x;
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                ulong base = ulong(t) * 3ul * cd + c;
+                tail_hist[base + 0ul * cd] = h0;
+                tail_hist[base + 1ul * cd] = h1;
+                tail_hist[base + 2ul * cd] = h2;
+            }
+#endif
         }
         tail[0ul * cd + c] = h0;
         tail[1ul * cd + c] = h1;
@@ -103,6 +116,14 @@ kernel void main0(
             float acc = w[hist] * D2_SEQ(t + hist);
             for (uint i = 0; i < hist; ++i) acc += w[i] * D2_SEQ(t + i);
             out[ulong(t) * cd + c] = d2_silu(acc);
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                ulong base = ulong(t) * ulong(hist) * cd + c;
+                for (uint j = 0; j < hist; ++j) {
+                    tail_hist[base + ulong(j) * cd] = D2_SEQ(t + 1u + j);
+                }
+            }
+#endif
         }
         for (uint j = 0; j < hist; ++j) {
             float x = D2_SEQ(f.num_tokens + j);
@@ -165,7 +186,12 @@ kernel void main0(
     device const float* beta [[buffer(2)]],
     device float* state [[buffer(3)]],
     device float* o [[buffer(4)]],
+#if defined(SNAP_HIST)
+    device float* state_hist [[buffer(5)]],
+    constant GdpFrame& f [[buffer(6)]],
+#else
     constant GdpFrame& f [[buffer(5)]],
+#endif
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint gid [[thread_position_in_grid]]
@@ -235,6 +261,13 @@ kernel void main0(
             if (sub2 == 0u) {
                 o[ulong(t) * vd + row_id] = acc * scale;
             }
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                device float4* sh4 = reinterpret_cast<device float4*>(state_hist + (ulong(t) * vd + row_id) * 64u);
+                sh4[sub2 + 0u] = s0;  sh4[sub2 + 2u] = s1;   sh4[sub2 + 4u] = s2;   sh4[sub2 + 6u] = s3;
+                sh4[sub2 + 8u] = s4v; sh4[sub2 + 10u] = s5;  sh4[sub2 + 12u] = s6;  sh4[sub2 + 14u] = s7;
+            }
+#endif
             if (t + 1u < f.num_tokens) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -269,6 +302,12 @@ kernel void main0(
             float acc = 0.0f;
             for (uint i = 0; i < dk; ++i) acc += s_loc[i] * qh[i];
             o[ulong(t) * vd + h * dv + c] = acc * scale;
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                device float* sh = state_hist + (ulong(t) * vd + gid) * dk;
+                for (uint i = 0; i < dk; ++i) sh[i] = s_loc[i];
+            }
+#endif
         }
         for (uint i = 0; i < dk; ++i) sg[i] = s_loc[i];
     } else {
@@ -288,6 +327,12 @@ kernel void main0(
             float acc = 0.0f;
             for (uint i = 0; i < dk; ++i) acc += sg[i] * qh[i];
             o[ulong(t) * vd + h * dv + c] = acc * scale;
+#if defined(SNAP_HIST)
+            if (t + 1u < f.num_tokens) {
+                device float* sh = state_hist + (ulong(t) * vd + gid) * dk;
+                for (uint i = 0; i < dk; ++i) sh[i] = sg[i];
+            }
+#endif
         }
     }
 }
@@ -920,6 +965,9 @@ kernel void main0(
     // on 100% of transposed/single-matrix tiles and 99.8% of fused multi-matrix tiles.
     {
         int valid_n = int(min(BN, pc.n - n_base));
+        // Keep BN=8 verification dispatches on the full static-width MPP path; Scratch
+        // pads activation buffers to a multiple of 8, and d2_epilogue discards tok >= pc.n.
+        int mpp_n = (BN == 8u) ? int(BN) : valid_n;
         device half* x_ptr = x + ulong(n_base) * pc.k;
         if (w_trans) {
             int valid_m = int(min(BM, pc.total_rows - r_base));
@@ -933,7 +981,7 @@ kernel void main0(
                 w_bf, dextents<int32_t, 2>(valid_m, int(pc.k)), array<int32_t, 2>{1, int(pc.total_rows)}
             );
             auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                x_ptr, dextents<int32_t, 2>(int(pc.k), valid_n), array<int32_t, 2>{1, int(pc.k)}
+                x_ptr, dextents<int32_t, 2>(int(pc.k), mpp_n), array<int32_t, 2>{1, int(pc.k)}
             );
             auto cT = op_t.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
             op_t.run(tA, tB, cT);
@@ -963,7 +1011,7 @@ kernel void main0(
                 w_bf, dextents<int32_t, 2>(int(pc.k), int(valid_m)), array<int32_t, 2>{1, int(pc.k)}
             );
             auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                x_ptr, dextents<int32_t, 2>(int(pc.k), valid_n), array<int32_t, 2>{1, int(pc.k)}
+                x_ptr, dextents<int32_t, 2>(int(pc.k), mpp_n), array<int32_t, 2>{1, int(pc.k)}
             );
             auto cT = op_d.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
             op_d.run(tA, tB, cT);
@@ -1044,6 +1092,7 @@ kernel void main0(
 
     threadgroup half sh_w[2][BM * STRIDE];
     int valid_n = int(min(BN, pc.n - n_base));
+    int mpp_n = (BN == 8u) ? int(BN) : valid_n;
     device half* x_ptr = x + ulong(n_base) * pc.k;
     constexpr int A_EXT0 = w_trans ? int(BM) : int(BK);
     constexpr int A_EXT1 = w_trans ? int(BK) : int(BM);
@@ -1058,7 +1107,7 @@ kernel void main0(
         sh_w[0], dextents<int32_t, 2>(A_EXT0, A_EXT1), array<int32_t, 2>{1, A_STR1}
     );
     auto tB0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-        x_ptr, dextents<int32_t, 2>(int(BK), valid_n), array<int32_t, 2>{1, int(pc.k)}
+        x_ptr, dextents<int32_t, 2>(int(BK), mpp_n), array<int32_t, 2>{1, int(pc.k)}
     );
     auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
     #pragma unroll
@@ -1088,7 +1137,7 @@ kernel void main0(
             sh_w[cur], dextents<int32_t, 2>(A_EXT0, A_EXT1), array<int32_t, 2>{1, A_STR1}
         );
         auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-            x_ptr + k0, dextents<int32_t, 2>(valid_k, valid_n), array<int32_t, 2>{1, int(pc.k)}
+            x_ptr + k0, dextents<int32_t, 2>(valid_k, mpp_n), array<int32_t, 2>{1, int(pc.k)}
         );
         op.run(tA, tB, cT);
 
