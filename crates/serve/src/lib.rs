@@ -190,6 +190,11 @@ impl CudaGraph {
             _ => Ok(false),
         }
     }
+    pub fn shutdown_cluster(&mut self) {
+        if let Self::Engine(r) = self {
+            r.shutdown_cluster();
+        }
+    }
     fn engine_name(&self) -> &'static str {
         match self {
             Self::Engine(r) => r.engine_name(),
@@ -1704,11 +1709,19 @@ impl Engine {
                 pp_env == 1,
                 "--peer does not support pipeline parallelism (--pp {pp_env}); only --pp 1 --tp 2 is supported"
             );
-            // Tasks 4–8 hook each CUDA TP=2 family's `open_cluster(..., spec)` constructor here.
-            anyhow::bail!(
-                "--peer {spec:?} cluster TP=2 engine open is not yet wired for {} (Tasks 4-8)",
-                model.display()
-            );
+            let is_qwen4_gguf = model.is_file()
+                && gguf::Gguf::open(model)
+                    .ok()
+                    .and_then(|g| g.meta.get_str("general.architecture").map(str::to_string))
+                    .as_deref()
+                    == Some("qwen4exp");
+            if !is_qwen4_gguf {
+                // Tasks 5–8 hook the remaining CUDA TP=2 families here.
+                anyhow::bail!(
+                    "--peer {spec:?} cluster TP=2 engine open is not yet wired for {} (Tasks 5-8)",
+                    model.display()
+                );
+            }
         }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         if model.join("neutrino-2-mac.weights").is_file() {
@@ -2596,7 +2609,8 @@ impl Engine {
                     let is_qwen35 = matches!(arch, "qwen35" | "qwen35moe");
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
+                    let local_tp = if peer_spec.is_some() { 1 } else { tp_size };
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, local_tp, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
                         let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2 | 4) && pp_size == 1 {
@@ -2621,31 +2635,49 @@ impl Engine {
                                 .ok_or_else(|| anyhow::anyhow!("invalid LUNATIC_SLOTS={raw}"))?,
                             None => 1,
                         };
-                        let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_with_slots(
-                            model,
-                            ctx_usize,
-                            eff_chunk,
-                            eff_nd,
-                            None,
-                            cuda::PleModePref::from_env(),
-                            pp_size,
-                            tp_size,
-                            devices_spec,
-                            n_slots,
-                        )?;
-                        if let Some(df_path) = df_cand {
-                            let g_df = gguf::Gguf::open(model)?;
-                            let sc_df_path = if eng.moe_stream_stats().is_some() {
-                                sidecar::moe_sidecar_path(model)
-                            } else {
-                                model.with_extension("qsc")
-                            };
-                            let sc_df = sidecar::Sidecar::open(&sc_df_path)?;
-                            if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
-                                eprintln!("lunatic-local serve CUDA: DFlash2 {} skipped: {e:#}", df_path.display());
+                        if let Some(ref spec) = peer_spec {
+                            anyhow::ensure!(
+                                n_slots == 1,
+                                "--peer cluster TP=2 requires --slots 1 (got --slots {n_slots})"
+                            );
+                            cuda::CudaEngine::open_qwen4_cluster(
+                                model,
+                                df_cand.as_deref(),
+                                None,
+                                ctx_usize,
+                                eff_chunk,
+                                None,
+                                cuda::PleModePref::from_env(),
+                                eff_nd,
+                                spec,
+                            )?
+                        } else {
+                            let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_with_slots(
+                                model,
+                                ctx_usize,
+                                eff_chunk,
+                                eff_nd,
+                                None,
+                                cuda::PleModePref::from_env(),
+                                pp_size,
+                                tp_size,
+                                devices_spec,
+                                n_slots,
+                            )?;
+                            if let Some(df_path) = df_cand {
+                                let g_df = gguf::Gguf::open(model)?;
+                                let sc_df_path = if eng.moe_stream_stats().is_some() {
+                                    sidecar::moe_sidecar_path(model)
+                                } else {
+                                    model.with_extension("qsc")
+                                };
+                                let sc_df = sidecar::Sidecar::open(&sc_df_path)?;
+                                if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
+                                    eprintln!("lunatic-local serve CUDA: DFlash2 {} skipped: {e:#}", df_path.display());
+                                }
                             }
+                            eng
                         }
-                        eng
                     } else if is_flint {
                         let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
@@ -3654,6 +3686,15 @@ impl Engine {
             Backend::Cuda { graph, .. } => graph.save_kv_snapshot(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => Ok(false),
+        }
+    }
+
+    /// Synchronously shuts down any remote two-node cluster worker (up to 5 s) on `SIGTERM`.
+    pub fn shutdown_cluster(&mut self) {
+        #[cfg(feature = "cuda")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Cuda { graph, .. } = &mut self.backend {
+            graph.shutdown_cluster();
         }
     }
 

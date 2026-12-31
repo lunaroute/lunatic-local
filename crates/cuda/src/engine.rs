@@ -2,53 +2,213 @@
 //! HuggingFace safetensors directories (`Inkling-2-Mini`) and `.gguf` + `.qsc` sidecar checkpoints
 //! (`Inkling-2-Mini`, `Qwen4-35B-A3B`).
 
+use crate::cluster::{
+    ClusterAck, ClusterCmd, ClusterConn, ClusterEngineKind, ClusterHandshake, ClusterMaster,
+    ClusterPeerLost, PeerSpec, DEFAULT_SHUTDOWN_TIMEOUT,
+};
 use crate::flint::FlintCuda;
 use crate::glimmer::GlimmerCuda;
 use crate::glimmer_q4k::{GlimmerQ4kCuda, TpNGlimmer};
 use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, Qwen4PpBundle, TpDraftSync};
 use crate::qwen4_runner::Qwen4Cuda as Qwen4HfCuda;
+use crate::rdma_proxy::RdmaMailbox;
 use crate::runner::{
     sample_host_logits_with_presence, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda, TpInklingDraftSync,
 };
-use crate::runtime::{Device, Sm};
+use crate::runtime::{Context, Device, Sm};
 use crate::tp::{resolve_pp_tp_devices, resolve_tp_devices, PpLink, PpPleComm, Tp2Comm, Tp4Comm, TpTransportMode};
 use anyhow::{bail, ensure, Context as _, Result};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
-/// Lock-free L3-cache token-sink gate (~15 ns/token) keeping peer ranks' `sink(t)` return values
-/// 100% synchronized with Rank 0's HTTP SSE `sink(t)` (including multi-token MTP bursts & sudden disconnects).
-struct TpSinkGate {
-    pub_seq: AtomicU64,
-    stop_seq: AtomicU64,
+const TOKEN_GATE_MAX_SEQ: u64 = 0x03FF_FFFE;
+const TOKEN_GATE_STOP_SEQ: u64 = 0x03FF_FFFF;
+const TOKEN_GATE_MAGIC1: u64 = 0x7A4D_5B2C_1E8F_3901;
+const TOKEN_GATE_MAGIC2: u64 = 0xD1B5_4A32_D192_ED03;
+
+#[inline]
+fn token_gate_wire_seq(epoch: u64, seq1: u64) -> u64 {
+    let e = epoch.max(1);
+    (e << 28) | ((seq1 & 0x03FF_FFFF) << 2) | 2
 }
 
-impl TpSinkGate {
-    fn new() -> Self {
-        Self {
+#[inline]
+fn token_gate_checks(epoch: u64, pub_seq: u64, stop_seq: u64) -> (u64, u64) {
+    let c1 = pub_seq ^ stop_seq ^ epoch ^ TOKEN_GATE_MAGIC1;
+    let c2 = pub_seq
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ stop_seq.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ epoch
+        ^ TOKEN_GATE_MAGIC2;
+    (c1, c2)
+}
+
+/// Lock-free L3-cache (`Local`) or RoCEv2 RDMA mailbox (`Remote`) token-sink gate keeping peer
+/// ranks' `sink(t)` return values 100% synchronized with Rank 0's HTTP SSE `sink(t)` (including
+/// multi-token MTP/DFlash bursts & sudden client disconnects).
+///
+/// On `Remote`, uses `RdmaMailbox` slot `2` (`wire_seq = (epoch << 28) | (seq1 << 2) | 2`),
+/// completely disjoint from [`TpDraftSync`]'s slots `0` and `1`. Each 32-byte inline packet carries
+/// cumulative `(pub_seq, stop_seq)` plus integrity hashes so multi-token bursts can safely coalesce
+/// without losing an early stop or reading torn state.
+pub enum TpTokenGate {
+    Local {
+        pub_seq: AtomicU64,
+        stop_seq: AtomicU64,
+    },
+    Remote {
+        mailbox: Arc<RdmaMailbox>,
+        is_rank0: bool,
+        epoch: AtomicU64,
+        pub_seq: AtomicU64,
+        stop_seq: AtomicU64,
+    },
+}
+
+type TpSinkGate = TpTokenGate;
+
+impl TpTokenGate {
+    pub fn new() -> Self {
+        Self::Local {
+            pub_seq: AtomicU64::new(0),
+            stop_seq: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub fn new_remote(mailbox: Arc<RdmaMailbox>, is_rank0: bool, epoch: u64) -> Self {
+        Self::Remote {
+            mailbox,
+            is_rank0,
+            epoch: AtomicU64::new(epoch.max(1)),
             pub_seq: AtomicU64::new(0),
             stop_seq: AtomicU64::new(u64::MAX),
         }
     }
 
     #[inline]
-    fn publish(&self, seq1: u64, keep_going: bool) {
-        if !keep_going {
-            let _ = self.stop_seq.fetch_min(seq1, Ordering::Release);
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub fn reset(&self) {
+        match self {
+            Self::Local { pub_seq, stop_seq } => {
+                pub_seq.store(0, Ordering::Release);
+                stop_seq.store(u64::MAX, Ordering::Release);
+            }
+            Self::Remote { epoch, pub_seq, stop_seq, .. } => {
+                pub_seq.store(0, Ordering::Release);
+                stop_seq.store(u64::MAX, Ordering::Release);
+                epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
-        self.pub_seq.store(seq1, Ordering::Release);
     }
 
     #[inline]
-    fn wait(&self, seq1: u64) -> bool {
-        loop {
-            if self.pub_seq.load(Ordering::Acquire) >= seq1 {
-                return seq1 < self.stop_seq.load(Ordering::Acquire);
+    pub fn publish(&self, seq1: u64, keep_going: bool) {
+        match self {
+            Self::Local { pub_seq, stop_seq } => {
+                if !keep_going {
+                    let _ = stop_seq.fetch_min(seq1, Ordering::Release);
+                }
+                pub_seq.store(seq1, Ordering::Release);
             }
-            std::hint::spin_loop();
+            Self::Remote { mailbox, is_rank0, epoch, pub_seq, stop_seq } => {
+                if !*is_rank0 {
+                    return;
+                }
+                if !keep_going {
+                    let _ = stop_seq.fetch_min(seq1, Ordering::Release);
+                }
+                pub_seq.fetch_max(seq1, Ordering::Release);
+                let cur_pub = pub_seq.load(Ordering::Acquire);
+                let cur_stop = stop_seq.load(Ordering::Acquire);
+                let ep = epoch.load(Ordering::Acquire);
+                let wire_s = if seq1 >= (u64::MAX >> 2) {
+                    TOKEN_GATE_STOP_SEQ
+                } else {
+                    seq1.min(TOKEN_GATE_MAX_SEQ)
+                };
+                let (c1, c2) = token_gate_checks(ep, cur_pub, cur_stop);
+                let mut buf = [0u8; 32];
+                buf[0..8].copy_from_slice(&cur_pub.to_le_bytes());
+                buf[8..16].copy_from_slice(&cur_stop.to_le_bytes());
+                buf[16..24].copy_from_slice(&c1.to_le_bytes());
+                buf[24..32].copy_from_slice(&c2.to_le_bytes());
+                let _ = mailbox.send_bytes(token_gate_wire_seq(ep, wire_s), &buf);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn wait(&self, seq1: u64) -> bool {
+        match self {
+            Self::Local { pub_seq, stop_seq } => loop {
+                if pub_seq.load(Ordering::Acquire) >= seq1 {
+                    return seq1 < stop_seq.load(Ordering::Acquire);
+                }
+                std::hint::spin_loop();
+            },
+            Self::Remote { mailbox, epoch, pub_seq, stop_seq, .. } => {
+                if pub_seq.load(Ordering::Acquire) >= seq1 {
+                    return seq1 < stop_seq.load(Ordering::Acquire);
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let wire_seq = token_gate_wire_seq(ep, seq1.min(TOKEN_GATE_MAX_SEQ));
+                loop {
+                    let Some(bytes) = mailbox.recv_bytes(wire_seq) else {
+                        return false;
+                    };
+                    if bytes.len() == 32 {
+                        let p = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                        let s = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                        let c1 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                        let c2 = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+                        let (e1, e2) = token_gate_checks(ep, p, s);
+                        if c1 == e1 && c2 == e2 && p >= seq1 {
+                            stop_seq.fetch_min(s, Ordering::Release);
+                            pub_seq.fetch_max(p, Ordering::Release);
+                            return seq1 < stop_seq.load(Ordering::Acquire);
+                        }
+                    }
+                    if mailbox.is_aborted() {
+                        return false;
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    /// Unblocks any Rank 1 waiting in [`wait`](Self::wait) and forces `false`.
+    #[inline]
+    pub fn abort(&self) {
+        match self {
+            Self::Local { .. } => {
+                self.publish(u64::MAX >> 1, false);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, pub_seq, stop_seq } => {
+                stop_seq.store(0, Ordering::Release);
+                pub_seq.store(u64::MAX >> 1, Ordering::Release);
+                if *is_rank0 {
+                    let ep = epoch.load(Ordering::Acquire);
+                    let cur_pub = u64::MAX >> 1;
+                    let cur_stop = 0u64;
+                    let (c1, c2) = token_gate_checks(ep, cur_pub, cur_stop);
+                    let mut buf = [0u8; 32];
+                    buf[0..8].copy_from_slice(&cur_pub.to_le_bytes());
+                    buf[8..16].copy_from_slice(&cur_stop.to_le_bytes());
+                    buf[16..24].copy_from_slice(&c1.to_le_bytes());
+                    buf[24..32].copy_from_slice(&c2.to_le_bytes());
+                    let _ = mailbox.send_bytes(token_gate_wire_seq(ep, TOKEN_GATE_STOP_SEQ), &buf);
+                } else {
+                    mailbox.abort();
+                }
+            }
         }
     }
 }
@@ -341,6 +501,282 @@ impl Drop for TpNInkling {
 
 // ======================= Qwen4 TP=2 / TP=4 Lockstep Coordinator =======================
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WirePromptHints {
+    base_end: Option<usize>,
+    pre_gen_end: Option<usize>,
+    breakpoints: Vec<usize>,
+    session_key: Option<u64>,
+}
+
+impl From<&prefix_cache::PromptHints> for WirePromptHints {
+    fn from(h: &prefix_cache::PromptHints) -> Self {
+        Self {
+            base_end: h.base_end,
+            pre_gen_end: h.pre_gen_end,
+            breakpoints: h.breakpoints.clone(),
+            session_key: h.session_key,
+        }
+    }
+}
+
+impl From<WirePromptHints> for prefix_cache::PromptHints {
+    fn from(h: WirePromptHints) -> Self {
+        Self {
+            base_end: h.base_end,
+            pre_gen_end: h.pre_gen_end,
+            breakpoints: h.breakpoints,
+            session_key: h.session_key,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum WireAnchorKind {
+    GenEnd,
+    Periodic,
+    Structural,
+    PromptEnd,
+    PinnedBase,
+}
+
+impl From<prefix_cache::AnchorKind> for WireAnchorKind {
+    fn from(k: prefix_cache::AnchorKind) -> Self {
+        match k {
+            prefix_cache::AnchorKind::GenEnd => Self::GenEnd,
+            prefix_cache::AnchorKind::Periodic => Self::Periodic,
+            prefix_cache::AnchorKind::Structural => Self::Structural,
+            prefix_cache::AnchorKind::PromptEnd => Self::PromptEnd,
+            prefix_cache::AnchorKind::PinnedBase => Self::PinnedBase,
+        }
+    }
+}
+
+impl From<WireAnchorKind> for prefix_cache::AnchorKind {
+    fn from(k: WireAnchorKind) -> Self {
+        match k {
+            WireAnchorKind::GenEnd => Self::GenEnd,
+            WireAnchorKind::Periodic => Self::Periodic,
+            WireAnchorKind::Structural => Self::Structural,
+            WireAnchorKind::PromptEnd => Self::PromptEnd,
+            WireAnchorKind::PinnedBase => Self::PinnedBase,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct WireSampleCfg {
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    presence_penalty: f32,
+}
+
+impl From<CudaSampleCfg> for WireSampleCfg {
+    fn from(c: CudaSampleCfg) -> Self {
+        Self {
+            temp: c.temp,
+            top_k: c.top_k,
+            top_p: c.top_p,
+            min_p: c.min_p,
+            presence_penalty: c.presence_penalty,
+        }
+    }
+}
+
+impl From<WireSampleCfg> for CudaSampleCfg {
+    fn from(c: WireSampleCfg) -> Self {
+        Self {
+            temp: c.temp,
+            top_k: c.top_k,
+            top_p: c.top_p,
+            min_p: c.min_p,
+            presence_penalty: c.presence_penalty,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum WireSegment {
+    Text(Vec<u32>),
+    Image {
+        nx: usize,
+        ny: usize,
+        n_tokens: usize,
+        is_mrope: bool,
+        encode_ms: f64,
+        blob_byte_off: usize,
+        blob_byte_len: usize,
+    },
+}
+
+fn encode_segments_wire(segs: &[OwnedSegment]) -> (Vec<WireSegment>, Vec<u8>) {
+    let mut wire = Vec::with_capacity(segs.len());
+    let mut blob = Vec::new();
+    for s in segs {
+        match s {
+            OwnedSegment::Text(ids) => wire.push(WireSegment::Text(ids.clone())),
+            OwnedSegment::Image(img) => {
+                let off = blob.len();
+                let byte_len = img.embds.len() * 4;
+                blob.reserve(byte_len);
+                for &v in &img.embds {
+                    blob.extend_from_slice(&v.to_le_bytes());
+                }
+                wire.push(WireSegment::Image {
+                    nx: img.nx,
+                    ny: img.ny,
+                    n_tokens: img.n_tokens,
+                    is_mrope: img.is_mrope,
+                    encode_ms: img.encode_ms,
+                    blob_byte_off: off,
+                    blob_byte_len: byte_len,
+                });
+            }
+        }
+    }
+    (wire, blob)
+}
+
+fn decode_segments_wire(wire: &[WireSegment], blob: &[u8]) -> Result<Vec<OwnedSegment>> {
+    let mut out = Vec::with_capacity(wire.len());
+    for w in wire {
+        match w {
+            WireSegment::Text(ids) => out.push(OwnedSegment::Text(ids.clone())),
+            WireSegment::Image {
+                nx,
+                ny,
+                n_tokens,
+                is_mrope,
+                encode_ms,
+                blob_byte_off,
+                blob_byte_len,
+            } => {
+                ensure!(
+                    blob_byte_len % 4 == 0
+                        && blob_byte_off.saturating_add(*blob_byte_len) <= blob.len(),
+                    "corrupt vision segment blob slice ({blob_byte_off}+{blob_byte_len} > {})",
+                    blob.len()
+                );
+                let slice = &blob[*blob_byte_off..*blob_byte_off + *blob_byte_len];
+                let mut embds = Vec::with_capacity(slice.len() / 4);
+                for ch in slice.chunks_exact(4) {
+                    embds.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                }
+                out.push(OwnedSegment::Image(Arc::new(model::vision::EncodedImage {
+                    embds,
+                    nx: *nx,
+                    ny: *ny,
+                    n_tokens: *n_tokens,
+                    is_mrope: *is_mrope,
+                    encode_ms: *encode_ms,
+                })));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn le_bytes_to_f32_vec(blob: &[u8], expected_count: usize) -> Result<Vec<f32>> {
+    ensure!(
+        blob.len() == expected_count * 4,
+        "cluster logits blob size mismatch ({} bytes != {} * 4)",
+        blob.len(),
+        expected_count
+    );
+    let mut out = Vec::with_capacity(expected_count);
+    for ch in blob.chunks_exact(4) {
+        out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Q4ClusterOpts {
+    batch_m: usize,
+    load_mtp: bool,
+    kv_q8: bool,
+    ple_pref: u8, // 0=Auto, 1=GpuVram, 2=CpuPread
+    cluster_total_vram: usize,
+    per_rank_host_budget: usize,
+    slot_stride_elems: usize,
+    syncs_per_step: i32,
+}
+
+impl Q4ClusterOpts {
+    fn encode_ple_pref(p: PleModePref) -> u8 {
+        match p {
+            PleModePref::Auto => 0,
+            PleModePref::GpuVram => 1,
+            PleModePref::CpuPread => 2,
+        }
+    }
+
+    fn decode_ple_pref(v: u8) -> PleModePref {
+        match v {
+            1 => PleModePref::GpuVram,
+            2 => PleModePref::CpuPread,
+            _ => PleModePref::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Q4WorkerReady {
+    dev_name: String,
+    host_kv_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Q4WireCmd {
+    Reset,
+    Prefill { ids: Vec<u32>, with_mtp: bool },
+    StepM1 { tok: u32, pos: usize },
+    StepLogits { tok: u32, pos: usize },
+    EvalLogits { ids: Vec<u32> },
+    PrimePrefix { prefix: Vec<u32>, ephemeral: bool },
+    SetPromptHints { hints: WirePromptHints },
+    RestorePrefixOrReset { prompt: Vec<u32>, need_mtp: bool },
+    SavePrefixCkpt { with_mtp: bool, kind: WireAnchorKind },
+    ReadLocalLogits,
+    GenerateGreedy { ids: Vec<u32>, max_new: usize, epoch: u64 },
+    GenerateSampledGpu { ids: Vec<u32>, max_new: usize, cfg: WireSampleCfg, seed: u64, epoch: u64 },
+    GenerateMtpSampled {
+        ids: Vec<u32>,
+        max_new: usize,
+        n_draft: usize,
+        cfg: WireSampleCfg,
+        seed: u64,
+        epoch: u64,
+    },
+    GenerateMtp { ids: Vec<u32>, max_new: usize, n_draft: usize, epoch: u64 },
+    AttachDFlashWorker { max_b: usize, model_path: String },
+    GenerateDFlash { ids: Vec<u32>, max_new: usize, epoch: u64 },
+    VramUsed,
+    EvalLogitsMm { segs: Vec<WireSegment> },
+    PrefillMm { segs: Vec<WireSegment> },
+    GenerateMmGreedy { segs: Vec<WireSegment>, max_new: usize, epoch: u64 },
+    ResetSeqSlot { slot: usize },
+    PrefillSlot { slot: usize, ids: Vec<u32>, need_logits: bool },
+    StepBatched { slots: Vec<usize>, toks: Vec<u32>, pos: Vec<usize>, need_logits: bool },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Q4WireAck {
+    Ok,
+    Vram(usize),
+    Logits { count: usize },
+}
+
 #[derive(Clone)]
 enum Q4Rank1Cmd {
     Reset,
@@ -378,14 +814,16 @@ enum Q4Rank1Cmd {
     GenerateGreedy {
         ids: Vec<u32>,
         max_new: usize,
-        gate: Arc<TpSinkGate>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
     },
     GenerateSampledGpu {
         ids: Vec<u32>,
         max_new: usize,
         cfg: CudaSampleCfg,
         seed: u64,
-        gate: Arc<TpSinkGate>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
     },
     GenerateMtpSampled {
         ids: Vec<u32>,
@@ -393,14 +831,16 @@ enum Q4Rank1Cmd {
         n_draft: usize,
         cfg: CudaSampleCfg,
         seed: u64,
-        gate: Arc<TpSinkGate>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
         draft_sync: Arc<TpDraftSync>,
     },
     GenerateMtp {
         ids: Vec<u32>,
         max_new: usize,
         n_draft: usize,
-        gate: Arc<TpSinkGate>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
         draft_sync: Arc<TpDraftSync>,
     },
     AttachDFlashWorker {
@@ -410,7 +850,8 @@ enum Q4Rank1Cmd {
     GenerateDFlash {
         ids: Vec<u32>,
         max_new: usize,
-        gate: Arc<TpSinkGate>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
         draft_sync: Arc<TpDraftSync>,
     },
     VramUsed,
@@ -423,7 +864,8 @@ enum Q4Rank1Cmd {
     GenerateMmGreedy {
         segs: Vec<OwnedSegment>,
         max_new: usize,
-        gate: Arc<TpSinkGate>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
     },
     ResetSeqSlot {
         slot: usize,
@@ -442,6 +884,102 @@ enum Q4Rank1Cmd {
     Shutdown,
 }
 
+impl Q4Rank1Cmd {
+    fn to_wire(&self) -> Result<(Q4WireCmd, Vec<u8>)> {
+        let mut blob = Vec::new();
+        let w = match self {
+            Self::Reset => Q4WireCmd::Reset,
+            Self::Prefill { ids, with_mtp } => Q4WireCmd::Prefill { ids: ids.clone(), with_mtp: *with_mtp },
+            Self::StepM1 { tok, pos } => Q4WireCmd::StepM1 { tok: *tok, pos: *pos },
+            Self::StepLogits { tok, pos } => Q4WireCmd::StepLogits { tok: *tok, pos: *pos },
+            Self::EvalLogits { ids } => Q4WireCmd::EvalLogits { ids: ids.clone() },
+            Self::PrimePrefix { prefix, ephemeral } => Q4WireCmd::PrimePrefix {
+                prefix: prefix.clone(),
+                ephemeral: *ephemeral,
+            },
+            Self::SetPromptHints { hints } => Q4WireCmd::SetPromptHints { hints: hints.into() },
+            Self::RestorePrefixOrReset { prompt, need_mtp } => Q4WireCmd::RestorePrefixOrReset {
+                prompt: prompt.clone(),
+                need_mtp: *need_mtp,
+            },
+            Self::SavePrefixCkpt { with_mtp, kind } => Q4WireCmd::SavePrefixCkpt {
+                with_mtp: *with_mtp,
+                kind: (*kind).into(),
+            },
+            Self::ReadLocalLogits => Q4WireCmd::ReadLocalLogits,
+            Self::GenerateGreedy { ids, max_new, epoch, .. } => Q4WireCmd::GenerateGreedy {
+                ids: ids.clone(),
+                max_new: *max_new,
+                epoch: *epoch,
+            },
+            Self::GenerateSampledGpu { ids, max_new, cfg, seed, epoch, .. } => Q4WireCmd::GenerateSampledGpu {
+                ids: ids.clone(),
+                max_new: *max_new,
+                cfg: (*cfg).into(),
+                seed: *seed,
+                epoch: *epoch,
+            },
+            Self::GenerateMtpSampled { ids, max_new, n_draft, cfg, seed, epoch, .. } => Q4WireCmd::GenerateMtpSampled {
+                ids: ids.clone(),
+                max_new: *max_new,
+                n_draft: *n_draft,
+                cfg: (*cfg).into(),
+                seed: *seed,
+                epoch: *epoch,
+            },
+            Self::GenerateMtp { ids, max_new, n_draft, epoch, .. } => Q4WireCmd::GenerateMtp {
+                ids: ids.clone(),
+                max_new: *max_new,
+                n_draft: *n_draft,
+                epoch: *epoch,
+            },
+            Self::AttachDFlashWorker { max_b, model_path } => Q4WireCmd::AttachDFlashWorker {
+                max_b: *max_b,
+                model_path: model_path.to_string_lossy().into_owned(),
+            },
+            Self::GenerateDFlash { ids, max_new, epoch, .. } => Q4WireCmd::GenerateDFlash {
+                ids: ids.clone(),
+                max_new: *max_new,
+                epoch: *epoch,
+            },
+            Self::VramUsed => Q4WireCmd::VramUsed,
+            Self::EvalLogitsMm { segs } => {
+                let (wsegs, b) = encode_segments_wire(segs);
+                blob = b;
+                Q4WireCmd::EvalLogitsMm { segs: wsegs }
+            }
+            Self::PrefillMm { segs } => {
+                let (wsegs, b) = encode_segments_wire(segs);
+                blob = b;
+                Q4WireCmd::PrefillMm { segs: wsegs }
+            }
+            Self::GenerateMmGreedy { segs, max_new, epoch, .. } => {
+                let (wsegs, b) = encode_segments_wire(segs);
+                blob = b;
+                Q4WireCmd::GenerateMmGreedy {
+                    segs: wsegs,
+                    max_new: *max_new,
+                    epoch: *epoch,
+                }
+            }
+            Self::ResetSeqSlot { slot } => Q4WireCmd::ResetSeqSlot { slot: *slot },
+            Self::PrefillSlot { slot, ids, need_logits } => Q4WireCmd::PrefillSlot {
+                slot: *slot,
+                ids: ids.clone(),
+                need_logits: *need_logits,
+            },
+            Self::StepBatched { slots, toks, pos, need_logits } => Q4WireCmd::StepBatched {
+                slots: slots.clone(),
+                toks: toks.clone(),
+                pos: pos.clone(),
+                need_logits: *need_logits,
+            },
+            Self::Shutdown => bail!("Shutdown is sent directly via ClusterMaster::shutdown_sync"),
+        };
+        Ok((w, blob))
+    }
+}
+
 enum Q4Rank1Ack {
     Ok,
     Vram(usize),
@@ -457,6 +995,83 @@ struct Q4TpPeer {
     worker_done: mpsc::Receiver<()>,
 }
 
+enum Q4Rank1Link {
+    Local(Vec<Q4TpPeer>),
+    Remote {
+        master: Mutex<ClusterMaster>,
+        mailbox: Arc<RdmaMailbox>,
+        next_epoch: AtomicU64,
+        peer_watch: Option<ClusterPeerWatch>,
+    },
+}
+
+/// Watches a cloned control-plane TCP fd with `poll(POLLRDHUP | POLLERR | POLLHUP)` (never
+/// consuming stream bytes) so peer `SIGKILL` / TCP RST immediately poisons RDMA `rx_flags` and
+/// `RdmaMailbox` even when the local node has zero pending RDMA TX WRs.
+struct ClusterPeerWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ClusterPeerWatch {
+    fn start(
+        stream: std::net::TcpStream,
+        comm: Arc<Tp2Comm>,
+        mailbox: Arc<RdmaMailbox>,
+        label: &'static str,
+    ) -> Result<Self> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name(format!("cluster-peer-watch-{label}"))
+            .spawn(move || {
+                use std::os::unix::io::AsRawFd;
+                let fd = stream.as_raw_fd();
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLRDHUP | libc::POLLERR | libc::POLLHUP,
+                    revents: 0,
+                };
+                while !stop_bg.load(Ordering::Acquire) {
+                    pfd.revents = 0;
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if rc > 0
+                        && (pfd.revents & (libc::POLLRDHUP | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    {
+                        eprintln!(
+                            "[cluster-watch:{label}] peer TCP closed/reset (revents=0x{:x}); poisoning RDMA flags",
+                            pfd.revents
+                        );
+                        mailbox.abort();
+                        comm.abort_rdma();
+                        break;
+                    }
+                }
+                drop(stream);
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ClusterPeerWatch {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 enum Q4TpComm {
     Tp2(Arc<Tp2Comm>),
     Tp4(Arc<Tp4Comm>),
@@ -469,11 +1084,31 @@ impl Q4TpComm {
             Self::Tp4(c) => c.mode,
         }
     }
+
+    fn is_rdma_aborted(&self) -> bool {
+        match self {
+            Self::Tp2(c) => c.rdma_proxy().is_some_and(|p| p.is_aborted()),
+            Self::Tp4(_) => false,
+        }
+    }
+
+    fn rdma_last_error(&self) -> Option<String> {
+        match self {
+            Self::Tp2(c) => c.rdma_proxy().and_then(|p| p.last_error()),
+            Self::Tp4(_) => None,
+        }
+    }
+
+    fn abort_rdma(&self) {
+        if let Self::Tp2(c) = self {
+            c.abort_rdma();
+        }
+    }
 }
 
 pub struct Tp2Qwen4 {
     rank0: Qwen4Cuda,
-    peers: Vec<Q4TpPeer>,
+    peers: Q4Rank1Link,
     /// The current request's draft mailbox (if any), so `Drop` can publish an abort before
     /// shutting the worker(s) down.
     active_draft_sync: Mutex<Option<Arc<TpDraftSync>>>,
@@ -481,6 +1116,146 @@ pub struct Tp2Qwen4 {
     dev_names: Vec<String>,
     n_draft: usize,
     host_kv_bytes: usize,
+}
+
+fn execute_q4_rank1_cmd(runner: &mut Qwen4Cuda, cmd: Q4Rank1Cmd) -> Result<Q4Rank1Ack> {
+    match cmd {
+        Q4Rank1Cmd::Shutdown => Ok(Q4Rank1Ack::Ok),
+        Q4Rank1Cmd::Reset => runner.reset().map(|()| Q4Rank1Ack::Ok),
+        Q4Rank1Cmd::ResetSeqSlot { slot } => {
+            runner.reset_seq_slot(slot).map(|()| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::PrefillSlot { slot, ids, need_logits } => {
+            if need_logits {
+                runner.prefill_slot_local_logits(slot, &ids).map(Q4Rank1Ack::Logits)
+            } else {
+                runner.prefill_slot(slot, &ids).map(|_| Q4Rank1Ack::Ok)
+            }
+        }
+        Q4Rank1Cmd::StepBatched { slots, toks, pos, need_logits } => {
+            if need_logits {
+                runner
+                    .step_batched_slots_local_logits(&slots, &toks, &pos)
+                    .map(Q4Rank1Ack::Logits)
+            } else {
+                let greedy_none = vec![None; slots.len()];
+                runner
+                    .step_batched_slots(&slots, &toks, &pos, &greedy_none)
+                    .map(|_| Q4Rank1Ack::Ok)
+            }
+        }
+        Q4Rank1Cmd::Prefill { ids, with_mtp } => {
+            runner.prefill(&ids, with_mtp).map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::StepM1 { tok, pos } => {
+            runner.step_m1(tok, pos).map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::StepLogits { tok, pos } => {
+            runner.step_logits(tok, pos).map(|(_, l)| Q4Rank1Ack::Logits(l))
+        }
+        Q4Rank1Cmd::EvalLogits { ids } => {
+            runner.eval_local_logits(&ids).map(|(l, _)| Q4Rank1Ack::Logits(l))
+        }
+        Q4Rank1Cmd::EvalLogitsMm { segs } => {
+            let views = borrow_segments(&segs);
+            runner.eval_local_logits_mm(&views).map(|(l, _)| Q4Rank1Ack::Logits(l))
+        }
+        Q4Rank1Cmd::PrefillMm { segs } => {
+            let views = borrow_segments(&segs);
+            runner.prefill_mm(&views).map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::GenerateMmGreedy { segs, max_new, gate, .. } => {
+            let views = borrow_segments(&segs);
+            let mut seq = 0u64;
+            runner
+                .generate_stream_mm(&views, max_new, None, &mut |_t| {
+                    seq += 1;
+                    gate.wait(seq)
+                })
+                .map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
+            let res = if ephemeral {
+                runner.prime_prefix_ephemeral(&prefix)
+            } else {
+                runner.prime_prefix(&prefix)
+            };
+            res.map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::SetPromptHints { hints } => {
+            runner.set_prompt_hints(hints);
+            Ok(Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
+            runner.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::SavePrefixCkpt { with_mtp, kind } => {
+            runner.save_prefix_ckpt_kind(with_mtp, kind, true).map(|()| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::ReadLocalLogits => {
+            runner.read_local_logits().map(Q4Rank1Ack::Logits)
+        }
+        Q4Rank1Cmd::GenerateGreedy { ids, max_new, gate, .. } => {
+            let mut seq = 0u64;
+            runner
+                .generate_stream(&ids, max_new, None, &mut |_t| {
+                    seq += 1;
+                    gate.wait(seq)
+                })
+                .map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::GenerateSampledGpu { ids, max_new, cfg, seed, gate, .. } => {
+            let mut seq = 0u64;
+            runner
+                .generate_stream_sampled_gpu(&ids, max_new, &cfg, seed, &mut |_t| {
+                    seq += 1;
+                    gate.wait(seq)
+                })
+                .map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::GenerateMtpSampled { ids, max_new, n_draft, cfg, seed, gate, draft_sync, .. } => {
+            let mut seq = 0u64;
+            runner
+                .generate_stream_mtp_sampled_synced(
+                    &ids,
+                    max_new,
+                    n_draft,
+                    &cfg,
+                    seed,
+                    Some((&draft_sync, false)),
+                    &mut |_t| {
+                        seq += 1;
+                        gate.wait(seq)
+                    },
+                )
+                .map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::GenerateMtp { ids, max_new, n_draft, gate, draft_sync, .. } => {
+            let mut seq = 0u64;
+            runner
+                .generate_stream_mtp_synced(&ids, max_new, n_draft, Some((&draft_sync, false)), &mut |_t| {
+                    seq += 1;
+                    gate.wait(seq)
+                })
+                .map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::AttachDFlashWorker { max_b, model_path } => {
+            let g1 = gguf::Gguf::open(&model_path)?;
+            let sc1 = sidecar::Sidecar::open(&model_path.with_extension("qsc"))?;
+            runner.attach_dflash_tp2_worker(max_b, &g1, &sc1)?;
+            Ok(Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::GenerateDFlash { ids, max_new, gate, draft_sync, .. } => {
+            let mut seq = 0u64;
+            runner
+                .generate_stream_dflash_synced(&ids, max_new, Some((&draft_sync, false)), &mut |_t| {
+                    seq += 1;
+                    gate.wait(seq)
+                })
+                .map(|_| Q4Rank1Ack::Ok)
+        }
+        Q4Rank1Cmd::VramUsed => Ok(Q4Rank1Ack::Vram(runner.vram_used_bytes())),
+    }
 }
 
 impl Tp2Qwen4 {
@@ -492,144 +1267,10 @@ impl Tp2Qwen4 {
             .name(format!("lunatic-q4-tp-rank{rank}"))
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
-                    let res: Result<Q4Rank1Ack> = match cmd {
-                        Q4Rank1Cmd::Shutdown => break,
-                        Q4Rank1Cmd::Reset => runner.reset().map(|()| Q4Rank1Ack::Ok),
-                        Q4Rank1Cmd::ResetSeqSlot { slot } => {
-                            runner.reset_seq_slot(slot).map(|()| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::PrefillSlot { slot, ids, need_logits } => {
-                            if need_logits {
-                                runner.prefill_slot_local_logits(slot, &ids).map(Q4Rank1Ack::Logits)
-                            } else {
-                                runner.prefill_slot(slot, &ids).map(|_| Q4Rank1Ack::Ok)
-                            }
-                        }
-                        Q4Rank1Cmd::StepBatched { slots, toks, pos, need_logits } => {
-                            if need_logits {
-                                runner
-                                    .step_batched_slots_local_logits(&slots, &toks, &pos)
-                                    .map(Q4Rank1Ack::Logits)
-                            } else {
-                                let greedy_none = vec![None; slots.len()];
-                                runner
-                                    .step_batched_slots(&slots, &toks, &pos, &greedy_none)
-                                    .map(|_| Q4Rank1Ack::Ok)
-                            }
-                        }
-                        Q4Rank1Cmd::Prefill { ids, with_mtp } => {
-                            runner.prefill(&ids, with_mtp).map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::StepM1 { tok, pos } => {
-                            runner.step_m1(tok, pos).map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::StepLogits { tok, pos } => {
-                            runner.step_logits(tok, pos).map(|(_, l)| Q4Rank1Ack::Logits(l))
-                        }
-                        Q4Rank1Cmd::EvalLogits { ids } => {
-                            runner.eval_local_logits(&ids).map(|(l, _)| Q4Rank1Ack::Logits(l))
-                        }
-                        Q4Rank1Cmd::EvalLogitsMm { segs } => {
-                            let views = borrow_segments(&segs);
-                            runner.eval_local_logits_mm(&views).map(|(l, _)| Q4Rank1Ack::Logits(l))
-                        }
-                        Q4Rank1Cmd::PrefillMm { segs } => {
-                            let views = borrow_segments(&segs);
-                            runner.prefill_mm(&views).map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::GenerateMmGreedy { segs, max_new, gate } => {
-                            let views = borrow_segments(&segs);
-                            let mut seq = 0u64;
-                            runner
-                                .generate_stream_mm(&views, max_new, None, &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
-                            let res = if ephemeral {
-                                runner.prime_prefix_ephemeral(&prefix)
-                            } else {
-                                runner.prime_prefix(&prefix)
-                            };
-                            res.map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::SetPromptHints { hints } => {
-                            runner.set_prompt_hints(hints);
-                            Ok(Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
-                            runner.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::SavePrefixCkpt { with_mtp, kind } => {
-                            runner.save_prefix_ckpt_kind(with_mtp, kind, true).map(|()| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::ReadLocalLogits => {
-                            runner.read_local_logits().map(Q4Rank1Ack::Logits)
-                        }
-                        Q4Rank1Cmd::GenerateGreedy { ids, max_new, gate } => {
-                            let mut seq = 0u64;
-                            runner
-                                .generate_stream(&ids, max_new, None, &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::GenerateSampledGpu { ids, max_new, cfg, seed, gate } => {
-                            let mut seq = 0u64;
-                            runner
-                                .generate_stream_sampled_gpu(&ids, max_new, &cfg, seed, &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::GenerateMtpSampled { ids, max_new, n_draft, cfg, seed, gate, draft_sync } => {
-                            let mut seq = 0u64;
-                            runner
-                                .generate_stream_mtp_sampled_synced(
-                                    &ids,
-                                    max_new,
-                                    n_draft,
-                                    &cfg,
-                                    seed,
-                                    Some((&draft_sync, false)),
-                                    &mut |_t| {
-                                        seq += 1;
-                                        gate.wait(seq)
-                                    },
-                                )
-                                .map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::GenerateMtp { ids, max_new, n_draft, gate, draft_sync } => {
-                            let mut seq = 0u64;
-                            runner
-                                .generate_stream_mtp_synced(&ids, max_new, n_draft, Some((&draft_sync, false)), &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::AttachDFlashWorker { max_b, model_path } => (|| {
-                            let g1 = gguf::Gguf::open(&model_path)?;
-                            let sc1 = sidecar::Sidecar::open(&model_path.with_extension("qsc"))?;
-                            runner.attach_dflash_tp2_worker(max_b, &g1, &sc1)?;
-                            Ok(Q4Rank1Ack::Ok)
-                        })(),
-                        Q4Rank1Cmd::GenerateDFlash { ids, max_new, gate, draft_sync } => {
-                            let mut seq = 0u64;
-                            runner
-                                .generate_stream_dflash_synced(&ids, max_new, Some((&draft_sync, false)), &mut |_t| {
-                                    seq += 1;
-                                    gate.wait(seq)
-                                })
-                                .map(|_| Q4Rank1Ack::Ok)
-                        }
-                        Q4Rank1Cmd::VramUsed => Ok(Q4Rank1Ack::Vram(runner.vram_used_bytes())),
-                    };
-                    let msg = match res {
+                    if matches!(cmd, Q4Rank1Cmd::Shutdown) {
+                        break;
+                    }
+                    let msg = match execute_q4_rank1_cmd(&mut runner, cmd) {
                         Ok(a) => a,
                         Err(e) => Q4Rank1Ack::Err(format!("{e:#}")),
                     };
@@ -652,7 +1293,7 @@ impl Tp2Qwen4 {
     fn spawn(rank0: Qwen4Cuda, rank1: Qwen4Cuda, comm: Arc<Tp2Comm>, n_draft: usize) -> Self {
         let dev_names = vec![rank0.device_name(), rank1.device_name()];
         let host_kv_bytes = rank0.host_kv_bytes().saturating_add(rank1.host_kv_bytes());
-        let peers = vec![Self::spawn_peer(1, rank1)];
+        let peers = Q4Rank1Link::Local(vec![Self::spawn_peer(1, rank1)]);
         Self {
             rank0,
             peers,
@@ -672,11 +1313,11 @@ impl Tp2Qwen4 {
             .saturating_add(r1.host_kv_bytes())
             .saturating_add(r2.host_kv_bytes())
             .saturating_add(r3.host_kv_bytes());
-        let peers = vec![
+        let peers = Q4Rank1Link::Local(vec![
             Self::spawn_peer(1, r1),
             Self::spawn_peer(2, r2),
             Self::spawn_peer(3, r3),
-        ];
+        ]);
         Self {
             rank0: r0,
             peers,
@@ -686,6 +1327,160 @@ impl Tp2Qwen4 {
             n_draft,
             host_kv_bytes,
         }
+    }
+
+    /// Open a 2-node RDMA `TP=2` Qwen4 GGUF engine (`Rank 0` local, `Rank 1` on `peer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        kv_q8: Option<bool>,
+        ple_pref: PleModePref,
+        n_draft: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        Self::open_cluster_with_ple(
+            model_path, draft_path, None, ctx_len, chunk, kv_q8, ple_pref, n_draft, peer,
+        )
+    }
+
+    /// Like [`open_cluster`](Self::open_cluster), with an optional explicit `--ple` path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cluster_with_ple(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ple_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        kv_q8: Option<bool>,
+        ple_pref: PleModePref,
+        n_draft: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let g = gguf::Gguf::open(model_path)
+            .with_context(|| format!("open Qwen4 GGUF {}", model_path.display()))?;
+        let devs = resolve_tp_devices(1, None)?;
+        let dev0 = devs[0];
+        let load_mtp = n_draft > 0 && draft_path.is_none();
+        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
+        let plan = Qwen4Cuda::plan_cluster_tp2_params(
+            &g, ple_path, ple_pref, ctx_len, chunk, batch_m, dev0,
+        )?;
+        let eff_kv_q8 = kv_q8.unwrap_or(plan.kv_q8);
+        let opts = Q4ClusterOpts {
+            batch_m,
+            load_mtp,
+            kv_q8: eff_kv_q8,
+            ple_pref: Q4ClusterOpts::encode_ple_pref(plan.resolved_ple_pref),
+            cluster_total_vram: plan.cluster_total_vram,
+            per_rank_host_budget: plan.per_rank_host_budget,
+            slot_stride_elems: plan.slot_stride_elems,
+            syncs_per_step: plan.syncs_per_step,
+        };
+        let opts_json = serde_json::to_string(&opts)?;
+        let hs = ClusterHandshake::new(
+            ClusterEngineKind::Qwen4Gguf,
+            model_path.to_string_lossy(),
+            draft_path.map(|p| p.to_string_lossy().into_owned()),
+            plan.ple_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            ctx_len,
+            plan.eff_chunk,
+            if draft_path.is_some() { 0 } else { n_draft },
+            opts_json,
+        );
+        let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
+        let ctx0 = Context::primary(&dev0)?;
+        let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+            &ctx0,
+            0,
+            plan.slot_stride_elems,
+            plan.syncs_per_step,
+            peer_ip_hint,
+            |local_hs| master.exchange_rdma(local_hs),
+        )?;
+        let comm = Arc::new(comm);
+
+        let r0_res = Qwen4Cuda::open_single_tp_rank(
+            model_path,
+            plan.ple_file.as_deref(),
+            ctx_len,
+            plan.eff_chunk,
+            batch_m,
+            load_mtp,
+            Some(eff_kv_q8),
+            plan.resolved_ple_pref,
+            Some(plan.cluster_total_vram),
+            Some(plan.per_rank_host_budget),
+            dev0,
+            comm.endpoints[0].clone(),
+        );
+        let r0 = match r0_res {
+            Ok(r) => r,
+            Err(e) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e);
+            }
+        };
+
+        let ready: Q4WorkerReady = match master.conn_mut().recv_frame::<ClusterAck>() {
+            Ok((ClusterAck::Ok { payload_json }, _)) => {
+                serde_json::from_str(&payload_json).context("decode Qwen4 worker ready payload")?
+            }
+            Ok((ClusterAck::Err { message }, _)) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("cluster Rank 1 Qwen4 load failed: {message}");
+            }
+            Ok((other, _)) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("unexpected cluster Rank 1 ready reply: {other:?}");
+            }
+            Err(e) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e).context("wait for cluster Rank 1 Qwen4 load");
+            }
+        };
+
+        let dev_names = vec![r0.device_name(), ready.dev_name];
+        let host_kv_bytes = r0.host_kv_bytes().saturating_add(ready.host_kv_bytes);
+        let watch_stream = master.conn_mut().try_clone_stream()?;
+        let peer_watch = ClusterPeerWatch::start(
+            watch_stream,
+            Arc::clone(&comm),
+            Arc::clone(&mailbox),
+            "rank0",
+        )?;
+        let mut tp = Self {
+            rank0: r0,
+            peers: Q4Rank1Link::Remote {
+                master: Mutex::new(master),
+                mailbox,
+                next_epoch: AtomicU64::new(1),
+                peer_watch: Some(peer_watch),
+            },
+            active_draft_sync: Mutex::new(None),
+            comm: Q4TpComm::Tp2(comm),
+            dev_names,
+            n_draft: if draft_path.is_some() { 0 } else { n_draft },
+            host_kv_bytes,
+        };
+        if let Some(dp) = draft_path {
+            let sc = sidecar::Sidecar::open(&model_path.with_extension("qsc"))?;
+            tp.attach_dflash(dp, &g, &sc)?;
+        }
+        Ok(tp)
     }
 
     pub fn host_kv_enabled(&self) -> bool {
@@ -698,47 +1493,198 @@ impl Tp2Qwen4 {
 
     #[inline]
     fn tp_size(&self) -> usize {
-        1 + self.peers.len()
+        match &self.peers {
+            Q4Rank1Link::Local(v) => 1 + v.len(),
+            Q4Rank1Link::Remote { .. } => 2,
+        }
+    }
+
+    #[inline]
+    fn is_rdma_aborted(&self) -> bool {
+        self.comm.is_rdma_aborted()
+    }
+
+    fn rdma_lost_err(&self) -> anyhow::Error {
+        let detail = self
+            .comm
+            .rdma_last_error()
+            .unwrap_or_else(|| "RDMA proxy aborted".to_string());
+        anyhow::Error::new(ClusterPeerLost(detail))
+    }
+
+    fn abort_remote_transport(&self) {
+        if let Q4Rank1Link::Remote { master, mailbox, .. } = &self.peers {
+            mailbox.abort();
+            self.comm.abort_rdma();
+            if let Ok(mut m) = master.lock() {
+                m.conn_mut().shutdown_both();
+            }
+        }
+    }
+
+    fn next_gate(&self) -> (u64, Arc<TpTokenGate>) {
+        match &self.peers {
+            Q4Rank1Link::Local(_) => (0, Arc::new(TpTokenGate::new())),
+            Q4Rank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (ep, Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, ep)))
+            }
+        }
+    }
+
+    fn next_sync_pair(&self) -> (u64, Arc<TpTokenGate>, Arc<TpDraftSync>) {
+        match &self.peers {
+            Q4Rank1Link::Local(_) => (0, Arc::new(TpTokenGate::new()), Arc::new(TpDraftSync::new())),
+            Q4Rank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (
+                    ep,
+                    Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, ep)),
+                    Arc::new(TpDraftSync::new_remote(Arc::clone(mailbox), true, ep)),
+                )
+            }
+        }
     }
 
     fn send_peers(&self, cmd: Q4Rank1Cmd) -> Result<()> {
-        for (i, p) in self.peers.iter().enumerate() {
-            let msg = if i + 1 == self.peers.len() {
-                return p.cmd_tx.send(cmd).with_context(|| format!("send to Qwen4 TP rank {}", p.rank));
-            } else {
-                cmd.clone()
-            };
-            p.cmd_tx.send(msg).with_context(|| format!("send to Qwen4 TP rank {}", p.rank))?;
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
         }
-        Ok(())
+        match &self.peers {
+            Q4Rank1Link::Local(peers) => {
+                for (i, p) in peers.iter().enumerate() {
+                    let msg = if i + 1 == peers.len() {
+                        return p
+                            .cmd_tx
+                            .send(cmd)
+                            .with_context(|| format!("send to Qwen4 TP rank {}", p.rank));
+                    } else {
+                        cmd.clone()
+                    };
+                    p.cmd_tx
+                        .send(msg)
+                        .with_context(|| format!("send to Qwen4 TP rank {}", p.rank))?;
+                }
+                Ok(())
+            }
+            Q4Rank1Link::Remote { master, .. } => {
+                let (wire, blob) = cmd.to_wire()?;
+                let payload_json = serde_json::to_string(&wire)?;
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 cluster master mutex poisoned"))?;
+                if let Err(e) = m.conn_mut().send_frame(
+                    &ClusterCmd::Rpc {
+                        op: "q4".to_string(),
+                        payload_json,
+                    },
+                    &blob,
+                ) {
+                    drop(m);
+                    self.abort_remote_transport();
+                    return Err(e);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn wait_ok(&self) -> Result<()> {
-        let mut first_err: Option<anyhow::Error> = None;
-        for p in &self.peers {
-            match p.ack_rx.recv() {
-                Ok(Q4Rank1Ack::Ok) => {}
-                Ok(Q4Rank1Ack::Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("Qwen4 TP rank {} error: {e}", p.rank));
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        match &self.peers {
+            Q4Rank1Link::Local(peers) => {
+                let mut first_err: Option<anyhow::Error> = None;
+                for p in peers {
+                    match p.ack_rx.recv() {
+                        Ok(Q4Rank1Ack::Ok) => {}
+                        Ok(Q4Rank1Ack::Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!("Qwen4 TP rank {} error: {e}", p.rank));
+                            }
+                        }
+                        Ok(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "unexpected Qwen4 TP rank {} ack (expected ok)",
+                                    p.rank
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!("Qwen4 TP rank {} disconnected", p.rank));
+                            }
+                        }
                     }
                 }
-                Ok(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("unexpected Qwen4 TP rank {} ack (expected ok)", p.rank));
-                    }
+                if let Some(e) = first_err {
+                    return Err(e);
                 }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("Qwen4 TP rank {} disconnected", p.rank));
+                Ok(())
+            }
+            Q4Rank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 cluster master mutex poisoned"))?;
+                match m.conn_mut().recv_frame::<ClusterAck>() {
+                    Ok((ClusterAck::Ok { payload_json }, _)) => {
+                        let ack: Q4WireAck = serde_json::from_str(&payload_json)?;
+                        match ack {
+                            Q4WireAck::Ok => Ok(()),
+                            other => bail!("unexpected Qwen4 cluster rank 1 ack: {other:?}"),
+                        }
+                    }
+                    Ok((ClusterAck::Err { message }, _)) => {
+                        bail!("Qwen4 TP rank 1 error: {message}")
+                    }
+                    Ok((other, _)) => bail!("unexpected cluster ack from rank 1: {other:?}"),
+                    Err(e) => {
+                        drop(m);
+                        self.abort_remote_transport();
+                        Err(e)
                     }
                 }
             }
         }
-        if let Some(e) = first_err {
-            return Err(e);
+    }
+
+    fn vram_used_per_rank(&self) -> Result<Vec<usize>> {
+        self.send_peers(Q4Rank1Cmd::VramUsed)?;
+        let mut out = Vec::with_capacity(self.tp_size());
+        out.push(self.rank0.vram_used_bytes());
+        match &self.peers {
+            Q4Rank1Link::Local(peers) => {
+                for p in peers {
+                    let v = match p.ack_rx.recv()? {
+                        Q4Rank1Ack::Vram(v) => v,
+                        Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} error: {e}", p.rank),
+                        _ => bail!("unexpected Qwen4 TP rank {} ack (expected vram)", p.rank),
+                    };
+                    out.push(v);
+                }
+            }
+            Q4Rank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 cluster master mutex poisoned"))?;
+                match m.conn_mut().recv_frame::<ClusterAck>() {
+                    Ok((ClusterAck::Ok { payload_json }, _)) => match serde_json::from_str::<Q4WireAck>(&payload_json)? {
+                        Q4WireAck::Vram(v) => out.push(v),
+                        other => bail!("unexpected Qwen4 cluster rank 1 vram ack: {other:?}"),
+                    },
+                    Ok((ClusterAck::Err { message }, _)) => bail!("Qwen4 TP rank 1 error: {message}"),
+                    Ok((other, _)) => bail!("unexpected cluster ack from rank 1: {other:?}"),
+                    Err(e) => {
+                        drop(m);
+                        self.abort_remote_transport();
+                        return Err(e);
+                    }
+                }
+            }
         }
-        Ok(())
+        Ok(out)
     }
 
     pub fn attach_dflash(&mut self, draft_path: &Path, g: &gguf::Gguf, sc: &sidecar::Sidecar) -> Result<()> {
@@ -752,13 +1698,46 @@ impl Tp2Qwen4 {
         self.wait_ok()
     }
 
-    fn extend_peer_logits(&self, out: &mut Vec<f32>) -> Result<()> {
-        for p in &self.peers {
-            match p.ack_rx.recv().with_context(|| format!("Qwen4 TP rank {} disconnected", p.rank))? {
-                Q4Rank1Ack::Logits(v) => out.extend_from_slice(&v),
-                Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} error: {e}", p.rank),
-                _ => bail!("unexpected Qwen4 TP rank {} ack (expected logits)", p.rank),
+    fn recv_peer_logits_vec(&self) -> Result<Vec<Vec<f32>>> {
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        match &self.peers {
+            Q4Rank1Link::Local(peers) => {
+                let mut bufs = Vec::with_capacity(peers.len());
+                for p in peers {
+                    match p.ack_rx.recv().with_context(|| format!("Qwen4 TP rank {} disconnected", p.rank))? {
+                        Q4Rank1Ack::Logits(v) => bufs.push(v),
+                        Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} error: {e}", p.rank),
+                        _ => bail!("unexpected Qwen4 TP rank {} ack (expected logits)", p.rank),
+                    }
+                }
+                Ok(bufs)
             }
+            Q4Rank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 cluster master mutex poisoned"))?;
+                match m.conn_mut().recv_frame::<ClusterAck>() {
+                    Ok((ClusterAck::Ok { payload_json }, blob)) => match serde_json::from_str::<Q4WireAck>(&payload_json)? {
+                        Q4WireAck::Logits { count } => Ok(vec![le_bytes_to_f32_vec(&blob, count)?]),
+                        other => bail!("unexpected Qwen4 cluster rank 1 logits ack: {other:?}"),
+                    },
+                    Ok((ClusterAck::Err { message }, _)) => bail!("Qwen4 TP rank 1 error: {message}"),
+                    Ok((other, _)) => bail!("unexpected cluster ack from rank 1: {other:?}"),
+                    Err(e) => {
+                        drop(m);
+                        self.abort_remote_transport();
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    fn extend_peer_logits(&self, out: &mut Vec<f32>) -> Result<()> {
+        for v in self.recv_peer_logits_vec()? {
+            out.extend_from_slice(&v);
         }
         Ok(())
     }
@@ -770,6 +1749,25 @@ impl Tp2Qwen4 {
         Ok(l0)
     }
 
+    /// Synchronously tears down a remote cluster worker (up to 5 s) and aborts RDMA proxy/mailbox.
+    pub fn shutdown_cluster(&mut self) {
+        if let Ok(mut g) = self.active_draft_sync.lock() {
+            if let Some(s) = g.take() {
+                s.abort();
+            }
+        }
+        if let Q4Rank1Link::Remote { master, mailbox, peer_watch, .. } = &mut self.peers {
+            if let Some(mut w) = peer_watch.take() {
+                w.stop_and_join();
+            }
+            if let Ok(mut m) = master.lock() {
+                m.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            }
+            mailbox.abort();
+            self.comm.abort_rdma();
+        }
+    }
+
     fn generate_sampled(
         &mut self,
         prompt: &[u32],
@@ -779,13 +1777,12 @@ impl Tp2Qwen4 {
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
         if Qwen4Cuda::can_gpu_sample(cfg) {
-            let gate = Arc::new(TpSinkGate::new());
             if self.rank0.has_mtp
                 && self.n_draft > 0
                 && self.rank0.mtp_is_synced()
                 && Qwen4Cuda::can_stochastic_mtp(cfg)
             {
-                let draft_sync = Arc::new(TpDraftSync::new());
+                let (epoch, gate, draft_sync) = self.next_sync_pair();
                 if let Ok(mut g) = self.active_draft_sync.lock() {
                     *g = Some(Arc::clone(&draft_sync));
                 }
@@ -795,10 +1792,12 @@ impl Tp2Qwen4 {
                     n_draft: self.n_draft,
                     cfg: *cfg,
                     seed: rng,
+                    epoch,
                     gate: Arc::clone(&gate),
                     draft_sync: Arc::clone(&draft_sync),
                 })?;
                 let mut seq = 0u64;
+                let comm_ref = &self.comm;
                 let r0 = self.rank0.generate_stream_mtp_sampled_synced(
                     prompt,
                     max_new,
@@ -807,41 +1806,58 @@ impl Tp2Qwen4 {
                     rng,
                     Some((&draft_sync, true)),
                     &mut |t| {
+                        if comm_ref.is_rdma_aborted() {
+                            return false;
+                        }
                         let ok = sink(t);
                         seq += 1;
                         gate.publish(seq, ok);
                         ok
                     },
                 );
-                draft_sync.abort();
+                if r0.is_err() || !draft_sync.is_remote() {
+                    draft_sync.abort();
+                }
                 if let Ok(mut g) = self.active_draft_sync.lock() {
                     *g = None;
                 }
                 if r0.is_err() {
-                    gate.publish(u64::MAX >> 1, false);
+                    gate.abort();
                 }
                 let r1 = self.wait_ok();
+                if self.is_rdma_aborted() {
+                    return Err(self.rdma_lost_err());
+                }
                 r1?;
                 return r0;
             }
+            let (epoch, gate) = self.next_gate();
             self.send_peers(Q4Rank1Cmd::GenerateSampledGpu {
                 ids: prompt.to_vec(),
                 max_new,
                 cfg: *cfg,
                 seed: rng,
+                epoch,
                 gate: Arc::clone(&gate),
             })?;
             let mut seq = 0u64;
+            let comm_ref = &self.comm;
             let r0 = self.rank0.generate_stream_sampled_gpu(prompt, max_new, cfg, rng, &mut |t| {
+                if comm_ref.is_rdma_aborted() {
+                    return false;
+                }
                 let ok = sink(t);
                 seq += 1;
                 gate.publish(seq, ok);
                 ok
             });
             if r0.is_err() {
-                gate.publish(u64::MAX >> 1, false);
+                gate.abort();
             }
             let r1 = self.wait_ok();
+            if self.is_rdma_aborted() {
+                return Err(self.rdma_lost_err());
+            }
             r1?;
             return r0;
         }
@@ -901,16 +1917,30 @@ impl Drop for Tp2Qwen4 {
                 s.abort();
             }
         }
-        for p in &self.peers {
-            let _ = p.cmd_tx.send(Q4Rank1Cmd::Shutdown);
-        }
-        for p in &mut self.peers {
-            if p.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
-                if let Some(h) = p.worker.take() {
-                    let _ = h.join();
+        match &mut self.peers {
+            Q4Rank1Link::Local(peers) => {
+                for p in peers.iter() {
+                    let _ = p.cmd_tx.send(Q4Rank1Cmd::Shutdown);
                 }
-            } else {
-                p.worker.take();
+                for p in peers.iter_mut() {
+                    if p.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                        if let Some(h) = p.worker.take() {
+                            let _ = h.join();
+                        }
+                    } else {
+                        p.worker.take();
+                    }
+                }
+            }
+            Q4Rank1Link::Remote { master, mailbox, peer_watch, .. } => {
+                if let Some(mut w) = peer_watch.take() {
+                    w.stop_and_join();
+                }
+                if let Ok(mut m) = master.lock() {
+                    m.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                }
+                mailbox.abort();
+                self.comm.abort_rdma();
             }
         }
     }
@@ -2401,6 +3431,24 @@ impl CudaEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen4_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ple_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        kv_q8: Option<bool>,
+        ple_pref: PleModePref,
+        n_draft: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let tp = Tp2Qwen4::open_cluster_with_ple(
+            model_path, draft_path, ple_path, ctx_len, chunk, kv_q8, ple_pref, n_draft, peer,
+        )?;
+        Ok(Self::Qwen4Tp2(Box::new(tp)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn open_qwen4(
         model_path: &Path,
         ctx_len: usize,
@@ -3305,20 +4353,7 @@ impl CudaEngine {
             Self::InklingTp1(r) => Ok(vec![r.vram_used_bytes()]),
             Self::InklingTpN(tp) => tp.vram_used_per_rank(),
             Self::Qwen4Tp1 { runner, .. } => Ok(vec![runner.vram_used_bytes()]),
-            Self::Qwen4Tp2(tp) => {
-                tp.send_peers(Q4Rank1Cmd::VramUsed)?;
-                let mut out = Vec::with_capacity(tp.tp_size());
-                out.push(tp.rank0.vram_used_bytes());
-                for p in &tp.peers {
-                    let v = match p.ack_rx.recv()? {
-                        Q4Rank1Ack::Vram(v) => v,
-                        Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} error: {e}", p.rank),
-                        _ => bail!("unexpected Qwen4 TP rank {} ack (expected vram)", p.rank),
-                    };
-                    out.push(v);
-                }
-                Ok(out)
-            }
+            Self::Qwen4Tp2(tp) => tp.vram_used_per_rank(),
             Self::Qwen4Pp(pp) => {
                 pp.send_all(|_, _| Q4PpCmd::VramUsed)?;
                 let mut out = vec![0usize; pp.pp_stages * pp.tp_size];
@@ -4016,14 +5051,19 @@ impl CudaEngine {
                 let owned = own_segments(segs);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 if greedy {
-                    let gate = Arc::new(TpSinkGate::new());
+                    let (epoch, gate) = tp.next_gate();
                     tp.send_peers(Q4Rank1Cmd::GenerateMmGreedy {
                         segs: owned,
                         max_new,
+                        epoch,
                         gate: Arc::clone(&gate),
                     })?;
                     let mut seq = 0u64;
+                    let comm_ref = &tp.comm;
                     let r0 = tp.rank0.generate_stream_mm(segs, max_new, None, &mut |t| {
+                        if comm_ref.is_rdma_aborted() {
+                            return false;
+                        }
                         out.push(t);
                         let ok = sink(t);
                         seq += 1;
@@ -4031,9 +5071,12 @@ impl CudaEngine {
                         ok
                     });
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                     }
                     let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
                     r1?;
                     Ok((out, r0?))
                 } else {
@@ -4527,40 +5570,49 @@ impl CudaEngine {
                     })?;
                     return Ok((out, stats));
                 }
-                let gate = Arc::new(TpSinkGate::new());
                 if tp.rank0.has_dflash() && tp.rank0.dflash_is_synced() {
-                    let draft_sync = Arc::new(TpDraftSync::new());
+                    let (epoch, gate, draft_sync) = tp.next_sync_pair();
                     if let Ok(mut g) = tp.active_draft_sync.lock() {
                         *g = Some(Arc::clone(&draft_sync));
                     }
                     tp.send_peers(Q4Rank1Cmd::GenerateDFlash {
                         ids: ids.to_vec(),
                         max_new,
+                        epoch,
                         gate: Arc::clone(&gate),
                         draft_sync: Arc::clone(&draft_sync),
                     })?;
                     let mut seq = 0u64;
+                    let comm_ref = &tp.comm;
                     let r0 = tp.rank0.generate_stream_dflash_synced(ids, max_new, Some((&draft_sync, true)), &mut |t| {
+                        if comm_ref.is_rdma_aborted() {
+                            return false;
+                        }
                         out.push(t);
                         let ok = sink(t);
                         seq += 1;
                         gate.publish(seq, ok);
                         ok
                     });
-                    draft_sync.abort();
+                    if r0.is_err() || !draft_sync.is_remote() {
+                        draft_sync.abort();
+                    }
                     if let Ok(mut g) = tp.active_draft_sync.lock() {
                         *g = None;
                     }
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                     }
                     let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
                     r1?;
                     return Ok((out, r0?));
                 }
                 let use_mtp = tp.rank0.has_mtp && tp.n_draft > 0 && tp.rank0.mtp_is_synced();
                 if use_mtp {
-                    let draft_sync = Arc::new(TpDraftSync::new());
+                    let (epoch, gate, draft_sync) = tp.next_sync_pair();
                     if let Ok(mut g) = tp.active_draft_sync.lock() {
                         *g = Some(Arc::clone(&draft_sync));
                     }
@@ -4568,38 +5620,54 @@ impl CudaEngine {
                         ids: ids.to_vec(),
                         max_new,
                         n_draft: tp.n_draft,
+                        epoch,
                         gate: Arc::clone(&gate),
                         draft_sync: Arc::clone(&draft_sync),
                     })?;
                     let mut seq = 0u64;
+                    let comm_ref = &tp.comm;
                     let r0 = tp.rank0.generate_stream_mtp_synced(ids, max_new, tp.n_draft, Some((&draft_sync, true)), &mut |t| {
+                        if comm_ref.is_rdma_aborted() {
+                            return false;
+                        }
                         out.push(t);
                         let ok = sink(t);
                         seq += 1;
                         gate.publish(seq, ok);
                         ok
                     });
-                    draft_sync.abort();
+                    if r0.is_err() || !draft_sync.is_remote() {
+                        draft_sync.abort();
+                    }
                     if let Ok(mut g) = tp.active_draft_sync.lock() {
                         *g = None;
                     }
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                     }
                     let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
                     r1?;
                     if std::env::var_os("LUNATIC_LOG_DRAFT_SYNC").is_some() && draft_sync.mismatches() > 0 {
                         eprintln!("[TpDraftSync] resolved {} rank0/rank1 draft mismatch(es)", draft_sync.mismatches());
                     }
                     Ok((out, r0?))
                 } else {
+                    let (epoch, gate) = tp.next_gate();
                     tp.send_peers(Q4Rank1Cmd::GenerateGreedy {
                         ids: ids.to_vec(),
                         max_new,
+                        epoch,
                         gate: Arc::clone(&gate),
                     })?;
                     let mut seq = 0u64;
+                    let comm_ref = &tp.comm;
                     let r0 = tp.rank0.generate_stream(ids, max_new, None, &mut |t| {
+                        if comm_ref.is_rdma_aborted() {
+                            return false;
+                        }
                         out.push(t);
                         let ok = sink(t);
                         seq += 1;
@@ -4607,9 +5675,12 @@ impl CudaEngine {
                         ok
                     });
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                     }
                     let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
                     r1?;
                     Ok((out, r0?))
                 }
@@ -4835,15 +5906,20 @@ impl CudaEngine {
                 Ok((out, stats))
             }
             Self::Qwen4Tp2(tp) => {
-                let gate = Arc::new(TpSinkGate::new());
+                let (epoch, gate) = tp.next_gate();
                 tp.send_peers(Q4Rank1Cmd::GenerateGreedy {
                     ids: ids.to_vec(),
                     max_new,
+                    epoch,
                     gate: Arc::clone(&gate),
                 })?;
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let mut seq = 0u64;
+                let comm_ref = &tp.comm;
                 let r0 = tp.rank0.generate_stream(ids, max_new, None, &mut |t| {
+                    if comm_ref.is_rdma_aborted() {
+                        return false;
+                    }
                     out.push(t);
                     let ok = sink(t);
                     seq += 1;
@@ -4851,9 +5927,12 @@ impl CudaEngine {
                     ok
                 });
                 if r0.is_err() {
-                    gate.publish(u64::MAX >> 1, false);
+                    gate.abort();
                 }
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 Ok((out, r0?))
             }
@@ -5068,14 +6147,7 @@ impl CudaEngine {
                     let b = slots.len();
                     let l0 = tp.rank0.step_batched_slots_local_logits(slots, toks, pos)?;
                     let lv0 = l0.len() / b;
-                    let mut peer_bufs: Vec<Vec<f32>> = Vec::with_capacity(tp.peers.len());
-                    for p in &tp.peers {
-                        match p.ack_rx.recv().with_context(|| format!("recv from Qwen4 TP rank {}", p.rank))? {
-                            Q4Rank1Ack::Logits(v) => peer_bufs.push(v),
-                            Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} step_batched_slots failed: {e}", p.rank),
-                            _ => bail!("unexpected ack from Qwen4 TP rank {}", p.rank),
-                        }
-                    }
+                    let peer_bufs = tp.recv_peer_logits_vec()?;
                     let full_v = tp.rank0.full_cfg.vocab_size as usize;
                     let mut row_buf = Vec::with_capacity(full_v);
                     let mut out = Vec::with_capacity(b);
@@ -5107,6 +6179,12 @@ impl CudaEngine {
                 }
             }
             _ => bail!("multi-slot batched decode is only supported on InklingCuda, Qwen35Cuda and Qwen4 GGUF (TP=1/2/4)"),
+        }
+    }
+    /// Synchronously tears down any remote cluster worker (up to 5 s) and aborts RDMA proxy/mailbox.
+    pub fn shutdown_cluster(&mut self) {
+        if let Self::Qwen4Tp2(tp) = self {
+            tp.shutdown_cluster();
         }
     }
 }
@@ -5454,5 +6532,426 @@ impl Drop for Tp2Qwen4Hf {
             // Worker is wedged; detach it instead of joining unconditionally.
             self.worker.take();
         }
+    }
+}
+
+// ======================= Two-Node Cluster Worker Entrypoint =======================
+
+fn decode_q4_wire_cmd(
+    wire: Q4WireCmd,
+    blob: &[u8],
+    mailbox: &Arc<RdmaMailbox>,
+) -> Result<Q4Rank1Cmd> {
+    Ok(match wire {
+        Q4WireCmd::Reset => Q4Rank1Cmd::Reset,
+        Q4WireCmd::Prefill { ids, with_mtp } => Q4Rank1Cmd::Prefill { ids, with_mtp },
+        Q4WireCmd::StepM1 { tok, pos } => Q4Rank1Cmd::StepM1 { tok, pos },
+        Q4WireCmd::StepLogits { tok, pos } => Q4Rank1Cmd::StepLogits { tok, pos },
+        Q4WireCmd::EvalLogits { ids } => Q4Rank1Cmd::EvalLogits { ids },
+        Q4WireCmd::PrimePrefix { prefix, ephemeral } => Q4Rank1Cmd::PrimePrefix { prefix, ephemeral },
+        Q4WireCmd::SetPromptHints { hints } => Q4Rank1Cmd::SetPromptHints { hints: hints.into() },
+        Q4WireCmd::RestorePrefixOrReset { prompt, need_mtp } => {
+            Q4Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp }
+        }
+        Q4WireCmd::SavePrefixCkpt { with_mtp, kind } => Q4Rank1Cmd::SavePrefixCkpt {
+            with_mtp,
+            kind: kind.into(),
+        },
+        Q4WireCmd::ReadLocalLogits => Q4Rank1Cmd::ReadLocalLogits,
+        Q4WireCmd::GenerateGreedy { ids, max_new, epoch } => Q4Rank1Cmd::GenerateGreedy {
+            ids,
+            max_new,
+            epoch,
+            gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
+        },
+        Q4WireCmd::GenerateSampledGpu { ids, max_new, cfg, seed, epoch } => {
+            Q4Rank1Cmd::GenerateSampledGpu {
+                ids,
+                max_new,
+                cfg: cfg.into(),
+                seed,
+                epoch,
+                gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
+            }
+        }
+        Q4WireCmd::GenerateMtpSampled { ids, max_new, n_draft, cfg, seed, epoch } => {
+            Q4Rank1Cmd::GenerateMtpSampled {
+                ids,
+                max_new,
+                n_draft,
+                cfg: cfg.into(),
+                seed,
+                epoch,
+                gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
+                draft_sync: Arc::new(TpDraftSync::new_remote(Arc::clone(mailbox), false, epoch)),
+            }
+        }
+        Q4WireCmd::GenerateMtp { ids, max_new, n_draft, epoch } => Q4Rank1Cmd::GenerateMtp {
+            ids,
+            max_new,
+            n_draft,
+            epoch,
+            gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
+            draft_sync: Arc::new(TpDraftSync::new_remote(Arc::clone(mailbox), false, epoch)),
+        },
+        Q4WireCmd::AttachDFlashWorker { max_b, model_path } => Q4Rank1Cmd::AttachDFlashWorker {
+            max_b,
+            model_path: std::path::PathBuf::from(model_path),
+        },
+        Q4WireCmd::GenerateDFlash { ids, max_new, epoch } => Q4Rank1Cmd::GenerateDFlash {
+            ids,
+            max_new,
+            epoch,
+            gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
+            draft_sync: Arc::new(TpDraftSync::new_remote(Arc::clone(mailbox), false, epoch)),
+        },
+        Q4WireCmd::VramUsed => Q4Rank1Cmd::VramUsed,
+        Q4WireCmd::EvalLogitsMm { segs } => Q4Rank1Cmd::EvalLogitsMm {
+            segs: decode_segments_wire(&segs, blob)?,
+        },
+        Q4WireCmd::PrefillMm { segs } => Q4Rank1Cmd::PrefillMm {
+            segs: decode_segments_wire(&segs, blob)?,
+        },
+        Q4WireCmd::GenerateMmGreedy { segs, max_new, epoch } => Q4Rank1Cmd::GenerateMmGreedy {
+            segs: decode_segments_wire(&segs, blob)?,
+            max_new,
+            epoch,
+            gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
+        },
+        Q4WireCmd::ResetSeqSlot { slot } => Q4Rank1Cmd::ResetSeqSlot { slot },
+        Q4WireCmd::PrefillSlot { slot, ids, need_logits } => {
+            Q4Rank1Cmd::PrefillSlot { slot, ids, need_logits }
+        }
+        Q4WireCmd::StepBatched { slots, toks, pos, need_logits } => {
+            Q4Rank1Cmd::StepBatched { slots, toks, pos, need_logits }
+        }
+    })
+}
+
+fn run_qwen4_gguf_worker(
+    hs: ClusterHandshake,
+    conn: &mut ClusterConn,
+    device: usize,
+) -> Result<()> {
+    let opts: Q4ClusterOpts =
+        serde_json::from_str(&hs.opts_json).context("decode Qwen4 cluster options")?;
+    let dev = Device::get(device)?;
+    let ctx = Context::primary(&dev)?;
+    let peer_ip: Option<std::net::Ipv4Addr> = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    });
+
+    let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+        &ctx,
+        1,
+        opts.slot_stride_elems,
+        opts.syncs_per_step,
+        peer_ip,
+        |local_hs| {
+            let (cmd, _): (ClusterCmd, Vec<u8>) = conn
+                .recv_frame()
+                .context("worker wait for RDMA ring handshake")?;
+            match cmd {
+                ClusterCmd::RdmaExchange(peer_hs) => {
+                    conn.send_frame(&ClusterAck::RdmaExchange(local_hs), &[])
+                        .context("worker send RDMA ring handshake")?;
+                    Ok(peer_hs)
+                }
+                ClusterCmd::Shutdown => {
+                    let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                    bail!("cluster peer requested shutdown before RDMA exchange");
+                }
+                other => {
+                    let msg = format!("expected RdmaExchange, got {other:?}");
+                    let _ = conn.send_frame(&ClusterAck::Err { message: msg.clone() }, &[]);
+                    bail!("{msg}");
+                }
+            }
+        },
+    )?;
+    let comm = Arc::new(comm);
+
+    let ple_path = hs.ple_path.as_deref().map(Path::new);
+    let runner_res = Qwen4Cuda::open_single_tp_rank(
+        Path::new(&hs.model_path),
+        ple_path,
+        hs.ctx_len,
+        hs.chunk,
+        opts.batch_m,
+        opts.load_mtp,
+        Some(opts.kv_q8),
+        Q4ClusterOpts::decode_ple_pref(opts.ple_pref),
+        Some(opts.cluster_total_vram),
+        Some(opts.per_rank_host_budget),
+        dev,
+        comm.endpoints[1].clone(),
+    );
+    let mut runner = match runner_res {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = conn.send_frame(&ClusterAck::Err { message: msg }, &[]);
+            mailbox.abort();
+            comm.abort_rdma();
+            return Err(e);
+        }
+    };
+
+    let ready = Q4WorkerReady {
+        dev_name: runner.device_name(),
+        host_kv_bytes: runner.host_kv_bytes(),
+    };
+    conn.send_frame(
+        &ClusterAck::Ok {
+            payload_json: serde_json::to_string(&ready)?,
+        },
+        &[],
+    )?;
+
+    let mut _peer_watch = ClusterPeerWatch::start(
+        conn.try_clone_stream()?,
+        Arc::clone(&comm),
+        Arc::clone(&mailbox),
+        "rank1",
+    )?;
+
+    eprintln!(
+        "lunatic-local worker: Qwen4 GGUF rank 1 ready (ctx={}, chunk={}, ple={}, kv={}, VRAM={:.2} GiB)",
+        runner.ctx_cap,
+        runner.chunk,
+        runner.ple_mode_label(),
+        if runner.kv_q8 { "q8_0" } else { "f16" },
+        runner.vram_used_bytes() as f64 / (1u64 << 30) as f64
+    );
+
+    let loop_res: Result<()> = loop {
+        let (cmd, blob): (ClusterCmd, Vec<u8>) = match conn.recv_frame() {
+            Ok(v) => v,
+            Err(e) => {
+                if crate::cluster::is_cluster_peer_lost(&e) {
+                    eprintln!("lunatic-local worker: Rank 0 disconnected ({e:#}); exiting session");
+                    break Ok(());
+                }
+                break Err(e);
+            }
+        };
+        match cmd {
+            ClusterCmd::Ping => {
+                if let Err(e) = conn.send_frame(&ClusterAck::Pong, &[]) {
+                    break Err(e);
+                }
+            }
+            ClusterCmd::Shutdown => {
+                _peer_watch.stop_and_join();
+                let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                conn.shutdown_both();
+                break Ok(());
+            }
+            ClusterCmd::RdmaExchange(_) => {
+                let _ = conn.send_frame(
+                    &ClusterAck::Err {
+                        message: "unexpected duplicate RdmaExchange".to_string(),
+                    },
+                    &[],
+                );
+            }
+            ClusterCmd::Rpc { op, payload_json } => {
+                if op != "q4" {
+                    let msg = format!("unexpected RPC op '{op}' for Qwen4Gguf worker");
+                    let _ = conn.send_frame(&ClusterAck::Err { message: msg }, &[]);
+                    continue;
+                }
+                let exec_res = (|| -> Result<Q4Rank1Ack> {
+                    let wire: Q4WireCmd = serde_json::from_str(&payload_json)?;
+                    let rcmd = decode_q4_wire_cmd(wire, &blob, &mailbox)?;
+                    execute_q4_rank1_cmd(&mut runner, rcmd)
+                })();
+                let send_res = match exec_res {
+                    Ok(Q4Rank1Ack::Ok) => conn.send_frame(
+                        &ClusterAck::Ok {
+                            payload_json: serde_json::to_string(&Q4WireAck::Ok)?,
+                        },
+                        &[],
+                    ),
+                    Ok(Q4Rank1Ack::Vram(v)) => conn.send_frame(
+                        &ClusterAck::Ok {
+                            payload_json: serde_json::to_string(&Q4WireAck::Vram(v))?,
+                        },
+                        &[],
+                    ),
+                    Ok(Q4Rank1Ack::Logits(v)) => {
+                        let bytes = f32_slice_to_le_bytes(&v);
+                        conn.send_frame(
+                            &ClusterAck::Ok {
+                                payload_json: serde_json::to_string(&Q4WireAck::Logits {
+                                    count: v.len(),
+                                })?,
+                            },
+                            &bytes,
+                        )
+                    }
+                    Ok(Q4Rank1Ack::Err(message)) => {
+                        conn.send_frame(&ClusterAck::Err { message }, &[])
+                    }
+                    Err(e) => conn.send_frame(
+                        &ClusterAck::Err {
+                            message: format!("{e:#}"),
+                        },
+                        &[],
+                    ),
+                };
+                if let Err(e) = send_res {
+                    break Err(e);
+                }
+                if comm.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                    eprintln!("lunatic-local worker: RDMA proxy aborted; exiting session");
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    mailbox.abort();
+    comm.abort_rdma();
+    loop_res
+}
+
+/// Runs the `lunatic-local worker` TCP server, dispatching validated sessions to the concrete
+/// Rank 1 engine handler (`ClusterEngineKind::Qwen4Gguf` wired in Task 4; remaining families
+/// return a clear not-yet-wired error until Tasks 5–8).
+pub fn run_cluster_worker(listen: &str, oneshot: bool, device: usize) -> Result<()> {
+    crate::cluster::run_worker(listen, oneshot, device, move |hs, mut conn| match hs.engine_kind {
+        ClusterEngineKind::Qwen4Gguf => run_qwen4_gguf_worker(hs, &mut conn, device),
+        _ => crate::cluster::unwired_worker_dispatch(hs, &mut conn),
+    })
+}
+
+#[cfg(test)]
+mod cluster_sync_tests {
+    use super::*;
+    use crate::runtime::{Context, Device};
+    use std::sync::Arc;
+
+    #[test]
+    fn tp_token_gate_remote_round_trip_burst_and_abort() -> Result<()> {
+        if !crate::runtime::has_cuda_gpu()
+            || crate::rdma::IbvLib::load().is_err()
+            || crate::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+        {
+            eprintln!("[skip] tp_token_gate_remote_round_trip_burst_and_abort: no CUDA/RoCEv2");
+            return Ok(());
+        }
+        let dev = Device::get(0)?;
+        let ctx = Context::primary(&dev)?;
+        let (tx01, rx01) = mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let (tx10, rx10) = mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let ctx0 = ctx.clone();
+        let ctx1 = ctx.clone();
+        let (_c0, mb0, _c1, mb1) = std::thread::scope(|s| -> Result<_> {
+            let h1 = s.spawn(move || {
+                Tp2Comm::open_rdma(&ctx1, 1, 2048, 8, |hs1| {
+                    tx10.send(hs1).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    rx01.recv().map_err(|e| anyhow::anyhow!("{e}"))
+                })
+            });
+            let (c0, mb0) = Tp2Comm::open_rdma(&ctx0, 0, 2048, 8, |hs0| {
+                tx01.send(hs0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                rx10.recv().map_err(|e| anyhow::anyhow!("{e}"))
+            })?;
+            let (c1, mb1) = h1.join().expect("rank1 open_rdma")?;
+            Ok((c0, mb0, c1, mb1))
+        })?;
+
+        // 1. 8-token burst where token 6 stops (`keep_going = false`) before Rank 1 starts reading
+        let gate0 = TpTokenGate::new_remote(Arc::clone(&mb0), true, 1);
+        let gate1 = TpTokenGate::new_remote(Arc::clone(&mb1), false, 1);
+        for seq in 1u64..=5 {
+            gate0.publish(seq, true);
+        }
+        gate0.publish(6, false);
+
+        for seq in 1u64..=5 {
+            assert!(gate1.wait(seq), "expected keep_going=true for seq {seq}");
+        }
+        assert!(!gate1.wait(6), "expected stop at seq 6");
+
+        // 2. Concurrent multiplexing with TpDraftSync on the same RdmaMailbox (epoch 2)
+        let gate0_e2 = TpTokenGate::new_remote(Arc::clone(&mb0), true, 2);
+        let gate1_e2 = TpTokenGate::new_remote(Arc::clone(&mb1), false, 2);
+        let sync0_e2 = TpDraftSync::new_remote(Arc::clone(&mb0), true, 2);
+        let sync1_e2 = TpDraftSync::new_remote(Arc::clone(&mb1), false, 2);
+
+        let blk = [11u32, 22, 33, 44];
+        sync0_e2.publish_batch(1, 4, 3, &blk);
+        gate0_e2.publish(1, true);
+        gate0_e2.publish(2, true);
+        sync0_e2.publish_post(1, 1, 2, true);
+
+        let mut recv = [0u32; 16];
+        assert_eq!(sync1_e2.wait_batch(1, &mut recv), Some((4, 3)));
+        assert_eq!(&recv[..4], &blk);
+        assert!(gate1_e2.wait(1));
+        assert!(gate1_e2.wait(2));
+        assert_eq!(sync1_e2.wait_post(1), Some((1, 2, true)));
+
+        // 3. Remote abort unblocks a waiting Rank 1 cleanly
+        let gate0_e3 = TpTokenGate::new_remote(Arc::clone(&mb0), true, 3);
+        let gate1_e3 = Arc::new(TpTokenGate::new_remote(Arc::clone(&mb1), false, 3));
+        let g1_cl = Arc::clone(&gate1_e3);
+        let waiter = std::thread::spawn(move || g1_cl.wait(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        gate0_e3.abort();
+        assert!(!waiter.join().expect("gate waiter"));
+
+        // 4. Local abort on Rank 1 unblocks cleanly
+        let gate1_e4 = Arc::new(TpTokenGate::new_remote(Arc::clone(&mb1), false, 4));
+        let g1_cl2 = Arc::clone(&gate1_e4);
+        let waiter2 = std::thread::spawn(move || g1_cl2.wait(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        gate1_e4.abort();
+        assert!(!waiter2.join().expect("gate waiter2"));
+        Ok(())
+    }
+
+    #[test]
+    fn q4_cluster_wire_mm_segments_and_logits_blob_round_trip() -> Result<()> {
+        let img = Arc::new(model::vision::EncodedImage {
+            embds: vec![1.25, -0.5, 3.75, 0.0, 42.125, -99.5],
+            nx: 3,
+            ny: 2,
+            n_tokens: 6,
+            is_mrope: true,
+            encode_ms: 12.5,
+        });
+        let segs = vec![
+            OwnedSegment::Text(vec![10, 20, 30]),
+            OwnedSegment::Image(img.clone()),
+            OwnedSegment::Text(vec![40, 50]),
+        ];
+        let (wire, blob) = encode_segments_wire(&segs);
+        assert_eq!(blob.len(), 6 * 4);
+        let decoded = decode_segments_wire(&wire, &blob)?;
+        assert_eq!(decoded.len(), 3);
+        match &decoded[0] {
+            OwnedSegment::Text(ids) => assert_eq!(ids, &[10, 20, 30]),
+            _ => panic!("expected text segment"),
+        }
+        match &decoded[1] {
+            OwnedSegment::Image(d) => {
+                assert_eq!(d.embds, img.embds);
+                assert_eq!((d.nx, d.ny, d.n_tokens, d.is_mrope), (3, 2, 6, true));
+            }
+            _ => panic!("expected image segment"),
+        }
+        match &decoded[2] {
+            OwnedSegment::Text(ids) => assert_eq!(ids, &[40, 50]),
+            _ => panic!("expected text segment"),
+        }
+
+        let logits = vec![-1.5f32, 0.0, 2.25, 17.5];
+        let lbytes = f32_slice_to_le_bytes(&logits);
+        assert_eq!(le_bytes_to_f32_vec(&lbytes, logits.len())?, logits);
+        Ok(())
     }
 }

@@ -14,10 +14,12 @@ fn run_cuda(
     pp_size: usize,
     tp_size: usize,
     devices_spec: Option<&str>,
+    peer_spec: Option<&cuda::cluster::PeerSpec>,
     ctx: usize,
     chunk: usize,
     n_draft: usize,
     n_gen: usize,
+    explicit_gen: bool,
     pp_len: usize,
     long_test: usize,
     do_parity: bool,
@@ -46,22 +48,39 @@ fn run_cuda(
     let eff_n_draft = if dflash_path.is_some() { 0 } else { n_draft };
     // `LUNATIC_SLOTS=N` (as `serve --slots N`) allocates the GGUF batched arena so `VRAM=` reflects it.
     let n_slots: usize = std::env::var("LUNATIC_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(
-        &g,
-        &sc,
-        ctx,
-        chunk,
-        eff_n_draft,
-        ple_path,
-        ple_pref,
-        pp_size,
-        tp_size,
-        devices_spec,
-        n_slots,
-    )?;
-    if let Some(dp) = dflash_path {
-        eng.attach_dflash(dp, &g, &sc)?;
-    }
+    let mut eng = if let Some(peer) = peer_spec {
+        anyhow::ensure!(pp_size == 1, "--peer does not support --pp-stages {pp_size}");
+        anyhow::ensure!(n_slots == 1, "--peer requires LUNATIC_SLOTS=1 (got {n_slots})");
+        cuda::CudaEngine::open_qwen4_cluster(
+            model_path,
+            dflash_path,
+            ple_path,
+            ctx,
+            chunk,
+            None,
+            ple_pref,
+            eff_n_draft,
+            peer,
+        )?
+    } else {
+        let mut eng = cuda::CudaEngine::open_qwen4_pp_tp_from_loaded_with_slots(
+            &g,
+            &sc,
+            ctx,
+            chunk,
+            eff_n_draft,
+            ple_path,
+            ple_pref,
+            pp_size,
+            tp_size,
+            devices_spec,
+            n_slots,
+        )?;
+        if let Some(dp) = dflash_path {
+            eng.attach_dflash(dp, &g, &sc)?;
+        }
+        eng
+    };
     let vram_gib = eng.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
         "loaded qwen4exp CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
@@ -177,7 +196,9 @@ fn run_cuda(
             wall_s * 1e3,
             eng.vram_used_bytes() as f64 / (1u64 << 30) as f64
         );
-        return Ok(());
+        if !explicit_gen {
+            return Ok(());
+        }
     }
 
     if do_parity || ppl_file.is_none() {
@@ -544,7 +565,11 @@ fn main() -> Result<()> {
     let draft_path = flag_str("--draft").map(PathBuf::from);
     let ctx = flag_u64("--ctx", 4096) as u32;
     let n_draft = if has("--no-draft") { 0 } else { flag_u64("--n-draft", 1) as usize };
-    let n_gen = flag_u64("--gen", 128) as usize;
+    let explicit_gen = has("--n-gen") || has("--gen");
+    let n_gen = flag_str("--n-gen")
+        .or_else(|| flag_str("--gen"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(128);
     let pp_len = flag_u64("--pp", 0) as usize;
     let long_test = flag_u64("--long-test", 0) as usize;
     let prof_pos = flag_u64("--pos", 0) as u32;
@@ -564,19 +589,30 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var("LUNATIC_HOST_KV", "0") };
     }
     let ppl_file = flag_str("--ppl");
-    let tp_size = flag_u64("--tp", 1).max(1) as usize;
+    let peer_raw = flag_str("--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let tp_size = if peer_raw.is_some() {
+        let t = flag_u64("--tp", 2) as usize;
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        flag_u64("--tp", 1).max(1) as usize
+    };
     let pp_size = flag_u64(
         "--pp-stages",
         std::env::var("LUNATIC_PP").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1),
     )
     .max(1) as usize;
     let devices_spec = flag_str("--devices");
-    let dflash_path = flag_str("--dflash").map(PathBuf::from);
+    let dflash_path = flag_str("--dflash").map(PathBuf::from).or_else(|| draft_path.clone());
 
     let use_cuda = {
         #[cfg(feature = "cuda")]
         {
-            !cfg!(feature = "vulkan") || tp_size > 1 || pp_size > 1 || cuda::runtime::has_cuda_gpu()
+            !cfg!(feature = "vulkan") || peer_raw.is_some() || tp_size > 1 || pp_size > 1 || cuda::runtime::has_cuda_gpu()
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -587,6 +623,20 @@ fn main() -> Result<()> {
     if use_cuda {
         #[cfg(feature = "cuda")]
         {
+            let peer_spec = peer_raw
+                .as_deref()
+                .map(cuda::cluster::PeerSpec::parse)
+                .transpose()?;
+            if peer_spec.is_some()
+                && std::env::var("LUNATIC_PEER_BIN").ok().map_or(true, |v| v.trim().is_empty())
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let sib = exe.with_file_name("lunatic-local");
+                    if sib.is_file() {
+                        unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+                    }
+                }
+            }
             let ple_pref = if has("--ple-gpu") {
                 cuda::PleModePref::GpuVram
             } else if has("--ple-cpu") {
@@ -594,7 +644,8 @@ fn main() -> Result<()> {
             } else {
                 cuda::PleModePref::from_env()
             };
-            let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec.as_deref());
+            let local_tp = if peer_spec.is_some() { 1 } else { tp_size };
+            let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, local_tp, devices_spec.as_deref());
             let def_chunk = cuda::qwen4::default_qwen4_prefill_chunk(pp_size * tp_size, vram0, ctx as usize) as u64;
             let chunk = flag_u64("--chunk", def_chunk) as usize;
             let max_ppl = flag_u64("--max-tokens", 512) as usize;
@@ -605,10 +656,12 @@ fn main() -> Result<()> {
                 pp_size,
                 tp_size,
                 devices_spec.as_deref(),
+                peer_spec.as_ref(),
                 ctx as usize,
                 chunk,
                 n_draft,
                 n_gen,
+                explicit_gen,
                 pp_len,
                 long_test,
                 do_parity,
@@ -928,7 +981,7 @@ fn main() -> Result<()> {
 
     #[cfg(not(feature = "vulkan"))]
     {
-        let _ = (prof_pos, do_profile, do_profile_pp, model_path, ple_path, draft_path, ctx, n_draft, n_gen, pp_len, long_test, do_parity, do_sampled, ppl_file, pp_size, tp_size, devices_spec);
+        let _ = (prof_pos, do_profile, do_profile_pp, model_path, ple_path, draft_path, dflash_path, peer_raw, ctx, n_draft, n_gen, explicit_gen, pp_len, long_test, do_parity, do_sampled, ppl_file, pp_size, tp_size, devices_spec);
         anyhow::bail!("perf_qwen4 requires `--features cuda` or `--features vulkan`")
     }
 }

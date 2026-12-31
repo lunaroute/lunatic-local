@@ -336,9 +336,7 @@ fn main() -> Result<()> {
                 if oneshot {
                     cuda::cluster::spawn_stdin_eof_watcher();
                 }
-                cuda::cluster::run_worker(&listen, oneshot, device, |hs, mut conn| {
-                    cuda::cluster::unwired_worker_dispatch(hs, &mut conn)
-                })?;
+                cuda::engine::run_cluster_worker(&listen, oneshot, device)?;
             }
             #[cfg(not(feature = "cuda"))]
             anyhow::bail!("`lunatic-local worker` requires a CUDA build (--features cuda)");

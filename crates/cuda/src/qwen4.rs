@@ -34,21 +34,45 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Lock-free L3-cache draft-token mailbox (~15 ns/round) keeping TP=2 Rank 0 and Rank 1
-/// locked to identical `(verify_m, n_drafts, batch_toks[..verify_m])` so 1-ULP split-K `atomicAdd`
-/// prefill noise or suffix matches can never diverge `m` / `n_acc` / `emitted` and deadlock `tp2_push_sum_bf16`.
-pub struct TpDraftSync {
-    seq: AtomicU64,
-    aborted: AtomicBool,
-    slots: [[AtomicU32; 18]; 4],
-    post_seq: AtomicU64,
-    post_slots: [[AtomicU32; 4]; 4],
-    mismatches: AtomicU64,
+/// Lock-free L3-cache (`Local`) or RoCEv2 RDMA mailbox (`Remote`) draft-token sync keeping
+/// `TP=2`/`TP=4` ranks locked to identical `(verify_m, n_drafts, batch_toks[..verify_m])` and
+/// post-verify `(mode, next_k, suffix_hit)` so split-K prefill noise or suffix matches can never
+/// diverge `m` / `n_acc` / `emitted` and deadlock `tp2_push_sum_bf16`.
+///
+/// On `Remote`, `batch` uses `RdmaMailbox` slot `0` (`wire_seq = (epoch << 28) | (round << 2) | 0`)
+/// and `post` uses slot `1` (`wire_seq = (epoch << 28) | (round << 2) | 1`), keeping slots `2..3`
+/// completely disjoint for [`crate::engine::TpTokenGate`].
+pub enum TpDraftSync {
+    Local {
+        seq: AtomicU64,
+        aborted: AtomicBool,
+        slots: [[AtomicU32; 18]; 4],
+        post_seq: AtomicU64,
+        post_slots: [[AtomicU32; 4]; 4],
+        mismatches: AtomicU64,
+    },
+    Remote {
+        mailbox: Arc<crate::rdma_proxy::RdmaMailbox>,
+        is_rank0: bool,
+        epoch: AtomicU64,
+        mismatches: AtomicU64,
+    },
+}
+
+const DRAFT_SYNC_MAX_ROUND: u64 = 0x03FF_FFFE;
+const DRAFT_SYNC_ABORT_ROUND: u64 = 0x03FF_FFFF;
+const DRAFT_SYNC_ABORT_SENTINEL: u32 = u32::MAX;
+
+#[inline]
+fn draft_wire_seq(epoch: u64, round: u64, ch: u64) -> u64 {
+    debug_assert!(ch < 2);
+    let e = epoch.max(1);
+    (e << 28) | ((round & 0x03FF_FFFF) << 2) | ch
 }
 
 impl TpDraftSync {
     pub fn new() -> Self {
-        Self {
+        Self::Local {
             seq: AtomicU64::new(0),
             aborted: AtomicBool::new(false),
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
@@ -58,90 +82,248 @@ impl TpDraftSync {
         }
     }
 
-    /// R4-5: Lockstep post-verify decision mailbox (`~40 ns`) so Rank 0 and Rank 1 always enter
-    /// `run_mtp_post_and_draft` (or exit/flush) with identical `(mode, next_k, suffix_hit)`.
+    pub fn new_remote(
+        mailbox: Arc<crate::rdma_proxy::RdmaMailbox>,
+        is_rank0: bool,
+        epoch: u64,
+    ) -> Self {
+        Self::Remote {
+            mailbox,
+            is_rank0,
+            epoch: AtomicU64::new(epoch.max(1)),
+            mismatches: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    /// Resets per-request state (on `Remote`, advances the monotonic epoch counter so previous
+    /// request flags in `RdmaMailbox` can never alias new rounds).
+    pub fn reset(&self) {
+        match self {
+            Self::Local { seq, aborted, post_seq, .. } => {
+                seq.store(0, Ordering::Release);
+                post_seq.store(0, Ordering::Release);
+                aborted.store(false, Ordering::Release);
+            }
+            Self::Remote { epoch, .. } => {
+                epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// R4-5: Lockstep post-verify decision mailbox (`~40 ns` local, `~2.5 µs` RDMA inline) so
+    /// Rank 0 and Rank 1 always enter `run_mtp_post_and_draft` (or exit/flush) with identical
+    /// `(mode, next_k, suffix_hit)`.
     #[inline]
     pub fn publish_post(&self, round1: u64, mode: usize, next_k: usize, suffix_hit: bool) {
-        let s = &self.post_slots[(round1 as usize) & 3];
-        s[0].store(mode as u32, Ordering::Relaxed);
-        s[1].store(next_k as u32, Ordering::Relaxed);
-        s[2].store(u32::from(suffix_hit), Ordering::Relaxed);
-        self.post_seq.store(round1, Ordering::Release);
+        match self {
+            Self::Local { post_seq, post_slots, .. } => {
+                let s = &post_slots[(round1 as usize) & 3];
+                s[0].store(mode as u32, Ordering::Relaxed);
+                s[1].store(next_k as u32, Ordering::Relaxed);
+                s[2].store(u32::from(suffix_hit), Ordering::Relaxed);
+                post_seq.store(round1, Ordering::Release);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, .. } => {
+                if !*is_rank0 {
+                    return;
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round1.min(DRAFT_SYNC_MAX_ROUND);
+                let mut buf = [0u8; 32];
+                buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                buf[8..16].copy_from_slice(&r.to_le_bytes());
+                buf[16..20].copy_from_slice(&(mode as u32).to_le_bytes());
+                buf[20..24].copy_from_slice(&(next_k as u32).to_le_bytes());
+                buf[24..28].copy_from_slice(&u32::from(suffix_hit).to_le_bytes());
+                let _ = mailbox.send_bytes(draft_wire_seq(ep, r, 1), &buf);
+            }
+        }
     }
 
     #[inline]
     pub fn wait_post(&self, round1: u64) -> Option<(usize, usize, bool)> {
-        loop {
-            if self.post_seq.load(Ordering::Acquire) >= round1 {
-                break;
-            }
-            if self.aborted.load(Ordering::Acquire) {
-                // An abort published after this round's publish must not drop an
-                // already-published round; re-check under the acquired abort store.
-                if self.post_seq.load(Ordering::Acquire) >= round1 {
-                    break;
+        match self {
+            Self::Local { aborted, post_seq, post_slots, .. } => {
+                loop {
+                    if post_seq.load(Ordering::Acquire) >= round1 {
+                        break;
+                    }
+                    if aborted.load(Ordering::Acquire) {
+                        // An abort published after this round's publish must not drop an
+                        // already-published round; re-check under the acquired abort store.
+                        if post_seq.load(Ordering::Acquire) >= round1 {
+                            break;
+                        }
+                        return None;
+                    }
+                    std::hint::spin_loop();
                 }
-                return None;
+                let s = &post_slots[(round1 as usize) & 3];
+                Some((
+                    s[0].load(Ordering::Relaxed) as usize,
+                    s[1].load(Ordering::Relaxed) as usize,
+                    s[2].load(Ordering::Relaxed) != 0,
+                ))
             }
-            std::hint::spin_loop();
+            Self::Remote { mailbox, epoch, .. } => {
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round1.min(DRAFT_SYNC_MAX_ROUND);
+                let bytes = mailbox.recv_bytes(draft_wire_seq(ep, r, 1))?;
+                if bytes.len() < 28 {
+                    return None;
+                }
+                let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if recv_ep != ep {
+                    return None;
+                }
+                let mode = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+                if mode == DRAFT_SYNC_ABORT_SENTINEL {
+                    return None;
+                }
+                let next_k = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+                let suffix_hit = u32::from_le_bytes(bytes[24..28].try_into().ok()?) != 0;
+                Some((mode as usize, next_k, suffix_hit))
+            }
         }
-        let s = &self.post_slots[(round1 as usize) & 3];
-        Some((
-            s[0].load(Ordering::Relaxed) as usize,
-            s[1].load(Ordering::Relaxed) as usize,
-            s[2].load(Ordering::Relaxed) != 0,
-        ))
     }
 
     #[inline]
     pub fn publish_batch(&self, round1: u64, verify_m: usize, n_drafts: usize, toks: &[u32]) {
-        let s = &self.slots[(round1 as usize) & 3];
-        s[0].store(verify_m as u32, Ordering::Relaxed);
-        s[1].store(n_drafts as u32, Ordering::Relaxed);
-        for (i, &t) in toks.iter().enumerate().take(16) {
-            s[2 + i].store(t, Ordering::Relaxed);
+        match self {
+            Self::Local { seq, slots, .. } => {
+                let s = &slots[(round1 as usize) & 3];
+                s[0].store(verify_m as u32, Ordering::Relaxed);
+                s[1].store(n_drafts as u32, Ordering::Relaxed);
+                for (i, &t) in toks.iter().enumerate().take(16) {
+                    s[2 + i].store(t, Ordering::Relaxed);
+                }
+                seq.store(round1, Ordering::Release);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, .. } => {
+                if !*is_rank0 {
+                    return;
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round1.min(DRAFT_SYNC_MAX_ROUND);
+                let mut buf = [0u8; 88];
+                buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                buf[8..12].copy_from_slice(&(verify_m as u32).to_le_bytes());
+                buf[12..16].copy_from_slice(&(n_drafts as u32).to_le_bytes());
+                for (i, &t) in toks.iter().enumerate().take(16) {
+                    let off = 16 + i * 4;
+                    buf[off..off + 4].copy_from_slice(&t.to_le_bytes());
+                }
+                buf[80..88].copy_from_slice(&r.to_le_bytes());
+                let _ = mailbox.send_bytes(draft_wire_seq(ep, r, 0), &buf);
+            }
         }
-        self.seq.store(round1, Ordering::Release);
     }
 
     #[inline]
     pub fn wait_batch(&self, round1: u64, out: &mut [u32]) -> Option<(usize, usize)> {
-        loop {
-            if self.seq.load(Ordering::Acquire) >= round1 {
-                break;
-            }
-            if self.aborted.load(Ordering::Acquire) {
-                // An abort published after this round's publish must not drop an
-                // already-published round; re-check under the acquired abort store.
-                if self.seq.load(Ordering::Acquire) >= round1 {
-                    break;
+        match self {
+            Self::Local { seq, aborted, slots, mismatches, .. } => {
+                loop {
+                    if seq.load(Ordering::Acquire) >= round1 {
+                        break;
+                    }
+                    if aborted.load(Ordering::Acquire) {
+                        // An abort published after this round's publish must not drop an
+                        // already-published round; re-check under the acquired abort store.
+                        if seq.load(Ordering::Acquire) >= round1 {
+                            break;
+                        }
+                        return None;
+                    }
+                    std::hint::spin_loop();
                 }
-                return None;
+                let s = &slots[(round1 as usize) & 3];
+                let vm = (s[0].load(Ordering::Relaxed) as usize).min(16).min(out.len());
+                let nd = (s[1].load(Ordering::Relaxed) as usize).min(vm.saturating_sub(1));
+                for i in 0..vm {
+                    let v = s[2 + i].load(Ordering::Relaxed);
+                    if i <= nd && out[i] != v {
+                        mismatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    out[i] = v;
+                }
+                Some((vm, nd))
             }
-            std::hint::spin_loop();
-        }
-        let s = &self.slots[(round1 as usize) & 3];
-        let vm = (s[0].load(Ordering::Relaxed) as usize).min(16).min(out.len());
-        let nd = (s[1].load(Ordering::Relaxed) as usize).min(vm.saturating_sub(1));
-        for i in 0..vm {
-            let v = s[2 + i].load(Ordering::Relaxed);
-            if i <= nd && out[i] != v {
-                self.mismatches.fetch_add(1, Ordering::Relaxed);
+            Self::Remote { mailbox, epoch, mismatches, .. } => {
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round1.min(DRAFT_SYNC_MAX_ROUND);
+                let bytes = mailbox.recv_bytes(draft_wire_seq(ep, r, 0))?;
+                if bytes.len() < 88 {
+                    return None;
+                }
+                let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if recv_ep != ep {
+                    return None;
+                }
+                let vm_raw = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                if vm_raw == DRAFT_SYNC_ABORT_SENTINEL {
+                    return None;
+                }
+                let vm = (vm_raw as usize).min(16).min(out.len());
+                let nd = (u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize)
+                    .min(vm.saturating_sub(1));
+                for i in 0..vm {
+                    let off = 16 + i * 4;
+                    let v = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+                    if i <= nd && out[i] != v {
+                        mismatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    out[i] = v;
+                }
+                Some((vm, nd))
             }
-            out[i] = v;
         }
-        Some((vm, nd))
     }
 
-    /// Rank 0 calls this on its error path so a Rank 1 parked in `wait_batch`/`wait_post`
-    /// (rank-0-only draft work, `skip_r1`) bails out and sends its ack instead of spinning.
+    /// Unblocks any Rank 1 parked in `wait_batch`/`wait_post`.
+    ///
+    /// On `Remote`:
+    /// - Rank 0 sends a per-epoch abort sentinel on slots `0` and `1` (preserving the mailbox for
+    ///   future epochs on recoverable errors).
+    /// - Rank 1 poisons the local `RdmaMailbox` immediately via [`RdmaMailbox::abort`].
     #[inline]
     pub fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
+        match self {
+            Self::Local { aborted, .. } => {
+                aborted.store(true, Ordering::Release);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, .. } => {
+                if *is_rank0 {
+                    let ep = epoch.load(Ordering::Acquire);
+                    let mut batch_buf = [0u8; 88];
+                    batch_buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                    batch_buf[8..12].copy_from_slice(&DRAFT_SYNC_ABORT_SENTINEL.to_le_bytes());
+                    batch_buf[80..88].copy_from_slice(&DRAFT_SYNC_ABORT_ROUND.to_le_bytes());
+                    let _ = mailbox.send_bytes(draft_wire_seq(ep, DRAFT_SYNC_ABORT_ROUND, 0), &batch_buf);
+
+                    let mut post_buf = [0u8; 32];
+                    post_buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                    post_buf[8..16].copy_from_slice(&DRAFT_SYNC_ABORT_ROUND.to_le_bytes());
+                    post_buf[16..20].copy_from_slice(&DRAFT_SYNC_ABORT_SENTINEL.to_le_bytes());
+                    let _ = mailbox.send_bytes(draft_wire_seq(ep, DRAFT_SYNC_ABORT_ROUND, 1), &post_buf);
+                } else {
+                    mailbox.abort();
+                }
+            }
+        }
     }
 
     pub fn mismatches(&self) -> u64 {
-        self.mismatches.load(Ordering::Relaxed)
+        match self {
+            Self::Local { mismatches, .. } | Self::Remote { mismatches, .. } => {
+                mismatches.load(Ordering::Relaxed)
+            }
+        }
     }
 }
 
@@ -666,6 +848,19 @@ impl PleModePref {
             _ => Self::Auto,
         }
     }
+}
+
+/// Cluster-uniform `TP=2` parameters computed on Rank 0 and transmitted in [`crate::cluster::ClusterHandshake`].
+#[derive(Clone, Debug)]
+pub struct Q4ClusterPlan {
+    pub eff_chunk: usize,
+    pub slot_stride_elems: usize,
+    pub syncs_per_step: i32,
+    pub ple_file: Option<PathBuf>,
+    pub resolved_ple_pref: PleModePref,
+    pub kv_q8: bool,
+    pub cluster_total_vram: usize,
+    pub per_rank_host_budget: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -3691,6 +3886,225 @@ impl Qwen4Cuda {
         Ok(q4)
     }
 
+    /// Computes cluster-uniform `TP=2` parameters on Rank 0 before connecting to Rank 1 so both
+    /// nodes construct bit-identical RDMA ring capacities, PLE placement, KV precision, and
+    /// prefix-cache geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_cluster_tp2_params(
+        g: &Gguf,
+        ple_path: Option<&Path>,
+        ple_pref: PleModePref,
+        ctx_len: usize,
+        chunk: usize,
+        batch_m: usize,
+        dev: Device,
+    ) -> Result<Q4ClusterPlan> {
+        let full_cfg = Qwen4CudaConfig::from_gguf(g)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let (raw_free, total) = ctx.mem_info().unwrap_or((0, 0));
+        let is_integrated = sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false);
+        let eff_free = effective_auto_ple_free_bytes(is_integrated, raw_free, ctx.memory_for_slots().ok());
+
+        let max_ch = if total >= 20 * (1usize << 30) { 2048 } else { 1024 };
+        let eff_chunk = chunk.clamp(16, max_ch);
+        let max_rows = eff_chunk.max(batch_m.max(1));
+        let slot_stride_elems = max_rows * full_cfg.hc_dim().max(full_cfg.n_embd) as usize;
+        let syncs_per_step = ((2 + 2 * full_cfg.n_layer() as usize + 8) as i32)
+            .max(TP2_DEFAULT_SYNCS_PER_STEP);
+
+        let ple_file = Self::resolve_ple_path(g, &full_cfg, ple_path)?;
+        let can_shard_ple = ple_file.is_some()
+            && full_cfg.ple_n_heads > 0
+            && full_cfg.ple_n_heads % 2 == 0
+            && full_cfg.ple_emb_dim() % 64 == 0;
+        let (sharded_trunk_bytes, replicated_trunk_bytes) = qwen4_trunk_vram_split(g, &full_cfg);
+        let ple_file_bytes = ple_file
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let want_vram_ple = match ple_pref {
+            PleModePref::GpuVram => can_shard_ple,
+            PleModePref::CpuPread => false,
+            PleModePref::Auto => {
+                can_shard_ple
+                    && should_auto_vram_ple_tp2(
+                        eff_free,
+                        sharded_trunk_bytes,
+                        replicated_trunk_bytes,
+                        ple_file_bytes,
+                        ctx_len,
+                    )
+            }
+        };
+        let resolved_ple_pref = if want_vram_ple {
+            PleModePref::GpuVram
+        } else {
+            PleModePref::CpuPread
+        };
+        let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
+        let kv_q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            _ => default_qwen4_kv_q8(total, ctx_aligned),
+        };
+        let embed_bytes = (full_cfg.vocab_size as usize) * (full_cfg.n_embd as usize) * 2;
+        let per_rank_host_budget =
+            crate::runtime::host_prefix_cache_budget_bytes_net(1, embed_bytes);
+
+        Ok(Q4ClusterPlan {
+            eff_chunk,
+            slot_stride_elems,
+            syncs_per_step,
+            ple_file,
+            resolved_ple_pref,
+            kv_q8,
+            cluster_total_vram: total,
+            per_rank_host_budget,
+        })
+    }
+
+    /// Open a single rank (`tp_ep.rank ∈ {0, 1}`) of a two-node RDMA `TP=2` Qwen4 engine on `dev`.
+    ///
+    /// Automatically builds or opens `<gguf>.qsc` (4096-byte aligned), shards trunk + MTP +
+    /// `VramSharded` PLE for `tp_ep.rank`, and applies cluster-uniform `chunk` / `kv_q8` /
+    /// prefix-cache geometry so Rank 0 and Rank 1 stay strictly lockstepped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_single_tp_rank(
+        gguf_path: &Path,
+        ple_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        batch_m: usize,
+        load_mtp: bool,
+        kv_q8: Option<bool>,
+        ple_pref: PleModePref,
+        cluster_total_vram: Option<usize>,
+        per_rank_host_budget: Option<usize>,
+        dev: Device,
+        tp_ep: TpRankEndpoints,
+    ) -> Result<Self> {
+        let g = Gguf::open(gguf_path)
+            .with_context(|| format!("open Qwen4 GGUF {}", gguf_path.display()))?;
+        let sc_path = gguf_path.with_extension("qsc");
+        let sc_stale = match Sidecar::open(&sc_path) {
+            Ok(s) => s.needs_rebuild(&g) || s.header().align < 4096,
+            Err(_) => true,
+        };
+        if sc_stale {
+            sidecar::build(&g, &sc_path, 4096)
+                .with_context(|| format!("build Qwen4 sidecar {}", sc_path.display()))?;
+        }
+        let sc = Sidecar::open(&sc_path)
+            .with_context(|| format!("open Qwen4 sidecar {}", sc_path.display()))?;
+
+        let tp_size = tp_ep.n_ranks as usize;
+        ensure!(
+            tp_size == 2 && tp_ep.rank < 2,
+            "open_single_tp_rank expects TP=2 rank 0 or 1 (got rank={} n_ranks={})",
+            tp_ep.rank,
+            tp_size
+        );
+        let full_cfg = Qwen4CudaConfig::from_gguf(&g)?;
+        let local_cfg = full_cfg.sharded(tp_size)?;
+        let ext_mtp_owned = Self::open_ext_mtp(&g.path, &full_cfg, &sc, load_mtp)?;
+        let ext_mtp = ext_mtp_owned.as_ref().map(|(mg, msc)| (mg, msc));
+
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let is_integrated = sm == Sm::Sm121a && dev.is_integrated().unwrap_or(false);
+        let eff_free_before =
+            effective_auto_ple_free_bytes(is_integrated, free_before, ctx.memory_for_slots().ok());
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+
+        let ple_file = Self::resolve_ple_path(&g, &full_cfg, ple_path)?;
+        let can_shard_ple = ple_file.is_some()
+            && full_cfg.ple_n_heads > 0
+            && full_cfg.ple_n_heads % 2 == 0
+            && full_cfg.ple_emb_dim() % 64 == 0;
+        let (sharded_trunk_bytes, replicated_trunk_bytes) = qwen4_trunk_vram_split(&g, &full_cfg);
+        let ple_file_bytes = ple_file
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let want_vram_ple = match ple_pref {
+            PleModePref::GpuVram => can_shard_ple,
+            PleModePref::CpuPread => false,
+            PleModePref::Auto => {
+                can_shard_ple
+                    && should_auto_vram_ple_tp2(
+                        eff_free_before,
+                        sharded_trunk_bytes,
+                        replicated_trunk_bytes,
+                        ple_file_bytes,
+                        ctx_len,
+                    )
+            }
+        };
+
+        let emb_bf = gguf_2d_bf16(&g, "token_embd.weight")?;
+        let embed_buf = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bf)?;
+        let w = Qwen4Weights::load(
+            &ctx,
+            &g,
+            &sc,
+            &full_cfg,
+            &local_cfg,
+            Some(&embed_buf),
+            tp_ep.rank,
+            tp_size,
+            want_vram_ple,
+            load_mtp,
+            ext_mtp,
+        )?;
+        let ple = match (&ple_file, want_vram_ple) {
+            (Some(p), true) => Some(CudaPleStore::upload_vram_shard(
+                &ctx, p, &full_cfg, tp_ep.rank, tp_size,
+            )?),
+            (Some(p), false) => Some(CudaPleStore::open_host(p)?),
+            (None, _) => None,
+        };
+
+        let unique_pinned_embed_bytes = sum_unique_host_mapped_bytes([&w.embed_w]);
+        let host_budget = per_rank_host_budget.unwrap_or_else(|| {
+            crate::runtime::host_prefix_cache_budget_bytes_net(1, unique_pinned_embed_bytes)
+        });
+        let host_kv_budget = host_kv_budget_bytes_net(1, unique_pinned_embed_bytes);
+        let host_kv_mode = HostKvMode::from_env();
+        let pp = PpStageSpec::single(full_cfg.n_layer() as usize);
+
+        Self::finish_open_ex(
+            dev,
+            sm,
+            ctx,
+            stream,
+            kernels,
+            full_cfg,
+            local_cfg,
+            w,
+            ple,
+            ctx_len,
+            chunk,
+            batch_m,
+            Some(tp_ep),
+            pp,
+            free_before,
+            cluster_total_vram.unwrap_or(total_vram),
+            host_budget,
+            None,
+            host_kv_budget,
+            host_kv_mode,
+            1,
+            false,
+            kv_q8,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_tp2(
         devices: [Device; 2],
@@ -4636,6 +5050,59 @@ impl Qwen4Cuda {
         kernels: Kernels,
         full_cfg: Qwen4CudaConfig,
         local_cfg: Qwen4CudaConfig,
+        weights: Qwen4Weights,
+        ple: Option<CudaPleStore>,
+        ctx_len: usize,
+        chunk: usize,
+        batch_m: usize,
+        tp_ep: Option<TpRankEndpoints>,
+        pp: PpStageSpec,
+        free_before: usize,
+        cluster_total_vram: usize,
+        per_rank_host_budget: usize,
+        cluster_free_after_w: Option<usize>,
+        per_rank_host_kv_budget: usize,
+        host_kv_mode: HostKvMode,
+        slots: usize,
+        moe_streaming: bool,
+    ) -> Result<Self> {
+        Self::finish_open_ex(
+            dev,
+            sm,
+            ctx,
+            stream,
+            kernels,
+            full_cfg,
+            local_cfg,
+            weights,
+            ple,
+            ctx_len,
+            chunk,
+            batch_m,
+            tp_ep,
+            pp,
+            free_before,
+            cluster_total_vram,
+            per_rank_host_budget,
+            cluster_free_after_w,
+            per_rank_host_kv_budget,
+            host_kv_mode,
+            slots,
+            moe_streaming,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open_ex(
+        dev: Device,
+        sm: Sm,
+        ctx: Context,
+        stream: Stream,
+        kernels: Kernels,
+        full_cfg: Qwen4CudaConfig,
+        local_cfg: Qwen4CudaConfig,
         mut weights: Qwen4Weights,
         ple: Option<CudaPleStore>,
         ctx_len: usize,
@@ -4651,6 +5118,8 @@ impl Qwen4Cuda {
         host_kv_mode: HostKvMode,
         slots: usize,
         moe_streaming: bool,
+        kv_q8_override: Option<bool>,
+        fixed_chunk: bool,
     ) -> Result<Self> {
         if let Some(ref mut head) = weights.head {
             // `Q6KP` repacks `codes` in place and restricts full-logit GEMM to `m <= 4`; for high-slot
@@ -4684,9 +5153,10 @@ impl Qwen4Cuda {
             ctx.memory_for_slots().ok(),
         );
         // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
-        // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
-        // globally in `open_pp_tp` (never clamp per-stage based on local `free_now` or stages desync!).
-        let eff_chunk = if pp.pp_stages > 1 {
+        // For multi-stage PP (`pp_stages > 1`) or 2-node RDMA cluster (`fixed_chunk`), EVERY rank
+        // MUST use the identical `chunk` chosen globally (never clamp per-node based on local
+        // `free_now` or ranks will desync on ring slot capacity / chunk boundaries!).
+        let eff_chunk = if pp.pp_stages > 1 || fixed_chunk {
             chunk.clamp(16, 2048)
         } else {
             // 4096 doubles tokens/expert per grouped MoE tile on big-memory UMA parts; scratch scales with `max_rows`.
@@ -4735,11 +5205,13 @@ impl Qwen4Cuda {
         let max_rows = eff_chunk.max(ring_m).max(n_slots);
         let mtp_vocab = weights.mtp.as_ref().map_or(0, |m| m.w_mtp_output.rows);
 
-        let kv_q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
-            Some("1") | Some("true") => true,
-            Some("0") | Some("false") => false,
-            _ => default_qwen4_kv_q8(cluster_total_vram, ctx_aligned),
-        };
+        let kv_q8 = kv_q8_override.unwrap_or_else(|| {
+            match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
+                Some("1") | Some("true") => true,
+                Some("0") | Some("false") => false,
+                _ => default_qwen4_kv_q8(cluster_total_vram, ctx_aligned),
+            }
+        });
 
         // Allocate GDN & QSA KV caches ONLY for this stage's local layers (cuts KV by `PP` factor!).
         let n_gdn = weights.blocks.iter().filter(|b| matches!(b.mixer, DevMixer::Gdn { .. })).count();
@@ -14126,5 +14598,91 @@ mod tests {
         );
         // Very tight card (200 MiB free) -> 0 (falls back cleanly to direct UVA)
         assert_eq!(choose_gguf_prefill_stage_tok_cap(true, 262_144, kv_tok_bytes, 200 * MIB), 0);
+    }
+
+    #[test]
+    fn tp_draft_sync_remote_round_trip_and_abort() -> Result<()> {
+        if !crate::runtime::has_cuda_gpu()
+            || crate::rdma::IbvLib::load().is_err()
+            || crate::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+        {
+            eprintln!("[skip] tp_draft_sync_remote_round_trip_and_abort: no CUDA/RoCEv2");
+            return Ok(());
+        }
+        let dev = Device::get(0)?;
+        let ctx = Context::primary(&dev)?;
+        let (tx01, rx01) = std::sync::mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let (tx10, rx10) = std::sync::mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let ctx0 = ctx.clone();
+        let ctx1 = ctx.clone();
+        let (_c0, mb0, _c1, mb1) = std::thread::scope(|s| -> Result<_> {
+            let h1 = s.spawn(move || {
+                Tp2Comm::open_rdma(&ctx1, 1, 2048, 8, |hs1| {
+                    tx10.send(hs1).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    rx01.recv().map_err(|e| anyhow::anyhow!("{e}"))
+                })
+            });
+            let (c0, mb0) = Tp2Comm::open_rdma(&ctx0, 0, 2048, 8, |hs0| {
+                tx01.send(hs0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                rx10.recv().map_err(|e| anyhow::anyhow!("{e}"))
+            })?;
+            let (c1, mb1) = h1.join().expect("rank1 open_rdma")?;
+            Ok((c0, mb0, c1, mb1))
+        })?;
+
+        let sync0 = TpDraftSync::new_remote(Arc::clone(&mb0), true, 1);
+        let sync1 = TpDraftSync::new_remote(Arc::clone(&mb1), false, 1);
+
+        // 1. Round-trip publish_batch / wait_batch and publish_post / wait_post across 3 rounds
+        for r in 1u64..=3 {
+            let blk = [
+                100 + r as u32,
+                200 + r as u32,
+                300 + r as u32,
+                400 + r as u32,
+                500 + r as u32,
+                600 + r as u32,
+                700 + r as u32,
+                800 + r as u32,
+            ];
+            sync0.publish_batch(r, 8, 7, &blk);
+            let mut recv = [0u32; 16];
+            assert_eq!(sync1.wait_batch(r, &mut recv), Some((8, 7)));
+            assert_eq!(&recv[..8], &blk);
+
+            sync0.publish_post(r, 1, (r as usize).min(3), r % 2 == 1);
+            assert_eq!(sync1.wait_post(r), Some((1, (r as usize).min(3), r % 2 == 1)));
+        }
+
+        // 2. Per-epoch remote abort unblocks a waiting Rank 1 without poisoning subsequent epochs
+        let sync0_ref = &sync0;
+        let sync1_ref = &sync1;
+        std::thread::scope(|s| {
+            let waiter = s.spawn(move || {
+                let mut recv = [0u32; 16];
+                sync1_ref.wait_batch(4, &mut recv)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            sync0_ref.abort();
+            assert_eq!(waiter.join().expect("waiter"), None);
+        });
+
+        // 3. After reset() (next epoch), round-trip works again cleanly
+        sync0.reset();
+        sync1.reset();
+        let blk2 = [42u32, 43, 44];
+        sync0.publish_batch(1, 3, 2, &blk2);
+        let mut recv2 = [0u32; 16];
+        assert_eq!(sync1.wait_batch(1, &mut recv2), Some((3, 2)));
+        assert_eq!(&recv2[..3], &blk2);
+
+        // 4. Local-side abort on Rank 1 poisons mailbox and unblocks wait_post immediately
+        let sync1_b = Arc::new(TpDraftSync::new_remote(Arc::clone(&mb1), false, 3));
+        let sync1_b_cl = Arc::clone(&sync1_b);
+        let waiter2 = std::thread::spawn(move || sync1_b_cl.wait_post(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        sync1_b.abort();
+        assert_eq!(waiter2.join().expect("waiter2"), None);
+        Ok(())
     }
 }
