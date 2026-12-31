@@ -137,5 +137,5 @@ cargo test --release --locked --features vulkan -p model --test glimmer_gpu -- -
 
 - Single text slot on Vulkan (multi-slot paged KV is CUDA `TP=1` only).
 - Sampled (`temperature > 0`) DFlash-2 uses the linear chain; tree verification and `BurstEdit` apply to greedy decoding.
-- Decisions (`/v1/decisions`, `/v1/systemone`) reuse the live KV prefix across questions sequentially (single-pass segmented `eval_logits_batch` is Metal/CUDA).
+- Decisions (`/v1/decisions`, `/v1/systemone`) use single-pass read-only segmented `eval_logits_batch` with a batched 8-row LM head (exact `0.00000000` order invariance; `Q = 8` warm `/v1/systemone` on `Q4_K` runs in `1,650 ms` vs `2,277 ms` for `8 × Q = 1` = `1.38×`).
 - `Q8_0` needs ~30+ GiB free GPU/UMA memory (fits 48–64+ GiB Strix Point/Halo APUs); `Q4_K` and `IQ4_XS` fit 24+ GiB.

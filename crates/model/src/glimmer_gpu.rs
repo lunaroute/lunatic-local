@@ -367,6 +367,8 @@ pub struct GlimmerGpu {
     i_argmax: usize,
     i_frame: usize,
     i_pf_raw_emb: usize,
+    i_pf_q8: usize,
+    i_pf_sa: usize,
     i_pf_argmax: usize,
     i_pf_frame: usize,
     i_pf_logits: usize,
@@ -391,6 +393,10 @@ pub struct GlimmerGpu {
     pf_lm_head_pipe: usize,
     pf_lm_head_push: Vec<u8>,
     pf_lm_head_gx: u32,
+    v8_lm_pipe: usize,
+    v8_lm_push: Vec<u8>,
+    v8_lm_gx: u32,
+    all_q4k: bool,
     pf_logit_scale_pipe: usize,
     tree_compact_pipe: usize,
     slot_stride_u32: u32,
@@ -541,7 +547,9 @@ impl GlimmerGpu {
         let i_pf_ff_up = alloc_f32(&mut keep, gpu, PF_CHUNK * n_ff)?;
         let i_pf_logits = alloc_f32(&mut keep, gpu, VERIFY_B * vocab)?;
         let i_pf_argmax = alloc_bytes(&mut keep, gpu, (VERIFY_B * 4) as u64)?;
-        let i_pf_frame = alloc_bytes(&mut keep, gpu, 64 * 4)?;
+const PF_MAX_SEGS: usize = 256;
+
+        let i_pf_frame = alloc_bytes(&mut keep, gpu, ((8 + PF_CHUNK + PF_MAX_SEGS * 4) * 4) as u64)?;
         let i_tap_f16 = alloc_bytes(&mut keep, gpu, (PF_CHUNK * n_taps * h * 2) as u64)?;
 
         let mut swa_idx = 0u32;
@@ -911,7 +919,7 @@ impl GlimmerGpu {
             v8_steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, asum_f, cfg.post_norm_eps, cfg.rms_eps), v8b, 1, true));
         }
         let (v8_lm, v8_lm_push, v8_lm_gx) = w_lm.pipe_gemv_m(gpu, &keep, &mut pipes, all_q4k, i_pf_q8, i_pf_sa, i_pf_logits, v8b)?;
-        v8_steps.push(GlStep(v8_lm, v8_lm_push, v8_lm_gx, 1, true));
+        v8_steps.push(GlStep(v8_lm, v8_lm_push.clone(), v8_lm_gx, 1, true));
         v8_steps.push(GlStep(v_am, q4_op_push(GL_OP_ARGMAX_ROWS, vocab as u32, 0, 0, 0, 0, 0.0, 0.0), v8b, 1, true));
         let v8_items: Vec<Item> = v8_steps.iter().map(|s| Item::Dispatch2(&pipes[s.0], &s.1, s.2, s.3, s.4)).collect();
         let verify8_cmd = gpu.record_items(&v8_items)?;
@@ -979,6 +987,8 @@ impl GlimmerGpu {
             i_argmax,
             i_frame,
             i_pf_raw_emb,
+            i_pf_q8,
+            i_pf_sa,
             i_pf_argmax,
             i_pf_frame,
             i_pf_logits,
@@ -1000,6 +1010,10 @@ impl GlimmerGpu {
             pf_lm_head_pipe,
             pf_lm_head_push,
             pf_lm_head_gx,
+            v8_lm_pipe: v8_lm,
+            v8_lm_push,
+            v8_lm_gx,
+            all_q4k,
             pf_logit_scale_pipe: p_sc,
             tree_compact_pipe,
             slot_stride_u32: slot_stride_u32 as u32,
@@ -1625,7 +1639,159 @@ impl GlimmerGpu {
         Ok(logits)
     }
 
-    /// Evaluate a shared `prefix` plus independent `suffixes`, reusing the live prefix across questions.
+    /// Run one segmented read-only suffix batch `[0..sub_n)` (with `i_pf_raw_emb` and `i_pf_frame`
+    /// already populated), returning `(question_idx, logits)` for each segment's final token.
+    fn run_prefill_segmented(
+        &mut self,
+        gpu: &Gpu,
+        sub_n: usize,
+        n_segs: u32,
+        max_seg_len: u32,
+        seg_last_tok: &[(usize, usize)],
+    ) -> Result<Vec<(usize, Vec<f32>)>> {
+        let h = self.cfg.n_embd as usize;
+        let nh = self.cfg.n_head as usize;
+        let nkv = self.cfg.n_kv as usize;
+        let hd = self.cfg.head_dim as usize;
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let n_ff = self.cfg.n_ff as usize;
+        let vocab = self.cfg.vocab_size as usize;
+        let attn_scale = 1.0f32 / (hd as f32).sqrt();
+        let n_taps = self.target_layers.len().max(1);
+
+        let m = sub_n as u32;
+        let gy_m = m.div_ceil(64);
+        let pc_g = |rows: usize, k: usize| {
+            bytemuck::bytes_of(&PcGemm { n_rows: rows as u32, n_blocks: (k / 256) as u32, n_tok: m, pad: 0 }).to_vec()
+        };
+
+        struct GlStep3(usize, Vec<u8>, u32, u32, u32, bool);
+        let mut steps: Vec<GlStep3> = Vec::with_capacity(self.pf_layers.len() * 14 + 2);
+        steps.push(GlStep3(
+            self.pf_embd_pipe,
+            q4_op_push(GL_OP_EMBD_NORM_PRE_NORM_Q, h as u32, 0, 0, 0, 0, self.cfg.rms_eps, 0.0),
+            m, 1, 1, true,
+        ));
+
+        let n_layers = self.pf_layers.len();
+        for (li, pl) in self.pf_layers.iter().enumerate() {
+            let kv_len = if pl.is_swa { self.swa_ring_len } else { self.ctx };
+            steps.push(GlStep3(pl.mm_q, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, 1, true));
+            steps.push(GlStep3(pl.mm_k, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, 1, false));
+            steps.push(GlStep3(pl.mm_v, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, 1, false));
+            steps.push(GlStep3(pl.mm_gate, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, 1, false));
+
+            let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
+            steps.push(GlStep3(
+                pl.op_qk_rope,
+                q4_op_push(GL_OP_QK_NORM_ROPE_KV, pl.pool_idx, kv_len, ((nh as u32) << 16) | (nkv as u32), flags, 0, self.cfg.rms_eps, self.cfg.rope_base),
+                (nh + nkv) as u32, m, 1, true,
+            ));
+
+            let pc_a = PcFlintAttn {
+                layer: pl.pool_idx, kv_len, n_head: nh as u32, n_kv: nkv as u32,
+                n_swa: if pl.is_swa { self.cfg.n_swa } else { 0 }, split_k: m, scale: attn_scale,
+            };
+            steps.push(GlStep3(
+                pl.op_attn_pf,
+                bytemuck::bytes_of(&pc_a).to_vec(),
+                max_seg_len.div_ceil(self.attn_bq),
+                nh as u32,
+                n_segs,
+                true,
+            ));
+            steps.push(GlStep3(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, 1, true));
+
+            steps.push(GlStep3(pl.mm_o, pc_g(h, q_dim), (h as u32).div_ceil(64), gy_m, 1, true));
+            steps.push(GlStep3(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, 1, true));
+
+            steps.push(GlStep3(pl.mm_ff_gate, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, 1, true));
+            steps.push(GlStep3(pl.mm_ff_up, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, 1, false));
+            steps.push(GlStep3(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, 0, 0.0, 0.0), (n_ff / 256) as u32, m, 1, true));
+
+            steps.push(GlStep3(pl.mm_ff_down, pc_g(h, n_ff), (h as u32).div_ceil(64), gy_m, 1, true));
+            let last_asum = if li + 1 == n_layers { u32::from(self.all_q4k) } else { 0 };
+            steps.push(GlStep3(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, last_asum, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, 1, true));
+        }
+
+        let items: Vec<Item> = steps
+            .iter()
+            .map(|s| {
+                if s.4 > 1 {
+                    Item::Dispatch3(&self.pipes[s.0], &s.1, s.2, s.3, s.4, s.5)
+                } else {
+                    Item::Dispatch2(&self.pipes[s.0], &s.1, s.2, s.3, s.5)
+                }
+            })
+            .collect();
+        const SUBMIT_ITEMS: usize = 160;
+        if items.len() <= SUBMIT_ITEMS {
+            gpu.run_items(&items, 1)?;
+        } else {
+            let chain = gpu.record_chain(&items, SUBMIT_ITEMS)?;
+            gpu.submit_chain(&chain)?;
+        }
+
+        // Batched 8-row LM head: reads output.weight once per 8 segments instead of once per segment.
+        let q8_row_bytes = h as u64;
+        let sa_row_bytes = ((h / 32) * 4 * if self.all_q4k { 2 } else { 1 }) as u64;
+        let scale = self.cfg.logit_scale;
+        let cap = self.cfg.final_logit_softcapping;
+        let mut out = Vec::with_capacity(seg_last_tok.len());
+        for chunk in seg_last_tok.chunks(8) {
+            let mut head_items: Vec<Item> = Vec::with_capacity(chunk.len() * 2 + 1);
+            for (j, &(_, last_tok)) in chunk.iter().enumerate() {
+                if last_tok != j {
+                    head_items.push(Item::Copy(
+                        &self.keep[self.i_pf_q8],
+                        last_tok as u64 * q8_row_bytes,
+                        &self.keep[self.i_pf_q8],
+                        j as u64 * q8_row_bytes,
+                        q8_row_bytes,
+                    ));
+                    head_items.push(Item::Copy(
+                        &self.keep[self.i_pf_sa],
+                        last_tok as u64 * sa_row_bytes,
+                        &self.keep[self.i_pf_sa],
+                        j as u64 * sa_row_bytes,
+                        sa_row_bytes,
+                    ));
+                }
+            }
+            head_items.push(Item::Dispatch2(
+                &self.pipes[self.v8_lm_pipe],
+                &self.v8_lm_push,
+                self.v8_lm_gx,
+                1,
+                true,
+            ));
+            gpu.run_items(&head_items, 1)?;
+            let k = chunk.len();
+            gpu.read_buf_at(
+                &self.keep[self.i_pf_logits],
+                0,
+                bytemuck::cast_slice_mut(&mut self.host_pf_logits[..k * vocab]),
+            )?;
+            for (j, &(qi, _)) in chunk.iter().enumerate() {
+                let row = &mut self.host_pf_logits[j * vocab..(j + 1) * vocab];
+                if scale != 1.0 || cap > 0.0 {
+                    for v in row.iter_mut() {
+                        let mut x = *v * scale;
+                        if cap > 0.0 {
+                            x = cap * (x / cap).tanh();
+                        }
+                        *v = x;
+                    }
+                }
+                out.push((qi, row.to_vec()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluate a shared `prefix` plus independent `suffixes` via read-only segmented prefill
+    /// batching (all segments share `[0..prefix.len())` KV without cross-segment visibility).
     pub fn eval_logits_batch(
         &mut self,
         g: &Gguf,
@@ -1644,26 +1810,138 @@ impl GlimmerGpu {
                 bail!("Glimmer prefix+suffix exceeds ctx {}", self.ctx);
             }
         }
-        let mut out = Vec::with_capacity(suffixes.len());
+        if prefix.is_empty() || suffixes.len() == 1 {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let logits = self.eval_logits(g, gpu, &full)?;
+                total_cached += self.last_report.restored_tokens;
+                out.push(logits);
+            }
+            return Ok((out, total_cached));
+        }
+
+        const PF_MAX_SEGS: usize = 256;
+        let pos0 = prefix.len();
+        let swa_free = (self.swa_ring_len as usize).saturating_sub(self.cfg.n_swa as usize);
+        let eff_cap = PF_CHUNK.min(swa_free).min(self.ctx as usize - pos0);
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut cur_sub: Vec<usize> = Vec::new();
+        let mut cur_toks = 0usize;
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if eff_cap == 0 || suf.len() > eff_cap {
+                seq_indices.push(i);
+                continue;
+            }
+            if !cur_sub.is_empty() && (cur_toks + suf.len() > eff_cap || cur_sub.len() >= PF_MAX_SEGS) {
+                batches.push(std::mem::take(&mut cur_sub));
+                cur_toks = 0;
+            }
+            cur_toks += suf.len();
+            cur_sub.push(i);
+        }
+        if !cur_sub.is_empty() {
+            batches.push(cur_sub);
+        }
+
+        let multi_batches: Vec<Vec<usize>> = batches
+            .into_iter()
+            .filter_map(|b| {
+                if b.len() == 1 {
+                    seq_indices.extend(b);
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+
         let mut total_cached = 0usize;
-        for suf in suffixes {
+        if !multi_batches.is_empty() {
+            // Prime/restore prefix ONCE before running all segmented sub-batches.
+            let _ = self.prime_prefix(g, gpu, prefix)?;
+            self.df_prefix_len = 0;
+            let h = self.cfg.n_embd as usize;
+            let n_swa_l = self.cfg.n_swa_layers() as u32;
+            let n_glob_l = self.cfg.n_global_layers() as u32;
+
+            for batch in multi_batches {
+                let sub_n: usize = batch.iter().map(|&qi| suffixes[qi].len()).sum();
+                let n_segs = batch.len() as u32;
+                let mut frame = vec![0u32; 8 + sub_n + batch.len() * 4];
+                frame[0] = pos0 as u32;
+                frame[2] = n_swa_l;
+                frame[3] = (sub_n as u32) | 0x4000_0000u32;
+                frame[4] = n_glob_l;
+                frame[5] = n_segs;
+                frame[6] = (8 + sub_n) as u32;
+
+                let mut cur_off = 0usize;
+                let mut max_seg_len = 0u32;
+                let mut seg_last_tok = Vec::with_capacity(batch.len());
+                for (si, &qi) in batch.iter().enumerate() {
+                    let suf = suffixes[qi];
+                    for (ti, &tok) in suf.iter().enumerate() {
+                        let g_tok = cur_off + ti;
+                        dequant_gguf_row(
+                            g,
+                            "token_embd.weight",
+                            tok as usize,
+                            &mut self.host_pf_emb[g_tok * h..(g_tok + 1) * h],
+                        )?;
+                        frame[8 + g_tok] = (pos0 + ti) as u32;
+                    }
+                    let stab = 8 + sub_n + si * 4;
+                    frame[stab] = cur_off as u32;
+                    frame[stab + 1] = suf.len() as u32;
+                    max_seg_len = max_seg_len.max(suf.len() as u32);
+                    seg_last_tok.push((qi, cur_off + suf.len() - 1));
+                    cur_off += suf.len();
+                }
+
+                gpu.write_buf(&self.keep[self.i_pf_raw_emb], bytemuck::cast_slice(&self.host_pf_emb[..sub_n * h]))?;
+                gpu.write_buf(&self.keep[self.i_pf_frame], bytemuck::cast_slice(&frame))?;
+                for (qi, logits) in self.run_prefill_segmented(gpu, sub_n, n_segs, max_seg_len, &seg_last_tok)? {
+                    results[qi] = Some(logits);
+                    total_cached += pos0;
+                }
+                // Prefix `[0..pos0)` KV stayed intact; live cursor stays at `pos0`.
+                self.pos = pos0 as u32;
+                self.hist.truncate(pos0);
+            }
+        }
+
+        for qi in seq_indices {
+            let suf = suffixes[qi];
             let mut full = Vec::with_capacity(prefix.len() + suf.len());
             full.extend_from_slice(prefix);
             full.extend_from_slice(suf);
             let logits = self.eval_logits(g, gpu, &full)?;
             total_cached += self.last_report.restored_tokens;
-            out.push(logits);
+            results[qi] = Some(logits);
         }
-        Ok((out, total_cached))
+
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
-    /// Prime the live prefix for decision batches (reuses an existing prefix when possible).
+    /// Prime the live prefix for decision batches (`allow_exact = true`: reuses an exact
+    /// prefix match without re-prefilling its final token).
     pub fn prime_prefix(&mut self, g: &Gguf, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
         if prefix.is_empty() {
             self.reset();
             return Ok(0);
         }
-        let reuse = self.reusable_prefix_len(prefix);
+        let reuse = if self.hist.len() >= prefix.len() && self.hist[..prefix.len()] == *prefix {
+            prefix.len()
+        } else {
+            self.reusable_prefix_len(prefix)
+        };
         if reuse == 0 {
             self.reset();
         } else {

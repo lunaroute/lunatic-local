@@ -302,8 +302,10 @@ void main() {
         bool is_swa = (pc.a3 & 1u) != 0u;
         bool use_rope = (pc.a3 & 2u) != 0u;
         uint pos_phys = b7u.u[0] + tok;
+        bool seg_mode = (b7u.u[3] & 0x40000000u) != 0u;
         bool tree_mode = (b7u.u[3] & 0x20000000u) != 0u;
-        uint pos_rope = tree_mode ? (b7u.u[0] + b7u.u[24u + tok]) : pos_phys;
+        uint pos_rope = seg_mode ? b7u.u[8u + tok]
+                                 : (tree_mode ? (b7u.u[0] + b7u.u[24u + tok]) : pos_phys);
 
         if (wg < nh) {
             uint h = wg;
