@@ -13,6 +13,9 @@ using namespace metal;
 #ifndef SPEC_2
 #define SPEC_2 0u
 #endif
+#ifndef SPEC_3
+#define SPEC_3 0u
+#endif
 #ifndef SPEC_5
 #define SPEC_5 0u
 #endif
@@ -26,6 +29,8 @@ using namespace metal;
 constexpr constant uint M = SPEC_0;
 // SPEC_1 (legacy use_swar) is accepted for pipeline compatibility and ignored.
 constexpr constant uint TWO_ROWS = SPEC_2;
+static_assert(SPEC_3 == 0u || (M == 1u && TWO_ROWS == 0u && (SPEC_3 == 1u || SPEC_3 == 3u)),
+              "EXTRA_ROWS requires dense M=1 with two or four tokens");
 constexpr constant uint EXP_C_BYTES = SPEC_5;
 constexpr constant uint EXP_P_BYTES = SPEC_6;
 constexpr constant uint PINNED_PARAMS = SPEC_7;
@@ -229,6 +234,10 @@ kernel void main0(
         uint sa_off = act_slot * pc.sa_stride;
 
         float acc = 0.0f;
+#if SPEC_3 != 0
+        // Dense EXTRA_ROWS shares each weight across two or four packed activations.
+        float extra[SPEC_3] = {};
+#endif
         for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
             uint blk = base + lb;
             uint p_own = (sub == 0u && blk < pc.n_blocks64) ? params[pbase + blk] : 0u;
@@ -239,8 +248,24 @@ kernel void main0(
                 uint q8_blk = blk * 2u + (sub >> 1u);
                 int4 av = act4[a4_off + blk * 4u + sub];
                 acc = fma(dp16_nvfp4(v, av), asc[sa_off + q8_blk] * ds, acc);
+#if SPEC_3 != 0
+                #pragma unroll
+                for (uint j = 0u; j < SPEC_3; ++j) {
+                    uint off = (j + 1u) * pc.n_blocks64;
+                    int4 x = act4[(off + blk) * 4u + sub];
+                    extra[j] = fma(dp16_nvfp4(v, x), asc[off * 2u + q8_blk] * ds, extra[j]);
+                }
+#endif
             }
         }
+#if SPEC_3 != 0
+        // As in gemv_nvfp4_id.comp, only the base row uses the routing weight.
+        #pragma unroll
+        for (uint j = 0u; j < SPEC_3; ++j) {
+            float sum = simd_sum(extra[j]);
+            if (lane == 0u) { outv[(j + 1u) * pc.n_rows + row] = sum * ws[logical_eid]; }
+        }
+#endif
         acc = simd_sum(acc);
         if (lane == 0u) {
             float y = acc * ws[logical_eid];
