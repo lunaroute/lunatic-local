@@ -618,6 +618,9 @@ pub struct Qwen4Cuda {
     kernels: Kernels,
     weights: Qwen4Weights,
     dflash2: Option<Qwen4DFlash2>,
+    /// Per-rank free memory measured right after weight + DFlash2 load (used to keep `open_tp2`
+    /// ranks aligned on `plan_hf_kv_tier`).
+    free_after_w: usize,
     has_peer_df2: bool,
     slots: Vec<SeqSlot>,
     prefix: PromptCache,
@@ -644,6 +647,17 @@ pub struct Qwen4Cuda {
     prefill_stage_sc: Option<DeviceBuffer>,
     /// `serve --kv-snapshot <file>`: dump slot 0 at shutdown, reload it at startup.
     kv_snapshot: Option<(PathBuf, [u64; 3])>,
+}
+
+/// Cluster-wide `TP=2` parameters computed on Rank 0 before RDMA ring creation and transmitted to
+/// Rank 1 inside [`crate::cluster::ClusterHandshake::opts_json`].
+#[derive(Clone, Debug)]
+pub struct Q4HfClusterPlan {
+    pub eff_chunk: usize,
+    pub slot_stride_elems: usize,
+    pub syncs_per_step: i32,
+    pub peer_has_df2: bool,
+    pub per_rank_host_kv_budget: usize,
 }
 
 impl Qwen4Cuda {
@@ -702,7 +716,108 @@ impl Qwen4Cuda {
             None,
             None,
             None,
+            None,
             per_rank_host_kv_budget,
+        )
+    }
+
+    /// Compute cluster-uniform `TP=2` RDMA ring geometry and DFlash2 presence from Rank 0's HF
+    /// checkpoint directory and device memory before spawning Rank 1.
+    pub fn plan_cluster_tp2_params(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        chunk: usize,
+        opts: CudaOpts,
+        dev0: Device,
+    ) -> Result<Q4HfClusterPlan> {
+        let full_cfg = Qwen4HfConfig::load(dir)?;
+        let _ = full_cfg.sharded(2)?;
+        let ctx0 = Context::primary(&dev0)?;
+        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let max_ch = if total0 > 0 && total0 < 20 * (1usize << 30) { 1024 } else { 2048 };
+        let eff_chunk = chunk.clamp(64, max_ch);
+        let max_rows = eff_chunk.max(MAX_BATCH_SLOTS);
+        let slot_stride_elems =
+            (max_rows.max(16) * full_cfg.hidden_size.max(256)).next_multiple_of(128);
+        let syncs_per_step =
+            ((2 * full_cfg.num_hidden_layers + 16) as i32).max(TP2_DEFAULT_SYNCS_PER_STEP);
+        let peer_has_df2 = opts.load_mtp && DFlash2Config::resolve_dir(dir, draft_path).is_some();
+        let per_rank_host_kv_budget = host_kv_budget_bytes_net(1, 0);
+        Ok(Q4HfClusterPlan {
+            eff_chunk,
+            slot_stride_elems,
+            syncs_per_step,
+            peer_has_df2,
+            per_rank_host_kv_budget,
+        })
+    }
+
+    /// Open a single rank (`tp_ep.rank ∈ {0, 1}`) of a `TP=2` native HF `Qwen4` (`NVFP4`/`FP8`/`BF16`
+    /// + optional Rank-0 `DFlash2`) runner on `dev`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_single_tp_rank(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        dev: Device,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        tp_ep: TpRankEndpoints,
+        shared_embed: Option<&crate::runtime::MemBuffer>,
+        peer_has_df2: Option<bool>,
+        shared_free_after_w: Option<usize>,
+        per_rank_host_kv_budget: Option<usize>,
+    ) -> Result<Self> {
+        ensure!(
+            tp_ep.n_ranks == 2 && tp_ep.rank < 2,
+            "Qwen4Cuda(HF)::open_single_tp_rank requires TP=2 rank 0 or 1 (got rank {} of {})",
+            tp_ep.rank,
+            tp_ep.n_ranks
+        );
+        let full_cfg = Qwen4HfConfig::load(dir)?;
+        let local_cfg = full_cfg.sharded(2)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let (_, total) = ctx.mem_info().unwrap_or((0, 0));
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let max_ch = if total > 0 && total < 20 * (1usize << 30) { 1024 } else { 2048 };
+        let eff_chunk = chunk.clamp(64, max_ch);
+
+        let weights = Qwen4Weights::load_sharded_with_mode(
+            &ctx,
+            &stream,
+            &kernels,
+            dir,
+            &full_cfg,
+            &local_cfg,
+            opts.fp8_dense_in,
+            opts.fp8_unembed,
+            tp_ep.rank,
+            2,
+            shared_embed,
+            opts.qwen4_nvfp4_moe,
+        )?;
+        let host_kv_budget = per_rank_host_kv_budget.unwrap_or_else(|| host_kv_budget_bytes_net(1, 0));
+        Self::finish_open(
+            dir,
+            draft_path,
+            dev,
+            sm,
+            ctx,
+            stream,
+            kernels,
+            full_cfg,
+            local_cfg,
+            weights,
+            ctx_len,
+            eff_chunk,
+            opts,
+            Some(tp_ep),
+            None,
+            peer_has_df2,
+            shared_free_after_w,
+            host_kv_budget,
         )
     }
 
@@ -762,15 +877,13 @@ impl Qwen4Cuda {
         opts: CudaOpts,
     ) -> Result<(Self, Self, Arc<Tp2Comm>)> {
         let full_cfg = Qwen4HfConfig::load(dir)?;
-        let local_cfg = full_cfg.sharded(2)?;
+        let _ = full_cfg.sharded(2)?;
         let sm0 = Sm::from_cc(devices[0].compute_capability()?);
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
         let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
         let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
-        let s0 = Stream::new(&ctx0, 0)?;
-        let s1 = Stream::new(&ctx1, 0)?;
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
@@ -789,98 +902,32 @@ impl Qwen4Cuda {
             syncs_per_step.max(TP2_DEFAULT_SYNCS_PER_STEP),
         )?);
 
-        let w0 = Qwen4Weights::load_sharded_with_mode(
-            &ctx0,
-            &s0,
-            &k0,
-            dir,
-            &full_cfg,
-            &local_cfg,
-            opts.fp8_dense_in,
-            opts.fp8_unembed,
-            0,
-            2,
-            None,
-            opts.qwen4_nvfp4_moe,
-        )?;
-        let w1 = Qwen4Weights::load_sharded_with_mode(
-            &ctx1,
-            &s1,
-            &k1,
-            dir,
-            &full_cfg,
-            &local_cfg,
-            opts.fp8_dense_in,
-            opts.fp8_unembed,
-            1,
-            2,
-            Some(&w0.embed_w),
-            opts.qwen4_nvfp4_moe,
-        )?;
-
-        let n_slots = hf_num_slots();
-        let resolved_df_dir = if opts.load_mtp {
-            DFlash2Config::resolve_dir(dir, draft_path)
-        } else {
-            None
-        };
-        // Load rank 0's DFlash2 before measuring shared free VRAM so both ranks evaluate `plan_hf_kv_tier`
-        // with the exact same `min(free0, free1)` and host KV budget.
-        let df2_r0 = Self::load_dflash2_if_enabled(
-            dir,
-            resolved_df_dir.as_deref(),
-            &ctx0,
-            &s0,
-            &k0,
-            &full_cfg,
-            &w0,
-            eff_chunk,
-            n_slots,
-            opts,
-            true,
-        )?;
-        let free0 = ctx0.memory_for_slots()?;
-        let free1 = ctx1.memory_for_slots()?;
-        let shared_free_after_w = free0.min(free1);
         let per_rank_host_kv_budget = host_kv_budget_bytes_net(2, 0);
-
-        let r0 = Self::finish_open(
+        let r0 = Self::open_single_tp_rank(
             dir,
             draft_path,
             devices[0],
-            sm0,
-            ctx0,
-            s0,
-            k0,
-            full_cfg.clone(),
-            local_cfg.clone(),
-            w0,
             ctx_len,
             eff_chunk,
             opts,
-            Some(comm.endpoints[0].clone()),
-            Some(df2_r0),
-            Some(shared_free_after_w),
-            per_rank_host_kv_budget,
+            comm.endpoints[0].clone(),
+            None,
+            None,
+            None,
+            Some(per_rank_host_kv_budget),
         )?;
-        let r1 = Self::finish_open(
+        let r1 = Self::open_single_tp_rank(
             dir,
             draft_path,
             devices[1],
-            sm1,
-            ctx1,
-            s1,
-            k1,
-            full_cfg,
-            local_cfg,
-            w1,
-            ctx_len,
+            r0.slot_ctx_cap(),
             eff_chunk,
             opts,
-            Some(comm.endpoints[1].clone()),
-            Some(None),
-            Some(shared_free_after_w),
-            per_rank_host_kv_budget,
+            comm.endpoints[1].clone(),
+            Some(&r0.weights.embed_w),
+            Some(r0.dflash2.is_some()),
+            Some(r0.free_after_w),
+            Some(per_rank_host_kv_budget),
         )?;
         Ok((r0, r1, comm))
     }
@@ -913,6 +960,7 @@ impl Qwen4Cuda {
         opts: CudaOpts,
         tp_ep: Option<TpRankEndpoints>,
         preloaded_df2: Option<Option<Qwen4DFlash2>>,
+        peer_has_df2_override: Option<bool>,
         shared_free_after_w: Option<usize>,
         per_rank_host_kv_budget: usize,
     ) -> Result<Self> {
@@ -939,7 +987,7 @@ impl Qwen4Cuda {
         } else {
             None
         };
-        let has_peer_df2 = is_tp_rank1 && resolved_df_dir.is_some();
+        let has_peer_df2 = peer_has_df2_override.unwrap_or_else(|| is_tp_rank1 && resolved_df_dir.is_some());
         let dflash2 = match preloaded_df2 {
             Some(df) => df,
             None if !is_tp_rank1 => Self::load_dflash2_if_enabled(
@@ -1389,6 +1437,7 @@ impl Qwen4Cuda {
             kernels,
             weights,
             dflash2,
+            free_after_w,
             has_peer_df2,
             slots,
             prefix: PromptCache::default(),

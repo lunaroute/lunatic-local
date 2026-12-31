@@ -1270,22 +1270,51 @@ struct Q35BatchSlotCache {
 
 
 /// Lockstep mailbox for `TP=2` DFlash / calibrated tree verification between Rank 0 and Rank 1.
+///
+/// On `Remote`, `step` uses `RdmaMailbox` slot `0` (`wire_seq = (epoch << 28) | (round << 2) | 0`)
+/// and `post` uses slot `1` (`wire_seq = (epoch << 28) | (round << 2) | 1`), keeping slot `2`
+/// disjoint for [`crate::engine::TpTokenGate`].
 pub struct TpQ35TreeSync {
-    seq: std::sync::atomic::AtomicU64,
-    post_seq: std::sync::atomic::AtomicU64,
-    aborted: std::sync::atomic::AtomicBool,
-    step_slot: std::sync::Mutex<Option<Q35TreeStepMsg>>,
-    post_slot: std::sync::Mutex<Option<Q35TreePostMsg>>,
+    inner: TpQ35TreeSyncInner,
 }
 
-#[derive(Clone)]
+enum TpQ35TreeSyncInner {
+    Local {
+        seq: std::sync::atomic::AtomicU64,
+        post_seq: std::sync::atomic::AtomicU64,
+        aborted: std::sync::atomic::AtomicBool,
+        step_slot: std::sync::Mutex<Option<Q35TreeStepMsg>>,
+        post_slot: std::sync::Mutex<Option<Q35TreePostMsg>>,
+    },
+    Remote {
+        mailbox: Arc<crate::rdma_proxy::RdmaMailbox>,
+        is_rank0: bool,
+        epoch: std::sync::atomic::AtomicU64,
+    },
+}
+
+const Q35_TREE_MAX_ROUND: u64 = 0x03FF_FFFE;
+const Q35_TREE_ABORT_ROUND: u64 = 0x03FF_FFFF;
+const Q35_TREE_TAG_M1: u32 = 0;
+const Q35_TREE_TAG_LINEAR: u32 = 1;
+const Q35_TREE_TAG_TREE: u32 = 2;
+const Q35_TREE_ABORT_SENTINEL: u32 = u32::MAX;
+
+#[inline]
+fn q35_tree_wire_seq(epoch: u64, round: u64, ch: u64) -> u64 {
+    debug_assert!(ch < 2);
+    let e = epoch.max(1);
+    (e << 28) | ((round & 0x03FF_FFFF) << 2) | ch
+}
+
+#[derive(Clone, Debug)]
 enum Q35TreeStepMsg {
     M1(u32),
     Linear(Vec<u32>),
     Tree(DraftTree),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Q35TreePostMsg {
     path: Vec<usize>,
     acc_toks: Vec<u32>,
@@ -1302,57 +1331,296 @@ impl Default for TpQ35TreeSync {
 impl TpQ35TreeSync {
     pub fn new() -> Self {
         Self {
-            seq: std::sync::atomic::AtomicU64::new(0),
-            post_seq: std::sync::atomic::AtomicU64::new(0),
-            aborted: std::sync::atomic::AtomicBool::new(false),
-            step_slot: std::sync::Mutex::new(None),
-            post_slot: std::sync::Mutex::new(None),
+            inner: TpQ35TreeSyncInner::Local {
+                seq: std::sync::atomic::AtomicU64::new(0),
+                post_seq: std::sync::atomic::AtomicU64::new(0),
+                aborted: std::sync::atomic::AtomicBool::new(false),
+                step_slot: std::sync::Mutex::new(None),
+                post_slot: std::sync::Mutex::new(None),
+            },
+        }
+    }
+
+    pub fn new_remote(
+        mailbox: Arc<crate::rdma_proxy::RdmaMailbox>,
+        is_rank0: bool,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            inner: TpQ35TreeSyncInner::Remote {
+                mailbox,
+                is_rank0,
+                epoch: std::sync::atomic::AtomicU64::new(epoch.max(1)),
+            },
         }
     }
 
     pub fn abort(&self) {
-        self.aborted.store(true, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        match &self.inner {
+            TpQ35TreeSyncInner::Local { aborted, .. } => {
+                aborted.store(true, Ordering::Release);
+            }
+            TpQ35TreeSyncInner::Remote { mailbox, is_rank0, epoch } => {
+                if *is_rank0 {
+                    let ep = epoch.load(Ordering::Acquire);
+                    let mut step_buf = [0u8; 24];
+                    step_buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                    step_buf[8..16].copy_from_slice(&Q35_TREE_ABORT_ROUND.to_le_bytes());
+                    step_buf[16..20].copy_from_slice(&Q35_TREE_ABORT_SENTINEL.to_le_bytes());
+                    let _ = mailbox.send_bytes(
+                        q35_tree_wire_seq(ep, Q35_TREE_ABORT_ROUND, 0),
+                        &step_buf,
+                    );
+
+                    let mut post_buf = [0u8; 28];
+                    post_buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                    post_buf[8..16].copy_from_slice(&Q35_TREE_ABORT_ROUND.to_le_bytes());
+                    post_buf[16..20].copy_from_slice(&Q35_TREE_ABORT_SENTINEL.to_le_bytes());
+                    let _ = mailbox.send_bytes(
+                        q35_tree_wire_seq(ep, Q35_TREE_ABORT_ROUND, 1),
+                        &post_buf,
+                    );
+                } else {
+                    mailbox.abort();
+                }
+            }
+        }
     }
 
     fn publish_step(&self, round: u64, msg: Q35TreeStepMsg) {
-        *self.step_slot.lock().unwrap() = Some(msg);
-        self.seq.store(round, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        match &self.inner {
+            TpQ35TreeSyncInner::Local { seq, step_slot, .. } => {
+                *step_slot.lock().unwrap() = Some(msg);
+                seq.store(round, Ordering::Release);
+            }
+            TpQ35TreeSyncInner::Remote { mailbox, is_rank0, epoch } => {
+                if !*is_rank0 {
+                    return;
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round.min(Q35_TREE_MAX_ROUND);
+                let mut buf = Vec::with_capacity(288);
+                buf.extend_from_slice(&ep.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                match msg {
+                    Q35TreeStepMsg::M1(tok) => {
+                        buf.extend_from_slice(&Q35_TREE_TAG_M1.to_le_bytes());
+                        buf.extend_from_slice(&1u32.to_le_bytes());
+                        buf.extend_from_slice(&tok.to_le_bytes());
+                    }
+                    Q35TreeStepMsg::Linear(toks) => {
+                        let n = toks.len().min(64);
+                        buf.extend_from_slice(&Q35_TREE_TAG_LINEAR.to_le_bytes());
+                        buf.extend_from_slice(&(n as u32).to_le_bytes());
+                        for &t in &toks[..n] {
+                            buf.extend_from_slice(&t.to_le_bytes());
+                        }
+                    }
+                    Q35TreeStepMsg::Tree(tree) => {
+                        let n = tree.tokens.len().min(16);
+                        buf.extend_from_slice(&Q35_TREE_TAG_TREE.to_le_bytes());
+                        buf.extend_from_slice(&(n as u32).to_le_bytes());
+                        buf.extend_from_slice(&tree.save_mask.to_le_bytes());
+                        for &p in &tree.parent {
+                            buf.extend_from_slice(&p.to_le_bytes());
+                        }
+                        for &d in &tree.depth {
+                            buf.extend_from_slice(&d.to_le_bytes());
+                        }
+                        for &m in &tree.anc_mask {
+                            buf.extend_from_slice(&m.to_le_bytes());
+                        }
+                        for &t in &tree.tokens[..n] {
+                            buf.extend_from_slice(&t.to_le_bytes());
+                        }
+                    }
+                }
+                let _ = mailbox.send_bytes(q35_tree_wire_seq(ep, r, 0), &buf);
+            }
+        }
     }
 
     fn wait_step(&self, round: u64) -> Option<Q35TreeStepMsg> {
         use std::sync::atomic::Ordering;
-        loop {
-            if self.seq.load(Ordering::Acquire) >= round {
-                return self.step_slot.lock().unwrap().take();
-            }
-            if self.aborted.load(Ordering::Acquire) {
-                if self.seq.load(Ordering::Acquire) >= round {
-                    return self.step_slot.lock().unwrap().take();
+        match &self.inner {
+            TpQ35TreeSyncInner::Local { seq, aborted, step_slot, .. } => loop {
+                if seq.load(Ordering::Acquire) >= round {
+                    return step_slot.lock().unwrap().take();
                 }
-                return None;
+                if aborted.load(Ordering::Acquire) {
+                    if seq.load(Ordering::Acquire) >= round {
+                        return step_slot.lock().unwrap().take();
+                    }
+                    return None;
+                }
+                std::hint::spin_loop();
+            },
+            TpQ35TreeSyncInner::Remote { mailbox, epoch, .. } => {
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round.min(Q35_TREE_MAX_ROUND);
+                let bytes = mailbox.recv_bytes(q35_tree_wire_seq(ep, r, 0))?;
+                if bytes.len() < 24 {
+                    return None;
+                }
+                let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if recv_ep != ep {
+                    return None;
+                }
+                let recv_r = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                if recv_r != r {
+                    return None;
+                }
+                let tag = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+                if tag == Q35_TREE_ABORT_SENTINEL {
+                    return None;
+                }
+                let len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+                match tag {
+                    Q35_TREE_TAG_M1 => {
+                        if bytes.len() < 28 {
+                            return None;
+                        }
+                        let tok = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
+                        Some(Q35TreeStepMsg::M1(tok))
+                    }
+                    Q35_TREE_TAG_LINEAR => {
+                        if len > 64 || bytes.len() < 24 + len * 4 {
+                            return None;
+                        }
+                        let mut toks = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let off = 24 + i * 4;
+                            toks.push(u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?));
+                        }
+                        Some(Q35TreeStepMsg::Linear(toks))
+                    }
+                    Q35_TREE_TAG_TREE => {
+                        if len > 16 || bytes.len() < 220 + len * 4 {
+                            return None;
+                        }
+                        let save_mask = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
+                        let mut parent = [-1i32; 16];
+                        let mut depth = [0u32; 16];
+                        let mut anc_mask = [0u32; 16];
+                        for i in 0..16 {
+                            let po = 28 + i * 4;
+                            let doff = 92 + i * 4;
+                            let mo = 156 + i * 4;
+                            parent[i] = i32::from_le_bytes(bytes[po..po + 4].try_into().ok()?);
+                            depth[i] = u32::from_le_bytes(bytes[doff..doff + 4].try_into().ok()?);
+                            anc_mask[i] = u32::from_le_bytes(bytes[mo..mo + 4].try_into().ok()?);
+                        }
+                        let mut tokens = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let off = 220 + i * 4;
+                            tokens.push(u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?));
+                        }
+                        Some(Q35TreeStepMsg::Tree(DraftTree {
+                            tokens,
+                            parent,
+                            depth,
+                            anc_mask,
+                            save_mask,
+                        }))
+                    }
+                    _ => None,
+                }
             }
-            std::hint::spin_loop();
         }
     }
 
     fn publish_post(&self, round: u64, msg: Q35TreePostMsg) {
-        *self.post_slot.lock().unwrap() = Some(msg);
-        self.post_seq.store(round, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        match &self.inner {
+            TpQ35TreeSyncInner::Local { post_seq, post_slot, .. } => {
+                *post_slot.lock().unwrap() = Some(msg);
+                post_seq.store(round, Ordering::Release);
+            }
+            TpQ35TreeSyncInner::Remote { mailbox, is_rank0, epoch } => {
+                if !*is_rank0 {
+                    return;
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round.min(Q35_TREE_MAX_ROUND);
+                let path_len = msg.path.len().min(64);
+                let acc_len = msg.acc_toks.len().min(64);
+                let flags = u32::from(msg.is_linear_full) | (u32::from(msg.done) << 1);
+                let mut buf = Vec::with_capacity(28 + 4 * (path_len + acc_len));
+                buf.extend_from_slice(&ep.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                buf.extend_from_slice(&flags.to_le_bytes());
+                buf.extend_from_slice(&(path_len as u32).to_le_bytes());
+                buf.extend_from_slice(&(acc_len as u32).to_le_bytes());
+                for &p in &msg.path[..path_len] {
+                    buf.extend_from_slice(&(p as u32).to_le_bytes());
+                }
+                for &t in &msg.acc_toks[..acc_len] {
+                    buf.extend_from_slice(&t.to_le_bytes());
+                }
+                let _ = mailbox.send_bytes(q35_tree_wire_seq(ep, r, 1), &buf);
+            }
+        }
     }
 
     fn wait_post(&self, round: u64) -> Option<Q35TreePostMsg> {
         use std::sync::atomic::Ordering;
-        loop {
-            if self.post_seq.load(Ordering::Acquire) >= round {
-                return self.post_slot.lock().unwrap().take();
-            }
-            if self.aborted.load(Ordering::Acquire) {
-                if self.post_seq.load(Ordering::Acquire) >= round {
-                    return self.post_slot.lock().unwrap().take();
+        match &self.inner {
+            TpQ35TreeSyncInner::Local { post_seq, aborted, post_slot, .. } => loop {
+                if post_seq.load(Ordering::Acquire) >= round {
+                    return post_slot.lock().unwrap().take();
                 }
-                return None;
+                if aborted.load(Ordering::Acquire) {
+                    if post_seq.load(Ordering::Acquire) >= round {
+                        return post_slot.lock().unwrap().take();
+                    }
+                    return None;
+                }
+                std::hint::spin_loop();
+            },
+            TpQ35TreeSyncInner::Remote { mailbox, epoch, .. } => {
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round.min(Q35_TREE_MAX_ROUND);
+                let bytes = mailbox.recv_bytes(q35_tree_wire_seq(ep, r, 1))?;
+                if bytes.len() < 28 {
+                    return None;
+                }
+                let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if recv_ep != ep {
+                    return None;
+                }
+                let recv_r = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                if recv_r != r {
+                    return None;
+                }
+                let flags = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+                if flags == Q35_TREE_ABORT_SENTINEL {
+                    return None;
+                }
+                let path_len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+                let acc_len = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+                if path_len > 64 || acc_len > 64 || bytes.len() < 28 + 4 * (path_len + acc_len) {
+                    return None;
+                }
+                let mut path = Vec::with_capacity(path_len);
+                let mut off = 28usize;
+                for _ in 0..path_len {
+                    path.push(u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize);
+                    off += 4;
+                }
+                let mut acc_toks = Vec::with_capacity(acc_len);
+                for _ in 0..acc_len {
+                    acc_toks.push(u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?));
+                    off += 4;
+                }
+                Some(Q35TreePostMsg {
+                    path,
+                    acc_toks,
+                    is_linear_full: (flags & 1) != 0,
+                    done: (flags & 2) != 0,
+                })
             }
-            std::hint::spin_loop();
         }
     }
 }
@@ -1542,6 +1810,32 @@ fn load_external_mtp(
     Ok(Some(mtp))
 }
 
+/// Uniform cluster-wide `TP=2` parameters computed on Rank 0 before RDMA ring creation and
+/// transmitted to Rank 1 inside [`crate::cluster::ClusterHandshake::opts_json`].
+#[derive(Clone, Debug)]
+pub struct Q35ClusterPlan {
+    pub eff_chunk: usize,
+    pub slot_stride_elems: usize,
+    pub syncs_per_step: i32,
+    pub kv_q8: bool,
+    pub gdn_fp16: bool,
+    pub n_prefix_slots: usize,
+    pub attn_split_k: usize,
+    pub cluster_total_vram: usize,
+}
+
+/// Optional cluster/peer overrides ensuring both `TP=2` ranks select identical KV/GDN/prefix
+/// geometry regardless of local environment variables or slight free-memory differences.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q35RankOverrides {
+    pub kv_q8: Option<bool>,
+    pub gdn_fp16: Option<bool>,
+    pub n_prefix_slots: Option<usize>,
+    pub attn_split_k: Option<usize>,
+    pub cluster_total_vram: Option<usize>,
+    pub cluster_free_after: Option<usize>,
+}
+
 impl Qwen35Cuda {
     pub fn open_on_device(
         dev: Device,
@@ -1591,12 +1885,155 @@ impl Qwen35Cuda {
             total_vram,
             None,
             None,
+            Q35RankOverrides::default(),
         )?;
         if !sc.bundles().is_empty() {
             let ms = crate::moe_stream::CudaMoeStreamer::new(&q35.ctx, &q35.dev, &q35.kernels, &q35.stream, g, sc)?;
             q35.moe_stream = Some(std::sync::Mutex::new(ms));
         }
         Ok(q35)
+    }
+
+    /// Compute cluster-uniform `TP=2` RDMA ring geometry and KV/GDN/prefix defaults from Rank 0's
+    /// GGUF metadata and device memory before spawning Rank 1.
+    pub fn plan_cluster_tp2_params(
+        g: &Gguf,
+        ctx_len: usize,
+        chunk: usize,
+        dev0: Device,
+    ) -> Result<Q35ClusterPlan> {
+        let full_cfg = Qwen35CudaConfig::from_gguf(g)?;
+        let local_cfg = full_cfg.sharded(2)?;
+        let sm0 = Sm::from_cc(dev0.compute_capability()?);
+        let ctx0 = Context::primary(&dev0)?;
+        let (_, total_vram) = ctx0.mem_info().unwrap_or((0, 0));
+        let free0 = q35_effective_free(&ctx0, sm0, dev0);
+        let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
+        let eff_chunk = chunk.min(ctx_aligned).clamp(16, 1024);
+        let slot_stride_elems =
+            (eff_chunk.max(16) * (full_cfg.n_embd as usize).max(256)).next_multiple_of(128);
+        let syncs_per_step =
+            ((4 * full_cfg.n_layer() + 16) as i32).max(TP2_DEFAULT_SYNCS_PER_STEP);
+        let kv_q8 = match std::env::var("Q35_KV_Q8").ok().as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            _ => default_qwen35_kv_q8(total_vram, ctx_aligned),
+        };
+        let gdn_fp16 = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            _ => default_qwen35_gdn_fp16(total_vram, free0, 2),
+        };
+        let attn_split_k = match std::env::var("LUNATIC_Q35_SPLIT_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(v) => v.clamp(1, Q35_MAX_SPLIT_K),
+            None => {
+                let nkv = local_cfg.head_count_kv as usize;
+                if ctx_aligned >= 16_384 && nkv > 0 {
+                    (128 / nkv).clamp(Q35_SPLIT_K, Q35_MAX_SPLIT_K)
+                } else {
+                    Q35_SPLIT_K
+                }
+            }
+        };
+        let slot_bytes_est = {
+            let n_gdn = full_cfg.n_gdn_layers();
+            let cd = local_cfg.conv_dim();
+            let nv = local_cfg.dt_rank as usize;
+            let ds = local_cfg.d_state as usize;
+            (n_gdn * cd * 3 * 4).max(16) + (n_gdn * nv * ds * ds * 4).max(16)
+        };
+        let n_prefix_slots: usize = match std::env::var("LUNATIC_Q35_PREFIX_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(v) => v.clamp(1, 8),
+            None if total_vram >= 40 * (1usize << 30) => 4,
+            None if total_vram > 0 && total_vram < 20 * (1usize << 30) && free0 < 4 * (1usize << 30) => 1,
+            None if free0 >= 6 * (1usize << 30) + 2 * slot_bytes_est => 4,
+            None if free0 >= 2 * (1usize << 30) + slot_bytes_est => 3,
+            None => 2,
+        };
+        Ok(Q35ClusterPlan {
+            eff_chunk,
+            slot_stride_elems,
+            syncs_per_step,
+            kv_q8,
+            gdn_fp16,
+            n_prefix_slots,
+            attn_split_k,
+            cluster_total_vram: total_vram,
+        })
+    }
+
+    /// Open a single rank (`tp_ep.rank ∈ {0, 1}`) of a `TP=2` Qwen3.5/3.6/3.8 engine on `dev`.
+    ///
+    /// Used by both two-node RDMA cluster sessions (Rank 0 and remote Rank 1) and single-host
+    /// `open_tp2_with_slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_single_tp_rank(
+        dev: Device,
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        chunk: usize,
+        load_mtp: bool,
+        slots: usize,
+        tp_ep: TpRankEndpoints,
+        shared_embed: Option<&MemBuffer>,
+        overrides: Q35RankOverrides,
+    ) -> Result<Self> {
+        ensure!(
+            tp_ep.n_ranks == 2 && tp_ep.rank < 2,
+            "Qwen35Cuda::open_single_tp_rank requires TP=2 rank 0 or 1 (got rank {} of {})",
+            tp_ep.rank,
+            tp_ep.n_ranks
+        );
+        let full_cfg = Qwen35CudaConfig::from_gguf(g)?;
+        let local_cfg = full_cfg.sharded(2)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let (free_before, total_local) = ctx.mem_info().unwrap_or((0, 0));
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let eff_chunk = chunk.clamp(16, 1024);
+
+        let mut weights = Qwen35Weights::load(
+            &ctx,
+            g,
+            sc,
+            &full_cfg,
+            &local_cfg,
+            shared_embed,
+            load_mtp,
+            tp_ep.rank,
+            2,
+        )?;
+        if load_mtp && !full_cfg.has_mtp {
+            weights.mtp = load_external_mtp(&ctx, &g.path, &full_cfg, &local_cfg, tp_ep.rank, 2)?;
+        }
+        let cluster_total_vram = overrides.cluster_total_vram.unwrap_or(total_local);
+        let cluster_free_after = overrides.cluster_free_after;
+        Self::finish_open(
+            dev,
+            sm,
+            ctx,
+            stream,
+            kernels,
+            full_cfg,
+            local_cfg,
+            weights,
+            ctx_len,
+            eff_chunk,
+            Some(tp_ep),
+            free_before,
+            cluster_total_vram,
+            cluster_free_after,
+            Some(slots),
+            overrides,
+        )
     }
 
     pub fn open_tp2(
@@ -1621,15 +2058,13 @@ impl Qwen35Cuda {
         slots: usize,
     ) -> Result<(Self, Self, Arc<Tp2Comm>)> {
         let full_cfg = Qwen35CudaConfig::from_gguf(g)?;
-        let local_cfg = full_cfg.sharded(2)?;
         let sm0 = Sm::from_cc(devices[0].compute_capability()?);
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
-        let (free0_before, _) = ctx0.mem_info().unwrap_or((0, 0));
-        let (free1_before, _) = ctx1.mem_info().unwrap_or((0, 0));
-        let s0 = Stream::new(&ctx0, 0)?;
-        let s1 = Stream::new(&ctx1, 0)?;
+        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        let cluster_total_vram = total0.min(total1);
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
@@ -1645,54 +2080,41 @@ impl Qwen35Cuda {
             syncs_per_step.max(TP2_DEFAULT_SYNCS_PER_STEP),
         )?);
 
-        let mut w0 = Qwen35Weights::load(&ctx0, g, sc, &full_cfg, &local_cfg, None, load_mtp, 0, 2)?;
-        let mut w1 = Qwen35Weights::load(&ctx1, g, sc, &full_cfg, &local_cfg, Some(&w0.embed_w), load_mtp, 1, 2)?;
-        if load_mtp && !full_cfg.has_mtp {
-            w0.mtp = load_external_mtp(&ctx0, &g.path, &full_cfg, &local_cfg, 0, 2)?;
-            w1.mtp = load_external_mtp(&ctx1, &g.path, &full_cfg, &local_cfg, 1, 2)?;
-        }
-        // Measure both ranks after weights so the cluster-min free VRAM that drives prefix-slot
-        // count (and the cluster-min total that drives KV format) is identical on both ranks.
-        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
-        let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
-        let free0_after = q35_effective_free(&ctx0, sm0, devices[0]);
-        let free1_after = q35_effective_free(&ctx1, sm1, devices[1]);
-        let cluster_total_vram = total0.min(total1);
-        let cluster_free_after = free0_after.min(free1_after);
-
-        let r0 = Self::finish_open(
+        let r0 = Self::open_single_tp_rank(
             devices[0],
-            sm0,
-            ctx0,
-            s0,
-            k0,
-            full_cfg.clone(),
-            local_cfg.clone(),
-            w0,
+            g,
+            sc,
             ctx_len,
             eff_chunk,
-            Some(comm.endpoints[0].clone()),
-            free0_before,
-            cluster_total_vram,
-            Some(cluster_free_after),
-            Some(slots),
+            load_mtp,
+            slots,
+            comm.endpoints[0].clone(),
+            None,
+            Q35RankOverrides {
+                cluster_total_vram: Some(cluster_total_vram),
+                ..Default::default()
+            },
         )?;
-        let r1 = Self::finish_open(
+        // Force Rank 1 to mirror Rank 0's exact KV/GDN/prefix-slot/split-K choices so both ranks
+        // always stay strictly lockstepped (even on simulated single-GPU TP=2).
+        let r1 = Self::open_single_tp_rank(
             devices[1],
-            sm1,
-            ctx1,
-            s1,
-            k1,
-            full_cfg,
-            local_cfg,
-            w1,
+            g,
+            sc,
             ctx_len,
             eff_chunk,
-            Some(comm.endpoints[1].clone()),
-            free1_before,
-            cluster_total_vram,
-            Some(cluster_free_after),
-            Some(slots),
+            load_mtp,
+            slots,
+            comm.endpoints[1].clone(),
+            Some(&r0.weights.embed_w),
+            Q35RankOverrides {
+                kv_q8: Some(r0.kv_q8),
+                gdn_fp16: Some(r0.gdn_fp16),
+                n_prefix_slots: Some(r0.prefix_slot_count()),
+                attn_split_k: Some(r0.attn_split_k),
+                cluster_total_vram: Some(cluster_total_vram),
+                cluster_free_after: None,
+            },
         )?;
         Ok((r0, r1, comm))
     }
@@ -1714,6 +2136,7 @@ impl Qwen35Cuda {
         cluster_total_vram: usize,
         cluster_free_after: Option<usize>,
         slots_override: Option<usize>,
+        overrides: Q35RankOverrides,
     ) -> Result<Self> {
         weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         if !weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?
@@ -1730,26 +2153,28 @@ impl Qwen35Cuda {
         let tp_size = if tp_ep.is_some() { 2 } else { 1 };
         let chunk_ceiling = if tp_ep.is_none() && free_after_weights >= 6 * (1usize << 30) { 2048 } else { 1024 };
         let eff_chunk = chunk.min(ctx_aligned).clamp(16, chunk_ceiling);
-        let kv_q8 = match std::env::var("Q35_KV_Q8").ok().as_deref() {
+        let kv_q8 = overrides.kv_q8.unwrap_or_else(|| match std::env::var("Q35_KV_Q8").ok().as_deref() {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
             _ => default_qwen35_kv_q8(total_vram, ctx_aligned),
-        };
+        });
         // Long-context dense decode attention split-K: `grid = [n_kv, split_k, m]` — at `TP=2` (`n_kv = 2`)
         // the historical `16` leaves only `32` CTAs on an 82-SM GPU (latency-bound, ~105 GB/s on KV).
         // Scale to ~128 CTAs (`64` at `n_kv = 2`, `32` at `n_kv = 4`) once the context is long enough to
         // amortize the per-CTA work; short contexts keep the original `16`.
-        let attn_split_k = match std::env::var("LUNATIC_Q35_SPLIT_K").ok().and_then(|v| v.parse::<usize>().ok()) {
-            Some(v) => v.clamp(1, Q35_MAX_SPLIT_K),
-            None => {
-                let nkv = local_cfg.head_count_kv as usize;
-                if ctx_aligned >= 16_384 && nkv > 0 {
-                    (128 / nkv).clamp(Q35_SPLIT_K, Q35_MAX_SPLIT_K)
-                } else {
-                    Q35_SPLIT_K
+        let attn_split_k = overrides.attn_split_k.map(|v| v.clamp(1, Q35_MAX_SPLIT_K)).unwrap_or_else(|| {
+            match std::env::var("LUNATIC_Q35_SPLIT_K").ok().and_then(|v| v.parse::<usize>().ok()) {
+                Some(v) => v.clamp(1, Q35_MAX_SPLIT_K),
+                None => {
+                    let nkv = local_cfg.head_count_kv as usize;
+                    if ctx_aligned >= 16_384 && nkv > 0 {
+                        (128 / nkv).clamp(Q35_SPLIT_K, Q35_MAX_SPLIT_K)
+                    } else {
+                        Q35_SPLIT_K
+                    }
                 }
             }
-        };
+        });
         let has_mtp = weights.mtp.is_some();
         let n_batch_slots = match slots_override {
             Some(v) if v >= 2 => v.min(MAX_BATCH_ROWS),
@@ -1765,11 +2190,13 @@ impl Qwen35Cuda {
         let nkv = local_cfg.head_count_kv as usize;
         let hd = local_cfg.head_dim as usize;
 
-        let gdn_fp16_env = match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
-            Some("1") | Some("true") => Some(true),
-            Some("0") | Some("false") => Some(false),
-            _ => None,
-        };
+        let gdn_fp16_env = overrides.gdn_fp16.or_else(|| {
+            match std::env::var("LUNATIC_GDN_FP16_STATE").ok().as_deref() {
+                Some("1") | Some("true") => Some(true),
+                Some("0") | Some("false") => Some(false),
+                _ => None,
+            }
+        });
         let gdn_fp16 = gdn_fp16_env.unwrap_or_else(|| default_qwen35_gdn_fp16(total_vram, free_after_weights, tp_size));
         // The batched arena defaults to FP16 GDN state whenever it exists; `LUNATIC_GDN_FP16_STATE`
         // overrides both arenas.
@@ -1853,15 +2280,17 @@ impl Qwen35Cuda {
             let ds = local_cfg.d_state as usize;
             (n_gdn * cd * 3 * 4).max(16) + (n_gdn * nv * ds * ds * 4).max(16)
         };
-        let n_prefix_slots: usize = match std::env::var("LUNATIC_Q35_PREFIX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
-            // explicit override (testing / tight-memory tuning)
-            Some(v) => v.clamp(1, 8),
-            None if total_vram >= 40 * (1usize << 30) => 4,
-            None if total_vram > 0 && total_vram < 20 * (1usize << 30) && free_after_weights < 4 * (1usize << 30) => 1,
-            None if free_after_weights >= 6 * (1usize << 30) + 2 * slot_bytes_est => 4,
-            None if free_after_weights >= 2 * (1usize << 30) + slot_bytes_est => 3,
-            None => 2,
-        };
+        let n_prefix_slots: usize = overrides.n_prefix_slots.map(|v| v.clamp(1, 8)).unwrap_or_else(|| {
+            match std::env::var("LUNATIC_Q35_PREFIX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                // explicit override (testing / tight-memory tuning)
+                Some(v) => v.clamp(1, 8),
+                None if total_vram >= 40 * (1usize << 30) => 4,
+                None if total_vram > 0 && total_vram < 20 * (1usize << 30) && free_after_weights < 4 * (1usize << 30) => 1,
+                None if free_after_weights >= 6 * (1usize << 30) + 2 * slot_bytes_est => 4,
+                None if free_after_weights >= 2 * (1usize << 30) + slot_bytes_est => 3,
+                None => 2,
+            }
+        });
         let mtp_h_bytes = (full_cfg.n_embd as usize * 4).max(16);
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
@@ -5937,6 +6366,7 @@ impl Qwen35Cuda {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(if cfg_bs > 8 { 0.25 } else { 0.0 });
 
+            let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
                 round += 1;
                 let rem_ctx = self.ctx_cap - pos;
@@ -5961,6 +6391,7 @@ impl Qwen35Cuda {
                         },
                     );
                     if done {
+                        sent_done = true;
                         break;
                     }
                     continue;
@@ -6107,10 +6538,13 @@ impl Qwen35Cuda {
                 stats.accepted += n_acc;
                 pos += eff_keep;
                 if done {
+                    sent_done = true;
                     break;
                 }
             }
-            sync.abort();
+            if !sent_done {
+                sync.abort();
+            }
         } else {
             loop {
                 round += 1;
@@ -6821,5 +7255,154 @@ mod tests {
         // Strict headroom: exactly `need + 2 GiB` free is still rejected.
         assert!(ensure_batch_fits(2, 4096, avail, avail + (2usize << 30)).is_err());
         assert!(ensure_batch_fits(2, 4096, avail, avail + (2usize << 30) + 1).is_ok());
+    }
+
+    #[test]
+    fn tp_q35_tree_sync_remote() -> Result<()> {
+        if !crate::runtime::has_cuda_gpu()
+            || crate::rdma::IbvLib::load().is_err()
+            || crate::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+        {
+            eprintln!("[skip] tp_q35_tree_sync_remote: no CUDA/RoCEv2");
+            return Ok(());
+        }
+        let dev = Device::get(0)?;
+        let ctx = Context::primary(&dev)?;
+        let (tx01, rx01) = std::sync::mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let (tx10, rx10) = std::sync::mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let ctx0 = ctx.clone();
+        let ctx1 = ctx.clone();
+        let (_c0, mb0, _c1, mb1) = std::thread::scope(|s| -> Result<_> {
+            let h1 = s.spawn(move || {
+                Tp2Comm::open_rdma(&ctx1, 1, 2048, 8, |hs1| {
+                    tx10.send(hs1).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    rx01.recv().map_err(|e| anyhow::anyhow!("{e}"))
+                })
+            });
+            let (c0, mb0) = Tp2Comm::open_rdma(&ctx0, 0, 2048, 8, |hs0| {
+                tx01.send(hs0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                rx10.recv().map_err(|e| anyhow::anyhow!("{e}"))
+            })?;
+            let (c1, mb1) = h1.join().expect("rank1 open_rdma")?;
+            Ok((c0, mb0, c1, mb1))
+        })?;
+
+        let sync0 = TpQ35TreeSync::new_remote(Arc::clone(&mb0), true, 1);
+        let sync1 = TpQ35TreeSync::new_remote(Arc::clone(&mb1), false, 1);
+
+        // 1. M1 step + Post round-trip
+        sync0.publish_step(1, Q35TreeStepMsg::M1(4242));
+        match sync1.wait_step(1) {
+            Some(Q35TreeStepMsg::M1(tok)) => assert_eq!(tok, 4242),
+            other => panic!("expected M1(4242), got {other:?}"),
+        }
+        let post1 = Q35TreePostMsg {
+            path: vec![0],
+            acc_toks: vec![4242],
+            is_linear_full: false,
+            done: false,
+        };
+        sync0.publish_post(1, post1.clone());
+        assert_eq!(sync1.wait_post(1), Some(post1));
+
+        // 2. Linear step + Post round-trip
+        let lin_toks = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
+        sync0.publish_step(2, Q35TreeStepMsg::Linear(lin_toks.clone()));
+        match sync1.wait_step(2) {
+            Some(Q35TreeStepMsg::Linear(v)) => assert_eq!(v, lin_toks),
+            other => panic!("expected Linear, got {other:?}"),
+        }
+        let post2 = Q35TreePostMsg {
+            path: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            acc_toks: lin_toks.clone(),
+            is_linear_full: true,
+            done: false,
+        };
+        sync0.publish_post(2, post2.clone());
+        assert_eq!(sync1.wait_post(2), Some(post2));
+
+        // 3. DraftTree step + Post round-trip
+        let mut parent = [-1i32; 16];
+        let mut depth = [0u32; 16];
+        let mut anc_mask = [0u32; 16];
+        parent[0] = -1;
+        anc_mask[0] = 0b0001;
+        parent[1] = 0;
+        depth[1] = 1;
+        anc_mask[1] = 0b0011;
+        parent[2] = 1;
+        depth[2] = 2;
+        anc_mask[2] = 0b0111;
+        parent[3] = 0;
+        depth[3] = 1;
+        anc_mask[3] = 0b1001;
+        let tree = DraftTree {
+            tokens: vec![101, 202, 303, 404],
+            parent,
+            depth,
+            anc_mask,
+            save_mask: 0b0001,
+        };
+        sync0.publish_step(3, Q35TreeStepMsg::Tree(tree.clone()));
+        match sync1.wait_step(3) {
+            Some(Q35TreeStepMsg::Tree(got)) => {
+                assert_eq!(got.tokens, tree.tokens);
+                assert_eq!(got.parent, tree.parent);
+                assert_eq!(got.depth, tree.depth);
+                assert_eq!(got.anc_mask, tree.anc_mask);
+                assert_eq!(got.save_mask, tree.save_mask);
+            }
+            other => panic!("expected Tree, got {other:?}"),
+        }
+        let post3 = Q35TreePostMsg {
+            path: vec![0, 3],
+            acc_toks: vec![101, 404],
+            is_linear_full: false,
+            done: true,
+        };
+        sync0.publish_post(3, post3.clone());
+        assert_eq!(sync1.wait_post(3), Some(post3));
+
+        // 4. Round-mismatch rejection on step & post
+        sync0.publish_step(6, Q35TreeStepMsg::M1(999));
+        assert!(sync1.wait_step(5).is_none());
+        sync0.publish_post(
+            6,
+            Q35TreePostMsg {
+                path: vec![0],
+                acc_toks: vec![999],
+                is_linear_full: false,
+                done: false,
+            },
+        );
+        assert!(sync1.wait_post(5).is_none());
+
+        // 5. Per-epoch remote abort unblocks waiting Rank 1 without poisoning next epoch
+        let sync0_ref = &sync0;
+        let sync1_ref = &sync1;
+        std::thread::scope(|s| {
+            let waiter = s.spawn(move || sync1_ref.wait_step(7));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            sync0_ref.abort();
+            assert!(waiter.join().expect("waiter").is_none());
+        });
+
+        // 6. After advancing epoch, round-trip works again
+        let sync0_e2 = TpQ35TreeSync::new_remote(Arc::clone(&mb0), true, 2);
+        let sync1_e2 = TpQ35TreeSync::new_remote(Arc::clone(&mb1), false, 2);
+        sync0_e2.publish_step(1, Q35TreeStepMsg::M1(777));
+        match sync1_e2.wait_step(1) {
+            Some(Q35TreeStepMsg::M1(tok)) => assert_eq!(tok, 777),
+            other => panic!("expected M1(777) in epoch 2, got {other:?}"),
+        }
+
+        // 7. Local-side abort on Rank 1 poisons mailbox and unblocks wait_post immediately
+        let sync1_e3 = Arc::new(TpQ35TreeSync::new_remote(Arc::clone(&mb1), false, 3));
+        let sync1_e3_cl = Arc::clone(&sync1_e3);
+        let waiter2 = std::thread::spawn(move || sync1_e3_cl.wait_post(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        sync1_e3.abort();
+        assert!(waiter2.join().expect("waiter2").is_none());
+        Ok(())
     }
 }

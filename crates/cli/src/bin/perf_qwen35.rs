@@ -25,12 +25,38 @@ fn main() -> Result<()> {
         let model_path = PathBuf::from(flag_s("--model").unwrap_or_else(|| {
             "models/Qwen3.5-27B-IQ4_XS/Qwen3.5-27B-IQ4_XS.gguf".into()
         }));
-        let tp_size = flag_u("--tp", 1).max(1);
+        let peer_raw = flag_s("--peer").or_else(|| {
+            std::env::var("LUNATIC_PEER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+        let peer_spec = peer_raw
+            .as_deref()
+            .map(cuda::cluster::PeerSpec::parse)
+            .transpose()?;
+        if peer_spec.is_some()
+            && std::env::var("LUNATIC_PEER_BIN").ok().map_or(true, |v| v.trim().is_empty())
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                let sib = exe.with_file_name("lunatic-local");
+                if sib.is_file() {
+                    unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+                }
+            }
+        }
+        let tp_size = if peer_spec.is_some() {
+            let t = flag_u("--tp", 2);
+            anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+            2
+        } else {
+            flag_u("--tp", 1).max(1)
+        };
         let devices_spec = flag_s("--devices");
         let ctx = flag_u("--ctx", 4096);
+        let local_tp = if peer_spec.is_some() { 1 } else { tp_size };
         let def_chunk = cuda::runtime::default_prefill_chunk(
             tp_size,
-            cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref()),
+            cuda::runtime::min_device_total_vram_bytes(local_tp, devices_spec.as_deref()),
         );
         let chunk = flag_u("--chunk", def_chunk);
         let iters = flag_u("--iters", 64);
@@ -39,7 +65,8 @@ fn main() -> Result<()> {
             "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".into()
         });
         let n_draft = if has("--no-draft") { 0 } else { flag_u("--n-draft", 1) };
-        let dflash_path = flag_s("--dflash").map(PathBuf::from);
+        let dflash_path = flag_s("--dflash").or_else(|| flag_s("--draft")).map(PathBuf::from);
+        let bf16 = has("--bf16");
         let verify_dflash = has("--verify-dflash-parity");
         let do_prefix_test = has("--prefix-test");
         let do_niah = has("--niah");
@@ -53,7 +80,7 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         let is_hf_dir = model_path.is_dir();
         let (g, sc) = if is_hf_dir {
-            let (g, sc) = cuda::qwen35_hf::open_or_build_hf_cache(&model_path, has("--bf16"))?;
+            let (g, sc) = cuda::qwen35_hf::open_or_build_hf_cache(&model_path, bf16)?;
             (g, sc)
         } else {
             let g = gguf::Gguf::open(&model_path)?;
@@ -79,12 +106,23 @@ fn main() -> Result<()> {
         // `"special": false` in the HF tokenizers, so only the protocol-segment encoder maps
         // them to their single IDs (raw `encode` splits them into BPE subtokens).
         let enc_proto = |s: &str| if tok.is_qwen35() { tok.tokenize_protocol_segment(s) } else { tok.encode(s) };
-        let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
-        if let Some(ref dp) = dflash_path {
-            if !verify_dflash {
-                eng.attach_dflash(dp, &g, &sc)?;
+        let open_eng = |nd: usize, df: Option<&Path>| -> Result<cuda::CudaEngine> {
+            if let Some(ref peer) = peer_spec {
+                if is_hf_dir {
+                    cuda::CudaEngine::open_qwen35_hf_cluster(&model_path, df, ctx, chunk, nd, bf16, peer)
+                } else {
+                    cuda::CudaEngine::open_qwen35_cluster(&model_path, df, ctx, chunk, nd, peer)
+                }
+            } else {
+                let mut e = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, nd, tp_size, devices_spec.as_deref())?;
+                if let Some(dp) = df {
+                    e.attach_dflash(dp, &g, &sc)?;
+                }
+                Ok(e)
             }
-        }
+        };
+        let init_df = if verify_dflash { None } else { dflash_path.as_deref() };
+        let mut eng = open_eng(n_draft, init_df)?;
         println!(
             "loaded {} CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
             g.meta.get_str("general.architecture").unwrap_or("qwen35"),
@@ -172,8 +210,7 @@ fn main() -> Result<()> {
                 spec_outs.push(out_ids);
             }
             drop(eng);
-            let mut plain =
-                cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, 0, tp_size, devices_spec.as_deref())?;
+            let mut plain = open_eng(0, None)?;
             for (pi, p) in prompts.iter().enumerate() {
                 let ids = enc_proto(p)?;
                 plain.reset()?;
