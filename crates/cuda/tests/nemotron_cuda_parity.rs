@@ -1068,6 +1068,28 @@ fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
     let (after_cancel, _) = eng.generate_stream(&prompt, 6, None, true, &mut |_| true)?;
     assert_eq!(after_cancel, ref_gen[..6]);
 
+    // Non-MTP BurstEdit over RDMA TP=2 (`NH_NO_MTP=1` synced from Rank 0 -> Rank 1, SpecGovernor
+    // bypassed on TP=2 so local wall-clock jitter never diverges verify_batch vs step_m1).
+    let prev_no_mtp = std::env::var("NH_NO_MTP").ok();
+    unsafe { std::env::set_var("NH_NO_MTP", "1") };
+    eng.reset()?;
+    let burst_res = eng.generate_stream_with_burst(
+        &prompt,
+        12,
+        None,
+        true,
+        Some(&ref_gen),
+        &[],
+        &mut |_| true,
+    );
+    match prev_no_mtp {
+        Some(v) => unsafe { std::env::set_var("NH_NO_MTP", v) },
+        None => unsafe { std::env::remove_var("NH_NO_MTP") },
+    }
+    let (burst_gen, burst_st) = burst_res?;
+    assert_eq!(burst_gen, ref_gen, "Nemotron-H cluster non-MTP burst mismatch");
+    assert!(burst_st.drafted > 0 && burst_st.accepted > 0, "expected non-MTP burst to draft/accept tokens (got {burst_st:?})");
+
     eng.shutdown_cluster();
     drop(eng);
     worker.join().expect("nemotron-h worker join")?;

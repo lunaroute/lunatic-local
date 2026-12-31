@@ -26,6 +26,8 @@ use crate::runtime::{Context, Device};
 struct NhClusterOpts {
     force_f32_ar: bool,
     load_mtp: bool,
+    allow_mtp: bool,
+    allow_burst: bool,
     small_slot: usize,
     bulk_slot: usize,
     syncs_per_step: i32,
@@ -84,6 +86,8 @@ enum NhRpcReq {
         max_new: usize,
         sample: Option<(NhSampleWire, u64)>,
         use_spec: bool,
+        allow_mtp: bool,
+        allow_burst: bool,
         prediction: Option<Vec<u32>>,
         shadow_views: Vec<Vec<u32>>,
         gate_epoch: u64,
@@ -290,6 +294,8 @@ impl NemotronHRunner {
         let ctxs = [Context::primary(&devices[0])?, Context::primary(&devices[1])?];
         let bulk_slot = chunk.max(16).saturating_mul(e).max(128);
         let force_f32_ar = crate::runner::env_flag("NH_TP_F32");
+        let allow_mtp = !crate::runner::env_flag("NH_NO_MTP");
+        let allow_burst = !crate::runner::env_flag("LUNATIC_NO_BURST") && model::suffix::suffix_enabled();
         let small_slot = if force_f32_ar {
             bulk_slot
         } else {
@@ -302,13 +308,13 @@ impl NemotronHRunner {
         drop(ctxs);
         let rank0 = NemotronHCuda::open_on_device_tp(
             devices[0], g, sc, ctx_len, chunk, ext_mtp, load_mtp,
-            Some(NhTpConfig { rank: 0, n_ranks: 2, ep: ep0, syncs_per_step, vocab_gather: vocab_gather.clone(), force_f32_ar }),
+            Some(NhTpConfig { rank: 0, n_ranks: 2, ep: ep0, syncs_per_step, vocab_gather: vocab_gather.clone(), force_f32_ar, allow_mtp, allow_burst }),
         )?;
         // Open rank 1 from a fresh sidecar mapping so page-cache warm-up is shared cleanly.
         let sc1 = Sidecar::open(sc.path())?;
         let rank1 = NemotronHCuda::open_on_device_tp(
             devices[1], g, &sc1, ctx_len, chunk, ext_mtp, load_mtp,
-            Some(NhTpConfig { rank: 1, n_ranks: 2, ep: ep1, syncs_per_step, vocab_gather, force_f32_ar }),
+            Some(NhTpConfig { rank: 1, n_ranks: 2, ep: ep1, syncs_per_step, vocab_gather, force_f32_ar, allow_mtp, allow_burst }),
         )?;
         let dev_names = [rank0.device_name(), rank1.device_name()];
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<NhCmd>(4);
@@ -436,6 +442,8 @@ impl NemotronHRunner {
         let syncs_per_step = cfg.n_trunk_layers as i32 + 4;
         let bulk_slot = chunk.max(16).saturating_mul(e).max(128);
         let force_f32_ar = crate::runner::env_flag("NH_TP_F32");
+        let allow_mtp = !crate::runner::env_flag("NH_NO_MTP");
+        let allow_burst = !crate::runner::env_flag("LUNATIC_NO_BURST") && model::suffix::suffix_enabled();
         let small_slot = if force_f32_ar {
             bulk_slot
         } else {
@@ -454,6 +462,8 @@ impl NemotronHRunner {
         let opts = NhClusterOpts {
             force_f32_ar,
             load_mtp,
+            allow_mtp,
+            allow_burst,
             small_slot,
             bulk_slot,
             syncs_per_step,
@@ -511,6 +521,8 @@ impl NemotronHRunner {
                 syncs_per_step,
                 vocab_gather,
                 force_f32_ar,
+                allow_mtp,
+                allow_burst,
             }),
         )?;
 
@@ -1092,6 +1104,9 @@ impl NemotronHRunner {
             } => {
                 let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
                 let gate = Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, epoch));
+                let allow_mtp = !crate::runner::env_flag("NH_NO_MTP");
+                let allow_burst =
+                    !crate::runner::env_flag("LUNATIC_NO_BURST") && model::suffix::suffix_enabled();
                 Self::cluster_send(
                     master,
                     comm,
@@ -1100,6 +1115,8 @@ impl NemotronHRunner {
                         max_new,
                         sample: sample.map(|(c, s)| ((*c).into(), s)),
                         use_spec,
+                        allow_mtp,
+                        allow_burst,
                         prediction: prediction_tokens.map(|p| p.to_vec()),
                         shadow_views: shadow_views.to_vec(),
                         gate_epoch: epoch,
@@ -1113,11 +1130,13 @@ impl NemotronHRunner {
                     gate0.publish(step0, cont);
                     cont
                 };
-                let res = rank0.generate_stream_with_burst(
+                let res = rank0.generate_stream_with_burst_flags(
                     prompt,
                     max_new,
                     sample,
                     use_spec,
+                    allow_mtp,
+                    allow_burst,
                     prediction_tokens,
                     shadow_views,
                     &mut wrapped,
@@ -1264,6 +1283,8 @@ pub(crate) fn run_nemotron_h_worker(
                 syncs_per_step: opts.syncs_per_step,
                 vocab_gather,
                 force_f32_ar: opts.force_f32_ar,
+                allow_mtp: opts.allow_mtp,
+                allow_burst: opts.allow_burst,
             }),
         )
     })();
@@ -1358,6 +1379,8 @@ pub(crate) fn run_nemotron_h_worker(
                         max_new,
                         sample,
                         use_spec,
+                        allow_mtp,
+                        allow_burst,
                         prediction,
                         shadow_views,
                         gate_epoch,
@@ -1375,11 +1398,13 @@ pub(crate) fn run_nemotron_h_worker(
                         let sample_cfg = sample.map(|(w, s)| (CudaSampleCfg::from(w), s));
                         let sample_ref = sample_cfg.as_ref().map(|(c, s)| (c, *s));
                         rank1
-                            .generate_stream_with_burst(
+                            .generate_stream_with_burst_flags(
                                 &prompt,
                                 max_new,
                                 sample_ref,
                                 use_spec,
+                                allow_mtp,
+                                allow_burst,
                                 prediction.as_deref(),
                                 &shadow_views,
                                 &mut sink1,

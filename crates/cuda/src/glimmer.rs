@@ -173,13 +173,15 @@ impl GlVocabGather {
                             blob.len(),
                             rows * v_peer * 4
                         );
-                        let peer_f32: &[f32] = bytemuck::cast_slice(&blob);
                         let mut out = vec![0.0f32; rows * full_vocab];
+                        let peer_row_bytes = v_peer * 4;
                         for r in 0..rows {
                             out[r * full_vocab + v_off..r * full_vocab + v_off + v_local]
                                 .copy_from_slice(&part[r * v_local..(r + 1) * v_local]);
-                            out[r * full_vocab + v_local..(r + 1) * full_vocab]
-                                .copy_from_slice(&peer_f32[r * v_peer..(r + 1) * v_peer]);
+                            bytemuck::cast_slice_mut::<f32, u8>(
+                                &mut out[r * full_vocab + v_local..(r + 1) * full_vocab],
+                            )
+                            .copy_from_slice(&blob[r * peer_row_bytes..(r + 1) * peer_row_bytes]);
                         }
                         Ok(out)
                     }
@@ -5347,12 +5349,12 @@ impl GlimmerCuda {
             chunk_idx += 1;
             ring_flight += 1;
             if is_last {
-                self.stream.synchronize()?;
+                self.sync_stream_checked()?;
                 if want_last_logits {
                     let _ = self.read_logits_rows(1)?;
                 }
             } else if ring_flight >= ring_n || need_taps {
-                self.stream.synchronize()?;
+                self.sync_stream_checked()?;
                 ring_flight = 0;
             }
         }

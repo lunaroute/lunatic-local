@@ -4760,6 +4760,7 @@ enum TpWorker {
         peer_watch: Option<ClusterPeerWatch>,
         comm: Arc<GlimmerTpComm>,
         logits_dst_addr: usize,
+        logits_dst_cap: usize,
         shut_down: std::sync::atomic::AtomicBool,
     },
 }
@@ -4855,7 +4856,7 @@ impl TpWorker {
     fn recv(&self) -> Result<TpAck> {
         match self {
             Self::Local { ack_rx, .. } => ack_rx.recv().context("recv Glimmer TP ack"),
-            Self::Remote { master, logits_dst_addr, .. } => {
+            Self::Remote { master, logits_dst_addr, logits_dst_cap, .. } => {
                 let mut m = master.lock().map_err(|_| anyhow::anyhow!("Glimmer cluster master mutex poisoned"))?;
                 let (ack, blob): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
                 match ack {
@@ -4873,6 +4874,12 @@ impl TpWorker {
                                 Ok(TpAck::Logits(out))
                             }
                             GlQ4kRpcResp::VerifyLogitsBlob => {
+                                ensure!(
+                                    blob.len() <= *logits_dst_cap,
+                                    "Glimmer cluster VerifyLogitsBlob overflow ({} > {} B)",
+                                    blob.len(),
+                                    *logits_dst_cap
+                                );
                                 if !blob.is_empty() {
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(
@@ -5233,6 +5240,7 @@ impl TpNGlimmer {
         let full_logits_host = HostMappedBuffer::alloc_zeroed(&rank0.ctx, full_logits_bytes)?;
         let logits_dst_addr =
             full_logits_host.host_ptr() as usize + GLIMMER_MAX_SMALL_M * vocab_offsets[1] * 4;
+        let logits_dst_cap = GLIMMER_MAX_SMALL_M * shard1.local_vocab * 4;
 
         let worker = TpWorker::Remote {
             master: std::sync::Mutex::new(master),
@@ -5240,6 +5248,7 @@ impl TpNGlimmer {
             peer_watch: Some(peer_watch),
             comm: Arc::clone(&comm),
             logits_dst_addr,
+            logits_dst_cap,
             shut_down: std::sync::atomic::AtomicBool::new(false),
         };
 
@@ -6390,7 +6399,8 @@ pub(crate) fn run_glimmer_q4k_worker(
                     GlQ4kRpcReq::PrefillChunkMm { toks, pos, head, capture_taps, mm_meta } => {
                         let head: GlimmerHead = head.into();
                         ensure!(blob.len() % 4 == 0, "PrefillChunkMm blob misaligned ({})", blob.len());
-                        let all_f32: Vec<f32> = bytemuck::cast_slice(&blob).to_vec();
+                        let mut all_f32 = vec![0.0f32; blob.len() / 4];
+                        bytemuck::cast_slice_mut::<f32, u8>(&mut all_f32).copy_from_slice(&blob);
                         let mut cursor = 0usize;
                         let mut refs: Vec<(usize, &[f32])> = Vec::with_capacity(mm_meta.len());
                         for (off, len) in mm_meta {

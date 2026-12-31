@@ -184,8 +184,8 @@ impl SharedVocabGather {
                         );
                         let mut out = vec![0.0f32; *full_vocab];
                         out[off..off + local_slice.len()].copy_from_slice(local_slice);
-                        let peer_f32: &[f32] = bytemuck::cast_slice(&peer_blob);
-                        out[local_slice.len()..*full_vocab].copy_from_slice(peer_f32);
+                        bytemuck::cast_slice_mut::<f32, u8>(&mut out[local_slice.len()..*full_vocab])
+                            .copy_from_slice(&peer_blob);
                         Ok(out)
                     }
                     ClusterAck::Err { message } => {
@@ -221,8 +221,8 @@ impl SharedVocabGather {
                             off * 4
                         );
                         let mut out = vec![0.0f32; *full_vocab];
-                        let peer_f32: &[f32] = bytemuck::cast_slice(&peer_blob);
-                        out[0..off].copy_from_slice(peer_f32);
+                        bytemuck::cast_slice_mut::<f32, u8>(&mut out[0..off])
+                            .copy_from_slice(&peer_blob);
                         out[off..off + local_slice.len()].copy_from_slice(local_slice);
                         Ok(out)
                     }
@@ -241,6 +241,8 @@ pub struct NhTpConfig {
     pub syncs_per_step: i32,
     pub vocab_gather: std::sync::Arc<SharedVocabGather>,
     pub force_f32_ar: bool,
+    pub allow_mtp: bool,
+    pub allow_burst: bool,
 }
 
 struct NhTpState {
@@ -249,6 +251,8 @@ struct NhTpState {
     syncs_per_step: i32,
     vocab_gather: std::sync::Arc<SharedVocabGather>,
     force_f32_ar: bool,
+    allow_mtp: bool,
+    allow_burst: bool,
 }
 
 fn align256(n: usize) -> usize {
@@ -1194,6 +1198,8 @@ impl NemotronHCuda {
                 syncs_per_step: t.syncs_per_step,
                 vocab_gather: t.vocab_gather,
                 force_f32_ar: t.force_f32_ar,
+                allow_mtp: t.allow_mtp,
+                allow_burst: t.allow_burst,
             }),
         })
     }
@@ -2545,6 +2551,39 @@ impl NemotronHCuda {
         shadow_views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        let (allow_mtp, allow_burst) = match &self.tp {
+            Some(t) => (t.allow_mtp, t.allow_burst),
+            None => (
+                !env_flag("NH_NO_MTP"),
+                !env_flag("LUNATIC_NO_BURST") && model::suffix::suffix_enabled(),
+            ),
+        };
+        self.generate_stream_with_burst_flags(
+            prompt,
+            max_new,
+            sample,
+            use_spec,
+            allow_mtp,
+            allow_burst,
+            prediction_tokens,
+            shadow_views,
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_stream_with_burst_flags(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        use_spec: bool,
+        allow_mtp: bool,
+        allow_burst: bool,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
         let mut stats = CudaSpecStats::default();
         let mut out = Vec::with_capacity(max_new.min(256));
         if prompt.is_empty() || max_new == 0 {
@@ -2553,8 +2592,8 @@ impl NemotronHCuda {
 
         let sampling = sample.filter(|(c, _)| !c.is_greedy());
         let greedy = sampling.is_none();
-        let use_mtp = greedy && use_spec && self.has_mtp && !env_flag("NH_NO_MTP");
-        let use_burst = greedy && use_spec && !env_flag("LUNATIC_NO_BURST") && model::suffix::suffix_enabled();
+        let use_mtp = greedy && use_spec && self.has_mtp && allow_mtp;
+        let use_burst = greedy && use_spec && allow_burst;
         let mut pp = model::sample::PresencePenalty::new(
             sampling.map_or(0.0, |(c, _)| c.presence_penalty),
             self.cfg.vocab_size as usize,
@@ -2594,10 +2633,11 @@ impl NemotronHCuda {
             while out.len() < max_new && pos < self.ctx_cap {
                 let cap = crate::host::max_burst_draft_tokens(out.len(), max_new, pos, self.ctx_cap);
                 // Prefer ShadowBurst when it proposes >= 2 confident tokens; otherwise use MTP 1-token draft!
+                // Gate wall-clock SpecGovernor pausing to TP=1 so TP=2 ranks never diverge on local jitter.
                 let burst_prop = drafter
                     .as_mut()
                     .and_then(|d| (cap >= 2).then(|| d.propose(next_tok, cap)).flatten())
-                    .filter(|p| p.tokens.len() >= 2 && gov.allow_spec(p));
+                    .filter(|p| p.tokens.len() >= 2 && (self.tp.is_some() || gov.allow_spec(p)));
 
                 let (batch, is_burst, prop_opt) = if let Some(prop) = burst_prop {
                     let mut b = Vec::with_capacity(1 + prop.tokens.len());
@@ -2699,7 +2739,7 @@ impl NemotronHCuda {
                 if let Some(prop) = (cap > 0)
                     .then(|| drafter.propose(next_tok, cap))
                     .flatten()
-                    .filter(|p| gov.allow_spec(p))
+                    .filter(|p| self.tp.is_some() || gov.allow_spec(p))
                 {
                     let n_draft = prop.tokens.len();
                     let mut batch = Vec::with_capacity(1 + n_draft);
