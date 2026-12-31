@@ -121,16 +121,17 @@ pub fn cuda_sampled_needs_batch(has_draft: bool, batched_sampling_with_draft: bo
     !has_draft || (batched_sampling_with_draft && queued_more)
 }
 
+fn reserve_batched_hint(free: &mut Vec<usize>, hint: Option<usize>) -> Option<usize> {
+    let slot = hint?;
+    let index = free.iter().position(|&s| s == slot)?;
+    Some(free.remove(index))
+}
+
 /// Take the admission slot for the next batched request from `free_slots`: the hinted slot when the
 /// engine has a per-slot prefix hit there, else the last free slot (the pre-existing order). A stale
 /// hint (not in `free_slots`) falls back to the last free slot instead of panicking.
 pub fn pick_batched_slot(free_slots: &mut Vec<usize>, hint: Option<usize>) -> usize {
-    if let Some(s) = hint {
-        if let Some(i) = free_slots.iter().position(|&x| x == s) {
-            return free_slots.remove(i);
-        }
-    }
-    free_slots.pop().expect("free batched slot")
+    reserve_batched_hint(free_slots, hint).unwrap_or_else(|| free_slots.pop().expect("free batched slot"))
 }
 
 #[cfg(feature = "cuda")]
@@ -6679,6 +6680,23 @@ impl MetalGlimmerSlot {
     }
 }
 
+/// Query each request against the remaining free slots in admission order.
+/// A miss must not consume a later request's cached prefix. Reserve every hit
+/// first, then fill the holes in the usual last-free order without reordering rows.
+fn assign_batched_slots(
+    free: &mut Vec<usize>,
+    wave: Vec<QueuedGenReq>,
+    mut hint: impl FnMut(&[u32], &[usize]) -> Option<usize>,
+) -> Vec<(usize, QueuedGenReq)> {
+    let reserved: Vec<_> = wave.iter().map(|req| {
+        let candidate = hint(&req.ids, free);
+        reserve_batched_hint(free, candidate)
+    }).collect();
+    reserved.into_iter().zip(wave).map(|(slot, req)| {
+        (slot.unwrap_or_else(|| free.pop().expect("free batched slot")), req)
+    }).collect()
+}
+
 /// Multi-slot continuous batching for greedy, text-only Vulkan requests (Inkling, Qwen4): admits
 /// queued requests into free slots, prefills them, and decodes every active slot in lockstep.
 /// Sampled and multimodal requests stay queued for the `c = 1` path.
@@ -6704,10 +6722,10 @@ fn drive_batched_slots(
 
     loop {
         // Admit any waiting greedy requests into free slots & ragged-prefill them together!
-        let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+        let mut wave = Vec::new();
         {
             let mut q = queue.lock().unwrap();
-            while !free_slots.is_empty() && !q.is_empty() {
+            while wave.len() < free_slots.len() && !q.is_empty() {
                 // This arm decodes greedily (kernels are argmax-only): leave sampled requests queued for the c=1
                 // fast path, BurstEdit (`prediction`) requests on c=1, and a multimodal request (whose ragged
                 // prefill would drop its image payload) with everything behind it. Interactive requests jump
@@ -6728,13 +6746,12 @@ fn drive_batched_slots(
                     );
                     continue;
                 }
-                let hint = call(BatchedSlotCall::Hint(req.ids.as_slice(), &free_slots))
-                    .ok()
-                    .and_then(|v| v.first().map(|&s| s as usize));
-                let sl = pick_batched_slot(&mut free_slots, hint);
-                to_admit.push((sl, req));
+                wave.push(req);
             }
         }
+        let to_admit = assign_batched_slots(&mut free_slots, wave, |ids, free| {
+            call(BatchedSlotCall::Hint(ids, free)).ok().and_then(|v| v.first().map(|&s| s as usize))
+        });
 
         if !to_admit.is_empty() {
             let mut ok = true;
@@ -7835,10 +7852,10 @@ pub fn drain_generation_queue(
             let mut spec_low_streak: usize = 0;
 
             loop {
-                let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+                let mut wave = Vec::new();
                 {
                     let mut q = queue.lock().unwrap();
-                    while !free_slots.is_empty() && !q.is_empty() {
+                    while wave.len() < free_slots.len() && !q.is_empty() {
                         // A multimodal request needs the c=1 image path, so leave it (and everything behind it)
                         // queued; a person's chat goes before batch requests that arrived first.
                         let Some(req) = pop_admit(&mut q, |r| r.mm.is_some()) else { break; };
@@ -7857,11 +7874,10 @@ pub fn drain_generation_queue(
                             );
                             continue;
                         }
-                        let hint = runner.batched_slot_hint(req.ids.as_slice(), &free_slots);
-                        let sl = pick_batched_slot(&mut free_slots, hint);
-                        to_admit.push((sl, req));
+                        wave.push(req);
                     }
                 }
+                let to_admit = assign_batched_slots(&mut free_slots, wave, |ids, free| runner.batched_slot_hint(ids, free));
 
                 if !to_admit.is_empty() {
                     let mut ok = true;
@@ -8776,6 +8792,57 @@ mod queue_order_tests {
         assert_eq!(use_qwen35_metal_dense("qwen35", 1), cfg!(target_os = "macos"));
         assert!(!use_qwen35_metal_dense("qwen35", 2));
         assert!(!use_qwen35_metal_dense("qwen35moe", 1));
+    }
+
+    #[test]
+    fn assign_batched_slots_leaves_busy_slots_alone_and_preserves_miss_order() {
+        let (stale, _rx0) = req("stale", 50);
+        let (miss, _rx1) = req("miss", 60);
+        let (hit, _rx2) = req("hit", 70);
+        let mut free = vec![4, 3, 2, 0];
+        let rows = super::assign_batched_slots(&mut free, vec![stale, miss, hit], |ids, available| {
+            assert!(!available.contains(&1));
+            match ids.len() {
+                50 => Some(1), // busy
+                60 => None,
+                _ => Some(0),
+            }
+        });
+        assert_eq!(rows.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [2, 3, 0]);
+        assert_eq!(free, [4]);
+    }
+
+    #[test]
+    fn drive_batched_slots_reserves_hits_before_assigning_misses() {
+        use super::{BatchedSlotCall, drive_batched_slots};
+        use std::sync::Mutex;
+
+        // The cold request would normally pop slot 0. Both extensions prefer 0
+        // and can use a shorter prefix in slot 1 if 0 was already reserved.
+        let (mut cold, mut rx0) = req("cold", 50);
+        let (mut first, mut rx1) = req("first", 60);
+        let (mut second, mut rx2) = req("second", 61);
+        for r in [&mut cold, &mut first, &mut second] {
+            r.max_new = 1;
+        }
+        let q = Mutex::new(std::collections::VecDeque::from([cold, first, second]));
+        let tok = Arc::new(qwen35_protocol_special_false_tokenizer());
+        drive_batched_slots(256, 3, &q, &tok, &mut |call| match call {
+            BatchedSlotCall::Hint(ids, free) if ids.len() >= 60 => {
+                Ok((0..2).find(|s| free.contains(s)).map(|s| s as u32).into_iter().collect())
+            }
+            BatchedSlotCall::Hint(..) | BatchedSlotCall::Reset(_) => Ok(Vec::new()),
+            BatchedSlotCall::Prefill(rows) => {
+                let slots: Vec<_> = rows.iter().map(|(slot, _)| *slot).collect();
+                assert_eq!(slots, [2, 0, 1]);
+                Ok(vec![11, 22, 33])
+            }
+            BatchedSlotCall::LastHits => Ok(vec![0, 42, 30]),
+            BatchedSlotCall::Step(..) => unreachable!(),
+        });
+        assert_eq!(rx0.try_recv().unwrap(), 11);
+        assert_eq!(rx1.try_recv().unwrap(), 22);
+        assert_eq!(rx2.try_recv().unwrap(), 33);
     }
 
     #[test]
