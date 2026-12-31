@@ -168,6 +168,10 @@ pub struct Tokenizer {
     /// E14-FAST-BPE: single raw byte `0..255` -> token id
     byte_ids: [u32; 256],
     has_all_byte_ids: bool,
+    /// Vocabulary carries explicit merge ranks (not tiktoken rank-by-id).
+    has_merges: bool,
+    /// Number of merge entries `pair_merge` was built from.
+    merge_count: usize,
     /// E14-FAST-BPE: `(left_id << 32) | right_id` -> `(rank, merged_id)` for zero-alloc integer BPE
     pair_merge: FxMap<u64, (u32, u32)>,
     /// Pre-decoded raw bytes per token id for O(1) zero-char-loop streaming decode
@@ -360,12 +364,26 @@ impl Tokenizer {
         }
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
+        let has_merges = !rank_of.is_empty();
+        let merge_count = rank_of.len();
+        // When the integer merge path covers the whole vocabulary, the string maps only
+        // feed debug/legacy fallbacks; drop them to keep multi-megabyte maps out of RAM.
+        if has_merges
+            && has_all_byte_ids
+            && pair_merge.len() == merge_count
+            && std::env::var("LUNATIC_FAST_BPE").ok().as_deref() != Some("0")
+        {
+            id_of = HashMap::new();
+            rank_of = HashMap::new();
+        }
         Ok(Self {
             id_of,
             rank_of,
             raw_id_of,
             byte_ids,
             has_all_byte_ids,
+            has_merges,
+            merge_count,
             pair_merge,
             tok_raw,
             specials,
@@ -483,6 +501,8 @@ impl Tokenizer {
             raw_id_of,
             byte_ids,
             has_all_byte_ids,
+            has_merges: false,
+            merge_count: 0,
             pair_merge: FxMap::default(),
             tok_raw,
             specials,
@@ -783,12 +803,24 @@ impl Tokenizer {
             Self::build_fast_tables(&tok_text, &id_of, &rank_of);
         let all_specials_lt = !specials.is_empty() && specials.iter().all(|(s, _)| s.as_bytes().first() == Some(&b'<'));
         let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
+        let has_merges = !rank_of.is_empty();
+        let merge_count = rank_of.len();
+        if has_merges
+            && has_all_byte_ids
+            && pair_merge.len() == merge_count
+            && std::env::var("LUNATIC_FAST_BPE").ok().as_deref() != Some("0")
+        {
+            id_of = HashMap::new();
+            rank_of = HashMap::new();
+        }
         Ok(Self {
             id_of,
             rank_of,
             raw_id_of,
             byte_ids,
             has_all_byte_ids,
+            has_merges,
+            merge_count,
             pair_merge,
             tok_raw,
             specials,
@@ -940,12 +972,24 @@ impl Tokenizer {
                 .and_then(|v| v.as_str())
                 .is_some_and(is_qwen35_model_type);
         let protocol_markers = Self::resolve_protocol_markers(&special_id_of, &id_of);
+        let has_merges = !rank_of.is_empty();
+        let merge_count = rank_of.len();
+        if has_merges
+            && has_all_byte_ids
+            && pair_merge.len() == merge_count
+            && std::env::var("LUNATIC_FAST_BPE").ok().as_deref() != Some("0")
+        {
+            id_of = HashMap::new();
+            rank_of = HashMap::new();
+        }
         Ok(Self {
             id_of,
             rank_of,
             raw_id_of,
             byte_ids,
             has_all_byte_ids,
+            has_merges,
+            merge_count,
             pair_merge,
             tok_raw,
             specials,
@@ -995,7 +1039,12 @@ impl Tokenizer {
         self.special_id_of
             .get(content)
             .copied()
-            .or_else(|| self.id_of.get(&Self::byte_encode(content.as_bytes())).copied())
+            .or_else(|| self.raw_id_of.get(content.as_bytes()).copied())
+            .or_else(|| {
+                (!self.id_of.is_empty())
+                    .then(|| self.id_of.get(&Self::byte_encode(content.as_bytes())).copied())
+                    .flatten()
+            })
     }
 
     pub fn is_special_id(&self, id: u32) -> bool {
@@ -1037,7 +1086,7 @@ impl Tokenizer {
             return vec![word.to_string()];
         }
         let mut syms: Vec<String> = word.chars().map(|c| c.to_string()).collect();
-        let use_id_ranks = self.rank_of.is_empty();
+        let use_id_ranks = !self.has_merges;
         loop {
             // lowest merge rank over adjacent pairs (leftmost on ties,
             // like the priority queue's stable order)
@@ -1232,8 +1281,8 @@ impl Tokenizer {
             }
             return false;
         }
-        if !self.rank_of.is_empty() {
-            if !self.has_all_byte_ids || self.pair_merge.len() != self.rank_of.len() {
+        if self.has_merges {
+            if !self.has_all_byte_ids || self.pair_merge.len() != self.merge_count {
                 return false;
             }
             sym_buf.clear();
@@ -1322,6 +1371,13 @@ impl Tokenizer {
             }
             if fast_bpe && self.bpe_bytes_fast(seg.as_bytes(), out, &mut sym_buf, &mut span_buf) {
                 return Ok(());
+            }
+            if self.has_merges && self.rank_of.is_empty() {
+                // The string maps were dropped after the integer merge table proved complete.
+                if self.bpe_bytes_fast(seg.as_bytes(), out, &mut sym_buf, &mut span_buf) {
+                    return Ok(());
+                }
+                anyhow::bail!("piece {seg:?} not in vocab");
             }
             let word = Self::byte_encode(seg.as_bytes());
             if self.ignore_merges {

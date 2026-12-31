@@ -292,7 +292,7 @@ KEY `serve` OPTIONS:
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM (CUDA only) or host pread
   --sidecar <auto|memory|file>    macOS Metal: where the re-laid-out weights live [default: auto = reuse a
-                                  valid .qsc, else memory if the model fits, else write .qsc]
+                                  valid .qsc, else write .qsc when disk allows, else memory if the model fits]
   --moe-stream <auto|on|off>      Stream routed MoE experts from NVMe (.moe.qsc) when model exceeds RAM [default: auto]
   --moe-cache-mb <MiB>            Override wired GPU slot-pool budget for streamed MoE experts
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
@@ -439,11 +439,11 @@ OPTIONS:
                                   (`off` restores single-draw verification; LUNATIC_SPEC_REJECT=0|1)
   --chunk <TOKENS>                Prefill chunk size override
   --sidecar <auto|memory|file>    macOS Metal only: where the re-laid-out weights live [default: auto]
-                                  auto: reuse a valid `<model>.qsc`; otherwise build in memory and write
-                                    nothing if the weights, estimated KV and any drafter fit the GPU
-                                    working set and come to 8 GiB less than installed RAM (RAM in use by
-                                    other apps is not checked); otherwise write `<model>.qsc` (as large
-                                    as the model)
+                                  auto: reuse a valid `<model>.qsc`; otherwise write `<model>.qsc`
+                                    when the directory is writable and free disk covers image +
+                                    max(image, 1 GiB), else build in memory when weights, KV and
+                                    any drafter fit with 8 GiB RAM spare (a failed file build on
+                                    a roomy Mac also falls back to memory)
                                   memory: always build in memory, ignoring any `.qsc`
                                   file: reuse `<model>.qsc`, building it when missing or stale
                                   Also applies to drafters. MoE streaming always uses its .moe.qsc file.
