@@ -16,13 +16,17 @@
 use crate::flint::read_weight_scale_scalar;
 use crate::nemotron_decision::DecisionSegment;
 use crate::pplx_decider::{PackedPplxBatch, PplxDeciderConfig};
+use crate::pplx_locate::{
+    gdn_hf_from_gguf, permute_col_blocks_f32, permute_rows_f32, read_st_f32, LocateConfig, SpanHead,
+};
 use crate::qwen35::Qwen35Ffn;
-use anyhow::{bail, Context, Result};
+use crate::safetensors::Safetensors;
+use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use half::f16;
 use kernels::nemotron_decision::{
     attn_br_for_hd, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_GATHER_PAIR_U32, ND_OP_Q35_ATTN_GATE_F16, ND_OP_Q35_KV_NORM_MROPE_F16,
+    ND_OP_GATHER_PAIR_U32, ND_OP_LORA_ADD, ND_OP_Q35_ATTN_GATE_F16, ND_OP_Q35_KV_NORM_MROPE_F16,
     ND_OP_Q35_Q_NORM_MROPE_F16, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{
@@ -483,6 +487,7 @@ pub struct PplxDeciderGpu {
     i_out_norm: usize,
     layers: Vec<LayerW>,
     ws: Option<Workspace>,
+    ws_gen: u64,
     te_canon: Canonical,
     te_row_bytes: usize,
     te_vocab: usize,
@@ -581,6 +586,7 @@ impl PplxDeciderGpu {
             i_out_norm,
             layers,
             ws: None,
+            ws_gen: 0,
             te_canon,
             te_row_bytes,
             te_vocab,
@@ -934,6 +940,7 @@ impl PplxDeciderGpu {
             pipes.len() - 1
         };
 
+        self.ws_gen = self.ws_gen.wrapping_add(1);
         self.ws = Some(Workspace {
             cap_n,
             cap_q,
@@ -1450,6 +1457,397 @@ impl PplxDeciderGpu {
         Self::read_and_project_readouts(gpu, &ws.bufs[ws.i_out_f32], n_readouts, e, n_codes, readout_weights_f32)
     }
 
+    /// Evaluate packed Locate sequence `[batch.n_tokens(), n_embd]` with `adapter` LoRA enabled
+    /// and return `[gather_positions.len() * n_embd]` F32 post-`output_norm` hidden states.
+    pub fn eval_locate_hidden(
+        &mut self,
+        gpu: &Gpu,
+        adapter: &mut LocateAdapterGpu,
+        embeds_f32: &[f32],
+        batch: &PackedPplxBatch,
+        gather_positions: &[u32],
+    ) -> Result<Vec<f32>> {
+        let e = self.cfg.qwen35.n_embd as usize;
+        let n_tok = batch.n_tokens();
+        let n_gather = gather_positions.len();
+        if n_tok == 0 || n_gather == 0 {
+            return Ok(Vec::new());
+        }
+        if n_tok > self.max_ctx {
+            bail!("pplx-decider locate sequence length {n_tok} exceeds --ctx {}", self.max_ctx);
+        }
+        ensure!(embeds_f32.len() == n_tok * e, "embeds_f32 len mismatch");
+        ensure!(
+            batch.attn_segments.len() <= MAX_SEGS && batch.gdn_seg_starts.len() <= MAX_SEGS,
+            "too many segments for PplxDeciderGpu (max {MAX_SEGS})"
+        );
+        ensure!(
+            adapter.layers.len() == self.layers.len(),
+            "locate adapter layer count {} != trunk {}",
+            adapter.layers.len(),
+            self.layers.len()
+        );
+
+        self.ensure_workspace(gpu, n_tok, n_gather)?;
+        let q = &self.cfg.qwen35;
+        let ws = self.ws.as_mut().unwrap();
+        adapter.ensure_ws(
+            gpu,
+            self.ws_gen,
+            n_tok,
+            ws,
+            &self.layers,
+            &self.keep[self.i_dummy],
+            &self.keep[self.i_tab],
+            &self.cfg,
+        )?;
+        let lws = adapter.ws.as_ref().unwrap();
+
+        gpu.write_buf(&ws.bufs[ws.i_h], bytemuck::cast_slice(embeds_f32))?;
+        let mut mrope_flat: Vec<u32> = Vec::with_capacity(n_tok * 3);
+        for p in &batch.mrope_pos {
+            mrope_flat.extend_from_slice(p);
+        }
+        gpu.write_buf(&ws.bufs[ws.i_mrope_pos], bytemuck::cast_slice(&mrope_flat))?;
+        gpu.write_buf(&ws.bufs[ws.i_seg_table], bytemuck::cast_slice(&batch.attn_segments))?;
+        gpu.write_buf(&ws.bufs[ws.i_readout_pos], bytemuck::cast_slice(gather_positions))?;
+
+        let n_gdn_segs = batch.gdn_seg_starts.len() as u32;
+        if batch.isolated && batch.gdn_ctx_len > 0 {
+            let fr_ctx: [u32; 8] = [0, 0, 1, batch.gdn_ctx_len as u32, 0, 0, 0, 0];
+            gpu.write_buf(&ws.bufs[ws.i_fr_ctx], bytemuck::cast_slice(&fr_ctx))?;
+        }
+        let mut fr_seg = vec![0u32; 8 + (n_gdn_segs as usize) * 4];
+        fr_seg[0] = 0;
+        fr_seg[1] = 0;
+        fr_seg[2] = 1;
+        fr_seg[3] = 0x4000_0000u32 | (n_tok as u32);
+        fr_seg[5] = n_gdn_segs;
+        fr_seg[6] = 8;
+        fr_seg[7] = 0;
+        let mut max_gdn_seg = 0u32;
+        let mut cum_g4 = 0u32;
+        for i in 0..batch.gdn_seg_starts.len() {
+            let s = batch.gdn_seg_starts[i];
+            let end = if i + 1 < batch.gdn_seg_starts.len() { batch.gdn_seg_starts[i + 1] } else { n_tok };
+            let slen = (end - s) as u32;
+            max_gdn_seg = max_gdn_seg.max(slen);
+            fr_seg[8 + i * 4] = s as u32;
+            fr_seg[8 + i * 4 + 1] = slen;
+            fr_seg[8 + i * 4 + 3] = cum_g4;
+            cum_g4 += slen.div_ceil(4);
+        }
+        gpu.write_buf(&ws.bufs[ws.i_fr_seg], bytemuck::cast_slice(&fr_seg))?;
+
+        let max_seg_q = batch
+            .attn_segments
+            .iter()
+            .map(|s| s.q_end.saturating_sub(s.q_start))
+            .max()
+            .unwrap_or(1);
+
+        let n32 = n_tok as u32;
+        let e32 = e as u32;
+        let n_ff = match q.ffn {
+            Qwen35Ffn::Dense { n_ff } => n_ff,
+            _ => bail!("pplx-decider-v4 requires dense FFN"),
+        };
+        let nh = q.head_count;
+        let nkv = q.head_count_kv;
+        let hd = q.head_dim;
+        let ds = q.d_state;
+        let nk = q.n_group;
+        let nv = q.dt_rank;
+        let vd = q.d_inner;
+        let cd = q.conv_dim();
+        let eps = q.rms_eps;
+        let packed_sec = (q.rope_sections[0].max(0) as u32 & 0xFF)
+            | ((q.rope_sections[1].max(0) as u32 & 0xFF) << 8)
+            | ((q.rope_sections[2].max(0) as u32 & 0xFF) << 16);
+        let attn_scale = (hd as f32).sqrt().recip();
+        let br = attn_br_for_hd(hd);
+        let state_bytes = (nv as u64) * (ds as u64) * (ds as u64) * 4;
+        let conv_bytes = 3 * (cd as u64) * 4;
+        let rpad = adapter.rank_pad;
+        let lscale = adapter.scale;
+
+        enum LStep {
+            WsPipe(usize, Vec<u8>, u32, u32, u32, bool),
+            LocPipe(usize, Vec<u8>, u32, u32, u32, bool),
+            FillZero(usize, u64, bool),
+        }
+        let mut steps: Vec<LStep> = Vec::with_capacity(self.layers.len() * 48 + 8);
+        let push_mm = |steps: &mut Vec<LStep>, p: MmPipes, m: u32, n_eff: u32, k: u32, bar: bool| {
+            if let Some(i8) = p.int8 {
+                if n_eff as usize >= PF_INT8_MIN_N {
+                    let grp_sz = if i8.kgrp == 0 { k } else { i8.kgrp };
+                    let n_grp = k / grp_sz;
+                    let pc = PcQ4PfInt8 { m, n: n_eff, k, pad: 0 };
+                    let pc_b = bytemuck::bytes_of(&pc).to_vec();
+                    let mut next_bar = bar;
+                    if let Some(prep) = i8.pi_repack {
+                        steps.push(LStep::WsPipe(prep, pc_b.clone(), (m * n_grp).div_ceil(4), 1, 1, next_bar));
+                        next_bar = false;
+                    }
+                    if let Some(pqx) = i8.pi_quant_x {
+                        steps.push(LStep::WsPipe(pqx, pc_b.clone(), (n_eff * n_grp).div_ceil(4), 1, 1, next_bar));
+                    }
+                    let matmul_bar = i8.pi_repack.is_some() || i8.pi_quant_x.is_some() || bar;
+                    steps.push(LStep::WsPipe(i8.pi_matmul, pc_b, m.div_ceil(i8.tn), n_eff.div_ceil(64), 1, matmul_bar));
+                    return;
+                }
+            }
+            let (pi, bm, bn) = if n_eff <= 8 {
+                p.pi_n8.unwrap_or((p.pi_sm, p.bm_sm, p.bn_sm))
+            } else if n_eff <= 16 {
+                p.pi_n16.unwrap_or((p.pi_sm, p.bm_sm, p.bn_sm))
+            } else if n_eff > 512 {
+                (p.pi_lg, p.bm_lg, p.bn_lg)
+            } else {
+                (p.pi_sm, p.bm_sm, p.bn_sm)
+            };
+            let pc = PcQ4Mm { m, n: n_eff, k, split_k: 1, hc: 1 };
+            steps.push(LStep::WsPipe(pi, bytemuck::bytes_of(&pc).to_vec(), m.div_ceil(bm), n_eff.div_ceil(bn), 1, bar));
+        };
+        let push_lora = |steps: &mut Vec<LStep>,
+                         lp: LoraProjPipes,
+                         in_dim: u32,
+                         out_dim: u32,
+                         out_stride: u32,
+                         col_off: u32,
+                         out_f16: bool| {
+            // 1. tmp_f16 = x @ A^T ([n32, rpad] packed F16)
+            let pc_a = PcQ4Mm { m: rpad, n: n32, k: in_dim, split_k: 1, hc: 1 };
+            steps.push(LStep::LocPipe(
+                lp.p_a,
+                bytemuck::bytes_of(&pc_a).to_vec(),
+                rpad.div_ceil(lp.bm_a),
+                n32.div_ceil(lp.bn_a),
+                1,
+                true,
+            ));
+            // 2. delta_f32 = tmp_f16 @ B^T ([n32, out_dim] F32)
+            let pc_b = PcQ4Mm { m: out_dim, n: n32, k: rpad, split_k: 1, hc: 1 };
+            steps.push(LStep::LocPipe(
+                lp.p_b,
+                bytemuck::bytes_of(&pc_b).to_vec(),
+                out_dim.div_ceil(lp.bm_b),
+                n32.div_ceil(lp.bn_b),
+                1,
+                true,
+            ));
+            // 3. y[tok, col_off..col_off+out_dim] += scale * delta_f32
+            let (dcols, ostr, coff, is_f16) = if out_f16 {
+                (out_dim / 2, out_stride / 2, col_off / 2, 1u32)
+            } else {
+                (out_dim, out_stride, col_off, 0u32)
+            };
+            steps.push(LStep::LocPipe(
+                lp.p_add,
+                nd_op_push(ND_OP_LORA_ADD, dcols, ostr, coff, is_f16, n32, lscale, 0.0),
+                dcols.div_ceil(256),
+                n32,
+                1,
+                true,
+            ));
+        };
+
+        let p_norm_first = nd_op_push(ND_OP_RMSNORM_F16, e32, 0, 0, 0, 0, eps, 0.0);
+        let p_res_norm = nd_op_push(ND_OP_RES_ADD_RMSNORM_F16, e32, 0, 0, 0, 0, eps, 0.0);
+        let p_swiglu_push = nd_op_push(ND_OP_SWIGLU_F16, n_ff, 0, 0, 0, 0, 0.0, 0.0);
+
+        for (il, (lp, loc_lp)) in ws.layers.iter().zip(lws.layers.iter()).enumerate() {
+            let an_push = if il == 0 { p_norm_first.clone() } else { p_res_norm.clone() };
+            match (lp, loc_lp) {
+                (
+                    LayerPipes::Gdn {
+                        p_an, p_qkv, p_z, p_ba, conv_nax, p_conv_ctx, p_conv_seg, p_gb, gdn_scan, p_ng, p_out,
+                        p_pn, p_ff_g, p_ff_u, p_ff_d,
+                    },
+                    LocateLayerPipes::Gdn { qkv, z, b, a, out, ff_g, ff_u, ff_d },
+                ) => {
+                    steps.push(LStep::WsPipe(*p_an, an_push, 1, n32, 1, il > 0));
+                    let fused_qz = p_z.is_none();
+                    let qkv_stride = if fused_qz { cd + vd } else { cd };
+                    push_mm(&mut steps, *p_qkv, qkv_stride, n32, e32, true);
+                    if let Some(pz) = p_z {
+                        push_mm(&mut steps, *pz, vd, n32, e32, false);
+                    }
+                    push_mm(&mut steps, *p_ba, 2 * nv, n32, e32, false);
+                    // Apply GDN input LoRAs (F16 qkv/z, F32 b/a)
+                    push_lora(&mut steps, *qkv, e32, cd, qkv_stride, 0, true);
+                    if fused_qz {
+                        push_lora(&mut steps, *z, e32, vd, qkv_stride, cd, true);
+                    } else {
+                        push_lora(&mut steps, *z, e32, vd, vd, 0, true);
+                    }
+                    push_lora(&mut steps, *b, e32, nv, 2 * nv, 0, false);
+                    push_lora(&mut steps, *a, e32, nv, 2 * nv, nv, false);
+
+                    steps.push(LStep::FillZero(ws.i_gdn_conv, conv_bytes, true));
+                    steps.push(LStep::FillZero(ws.i_gdn_state, state_bytes, false));
+
+                    let conv_gx = if *conv_nax { cd.div_ceil(PF_CONV_NAX_CHANNELS) } else { cd.div_ceil(256) };
+                    if batch.isolated && batch.gdn_ctx_len > 0 {
+                        let gy = if *conv_nax { (batch.gdn_ctx_len as u32).div_ceil(PF_CONV_NAX_TOKENS) } else { 1 };
+                        steps.push(LStep::WsPipe(
+                            *p_conv_ctx,
+                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, qkv_stride, 3 * cd, batch.gdn_ctx_len as u32, 0.0, 0.0),
+                            conv_gx, gy, 1, true,
+                        ));
+                    }
+                    if n_gdn_segs > 0 {
+                        let gy = if *conv_nax { max_gdn_seg.div_ceil(PF_CONV_NAX_TOKENS) } else { 1 };
+                        steps.push(LStep::WsPipe(
+                            *p_conv_seg,
+                            q4_op_push(PF_OP_GDN_CONV_SILU, cd, 0, qkv_stride, 3 * cd, 0, 0.0, 0.0),
+                            conv_gx, gy, n_gdn_segs, true,
+                        ));
+                    }
+
+                    steps.push(LStep::WsPipe(
+                        *p_gb,
+                        q4_op_push(Q4_OP_GDN_QK_NORM_GB, 0, ds, nv, cd, 0, eps, 0.0),
+                        1, n32, 1, true,
+                    ));
+
+                    match *gdn_scan {
+                        GdnScanPipes::Chunk { p_ctx, p_seg } => {
+                            if batch.isolated && batch.gdn_ctx_len > 0 {
+                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: batch.gdn_ctx_len as u32 };
+                                steps.push(LStep::WsPipe(p_ctx, bytemuck::bytes_of(&pc).to_vec(), nv, Q4_GDN_CHUNK_GY, 1, true));
+                            }
+                            if n_gdn_segs > 0 {
+                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: 0 };
+                                steps.push(LStep::WsPipe(p_seg, bytemuck::bytes_of(&pc).to_vec(), nv, Q4_GDN_CHUNK_GY, n_gdn_segs, true));
+                            }
+                        }
+                        GdnScanPipes::Nax { p_solve_ctx, p_scan_ctx, p_solve_seg, p_scan_seg } => {
+                            if batch.isolated && batch.gdn_ctx_len > 0 {
+                                let cn = batch.gdn_ctx_len as u32;
+                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: cn };
+                                let pc_b = bytemuck::bytes_of(&pc).to_vec();
+                                steps.push(LStep::WsPipe(p_solve_ctx, pc_b.clone(), nk, cn.div_ceil(GDN_NAX_BLOCK as u32), 1, true));
+                                steps.push(LStep::WsPipe(p_scan_ctx, pc_b, nv, Q4_GDN_CHUNK_GY, 1, true));
+                            }
+                            if n_gdn_segs > 0 {
+                                let pc = PcQ4GdnChunk { block: 0, n_v_heads: nv, n_k_heads: nk, conv_dim: cd, snap_stride: 0, n_tokens: 0 };
+                                let pc_b = bytemuck::bytes_of(&pc).to_vec();
+                                steps.push(LStep::WsPipe(p_solve_seg, pc_b.clone(), nk, max_gdn_seg.div_ceil(GDN_NAX_BLOCK as u32), n_gdn_segs, true));
+                                steps.push(LStep::WsPipe(p_scan_seg, pc_b, nv, Q4_GDN_CHUNK_GY, n_gdn_segs, true));
+                            }
+                        }
+                    }
+
+                    let (z_off, z_stride) = if fused_qz { (cd, cd + vd) } else { (0, vd) };
+                    steps.push(LStep::WsPipe(
+                        *p_ng,
+                        q4_op_push(PF_OP_GDN_NORM_GATE_F16, ds, nv, z_off, z_stride, 1, eps, 0.0),
+                        nv, n32, 1, true,
+                    ));
+                    push_mm(&mut steps, *p_out, e32, n32, vd, true);
+                    push_lora(&mut steps, *out, vd, e32, e32, 0, false);
+
+                    steps.push(LStep::WsPipe(*p_pn, p_res_norm.clone(), 1, n32, 1, true));
+                    push_mm(&mut steps, *p_ff_g, n_ff, n32, e32, true);
+                    push_mm(&mut steps, *p_ff_u, n_ff, n32, e32, false);
+                    push_lora(&mut steps, *ff_g, e32, n_ff, n_ff, 0, false);
+                    push_lora(&mut steps, *ff_u, e32, n_ff, n_ff, 0, false);
+                    steps.push(LStep::WsPipe(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), n32, 1, true));
+                    push_mm(&mut steps, *p_ff_d, e32, n32, n_ff, true);
+                    push_lora(&mut steps, *ff_d, n_ff, e32, e32, 0, false);
+                }
+                (
+                    LayerPipes::Attn {
+                        p_an, p_q, p_k, p_v, p_q_prep, p_kv_prep, p_attn, p_agate, p_out,
+                        p_pn, p_ff_g, p_ff_u, p_ff_d, ..
+                    },
+                    LocateLayerPipes::Attn { q: lq, k: lk, v: lv, o: lo, ff_g, ff_u, ff_d },
+                ) => {
+                    steps.push(LStep::WsPipe(*p_an, an_push, 1, n32, 1, il > 0));
+                    push_mm(&mut steps, *p_q, 2 * nh * hd, n32, e32, true);
+                    push_mm(&mut steps, *p_k, nkv * hd, n32, e32, false);
+                    push_mm(&mut steps, *p_v, nkv * hd, n32, e32, false);
+                    push_lora(&mut steps, *lq, e32, 2 * nh * hd, 2 * nh * hd, 0, false);
+                    push_lora(&mut steps, *lk, e32, nkv * hd, nkv * hd, 0, false);
+                    push_lora(&mut steps, *lv, e32, nkv * hd, nkv * hd, 0, false);
+
+                    steps.push(LStep::WsPipe(
+                        *p_q_prep,
+                        nd_op_push(ND_OP_Q35_Q_NORM_MROPE_F16, nh, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
+                        nh, n32, 1, true,
+                    ));
+                    steps.push(LStep::WsPipe(
+                        *p_kv_prep,
+                        nd_op_push(ND_OP_Q35_KV_NORM_MROPE_F16, nkv, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
+                        nkv, n32, 1, false,
+                    ));
+
+                    let pc_attn = PcNdAttn {
+                        n_head: nh,
+                        n_kv: nkv,
+                        n_segs: batch.attn_segments.len() as u32,
+                        pad: 0,
+                        scale: attn_scale,
+                    };
+                    steps.push(LStep::WsPipe(
+                        *p_attn,
+                        bytemuck::bytes_of(&pc_attn).to_vec(),
+                        max_seg_q.div_ceil(br), nh, batch.attn_segments.len() as u32, true,
+                    ));
+
+                    let total_pairs = n32 * nh * (hd / 2);
+                    steps.push(LStep::WsPipe(
+                        *p_agate,
+                        nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0),
+                        total_pairs.div_ceil(256), 1, 1, true,
+                    ));
+                    push_mm(&mut steps, *p_out, e32, n32, nh * hd, true);
+                    push_lora(&mut steps, *lo, nh * hd, e32, e32, 0, false);
+
+                    steps.push(LStep::WsPipe(*p_pn, p_res_norm.clone(), 1, n32, 1, true));
+                    push_mm(&mut steps, *p_ff_g, n_ff, n32, e32, true);
+                    push_mm(&mut steps, *p_ff_u, n_ff, n32, e32, false);
+                    push_lora(&mut steps, *ff_g, e32, n_ff, n_ff, 0, false);
+                    push_lora(&mut steps, *ff_u, e32, n_ff, n_ff, 0, false);
+                    steps.push(LStep::WsPipe(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), n32, 1, true));
+                    push_mm(&mut steps, *p_ff_d, e32, n32, n_ff, true);
+                    push_lora(&mut steps, *ff_d, n_ff, e32, e32, 0, false);
+                }
+                _ => bail!("locate adapter layer {il} mixer type mismatch with trunk"),
+            }
+        }
+
+        steps.push(LStep::WsPipe(ws.p_final_add, p_res_norm, 1, n32, 1, true));
+        steps.push(LStep::WsPipe(
+            ws.p_gather_norm,
+            nd_op_push(ND_OP_GATHER_NORM_F16, e32, 0, 0, 0, 0, eps, 0.0),
+            1, n_gather as u32, 1, true,
+        ));
+
+        let items: Vec<Item> = steps
+            .iter()
+            .map(|st| match st {
+                LStep::WsPipe(pi, push, gx, gy, gz, bar) => {
+                    Item::Dispatch3(&ws.pipes[*pi], push, *gx, *gy, *gz, *bar)
+                }
+                LStep::LocPipe(pi, push, gx, gy, gz, bar) => {
+                    Item::Dispatch3(&lws.pipes[*pi], push, *gx, *gy, *gz, *bar)
+                }
+                LStep::FillZero(bi, sz, bar) => Item::Fill(&ws.bufs[*bi], 0, *sz, 0, *bar),
+            })
+            .collect();
+
+        for chunk in items.chunks(64) {
+            gpu.run_items(chunk, 1)?;
+        }
+
+        let mut h_raw = vec![0u8; n_gather * e * 4];
+        gpu.read_buf(&ws.bufs[ws.i_out_f32], &mut h_raw)?;
+        let out: Vec<f32> = bytemuck::cast_slice(&h_raw).to_vec();
+        Ok(out)
+    }
+
     fn read_and_project_readouts(
         gpu: &Gpu,
         out_f32_buf: &Buf,
@@ -1477,5 +1875,311 @@ impl PplxDeciderGpu {
             results.push(logits);
         }
         Ok(results)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoraPairBufs {
+    ia: usize,
+    ib: usize,
+    in_dim: u32,
+    out_dim: u32,
+}
+
+enum LocateLayerBufs {
+    Gdn {
+        qkv: LoraPairBufs,
+        z: LoraPairBufs,
+        b: LoraPairBufs,
+        a: LoraPairBufs,
+        out: LoraPairBufs,
+        ff_g: LoraPairBufs,
+        ff_u: LoraPairBufs,
+        ff_d: LoraPairBufs,
+    },
+    Attn {
+        q: LoraPairBufs,
+        k: LoraPairBufs,
+        v: LoraPairBufs,
+        o: LoraPairBufs,
+        ff_g: LoraPairBufs,
+        ff_u: LoraPairBufs,
+        ff_d: LoraPairBufs,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct LoraProjPipes {
+    p_a: usize,
+    bm_a: u32,
+    bn_a: u32,
+    p_b: usize,
+    bm_b: u32,
+    bn_b: u32,
+    p_add: usize,
+}
+
+enum LocateLayerPipes {
+    Gdn {
+        qkv: LoraProjPipes,
+        z: LoraProjPipes,
+        b: LoraProjPipes,
+        a: LoraProjPipes,
+        out: LoraProjPipes,
+        ff_g: LoraProjPipes,
+        ff_u: LoraProjPipes,
+        ff_d: LoraProjPipes,
+    },
+    Attn {
+        q: LoraProjPipes,
+        k: LoraProjPipes,
+        v: LoraProjPipes,
+        o: LoraProjPipes,
+        ff_g: LoraProjPipes,
+        ff_u: LoraProjPipes,
+        ff_d: LoraProjPipes,
+    },
+}
+
+struct LocateWs {
+    ws_gen: u64,
+    cap_n: usize,
+    _tmp_f16: Buf,
+    _delta_f32: Buf,
+    pipes: Vec<Pipe>,
+    layers: Vec<LocateLayerPipes>,
+}
+
+/// Lazily loaded GPU Locate LoRA adapter (`locate-span/`): F16 `lora_a`/`lora_b` weights +
+/// `language_model.embed_tokens.locate` marker vector + CPU `SpanHead` v3.
+pub struct LocateAdapterGpu {
+    pub cfg: LocateConfig,
+    pub head: SpanHead,
+    pub marker_embed_f32: Vec<f32>,
+    rank_pad: u32,
+    scale: f32,
+    bufs: Vec<Buf>,
+    layers: Vec<LocateLayerBufs>,
+    ws: Option<LocateWs>,
+}
+
+impl LocateAdapterGpu {
+    pub fn load(dir: &std::path::Path, trunk_cfg: &PplxDeciderConfig, gpu: &Gpu) -> Result<Self> {
+        let cfg = LocateConfig::from_dir(dir)?;
+        let q = &trunk_cfg.qwen35;
+        let e = q.n_embd as usize;
+        let n_ff = match q.ffn {
+            Qwen35Ffn::Dense { n_ff } => n_ff as usize,
+            _ => bail!("pplx-decider-v4 locate requires dense FFN"),
+        };
+        let ds = q.d_state as usize;
+        let nk = q.n_group as usize;
+        let nv = q.dt_rank as usize;
+        let kd = q.key_dim() as usize;
+        let vd = q.d_inner as usize;
+        let cd = q.conv_dim() as usize;
+        let nh = q.head_count as usize;
+        let nkv = q.head_count_kv as usize;
+        let hd = q.head_dim as usize;
+
+        let head = SpanHead::from_safetensors(&dir.join("head.safetensors"), e, cfg.width, cfg.max_span)?;
+        let st = Safetensors::open_file(&dir.join("adapter.safetensors"))?;
+        let (ms, marker_embed_f32) = read_st_f32(&st, "language_model.embed_tokens.locate")?;
+        ensure!(ms == [e], "embed_tokens.locate shape {ms:?} != [{e}]");
+
+        let rank = cfg.rank;
+        let rank_pad = rank.next_multiple_of(32);
+
+        let v_head_map: Vec<usize> = (0..nv).map(|hv| gdn_hf_from_gguf(hv, nk, nv)).collect();
+        let qkv_row_map: Vec<usize> = (0..2 * kd)
+            .chain(v_head_map.iter().flat_map(|&src_hv| (0..ds).map(move |j| 2 * kd + src_hv * ds + j)))
+            .collect();
+        let z_row_map: Vec<usize> = v_head_map
+            .iter()
+            .flat_map(|&src_hv| (0..ds).map(move |j| src_hv * ds + j))
+            .collect();
+
+        let mut bufs: Vec<Buf> = Vec::new();
+        let mut upload_f16 = |vals: &[f32]| -> Result<usize> {
+            let bits: Vec<u16> = vals.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            let raw: &[u8] = bytemuck::cast_slice(&bits);
+            let idx = alloc_bytes(&mut bufs, gpu, raw.len() as u64)?;
+            gpu.write_buf(&bufs[idx], raw)?;
+            Ok(idx)
+        };
+        let mut load_pair = |base: &str,
+                             in_dim: usize,
+                             out_dim: usize,
+                             b_row_map: Option<&[usize]>,
+                             a_col_block_map: Option<&[usize]>|
+         -> Result<LoraPairBufs> {
+            let (as_, mut la) = read_st_f32(&st, &format!("language_model.{base}.lora_a"))?;
+            let (bs_, mut lb) = read_st_f32(&st, &format!("language_model.{base}.lora_b"))?;
+            ensure!(as_ == [rank, in_dim], "{base}.lora_a shape {as_:?} != [{rank}, {in_dim}]");
+            ensure!(bs_ == [out_dim, rank], "{base}.lora_b shape {bs_:?} != [{out_dim}, {rank}]");
+            if let Some(cmap) = a_col_block_map {
+                la = permute_col_blocks_f32(&la, rank, nv, ds, cmap);
+            }
+            if let Some(rmap) = b_row_map {
+                lb = permute_rows_f32(&lb, rank, rmap);
+            }
+            // Zero-pad rank -> rank_pad (multiple of 32) so qwen4_mm BK=32 handles any rank cleanly.
+            let la_pad = if rank_pad > rank {
+                let mut p = vec![0.0f32; rank_pad * in_dim];
+                p[..rank * in_dim].copy_from_slice(&la);
+                p
+            } else {
+                la
+            };
+            let lb_pad = if rank_pad > rank {
+                let mut p = vec![0.0f32; out_dim * rank_pad];
+                for r in 0..out_dim {
+                    p[r * rank_pad..r * rank_pad + rank].copy_from_slice(&lb[r * rank..(r + 1) * rank]);
+                }
+                p
+            } else {
+                lb
+            };
+            let ia = upload_f16(&la_pad)?;
+            let ib = upload_f16(&lb_pad)?;
+            Ok(LoraPairBufs { ia, ib, in_dim: in_dim as u32, out_dim: out_dim as u32 })
+        };
+
+        let mut layers = Vec::with_capacity(q.n_layer() as usize);
+        for il in 0..q.n_layer() as usize {
+            let ff_g = load_pair(&format!("layers.{il}.mlp.gate_proj"), e, n_ff, None, None)?;
+            let ff_u = load_pair(&format!("layers.{il}.mlp.up_proj"), e, n_ff, None, None)?;
+            let ff_d = load_pair(&format!("layers.{il}.mlp.down_proj"), n_ff, e, None, None)?;
+            if q.is_recr[il] {
+                let qkv = load_pair(&format!("layers.{il}.linear_attn.in_proj_qkv"), e, cd, Some(&qkv_row_map), None)?;
+                let z = load_pair(&format!("layers.{il}.linear_attn.in_proj_z"), e, vd, Some(&z_row_map), None)?;
+                let b = load_pair(&format!("layers.{il}.linear_attn.in_proj_b"), e, nv, Some(&v_head_map), None)?;
+                let a = load_pair(&format!("layers.{il}.linear_attn.in_proj_a"), e, nv, Some(&v_head_map), None)?;
+                let out = load_pair(&format!("layers.{il}.linear_attn.out_proj"), vd, e, None, Some(&v_head_map))?;
+                layers.push(LocateLayerBufs::Gdn { qkv, z, b, a, out, ff_g, ff_u, ff_d });
+            } else {
+                let lq = load_pair(&format!("layers.{il}.self_attn.q_proj"), e, 2 * nh * hd, None, None)?;
+                let lk = load_pair(&format!("layers.{il}.self_attn.k_proj"), e, nkv * hd, None, None)?;
+                let lv = load_pair(&format!("layers.{il}.self_attn.v_proj"), e, nkv * hd, None, None)?;
+                let lo = load_pair(&format!("layers.{il}.self_attn.o_proj"), nh * hd, e, None, None)?;
+                layers.push(LocateLayerBufs::Attn { q: lq, k: lk, v: lv, o: lo, ff_g, ff_u, ff_d });
+            }
+        }
+
+        let scale = cfg.scale();
+        Ok(Self {
+            cfg,
+            head,
+            marker_embed_f32,
+            rank_pad: rank_pad as u32,
+            scale,
+            bufs,
+            layers,
+            ws: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_ws(
+        &mut self,
+        gpu: &Gpu,
+        ws_gen: u64,
+        need_n: usize,
+        ws: &Workspace,
+        trunk_layers: &[LayerW],
+        dummy: &Buf,
+        tab: &Buf,
+        trunk_cfg: &PplxDeciderConfig,
+    ) -> Result<()> {
+        let cap_n = need_n.max(64).next_multiple_of(64);
+        if let Some(lws) = &self.ws {
+            if lws.ws_gen == ws_gen && lws.cap_n >= cap_n {
+                return Ok(());
+            }
+        }
+        let q = &trunk_cfg.qwen35;
+        let e = q.n_embd as usize;
+        let n_ff = match q.ffn {
+            Qwen35Ffn::Dense { n_ff } => n_ff as usize,
+            _ => bail!("pplx-decider-v4 locate requires dense FFN"),
+        };
+        let max_out = e
+            .max(n_ff)
+            .max(q.conv_dim() as usize)
+            .max(q.d_inner as usize)
+            .max(2 * q.head_count as usize * q.head_dim as usize)
+            .max(q.head_count_kv as usize * q.head_dim as usize)
+            .max(q.dt_rank as usize);
+
+        let tmp_f16 = gpu.alloc((cap_n * self.rank_pad as usize * 2).max(64) as u64)?;
+        let delta_f32 = gpu.alloc((cap_n * max_out * 4).max(64) as u64)?;
+
+        let fmt = canonical_mm_fmt(Canonical::F16);
+        let mut pipes = Vec::new();
+        let rpad = self.rank_pad;
+        let bufs = &self.bufs;
+
+        let build_mm = |pipes: &mut Vec<Pipe>, rows: u32, k: u32, om: u32, w: &Buf, x: &Buf, y: &Buf| -> Result<(usize, u32, u32)> {
+            if mm_prefill_nax_supported(gpu, Canonical::F16, om, rows, k, 1) {
+                let sgs = PREFILL_NAX_ROWS / 32;
+                let p = pipe_q4_mm_prefill_nax_opt(gpu, Canonical::F16, om, sgs, false, w, dummy, x, y, tab, dummy)?;
+                pipes.push(p);
+                return Ok((pipes.len() - 1, sgs * 32, PREFILL_NAX_TOKENS));
+            }
+            let p = pipe_q4_mm_acc(gpu, fmt, true, om, 64, 64, false, w, dummy, x, y, tab, dummy)?;
+            pipes.push(p);
+            Ok((pipes.len() - 1, 64, 64))
+        };
+        let mut build_proj = |pair: LoraPairBufs, x_buf: &Buf, y_buf: &Buf| -> Result<LoraProjPipes> {
+            let (p_a, bm_a, bn_a) = build_mm(&mut pipes, rpad, pair.in_dim, 1, &bufs[pair.ia], x_buf, &tmp_f16)?;
+            let (p_b, bm_b, bn_b) = build_mm(&mut pipes, pair.out_dim, rpad, 0, &bufs[pair.ib], &tmp_f16, &delta_f32)?;
+            let pa = pipe_nd_op(gpu, ND_OP_LORA_ADD, y_buf, &delta_f32, dummy, dummy, dummy, dummy, dummy, dummy)?;
+            pipes.push(pa);
+            Ok(LoraProjPipes { p_a, bm_a, bn_a, p_b, bm_b, bn_b, p_add: pipes.len() - 1 })
+        };
+
+        let mut layer_pipes = Vec::with_capacity(self.layers.len());
+        for (lb, tw) in self.layers.iter().zip(trunk_layers.iter()) {
+            match (lb, &tw.mixer) {
+                (
+                    LocateLayerBufs::Gdn { qkv, z, b, a, out, ff_g, ff_u, ff_d },
+                    MixerW::Gdn { w_gate, .. },
+                ) => {
+                    let z_buf = if w_gate.is_some() { &ws.bufs[ws.i_a3] } else { &ws.bufs[ws.i_a0] };
+                    layer_pipes.push(LocateLayerPipes::Gdn {
+                        qkv: build_proj(*qkv, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_a0])?,
+                        z: build_proj(*z, &ws.bufs[ws.i_xn_f16], z_buf)?,
+                        b: build_proj(*b, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_s0])?,
+                        a: build_proj(*a, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_s0])?,
+                        out: build_proj(*out, &ws.bufs[ws.i_a1], &ws.bufs[ws.i_sub])?,
+                        ff_g: build_proj(*ff_g, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_a0])?,
+                        ff_u: build_proj(*ff_u, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_a1])?,
+                        ff_d: build_proj(*ff_d, &ws.bufs[ws.i_a2], &ws.bufs[ws.i_sub])?,
+                    });
+                }
+                (LocateLayerBufs::Attn { q, k, v, o, ff_g, ff_u, ff_d }, MixerW::Attn { .. }) => {
+                    layer_pipes.push(LocateLayerPipes::Attn {
+                        q: build_proj(*q, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_a0])?,
+                        k: build_proj(*k, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_s0])?,
+                        v: build_proj(*v, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_s1])?,
+                        o: build_proj(*o, &ws.bufs[ws.i_a1], &ws.bufs[ws.i_sub])?,
+                        ff_g: build_proj(*ff_g, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_a0])?,
+                        ff_u: build_proj(*ff_u, &ws.bufs[ws.i_xn_f16], &ws.bufs[ws.i_a1])?,
+                        ff_d: build_proj(*ff_d, &ws.bufs[ws.i_a2], &ws.bufs[ws.i_sub])?,
+                    });
+                }
+                _ => bail!("locate adapter mixer mismatch with trunk"),
+            }
+        }
+
+        self.ws = Some(LocateWs {
+            ws_gen,
+            cap_n,
+            _tmp_f16: tmp_f16,
+            _delta_f32: delta_f32,
+            pipes,
+            layers: layer_pipes,
+        });
+        Ok(())
     }
 }

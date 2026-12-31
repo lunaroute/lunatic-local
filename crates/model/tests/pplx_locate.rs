@@ -245,3 +245,323 @@ fn nd_op_lora_add_f32_and_f16_with_col_offset_matches_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(any(feature = "metal", feature = "vulkan"))]
+#[test]
+fn pplx_locate_gpu_matches_cpu_split_and_fused_gdn() -> Result<()> {
+    use gguf::Gguf;
+    use model::pplx_decider::{pack_pplx_batch, PplxDeciderConfig, PplxDeciderMode};
+    use model::pplx_decider_gpu::{LocateAdapterGpu, PplxDeciderGpu};
+    use model::pplx_locate::PplxLocateCpu;
+    use vk::Gpu;
+
+    fn det_f32(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+    fn write_test_gguf(path: &Path, fused_gdn: bool) -> Result<()> {
+        let e = 64u64;
+        let n_ff = 128u64;
+        let nh = 4u64;
+        let nkv = 2u64;
+        let hd = 64u64;
+        let ds = 128u64;
+        let nk = 2u64;
+        let nv = 4u64;
+        let cd = 2 * nk * ds + nv * ds; // 1024
+        let vd = nv * ds; // 512
+        let vocab = 32u64;
+
+        let mut kv: Vec<(&str, u32, Vec<u8>)> = Vec::new();
+        let p_str = |kv: &mut Vec<(&str, u32, Vec<u8>)>, k: &'static str, v: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+            kv.push((k, 8, b));
+        };
+        let p_u32 = |kv: &mut Vec<(&str, u32, Vec<u8>)>, k: &'static str, v: u32| {
+            kv.push((k, 4, v.to_le_bytes().to_vec()));
+        };
+        let p_f32 = |kv: &mut Vec<(&str, u32, Vec<u8>)>, k: &'static str, v: f32| {
+            kv.push((k, 6, v.to_le_bytes().to_vec()));
+        };
+        let p_u32_arr = |kv: &mut Vec<(&str, u32, Vec<u8>)>, k: &'static str, vals: &[u32]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { b.extend_from_slice(&v.to_le_bytes()); }
+            kv.push((k, 9, b));
+        };
+        let p_str_arr = |kv: &mut Vec<(&str, u32, Vec<u8>)>, k: &'static str, vals: &[&str]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &s in vals {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+            kv.push((k, 9, b));
+        };
+
+        p_str(&mut kv, "general.architecture", "qwen35");
+        p_str(&mut kv, "qwen35.decision.type", "pplx-decider-v4");
+        p_str_arr(&mut kv, "qwen35.decision.codes", &["noul_true", "noul_false", "choice_0", "choice_1"]);
+        p_u32(&mut kv, "qwen35.block_count", 4);
+        p_u32(&mut kv, "qwen35.embedding_length", e as u32);
+        p_u32(&mut kv, "qwen35.feed_forward_length", n_ff as u32);
+        p_u32(&mut kv, "qwen35.attention.head_count", nh as u32);
+        p_u32(&mut kv, "qwen35.attention.head_count_kv", nkv as u32);
+        p_u32(&mut kv, "qwen35.attention.key_length", hd as u32);
+        p_u32(&mut kv, "qwen35.attention.value_length", hd as u32);
+        p_f32(&mut kv, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+        p_u32(&mut kv, "qwen35.full_attention_interval", 4);
+        p_u32(&mut kv, "qwen35.ssm.conv_kernel", 4);
+        p_u32(&mut kv, "qwen35.ssm.state_size", ds as u32);
+        p_u32(&mut kv, "qwen35.ssm.group_count", nk as u32);
+        p_u32(&mut kv, "qwen35.ssm.time_step_rank", nv as u32);
+        p_u32(&mut kv, "qwen35.ssm.inner_size", vd as u32);
+        p_u32(&mut kv, "qwen35.rope.dimension_count", 32);
+        p_f32(&mut kv, "qwen35.rope.freq_base", 10_000.0);
+        p_u32_arr(&mut kv, "qwen35.rope.dimension_sections", &[6, 5, 5, 0]);
+        p_u32(&mut kv, "qwen35.context_length", 512);
+
+        let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let add_f32 = |tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>, name: String, dims: Vec<u64>, vals: Vec<f32>| {
+            tensors.push((name, dims, 0, f32_bytes(&vals)));
+        };
+        let add_f16 = |tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>, name: String, dims: Vec<u64>, vals: Vec<f32>| {
+            let bits: Vec<u16> = vals.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+            tensors.push((name, dims, 1, bytemuck::cast_slice(&bits).to_vec()));
+        };
+        add_f16(&mut tensors, "token_embd.weight".into(), vec![e, vocab], det_f32(1, (e * vocab) as usize, 0.25));
+        add_f32(&mut tensors, "output_norm.weight".into(), vec![e], vec![1.0; e as usize]);
+        add_f32(&mut tensors, "readout.weight".into(), vec![e, 4], det_f32(2, (e * 4) as usize, 0.25));
+
+        for il in 0..4u64 {
+            let s0 = 100 + il * 50;
+            add_f32(&mut tensors, format!("blk.{il}.attn_norm.weight"), vec![e], vec![1.0; e as usize]);
+            add_f32(&mut tensors, format!("blk.{il}.post_attention_norm.weight"), vec![e], vec![1.0; e as usize]);
+            if il < 3 {
+                let qkv = det_f32(s0 + 1, (cd * e) as usize, 0.12);
+                let gate = det_f32(s0 + 2, (vd * e) as usize, 0.12);
+                let beta = det_f32(s0 + 3, (nv * e) as usize, 0.12);
+                let alpha = det_f32(s0 + 4, (nv * e) as usize, 0.12);
+                if fused_gdn {
+                    let mut qz = qkv;
+                    qz.extend_from_slice(&gate);
+                    add_f16(&mut tensors, format!("blk.{il}.attn_qkv_gate.weight"), vec![e, cd + vd], qz);
+                    let mut ba = beta;
+                    ba.extend_from_slice(&alpha);
+                    add_f16(&mut tensors, format!("blk.{il}.ssm_beta_alpha.weight"), vec![e, 2 * nv], ba);
+                } else {
+                    add_f16(&mut tensors, format!("blk.{il}.attn_qkv.weight"), vec![e, cd], qkv);
+                    add_f16(&mut tensors, format!("blk.{il}.attn_gate.weight"), vec![e, vd], gate);
+                    add_f16(&mut tensors, format!("blk.{il}.ssm_beta.weight"), vec![e, nv], beta);
+                    add_f16(&mut tensors, format!("blk.{il}.ssm_alpha.weight"), vec![e, nv], alpha);
+                }
+                add_f32(&mut tensors, format!("blk.{il}.ssm_conv1d.weight"), vec![4, cd], det_f32(s0 + 5, (4 * cd) as usize, 0.2));
+                add_f32(&mut tensors, format!("blk.{il}.ssm_dt.bias"), vec![nv], det_f32(s0 + 6, nv as usize, 0.2));
+                add_f32(&mut tensors, format!("blk.{il}.ssm_a"), vec![nv], vec![-0.5; nv as usize]);
+                add_f32(&mut tensors, format!("blk.{il}.ssm_norm.weight"), vec![ds], vec![1.0; ds as usize]);
+                add_f16(&mut tensors, format!("blk.{il}.ssm_out.weight"), vec![vd, e], det_f32(s0 + 7, (vd * e) as usize, 0.12));
+            } else {
+                add_f16(&mut tensors, format!("blk.{il}.attn_q.weight"), vec![e, 2 * nh * hd], det_f32(s0 + 1, (2 * nh * hd * e) as usize, 0.1));
+                add_f16(&mut tensors, format!("blk.{il}.attn_k.weight"), vec![e, nkv * hd], det_f32(s0 + 2, (nkv * hd * e) as usize, 0.1));
+                add_f16(&mut tensors, format!("blk.{il}.attn_v.weight"), vec![e, nkv * hd], det_f32(s0 + 3, (nkv * hd * e) as usize, 0.1));
+                add_f32(&mut tensors, format!("blk.{il}.attn_q_norm.weight"), vec![hd], vec![1.0; hd as usize]);
+                add_f32(&mut tensors, format!("blk.{il}.attn_k_norm.weight"), vec![hd], vec![1.0; hd as usize]);
+                add_f16(&mut tensors, format!("blk.{il}.attn_output.weight"), vec![nh * hd, e], det_f32(s0 + 4, (nh * hd * e) as usize, 0.1));
+            }
+            add_f16(&mut tensors, format!("blk.{il}.ffn_gate.weight"), vec![e, n_ff], det_f32(s0 + 8, (n_ff * e) as usize, 0.12));
+            add_f16(&mut tensors, format!("blk.{il}.ffn_up.weight"), vec![e, n_ff], det_f32(s0 + 9, (n_ff * e) as usize, 0.12));
+            add_f16(&mut tensors, format!("blk.{il}.ffn_down.weight"), vec![n_ff, e], det_f32(s0 + 10, (e * n_ff) as usize, 0.12));
+        }
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+        for (k, ty, val) in &kv {
+            hdr.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(k.as_bytes());
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(val);
+        }
+        let mut data = Vec::new();
+        for (name, dims, ty, bytes) in &tensors {
+            while data.len() % 32 != 0 { data.push(0); }
+            let off = data.len() as u64;
+            data.extend_from_slice(bytes);
+            hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(name.as_bytes());
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+        }
+        while hdr.len() % 32 != 0 { hdr.push(0); }
+        hdr.extend_from_slice(&data);
+        std::fs::write(path, hdr)?;
+        Ok(())
+    }
+
+    let dir = std::env::temp_dir().join(format!("pplx_loc_gpu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let loc_dir = dir.join("locate-span");
+    std::fs::create_dir_all(&loc_dir)?;
+
+    let e = 64usize;
+    let n_ff = 128usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 64usize;
+    let cd = 1024usize;
+    let vd = 512usize;
+    let nv = 4usize;
+    let rank = 8usize; // tests non-multiple-of-32 rank zero-padding too!
+
+    std::fs::write(
+        loc_dir.join("locate_config.json"),
+        serde_json::to_string_pretty(&json!({
+            "format": "pplx-decider-locate-span-v1",
+            "lora": { "alpha": 12.0, "layers": 0, "merged": false, "rank": rank },
+            "head": { "max_span": 16, "name": "span", "proposals": 16, "recipe": "v3", "width": 16 },
+            "marker": "<|locate|>",
+            "marker_id": 248077,
+            "thresholds": { "default": 0.5 }
+        }))?,
+    )?;
+
+    let mut lora_items: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    lora_items.push((
+        "language_model.embed_tokens.locate".into(),
+        "F32",
+        vec![e],
+        f32_bytes(&det_f32(9001, e, 0.3)),
+    ));
+    let mut push_lora = |base: String, in_d: usize, out_d: usize, seed: u64| {
+        lora_items.push((format!("language_model.{base}.lora_a"), "F32", vec![rank, in_d], f32_bytes(&det_f32(seed, rank * in_d, 0.15))));
+        lora_items.push((format!("language_model.{base}.lora_b"), "F32", vec![out_d, rank], f32_bytes(&det_f32(seed + 1, out_d * rank, 0.15))));
+    };
+    for il in 0..4usize {
+        let s = 2000 + (il as u64) * 100;
+        if il < 3 {
+            push_lora(format!("layers.{il}.linear_attn.in_proj_qkv"), e, cd, s + 1);
+            push_lora(format!("layers.{il}.linear_attn.in_proj_z"), e, vd, s + 3);
+            push_lora(format!("layers.{il}.linear_attn.in_proj_b"), e, nv, s + 5);
+            push_lora(format!("layers.{il}.linear_attn.in_proj_a"), e, nv, s + 7);
+            push_lora(format!("layers.{il}.linear_attn.out_proj"), vd, e, s + 9);
+        } else {
+            push_lora(format!("layers.{il}.self_attn.q_proj"), e, 2 * nh * hd, s + 1);
+            push_lora(format!("layers.{il}.self_attn.k_proj"), e, nkv * hd, s + 3);
+            push_lora(format!("layers.{il}.self_attn.v_proj"), e, nkv * hd, s + 5);
+            push_lora(format!("layers.{il}.self_attn.o_proj"), nh * hd, e, s + 7);
+        }
+        push_lora(format!("layers.{il}.mlp.gate_proj"), e, n_ff, s + 11);
+        push_lora(format!("layers.{il}.mlp.up_proj"), e, n_ff, s + 13);
+        push_lora(format!("layers.{il}.mlp.down_proj"), n_ff, e, s + 15);
+    }
+    write_safetensors(&loc_dir.join("adapter.safetensors"), lora_items)?;
+
+    let w = 16usize;
+    write_safetensors(
+        &loc_dir.join("head.safetensors"),
+        vec![
+            ("ts.weight".into(), "F32", vec![w, e], f32_bytes(&det_f32(301, w * e, 0.2))),
+            ("ts.bias".into(), "F32", vec![w], f32_bytes(&det_f32(302, w, 0.1))),
+            ("te.weight".into(), "F32", vec![w, e], f32_bytes(&det_f32(303, w * e, 0.2))),
+            ("te.bias".into(), "F32", vec![w], f32_bytes(&det_f32(304, w, 0.1))),
+            ("qs.weight".into(), "F32", vec![w, e], f32_bytes(&det_f32(305, w * e, 0.2))),
+            ("qs.bias".into(), "F32", vec![w], f32_bytes(&det_f32(306, w, 0.1))),
+            ("qe.weight".into(), "F32", vec![w, e], f32_bytes(&det_f32(307, w * e, 0.2))),
+            ("qe.bias".into(), "F32", vec![w], f32_bytes(&det_f32(308, w, 0.1))),
+            ("qp.weight".into(), "F32", vec![w, e], f32_bytes(&det_f32(309, w * e, 0.2))),
+            ("qp.bias".into(), "F32", vec![w], f32_bytes(&det_f32(310, w, 0.1))),
+            ("start_bias".into(), "F32", vec![], f32_bytes(&[0.05])),
+            ("end_bias".into(), "F32", vec![], f32_bytes(&[-0.05])),
+            ("width_bias.weight".into(), "F32", vec![32, 1], f32_bytes(&det_f32(311, 32, 0.1))),
+            ("thresholds.weight".into(), "F32", vec![3, e], f32_bytes(&det_f32(312, 3 * e, 0.1))),
+            ("thresholds.bias".into(), "F32", vec![3], f32_bytes(&[0.0, 0.0, -0.5])),
+        ],
+    )?;
+
+    let gpu = Gpu::new()?;
+    for fused_gdn in [false, true] {
+        let gguf_path = dir.join(if fused_gdn { "fused.gguf" } else { "split.gguf" });
+        write_test_gguf(&gguf_path, fused_gdn)?;
+        let g = Gguf::open(&gguf_path)?;
+        let cfg = PplxDeciderConfig::from_gguf(&g)?;
+        let sc_path = gguf_path.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+        let mut eng = PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+        let mut adapter = LocateAdapterGpu::load(&loc_dir, &cfg, &gpu)?;
+
+        let all_ids: Vec<u32> = (1..=14).collect();
+        let ctx_mrope: Vec<[u32; 3]> = (0..7).map(|p| [p, p, p]).collect();
+        let batch = pack_pplx_batch(PplxDeciderMode::Isolated, 7, &ctx_mrope, &[3, 4]);
+        let packed_ids: Vec<u32> = batch.token_indices.iter().map(|&idx| all_ids[idx]).collect();
+        let mut embeds = eng.embed_tokens(&g, &packed_ids)?;
+        // Replace marker positions with adapter.marker_embed_f32
+        for &pos in &batch.readout_positions {
+            let p = pos as usize;
+            embeds[p * e..(p + 1) * e].copy_from_slice(&adapter.marker_embed_f32);
+        }
+
+        // Plain decision readout BEFORE locate
+        let ro_w = det_f32(55, 4 * e, 0.25);
+        let before = eng.eval_readouts(&gpu, &embeds, &batch, &ro_w)?;
+
+        // Gather document tokens [2, 3, 4, 5] + marker positions
+        let mut gather_pos = vec![2u32, 3, 4, 5];
+        gather_pos.extend_from_slice(&batch.readout_positions);
+
+        let gpu_hidden = eng.eval_locate_hidden(&gpu, &mut adapter, &embeds, &batch, &gather_pos)?;
+        let cpu = PplxLocateCpu::new(cfg.clone(), adapter.cfg.clone());
+        let cpu_hidden = cpu.eval_hidden_with_lora(&g, &loc_dir.join("adapter.safetensors"), &embeds, &batch, &gather_pos)?;
+
+        assert_eq!(gpu_hidden.len(), cpu_hidden.len());
+        let max_diff = gpu_hidden
+            .iter()
+            .zip(cpu_hidden.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1.5e-2, "fused={fused_gdn} GPU-vs-CPU Locate hidden max_diff={max_diff}");
+
+        // Verify SpanHead::predict on GPU vs CPU hidden states agrees closely
+        let n_doc = 4usize;
+        let n_lbl = batch.readout_positions.len();
+        let gpu_spans = adapter.head.predict(&gpu_hidden[..n_doc * e], n_doc, &gpu_hidden[n_doc * e..], n_lbl, 0.0, 16);
+        let cpu_spans = adapter.head.predict(&cpu_hidden[..n_doc * e], n_doc, &cpu_hidden[n_doc * e..], n_lbl, 0.0, 16);
+        assert_eq!(gpu_spans.len(), cpu_spans.len());
+        for (gs, cs) in gpu_spans.iter().zip(cpu_spans.iter()) {
+            assert_eq!(gs.len(), cs.len());
+            for (&(ga, gb, gp), &(ca, cb, cp)) in gs.iter().zip(cs.iter()) {
+                assert_eq!((ga, gb), (ca, cb));
+                assert!((gp - cp).abs() < 1e-2, "span prob mismatch: gpu={gp} cpu={cp}");
+            }
+        }
+
+        // Plain decision readout AFTER locate must be bit-identical!
+        let after = eng.eval_readouts(&gpu, &embeds, &batch, &ro_w)?;
+        let delta = before
+            .iter()
+            .flatten()
+            .zip(after.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(delta, 0.0, "fused={fused_gdn} Locate polluted decision readouts: delta={delta}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
