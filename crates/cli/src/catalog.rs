@@ -416,8 +416,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         os: "Linux ARM64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Unified,
-        tp_modes: &[1],
-        summary: "128 GiB unified LPDDR5x, native FP4/FP8 MMA, cgroup-safe UMA budgeting",
+        tp_modes: &[1, 2],
+        summary: "128 GiB unified LPDDR5x (256 GiB 2-node cluster via dual-rail RoCEv2 RDMA --peer), native FP4/FP8 MMA, cgroup-safe UMA budgeting",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -2461,5 +2461,40 @@ mod tests {
         let row = rows.iter().find(|r| r["id"] == "tinyasr").expect("tinyasr row present");
         assert_eq!(row["arch"], "tinyasr");
         assert_eq!(row["transcribes"], true);
+    }
+
+    #[test]
+    fn dgx_spark_catalog_advertises_tp1_and_tp2() {
+        let spark = find_hardware("nvidia-dgx-spark").expect("nvidia-dgx-spark target present");
+        assert_eq!(spark.tp_modes, &[1, 2]);
+        assert!(
+            spark.summary.contains("RoCEv2") || spark.summary.contains("--peer"),
+            "nvidia-dgx-spark summary should mention 2-node RDMA --peer: {}",
+            spark.summary
+        );
+
+        for arch in [
+            "qwen35",
+            "qwen35moe",
+            "qwen4exp",
+            "nemochonk",
+            "muse-glimmer",
+            "nemotron_h_moe",
+            "flint",
+            "inkling2_loop",
+            "neutrino2",
+        ] {
+            let any_tp2 = MODELS.iter().any(|m| {
+                m.arch == arch
+                    && m.supports_tp
+                    && m.quants.iter().any(|q| q.hardware_ids.contains(&"nvidia-dgx-spark"))
+            });
+            assert!(any_tp2, "arch {arch} must have a TP=2-capable model on nvidia-dgx-spark");
+        }
+
+        for arch in ["dory2", "hunyuan-dense", "mistral3"] {
+            let any_tp = MODELS.iter().any(|m| m.arch == arch && m.supports_tp);
+            assert!(!any_tp, "arch {arch} must stay TP=1 only");
+        }
     }
 }

@@ -227,7 +227,32 @@ impl Registry {
 
         let mut facts = BTreeMap::new();
         for (id, model) in &config.models {
-            facts.insert(id.clone(), inspect_model(id, model)?);
+            let fact = inspect_model(id, model)?;
+            if model.args.iter().any(|a| a == "--peer") {
+                match &fact {
+                    Facts::Text(tf)
+                        if !matches!(
+                            tf.dialect,
+                            serve::ModelDialect::Hunyuan | serve::ModelDialect::Dory2
+                        ) => {}
+                    Facts::Text(tf) => {
+                        bail!(
+                            "models.{id}.args: '--peer' is not supported for single-node model dialect {:?}",
+                            tf.dialect
+                        );
+                    }
+                    Facts::Decision { .. } => {
+                        bail!("models.{id}.args: '--peer' is not supported for single-node decision models");
+                    }
+                    Facts::Asr(_) | Facts::Tts(_) | Facts::SpeakerEmbedding(_) => {
+                        bail!(
+                            "models.{id}.args: '--peer' is only supported for CUDA TP=2 LLM models, not {} models",
+                            kind_label(fact.kind())
+                        );
+                    }
+                }
+            }
+            facts.insert(id.clone(), fact);
         }
 
         let mut diar_groups: BTreeMap<String, (PathBuf, BTreeSet<String>)> = BTreeMap::new();
@@ -1699,6 +1724,39 @@ groups:
         for id in ["tiny_dir", "tiny_file"] {
             let surfaces = reg.entries[id].cold["surfaces"].as_array().unwrap();
             assert!(surfaces.iter().any(|s| s == "audio/transcriptions"), "{id}: {surfaces:?}");
+        }
+    }
+
+    #[test]
+    fn registry_validates_peer_by_model_kind() {
+        let (dir, _cfg) = fixtures::demo();
+        let base = dir.path();
+
+        // TP=2-capable LLM (qwen4) accepts `--peer`.
+        let ok_yaml = r#"
+models:
+  qwen4: {path: ./models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf, ctx: 8192, args: ["--peer", "sparky2"]}
+groups:
+  g: {models: [qwen4]}
+"#;
+        let reg = inspect_yaml(base, ok_yaml, host(false, &[Some((12, 1))], None)).unwrap();
+        assert!(reg.entries["qwen4"].argv.windows(2).any(|w| w == ["--peer", "sparky2"]));
+
+        // Single-node models (decision, ASR, TTS, speaker, hunyuan-dense) must reject `--peer`.
+        for (name, path, expect) in [
+            ("decision", fixtures::DECISION_GGUF, "decision"),
+            ("asr", "./models/cohere-transcribe-2.0-nano", "CUDA TP=2 LLM"),
+            ("tts", "./models/Qwen3-TTS-12Hz-0.6B-CustomVoice", "CUDA TP=2 LLM"),
+            ("speaker", fixtures::SPEAKER_DIR, "CUDA TP=2 LLM"),
+            ("hunyuan", "./models/Hy-MT3-1.8B-Q4_K_M.gguf", "Hunyuan"),
+        ] {
+            let yaml = format!(
+                "models:\n  m: {{path: {path}, args: [\"--peer\", \"sparky2\"]}}\ngroups:\n  g: {{models: [m]}}\n"
+            );
+            let err = inspect_yaml(base, &yaml, host(false, &[Some((12, 1))], None))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--peer") && err.contains(expect), "{name}: unexpected error {err}");
         }
     }
 }

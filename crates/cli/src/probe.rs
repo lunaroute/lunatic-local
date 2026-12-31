@@ -7,7 +7,7 @@ use crate::catalog::{
     estimate_mem_gib, find_hardware, BackendKind, MemoryModel, ModelKind, ModelSpec, QuantEntry,
     MODELS, QWEN35_MAX_SLOTS,
 };
-use anyhow::Result;
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 const GIB: f64 = 1_073_741_824.0;
@@ -64,6 +64,35 @@ pub struct DetectedGpu {
 }
 
 #[derive(Debug, Clone)]
+pub struct RoceRailSummary {
+    pub dev_name: String,
+    pub port_num: u8,
+    pub netdev: String,
+    pub ipv4: Option<String>,
+    pub active_mtu: u32,
+    pub rate: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterProbeInfo {
+    pub peer: String,
+    pub peer_system: Option<String>,
+    pub combined_ram_total_gib: f64,
+    pub combined_effective_budget_gib: f64,
+    pub per_node_budget_gib: f64,
+    pub rails: Vec<RoceRailSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerProbeSummary {
+    pub system: Option<String>,
+    pub ram_total_gib: f64,
+    pub ram_available_gib: Option<f64>,
+    pub matched_target_id: Option<String>,
+    pub primary_gpu: Option<DetectedGpu>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HostInfo {
     pub os: String,
     pub os_version: Option<String>,
@@ -79,6 +108,7 @@ pub struct HostInfo {
     pub cpu_asr: bool,
     pub cpu_simd: Option<&'static str>,
     pub cpu_threads: usize,
+    pub cluster: Option<ClusterProbeInfo>,
 }
 
 fn detect_cpu_asr() -> (bool, Option<&'static str>) {
@@ -304,7 +334,12 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     }
 
                     let mut best: Option<FitEntry> = None;
+                    let is_cluster = host.cluster.is_some();
+                    let peer_label = host.cluster.as_ref().map(|c| c.peer.as_str());
                     for &tp in &tp_degrees {
+                        if is_cluster && tp > 1 && opts.slots > 1 {
+                            continue;
+                        }
                         let supported = if model.arch == "qwen4exp" && matches!(quant.name, "MXFP8" | "NVFP4") {
                             matches!(tp, 1 | 2) && !(opts.slots > 1 && is_cuda && tp > 1)
                         } else if model.arch == "qwen4exp" {
@@ -315,8 +350,12 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             } else {
                                 tp == 1
                                     || (matches!(quant.name, "Q4_K" | "Q8_0") && matches!(tp, 2 | 4))
-                                    || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
-                                    || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
+                                    || (quant.name == "Q5_K_M"
+                                        && matches!(target_id, "nvidia-blackwell" | "nvidia-dgx-spark")
+                                        && matches!(tp, 2 | 4))
+                                    || (quant.name == "NVFP4"
+                                        && matches!(target_id, "nvidia-blackwell" | "nvidia-dgx-spark")
+                                        && tp == 2)
                             }
                         } else if model.arch == "inkling2_loop" {
                             matches!(tp, 1 | 2 | 4)
@@ -378,7 +417,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         } else {
                             FitStatus::TooLarge
                         };
-                        let hint = build_hint(model, quant, target_id, tp, n_gpus, est, budget, status);
+                        let hint = build_hint(model, quant, target_id, tp, n_gpus, est, budget, status, peer_label);
                         let entry = FitEntry {
                             model,
                             quant,
@@ -439,7 +478,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 } else {
                     FitStatus::TooLarge
                 };
-                let hint = build_hint(model, quant, "x86-cpu", 1, 0, est, budget, status);
+                let hint = build_hint(model, quant, "x86-cpu", 1, 0, est, budget, status, None);
                 let entry = FitEntry {
                     model,
                     quant,
@@ -471,6 +510,7 @@ fn build_hint(
     est: f64,
     budget: f64,
     status: FitStatus,
+    peer: Option<&str>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if model.arch == "qwen4exp" && quant.name == "MXFP8" {
@@ -521,7 +561,9 @@ fn build_hint(
         }
     }
     if matches!(model.arch, "qwen35" | "qwen35moe" | "qwen4exp") && (model.arch != "qwen4exp" || model.batches_slots_on(target_id, tp)) {
-        if model.batches_slots_on(target_id, tp) {
+        if peer.is_some() && tp > 1 {
+            parts.push("single slot only (--peer TP=2)".into());
+        } else if model.batches_slots_on(target_id, tp) {
             parts.push(format!(
                 "CUDA TP={tp} --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
             ));
@@ -530,8 +572,12 @@ fn build_hint(
         }
     }
     if tp > 1 {
-        let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
-        parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+        if let Some(peer) = peer {
+            parts.push(format!("--peer {peer}"));
+        } else {
+            let devs: Vec<String> = (0..tp).map(|i| i.to_string()).collect();
+            parts.push(format!("--tp {tp} --devices {}", devs.join(",")));
+        }
     }
     if model.arch == "nemochonk" && target_id == "nvidia-ampere" {
         if tp == 1 && matches!(status, FitStatus::TooLarge) {
@@ -597,7 +643,230 @@ pub fn detect_host() -> HostInfo {
             cpu_asr: detect_cpu_asr().0,
             cpu_simd: detect_cpu_asr().1,
             cpu_threads: cpu_threads(),
+            cluster: None,
         }
+    }
+}
+
+/// Parse the JSON emitted by a remote `lunatic-local probe --json` invocation.
+pub fn parse_peer_probe_json(raw: &str) -> Result<PeerProbeSummary> {
+    let v: Value = serde_json::from_str(raw).context("parse peer `probe --json` output")?;
+    let ram_total_gib = v["host"]["ram_total_gib"]
+        .as_f64()
+        .ok_or_else(|| anyhow!("peer probe JSON missing host.ram_total_gib"))?;
+    let ram_available_gib = v["host"]["ram_available_gib"].as_f64();
+    let system = v["host"]["system"].as_str().map(String::from);
+    let matched_target_id = v["matched_target"]["id"].as_str().map(String::from);
+    let primary_gpu = v["gpus"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|g| g["backend"].as_str() == Some("cuda"))
+                .or_else(|| arr.first())
+        })
+        .map(|g| {
+            let vendor = match g["vendor"].as_str().unwrap_or("other") {
+                "nvidia" => GpuVendor::Nvidia,
+                "apple" => GpuVendor::Apple,
+                "amd" => GpuVendor::Amd,
+                "intel" => GpuVendor::Intel,
+                _ => GpuVendor::Other,
+            };
+            let backend = match g["backend"].as_str().unwrap_or("cuda") {
+                "cuda" => BackendKind::Cuda,
+                "metal" => BackendKind::Metal,
+                "vulkan" => BackendKind::Vulkan,
+                _ => BackendKind::Cpu,
+            };
+            DetectedGpu {
+                index: g["index"].as_u64().unwrap_or(0) as usize,
+                name: g["name"].as_str().unwrap_or("NVIDIA GPU").to_string(),
+                vendor,
+                backend,
+                is_integrated: g["integrated"].as_bool().unwrap_or(false),
+                vram_total_gib: g["vram_total_gib"].as_f64().unwrap_or(ram_total_gib),
+                vram_free_gib: g["vram_free_gib"].as_f64(),
+                effective_budget_gib: g["effective_budget_gib"].as_f64().unwrap_or(ram_total_gib * 0.90),
+                uma_heap_gib: None,
+                detail: g["detail"].as_str().unwrap_or("").to_string(),
+                cuda_cc: None,
+                supports_asr: g["supports_asr"].as_bool().unwrap_or(false),
+            }
+        });
+    Ok(PeerProbeSummary {
+        system,
+        ram_total_gib,
+        ram_available_gib,
+        matched_target_id,
+        primary_gpu,
+    })
+}
+
+/// Merge local `HostInfo`, remote `PeerProbeSummary`, and discovered local RoCEv2 rails into a
+/// 2-node (`gpu_count = 2`, `tp_max = 2`) cluster `HostInfo` for fit evaluation.
+pub fn merge_cluster_host(
+    mut local: HostInfo,
+    peer: &PeerProbeSummary,
+    peer_label: &str,
+    rails: Vec<RoceRailSummary>,
+) -> Result<HostInfo> {
+    let local_target = local
+        .matched_target_id
+        .ok_or_else(|| anyhow!("local host has no matched GPU target for --peer cluster probe"))?;
+    let target = find_hardware(local_target)
+        .ok_or_else(|| anyhow!("unknown local hardware target '{local_target}'"))?;
+    ensure!(
+        target.backend == BackendKind::Cuda,
+        "--peer cluster probe requires a CUDA target (local target is '{local_target}')"
+    );
+    let local_gpu = local
+        .gpus
+        .iter()
+        .find(|g| g.backend == BackendKind::Cuda)
+        .cloned()
+        .ok_or_else(|| anyhow!("no local CUDA GPU detected for --peer cluster probe"))?;
+    let mut peer_gpu = peer
+        .primary_gpu
+        .clone()
+        .filter(|g| g.backend == BackendKind::Cuda)
+        .ok_or_else(|| anyhow!("peer '{peer_label}' reported no CUDA GPU"))?;
+
+    if let Some(ref peer_target) = peer.matched_target_id {
+        if peer_target != local_target {
+            local.notes.push(format!(
+                "Peer '{peer_label}' matched target '{peer_target}' while local node matched '{local_target}'; homogeneous nodes are recommended for TP=2."
+            ));
+        }
+    }
+
+    let per_node_budget = local_gpu
+        .effective_budget_gib
+        .min(peer_gpu.effective_budget_gib);
+    let combined_ram_total_gib = local.ram_total_gib + peer.ram_total_gib;
+    let combined_effective_budget_gib = per_node_budget * 2.0;
+
+    peer_gpu.index = 1;
+    if peer_gpu.detail.is_empty() {
+        peer_gpu.detail = format!("peer: {peer_label}");
+    } else {
+        peer_gpu.detail = format!("{}, peer: {peer_label}", peer_gpu.detail);
+    }
+
+    let mut local_gpu0 = local_gpu;
+    local_gpu0.index = 0;
+
+    if rails.is_empty() {
+        local.notes.push(
+            "No active RoCEv2 RDMA rails detected locally; verify QSFP DAC link and IPv4 GIDs on both nodes."
+                .into(),
+        );
+    }
+
+    local.gpus = vec![local_gpu0, peer_gpu];
+    local.cluster = Some(ClusterProbeInfo {
+        peer: peer_label.to_string(),
+        peer_system: peer.system.clone(),
+        combined_ram_total_gib,
+        combined_effective_budget_gib,
+        per_node_budget_gib: per_node_budget,
+        rails,
+    });
+    Ok(local)
+}
+
+#[cfg(feature = "cuda")]
+fn shell_escape_posix(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Detect local + peer hardware over SSH and local active RoCEv2 rails for `lunatic-local probe --peer <host>`.
+pub fn detect_cluster_host(peer_raw: &str) -> Result<HostInfo> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = peer_raw;
+        bail!("`lunatic-local probe --peer` requires a CUDA build (--features cuda)");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let spec = cuda::cluster::PeerSpec::parse(peer_raw)?;
+        let ssh_host = match &spec {
+            cuda::cluster::PeerSpec::Ssh { host } => host.as_str(),
+            cuda::cluster::PeerSpec::Direct { .. } => spec.tcp_host(),
+        };
+        let peer_ipv4 = spec
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let rails: Vec<RoceRailSummary> = cuda::rdma::discover_roce_rails(peer_ipv4)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let rate_path = format!(
+                    "/sys/class/infiniband/{}/ports/{}/rate",
+                    r.dev_name, r.port_num
+                );
+                let rate = std::fs::read_to_string(rate_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                RoceRailSummary {
+                    dev_name: r.dev_name,
+                    port_num: r.port_num,
+                    netdev: r.netdev,
+                    ipv4: r.ipv4.map(|ip| ip.to_string()),
+                    active_mtu: r.active_mtu,
+                    rate,
+                }
+            })
+            .collect();
+
+        let remote_bin = match std::env::var("LUNATIC_PEER_BIN") {
+            Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => std::env::current_exe()
+                .context("resolve current executable path for remote peer probe")?
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let remote_cmd = format!(
+            "env -u LUNATIC_PEER {} probe --json",
+            shell_escape_posix(&remote_bin)
+        );
+        let output = std::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "--",
+                ssh_host,
+                &remote_cmd,
+            ])
+            .output()
+            .with_context(|| format!("run ssh probe on peer '{ssh_host}'"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "peer probe via ssh '{ssh_host}' failed (status {}): {} (ensure '{}' exists on '{ssh_host}' or set LUNATIC_PEER_BIN)",
+                output.status,
+                stderr.trim(),
+                remote_bin
+            );
+        }
+        let stdout = String::from_utf8(output.stdout)
+            .with_context(|| format!("non-UTF-8 output from peer '{ssh_host}' probe"))?;
+        let peer_summary = parse_peer_probe_json(&stdout)
+            .with_context(|| format!("invalid JSON from peer '{ssh_host}' probe"))?;
+        let local = detect_host();
+        merge_cluster_host(local, &peer_summary, peer_raw.trim(), rails)
     }
 }
 
@@ -793,7 +1062,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                 })
                 .collect()
         };
-        let payload = json!({
+        let mut payload = json!({
             "host": {
                 "os": host.os,
                 "os_version": host.os_version,
@@ -839,6 +1108,24 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                 "tts": serialize_entries(ModelKind::Tts),
             }
         });
+        if let Some(c) = &host.cluster {
+            payload["cluster"] = json!({
+                "peer": c.peer,
+                "peer_system": c.peer_system,
+                "nodes": 2,
+                "combined_ram_total_gib": (c.combined_ram_total_gib * 100.0).round() / 100.0,
+                "combined_effective_budget_gib": (c.combined_effective_budget_gib * 100.0).round() / 100.0,
+                "per_node_budget_gib": (c.per_node_budget_gib * 100.0).round() / 100.0,
+                "roce_rails": c.rails.iter().map(|r| json!({
+                    "dev": r.dev_name,
+                    "port": r.port_num,
+                    "netdev": r.netdev,
+                    "ipv4": r.ipv4,
+                    "active_mtu": r.active_mtu,
+                    "rate": r.rate,
+                })).collect::<Vec<_>>(),
+            });
+        }
         return Ok(serde_json::to_string_pretty(&payload)? + "\n");
     }
 
@@ -922,6 +1209,44 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         }
         None => {
             out.push_str("Target: none (no supported GPU/backend matched)\n");
+        }
+    }
+
+    if let Some(c) = &host.cluster {
+        let peer_sys = c
+            .peer_system
+            .as_deref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "Cluster: 2 nodes (local + {}){} · {:.1} GiB combined RAM · {:.1} GiB/node effective budget ({:.1} GiB total)\n",
+            c.peer,
+            peer_sys,
+            c.combined_ram_total_gib,
+            c.per_node_budget_gib,
+            c.combined_effective_budget_gib,
+        ));
+        if c.rails.is_empty() {
+            out.push_str("RDMA:    0 active RoCEv2 rails detected locally\n");
+        } else {
+            let desc: Vec<String> = c
+                .rails
+                .iter()
+                .map(|r| {
+                    let ip = r.ipv4.as_deref().unwrap_or("no-ipv4");
+                    let rate = r
+                        .rate
+                        .as_deref()
+                        .map(|s| format!(", {s}"))
+                        .unwrap_or_default();
+                    format!("{} ({}, {}, MTU {}{})", r.dev_name, r.netdev, ip, r.active_mtu, rate)
+                })
+                .collect();
+            out.push_str(&format!(
+                "RDMA:    {} active RoCEv2 rail(s): {}\n",
+                c.rails.len(),
+                desc.join(", ")
+            ));
         }
     }
 
@@ -1053,6 +1378,7 @@ fn detect_macos() -> HostInfo {
             cpu_asr,
             cpu_simd,
             cpu_threads,
+            cluster: None,
         };
     }
 
@@ -1111,6 +1437,7 @@ fn detect_macos() -> HostInfo {
         cpu_asr,
         cpu_simd,
         cpu_threads,
+        cluster: None,
     }
 }
 
@@ -1498,6 +1825,7 @@ fn detect_linux() -> HostInfo {
         cpu_asr,
         cpu_simd,
         cpu_threads,
+        cluster: None,
     }
 }
 
@@ -1643,6 +1971,7 @@ mod tests {
             cpu_asr: false,
             cpu_simd: None,
             cpu_threads: 1,
+            cluster: None,
         }
     }
 
@@ -1677,6 +2006,7 @@ mod tests {
             cpu_asr: false,
             cpu_simd: None,
             cpu_threads: 1,
+            cluster: None,
         }
     }
 
@@ -2615,6 +2945,7 @@ mod tests {
             cpu_asr: true,
             cpu_simd: Some("avx2"),
             cpu_threads: 4,
+            cluster: None,
         }
     }
 
@@ -2764,6 +3095,7 @@ mod tests {
             cpu_asr: false,
             cpu_simd: None,
             cpu_threads: 1,
+            cluster: None,
         };
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
@@ -2956,6 +3288,7 @@ mod tests {
             cpu_asr: false,
             cpu_simd: None,
             cpu_threads: 1,
+            cluster: None,
         }
     }
 
@@ -3261,5 +3594,96 @@ mod tests {
             .unwrap();
             assert_eq!(cat["hardware"][0]["models"]["llm"][0]["vision"], vision, "{target}");
         }
+    }
+
+    #[test]
+    fn dgx_spark_cluster_peer_probe_merges_two_nodes_and_enables_tp2() {
+        let local = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        assert_eq!(local.supported_tp_degrees(), vec![1]);
+        // Build peer JSON by rendering another DGX Spark with slightly smaller free budget.
+        let peer_host = mock_sm121_host("NVIDIA GB10", 128.0, 112.0, "nvidia-dgx-spark");
+        let peer_json = render_probe(
+            &peer_host,
+            &ProbeOptions {
+                json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let peer_summary = parse_peer_probe_json(&peer_json).unwrap();
+        assert_eq!(peer_summary.matched_target_id.as_deref(), Some("nvidia-dgx-spark"));
+        assert!((peer_summary.ram_total_gib - 128.0).abs() < 0.05);
+
+        let rails = vec![
+            RoceRailSummary {
+                dev_name: "rocep1s0f1".into(),
+                port_num: 1,
+                netdev: "enp1s0f1np1".into(),
+                ipv4: Some("192.168.100.10".into()),
+                active_mtu: 1024,
+                rate: Some("200 Gb/sec (4X HDR)".into()),
+            },
+            RoceRailSummary {
+                dev_name: "roceP2p1s0f1".into(),
+                port_num: 1,
+                netdev: "enP2p1s0f1np1".into(),
+                ipv4: Some("192.168.100.10".into()),
+                active_mtu: 1024,
+                rate: Some("200 Gb/sec (4X HDR)".into()),
+            },
+        ];
+
+        let cluster = merge_cluster_host(local, &peer_summary, "sparky2", rails).unwrap();
+        assert_eq!(cluster.gpus.len(), 2);
+        assert_eq!(cluster.supported_tp_degrees(), vec![1, 2]);
+        assert!((cluster.budget_per_gpu_gib(2) - 112.0).abs() < 0.05);
+
+        // Qwen3.8-Flash-Next Q8_0 (124.6 GiB trunk) cannot fit resident on 1 Spark (112 GiB)
+        // and promotes cleanly to TP=2 with `--peer sparky2` on the 256 GiB cluster.
+        let entries = evaluate_fit(&cluster, &ProbeOptions::default());
+        let flash_q8 = entries
+            .iter()
+            .find(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "Q8_0")
+            .expect("qwen38-flash-next Q8_0 row present");
+        assert_eq!(flash_q8.tp, 2);
+        assert!(flash_q8.status.runnable());
+        assert!(
+            flash_q8.hint.contains("--peer sparky2"),
+            "cluster TP=2 hint must reference --peer sparky2: {}",
+            flash_q8.hint
+        );
+        assert!(
+            !flash_q8.hint.contains("--devices 0,1"),
+            "cluster TP=2 hint must not suggest local --devices 0,1: {}",
+            flash_q8.hint
+        );
+        assert!(
+            flash_q8.hint.contains("single slot only") && !flash_q8.hint.contains("--slots 1..64"),
+            "cluster TP=2 hint must advertise single slot only: {}",
+            flash_q8.hint
+        );
+
+        // JSON output includes the `cluster` metadata block and 2 GPUs.
+        let json_out = render_probe(
+            &cluster,
+            &ProbeOptions {
+                json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(v["gpus"].as_array().unwrap().len(), 2);
+        assert_eq!(v["tp_degrees"], json!([1, 2]));
+        assert_eq!(v["cluster"]["peer"], "sparky2");
+        assert_eq!(v["cluster"]["nodes"], 2);
+        assert_eq!(v["cluster"]["roce_rails"].as_array().unwrap().len(), 2);
+        assert!((v["cluster"]["combined_ram_total_gib"].as_f64().unwrap() - 256.0).abs() < 0.1);
+
+        // Human text output mentions Cluster and RDMA rails.
+        let text_out = render_probe(&cluster, &ProbeOptions::default()).unwrap();
+        assert!(text_out.contains("Cluster: 2 nodes (local + sparky2)"));
+        assert!(text_out.contains("RDMA:    2 active RoCEv2 rail(s)"));
+        assert!(text_out.contains("rocep1s0f1"));
     }
 }

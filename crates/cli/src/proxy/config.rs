@@ -24,6 +24,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--chunk",
     "--tp",
     "--pp",
+    "--peer",
     "--devices",
     "--ple",
     "--sidecar",
@@ -357,6 +358,10 @@ fn parse_attached(field: &str, node: &Yaml, base: &Path, group_models: &[String]
 /// Validate child `serve` arguments and resolve relative paths from `base`.
 pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
     let mut seen = BTreeSet::new();
+    let mut peer_val: Option<String> = None;
+    let mut tp_val: Option<String> = None;
+    let mut pp_val: Option<String> = None;
+    let mut slots_val: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].clone();
@@ -380,6 +385,13 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
                 !value.starts_with('-') || signed_num,
                 "args: '{flag}' requires a value, got flag-like '{value}'"
             );
+            match flag.as_str() {
+                "--peer" => peer_val = Some(value.clone()),
+                "--tp" => tp_val = Some(value.clone()),
+                "--pp" => pp_val = Some(value.clone()),
+                "--slots" => slots_val = Some(value.clone()),
+                _ => {}
+            }
             if PATH_FLAGS.contains(&flag.as_str()) && !(flag == "--moe-profile" && moe_profile_disabled(value)) {
                 args[i + 1] = base.join(&*value).to_string_lossy().into_owned();
             }
@@ -392,6 +404,85 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
         !(seen.contains("--host-kv") && seen.contains("--no-host-kv")),
         "args: '--host-kv' and '--no-host-kv' cannot both be set"
     );
+    if let Some(peer) = peer_val.as_deref() {
+        validate_peer_value(peer)?;
+        ensure!(
+            !seen.contains("--cpu"),
+            "args: '--peer' requires CUDA GPUs and cannot be combined with '--cpu'"
+        );
+        if let Some(tp) = tp_val.as_deref() {
+            let n: u32 = tp
+                .parse()
+                .map_err(|_| anyhow!("args: '--peer' requires --tp 2 (got --tp '{tp}')"))?;
+            ensure!(n == 2, "args: '--peer' requires --tp 2 (got --tp {n})");
+        }
+        if let Some(pp) = pp_val.as_deref() {
+            let n: u32 = pp
+                .parse()
+                .map_err(|_| anyhow!("args: '--peer' requires --pp 1 (got --pp '{pp}')"))?;
+            ensure!(
+                n == 1,
+                "args: '--peer' does not support pipeline parallelism (--pp {n}); only --pp 1 --tp 2 is supported"
+            );
+        }
+        if let Some(slots) = slots_val.as_deref() {
+            let n: u32 = slots
+                .parse()
+                .map_err(|_| anyhow!("args: '--peer' requires --slots 1 (got --slots '{slots}')"))?;
+            ensure!(
+                n == 1,
+                "args: '--peer' only supports --slots 1 (got --slots {n})"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Portable syntax validation for `--peer <host[:port]>` (matching `cuda::cluster::PeerSpec::parse`
+/// without requiring the `cuda` feature).
+fn validate_peer_value(raw: &str) -> Result<()> {
+    let s = raw.trim();
+    ensure!(!s.is_empty(), "args: '--peer' requires a non-empty <host[:port]>");
+    ensure!(
+        !s.chars().any(char::is_whitespace),
+        "args: invalid '--peer' '{s}': whitespace is not allowed"
+    );
+    ensure!(
+        !s.starts_with('-'),
+        "args: invalid '--peer' '{s}': host must not start with '-'"
+    );
+    if let Some(rest) = s.strip_prefix('[') {
+        let (inner, after) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("args: invalid '--peer' '{s}': missing closing ']'"))?;
+        ensure!(!inner.is_empty(), "args: invalid '--peer' '{s}': empty IPv6 address");
+        if let Some(port_s) = after.strip_prefix(':') {
+            let port: u16 = port_s
+                .parse()
+                .with_context(|| format!("args: invalid port in '--peer' '{s}'"))?;
+            ensure!(port > 0, "args: invalid port 0 in '--peer' '{s}'");
+            return Ok(());
+        }
+        ensure!(
+            after.is_empty(),
+            "args: invalid '--peer' '{s}': unexpected suffix '{after}'"
+        );
+        return Ok(());
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(());
+    }
+    if let Some((host, port_s)) = s.split_once(':') {
+        ensure!(!host.is_empty(), "args: invalid '--peer' '{s}': missing host before ':'");
+        ensure!(
+            !port_s.contains(':'),
+            "args: invalid '--peer' '{s}': wrap IPv6 addresses with ports in brackets (e.g. [::1]:29500)"
+        );
+        let port: u16 = port_s
+            .parse()
+            .with_context(|| format!("args: invalid port in '--peer' '{s}'"))?;
+        ensure!(port > 0, "args: invalid port 0 in '--peer' '{s}'");
+    }
     Ok(())
 }
 
@@ -1215,6 +1306,46 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .expect_err(name);
             assert!(err.contains(field), "{name}: expected {field:?} in {err:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_config_accepts_peer_and_rejects_invalid_combinations() {
+        // Valid `--peer` forms: bare host, host:port, explicit `--tp 2`, `--pp 1`, `--slots 1`.
+        for (name, args) in [
+            ("bare host", r#"["--peer", "sparky2"]"#),
+            ("host:port", r#"["--peer", "192.168.100.11:29500"]"#),
+            ("explicit tp 2", r#"["--peer", "sparky2", "--tp", "2"]"#),
+            ("explicit tp 2 pp 1 slots 1", r#"["--peer", "sparky2", "--tp", "2", "--pp", "1", "--slots", "1"]"#),
+            ("ipv6 bracketed", r#"["--peer", "[::1]:29500"]"#),
+        ] {
+            let yaml = doc("", &format!("  a: {{path: a.gguf, args: {args}}}\n"), OK_GROUPS);
+            let cfg = Config::parse(&yaml, Path::new(BASE))
+                .unwrap_or_else(|e| panic!("{name} should parse: {e}"));
+            assert!(cfg.models["a"].args.iter().any(|a| a == "--peer"), "{name}");
+        }
+
+        // Invalid `--peer` combinations must fail fast with clear diagnostics.
+        let bad_cases = [
+            ("peer with tp 1", r#"["--peer", "sparky2", "--tp", "1"]"#, "--tp"),
+            ("peer with tp 4", r#"["--peer", "sparky2", "--tp", "4"]"#, "--tp"),
+            ("peer with pp 2", r#"["--peer", "sparky2", "--pp", "2"]"#, "--pp"),
+            ("peer with slots 2", r#"["--peer", "sparky2", "--slots", "2"]"#, "--slots"),
+            ("peer with cpu", r#"["--peer", "sparky2", "--cpu"]"#, "--cpu"),
+            ("peer missing value", r#"["--peer"]"#, "requires a value"),
+            ("peer whitespace", r#"["--peer", "sparky 2"]"#, "--peer"),
+            ("peer port 0", r#"["--peer", "192.168.100.11:0"]"#, "--peer"),
+            ("peer bad port", r#"["--peer", "192.168.100.11:abc"]"#, "--peer"),
+        ];
+        for (name, args, expect) in bad_cases {
+            let yaml = doc("", &format!("  a: {{path: a.gguf, args: {args}}}\n"), OK_GROUPS);
+            let err = Config::parse(&yaml, Path::new(BASE))
+                .map_err(|e| e.to_string())
+                .expect_err(name);
+            assert!(
+                err.contains(expect),
+                "{name}: expected {expect:?} in error {err:?}"
+            );
         }
     }
 }

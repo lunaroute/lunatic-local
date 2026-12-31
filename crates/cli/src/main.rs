@@ -317,7 +317,11 @@ fn main() -> Result<()> {
                 show_all: args.iter().any(|a| a == "--all"),
                 json: args.iter().any(|a| a == "--json"),
             };
-            let host = lunatic_local::probe::detect_host();
+            let host = if let Some(ref p) = peer_raw {
+                lunatic_local::probe::detect_cluster_host(p)?
+            } else {
+                lunatic_local::probe::detect_host()
+            };
             print!("{}", lunatic_local::probe::render_probe(&host, &opts)?);
         }
         Some("worker") => {
