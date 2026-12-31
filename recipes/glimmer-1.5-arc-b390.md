@@ -278,12 +278,20 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   outputs): `4096×6656×256` 2.44 → 1.81 ms (**1.34×**), `19968×6656×256` 5.05 → 4.34 ms (1.16×),
   `6656×19968×256` 5.36 → 4.54 ms (1.18×), `19968×6656×512` 9.35 → 8.98 ms (1.04×). End to end
   (fresh 801-token prompt, A–B–A–B): **4.29–4.68 s (171–187 tok/s)** vs 5.82–7.52 s row-major
-  (**1.35–1.5×**), greedy output byte-identical. Caveat: this laptop's `xe` `power_profile` is
+  (**1.35–1.5×**), greedy output byte-identical.
+- **128-token XMX tile:** above 64 tokens the prefill GEMMs use a second compile of
+  `gemm_kq_xmx.comp` (`-DXMX_T128=1`, WG 256 = 4×4 SIMD16 subgroups, 64 rows × 128 tokens, 17 KiB
+  shared; `pipe_gemm_kq_xmx_t128`, `LUNATIC_GLIMMER_PF_T128=0` opts out) so one weight tile serves
+  128 tokens (half the weight/param global loads per output). Kernel A/B (`gemm_kq_xmx_q4k_t128_bench`,
+  bit-identical): `19968×6656×256` 5.19 → 3.84 ms (1.35×), `19968×6656×1024` 20.75 → 16.15 ms
+  (1.29×), `6656×19968×256` 1.05×, `4096×6656×96` 0.96×. End to end on a 651-token fresh prompt
+  (A–B–A–B): **2,636–2,789 ms vs 3,608–3,881 ms (1.36–1.39×)**, greedy output identical.
+  Caveat: this laptop's `xe` `power_profile` is
   `power_saving`, so the iGPU boosts to 2500 MHz for only ~5 s before settling at 900 MHz; absolute
   timings swing ~3× between runs (fresh 815-token prompt ranged 4.95–26.9 s) — compare paired or
   alternating runs, not single numbers.
 - Text on the same server: prefill **~170–190 tok/s** on a fresh 800-token prompt with the swap
-  grid (was ~90–140), decode ~155 ms/tok ≈ 6.4 tok/s plain, or **13–39 tok/s with the default
+  grid, **~245 tok/s** with the 128-token XMX tile (was ~90–140 before either), decode ~155 ms/tok ≈ 6.4 tok/s plain, or **13–39 tok/s with the default
   DFlash-2 drafter** (see the next section). Repeated *text*
   prompts still re-prefill when the drafter is attached (`anchor-gap`) unless the request is the
   exact continuation of the cached conversation turn.

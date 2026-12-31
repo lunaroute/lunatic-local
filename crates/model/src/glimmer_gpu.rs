@@ -293,6 +293,22 @@ impl GlDenseW {
         Ok(push_pipe(pipes, p))
     }
 
+    /// 128-token tile of `pipe_gemm_kq` (Intel XMX only; None on other backends).
+    fn pipe_gemm_kq_t128(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        pipes: &mut Vec<Pipe>,
+        q8: usize,
+        sa: usize,
+        out: usize,
+    ) -> Result<Option<usize>> {
+        let p = kernels::inkling::pipe_gemm_kq_xmx_t128(
+            gpu, self.canon, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out],
+        )?;
+        Ok(p.map(|p| push_pipe(pipes, p)))
+    }
+
     /// Push constants matching `pipe_gemv_m`'s pipeline for a batch of `VERIFY_B` tokens.
     fn gemv_m_push(&self) -> Vec<u8> {
         match self.canon {
@@ -336,6 +352,9 @@ struct GlPfLayerPipes {
     mm_ff_gate: usize,
     mm_ff_up: usize,
     mm_ff_down: usize,
+    /// 128-token-tile `gemm_kq_xmx` pipes ([q, k, v, gate, o, ff_gate, ff_up, ff_down]); equal to
+    /// the 64-token ones when the backend has no XMX variant.
+    mm128: [usize; 8],
     op_qk_rope: usize,
     op_attn_pf: usize,
     op_attn_gate_q: usize,
@@ -755,6 +774,16 @@ const PF_MAX_SEGS: usize = 256;
             let mm_ff_gate = lw.wff_gate.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate)?;
             let mm_ff_up = lw.wff_up.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up)?;
             let mm_ff_down = lw.wff_down.pipe_gemm_kq(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y)?;
+            let mm128 = [
+                lw.wq.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_q_raw)?,
+                lw.wk.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_k_raw)?,
+                lw.wv.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_v_raw)?,
+                lw.wgate.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_gate)?,
+                lw.wo.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y)?,
+                lw.wff_gate.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_gate)?,
+                lw.wff_up.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_ff_up)?,
+                lw.wff_down.pipe_gemm_kq_t128(gpu, &keep, &mut pipes, i_pf_q8, i_pf_sa, i_pf_y)?,
+            ];
 
             let op_qk_rope = push_pipe(
                 &mut pipes,
@@ -808,6 +837,16 @@ const PF_MAX_SEGS: usize = 256;
                 v_q, v_k, v_v, v_gate, v_o, v_ff_gate, v_ff_up, v_ff_down,
                 v_gx: [v_q_gx, v_k_gx, v_v_gx, v_gate_gx, v_o_gx, v_ff_gate_gx, v_ff_up_gx, v_ff_down_gx],
                 mm_q, mm_k, mm_v, mm_gate, mm_o, mm_ff_gate, mm_ff_up, mm_ff_down,
+                mm128: [
+                    mm128[0].unwrap_or(mm_q),
+                    mm128[1].unwrap_or(mm_k),
+                    mm128[2].unwrap_or(mm_v),
+                    mm128[3].unwrap_or(mm_gate),
+                    mm128[4].unwrap_or(mm_o),
+                    mm128[5].unwrap_or(mm_ff_gate),
+                    mm128[6].unwrap_or(mm_ff_up),
+                    mm128[7].unwrap_or(mm_ff_down),
+                ],
                 op_qk_rope, op_attn_pf, op_attn_gate_q, op_post_attn, op_swiglu_q, op_post_ffn,
                 pool_idx: pool_indices[l],
                 is_swa,
@@ -1537,12 +1576,14 @@ const PF_MAX_SEGS: usize = 256;
             self.write_pf_frame(gpu, self.pos, chunk as u32)?;
 
             let m = chunk as u32;
-            let gy_m = m.div_ceil(64);
             // Token-tile-major grid: the token tiles of one 64-row weight tile launch consecutively
             // and reuse it from L2. At prefill chunk sizes (up to 256 tokens = 4 token tiles) the
             // default row-major grid streams every weight row once per token tile.
             let swap_grid = m > 64
                 && std::env::var("LUNATIC_GLIMMER_PF_SWAP").map(|v| v != "0").unwrap_or(true);
+            // 128-token XMX tile above 64 tokens (halves the weight/param loads per output).
+            let t128_on = m > 64
+                && std::env::var("LUNATIC_GLIMMER_PF_T128").map(|v| v != "0").unwrap_or(true);
             let pc_g = |rows: usize, k: usize| {
                 bytemuck::bytes_of(&PcGemm {
                     n_rows: rows as u32,
@@ -1551,11 +1592,6 @@ const PF_MAX_SEGS: usize = 256;
                     pad: u32::from(swap_grid),
                 })
                 .to_vec()
-            };
-            let mm = |pipe: usize, rows: usize, k: usize, bar: bool| -> GlStep {
-                let n = (rows as u32).div_ceil(64);
-                let (gx, gy) = if swap_grid { (gy_m, n) } else { (n, gy_m) };
-                GlStep(pipe, pc_g(rows, k), gx, gy, bar)
             };
 
             let mut steps: Vec<GlStep> = Vec::with_capacity(self.pf_layers.len() * 14 + 6);
@@ -1567,10 +1603,18 @@ const PF_MAX_SEGS: usize = 256;
 
             for pl in &self.pf_layers {
                 let kv_len = if pl.is_swa { self.swa_ring_len } else { self.ctx };
-                steps.push(mm(pl.mm_q, q_dim, h, true));
-                steps.push(mm(pl.mm_k, kv_dim, h, false));
-                steps.push(mm(pl.mm_v, kv_dim, h, false));
-                steps.push(mm(pl.mm_gate, q_dim, h, false));
+                let use128 = t128_on && pl.mm128[0] != pl.mm_q;
+                let tile = if use128 { 128u32 } else { 64u32 };
+                let gy_m = m.div_ceil(tile);
+                let mm = |p64: usize, p128: usize, rows: usize, k: usize, bar: bool| -> GlStep {
+                    let n = (rows as u32).div_ceil(64);
+                    let (gx, gy) = if swap_grid { (gy_m, n) } else { (n, gy_m) };
+                    GlStep(if use128 { p128 } else { p64 }, pc_g(rows, k), gx, gy, bar)
+                };
+                steps.push(mm(pl.mm_q, pl.mm128[0], q_dim, h, true));
+                steps.push(mm(pl.mm_k, pl.mm128[1], kv_dim, h, false));
+                steps.push(mm(pl.mm_v, pl.mm128[2], kv_dim, h, false));
+                steps.push(mm(pl.mm_gate, pl.mm128[3], q_dim, h, false));
 
                 let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
                 steps.push(GlStep(
@@ -1586,14 +1630,14 @@ const PF_MAX_SEGS: usize = 256;
                 steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), m.div_ceil(self.attn_bq), nh as u32, true));
                 steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, true));
 
-                steps.push(mm(pl.mm_o, h, q_dim, true));
+                steps.push(mm(pl.mm_o, pl.mm128[4], h, q_dim, true));
                 steps.push(GlStep(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, true));
 
-                steps.push(mm(pl.mm_ff_gate, n_ff, h, true));
-                steps.push(mm(pl.mm_ff_up, n_ff, h, false));
+                steps.push(mm(pl.mm_ff_gate, pl.mm128[5], n_ff, h, true));
+                steps.push(mm(pl.mm_ff_up, pl.mm128[6], n_ff, h, false));
                 steps.push(GlStep(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, 0, 0.0, 0.0), (n_ff / 256) as u32, m, true));
 
-                steps.push(mm(pl.mm_ff_down, h, n_ff, true));
+                steps.push(mm(pl.mm_ff_down, pl.mm128[7], h, n_ff, true));
                 steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, true));
             }
 
@@ -1687,9 +1731,10 @@ const PF_MAX_SEGS: usize = 256;
         let n_taps = self.target_layers.len().max(1);
 
         let m = sub_n as u32;
-        let gy_m = m.div_ceil(64);
         let swap_grid = m > 64
             && std::env::var("LUNATIC_GLIMMER_PF_SWAP").map(|v| v != "0").unwrap_or(true);
+        let t128_on = m > 64
+            && std::env::var("LUNATIC_GLIMMER_PF_T128").map(|v| v != "0").unwrap_or(true);
         let pc_g = |rows: usize, k: usize| {
             bytemuck::bytes_of(&PcGemm {
                 n_rows: rows as u32,
@@ -1700,11 +1745,6 @@ const PF_MAX_SEGS: usize = 256;
             .to_vec()
         };
         struct GlStep3(usize, Vec<u8>, u32, u32, u32, bool);
-        let mm = |pipe: usize, rows: usize, k: usize, bar: bool| -> GlStep3 {
-            let n = (rows as u32).div_ceil(64);
-            let (gx, gy) = if swap_grid { (gy_m, n) } else { (n, gy_m) };
-            GlStep3(pipe, pc_g(rows, k), gx, gy, 1, bar)
-        };
 
         let mut steps: Vec<GlStep3> = Vec::with_capacity(self.pf_layers.len() * 14 + 2);
         steps.push(GlStep3(
@@ -1716,10 +1756,17 @@ const PF_MAX_SEGS: usize = 256;
         let n_layers = self.pf_layers.len();
         for (li, pl) in self.pf_layers.iter().enumerate() {
             let kv_len = if pl.is_swa { self.swa_ring_len } else { self.ctx };
-            steps.push(mm(pl.mm_q, q_dim, h, true));
-            steps.push(mm(pl.mm_k, kv_dim, h, false));
-            steps.push(mm(pl.mm_v, kv_dim, h, false));
-            steps.push(mm(pl.mm_gate, q_dim, h, false));
+            let use128 = t128_on && pl.mm128[0] != pl.mm_q;
+            let gy_m = m.div_ceil(if use128 { 128u32 } else { 64u32 });
+            let mm = |p64: usize, p128: usize, rows: usize, k: usize, bar: bool| -> GlStep3 {
+                let n = (rows as u32).div_ceil(64);
+                let (gx, gy) = if swap_grid { (gy_m, n) } else { (n, gy_m) };
+                GlStep3(if use128 { p128 } else { p64 }, pc_g(rows, k), gx, gy, 1, bar)
+            };
+            steps.push(mm(pl.mm_q, pl.mm128[0], q_dim, h, true));
+            steps.push(mm(pl.mm_k, pl.mm128[1], kv_dim, h, false));
+            steps.push(mm(pl.mm_v, pl.mm128[2], kv_dim, h, false));
+            steps.push(mm(pl.mm_gate, pl.mm128[3], q_dim, h, false));
 
             let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
             steps.push(GlStep3(
@@ -1742,14 +1789,14 @@ const PF_MAX_SEGS: usize = 256;
             ));
             steps.push(GlStep3(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, 1, true));
 
-            steps.push(mm(pl.mm_o, h, q_dim, true));
+            steps.push(mm(pl.mm_o, pl.mm128[4], h, q_dim, true));
             steps.push(GlStep3(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, 1, true));
 
-            steps.push(mm(pl.mm_ff_gate, n_ff, h, true));
-            steps.push(mm(pl.mm_ff_up, n_ff, h, false));
+            steps.push(mm(pl.mm_ff_gate, pl.mm128[5], n_ff, h, true));
+            steps.push(mm(pl.mm_ff_up, pl.mm128[6], n_ff, h, false));
             steps.push(GlStep3(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, 0, 0.0, 0.0), (n_ff / 256) as u32, m, 1, true));
 
-            steps.push(mm(pl.mm_ff_down, h, n_ff, true));
+            steps.push(mm(pl.mm_ff_down, pl.mm128[7], h, n_ff, true));
             let last_asum = if li + 1 == n_layers { u32::from(self.all_q4k) } else { 0 };
             steps.push(GlStep3(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, last_asum, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, 1, true));
         }

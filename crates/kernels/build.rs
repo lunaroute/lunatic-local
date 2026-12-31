@@ -64,6 +64,7 @@ fn main() {
         ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
         ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("gemm_kq_xmx", "t128", &["-DXMX_T128=1"]),
         ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
         ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
         ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),

@@ -425,3 +425,77 @@ fn qwen4_mm_f16_swap_bench() {
         eprintln!("qwen4_mm F16 {m:5}x{k:5}x{n:3} {bm}x{bn}: row {:.2} ms | swap {:.2} ms | {:.2}x", s0*1e3, s1*1e3, s0/s1);
     }
 }
+
+/// Wider token tile A/B on `gemm_kq_xmx` Q4_K: 64 rows x 64 tokens (WG 128) vs the
+/// `-DXMX_T128=1` variant (64 rows x 128 tokens, WG 256 = 4 row x 4 token SIMD16 subgroups).
+/// Both run the token-tile-major grid (`swap = 1`, the production prefill path). Outputs must be
+/// bit-identical (the per-k32 int32 mma sums and the f32 scale fma order are unchanged).
+#[test]
+#[ignore]
+fn gemm_kq_xmx_q4k_t128_bench() {
+    use kernels::inkling::GEMM_KQ_XMX_T128_SPV;
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coop_mat_i8_xmx {
+        eprintln!("skipping: no Intel XMX int8 cooperative matrix (8x16x32 S8->S32)");
+        return;
+    }
+    let iters = 5u32;
+    for &(m, k, n) in &[
+        (4096usize, 6656usize, 96usize),
+        (4096, 6656, 256),
+        (19968, 6656, 256),
+        (6656, 19968, 256),
+        (19968, 6656, 512),
+        (4096, 6656, 768),
+        (19968, 6656, 1024),
+    ] {
+        let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+        let (codes, params) = q4k_rows(m, k);
+        let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bc, &codes).unwrap();
+        let bp = gpu.alloc((params.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bp, &params).unwrap();
+        let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let ba = gpu.alloc((n * k) as u64).unwrap();
+        let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+        let by = gpu.alloc((n * m * 4) as u64).unwrap();
+        let dummy = gpu.alloc(16).unwrap();
+        let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+        let px = pipe_gemm_kq(&gpu, quant::Canonical::Q4K, &bc, &bp, &ba, &bs, &by).unwrap();
+        let px128 = gpu
+            .new_pipe_sg(GEMM_KQ_XMX_T128_SPV, &[&bc, &bp, &ba, &bs, &by], 16, 256, &[(0, 5), (1, 128), (2, 16)], Some(16))
+            .unwrap();
+        let nx = (m as u32).div_ceil(64);
+        let pc = |n_tok: u32| PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok, pad: 1 };
+        let mut time = |p: &vk::Pipe, nt: u32| -> (f64, Vec<f32>) {
+            let pc = pc(n as u32);
+            let cmd = gpu.record_items(&[Item::Dispatch3(p, bytemuck::bytes_of(&pc), nt, nx, 1, true)]).unwrap();
+            for _ in 0..2 { gpu.submit_recorded(&cmd).unwrap(); }
+            let t = Instant::now();
+            for _ in 0..iters { gpu.submit_recorded(&cmd).unwrap(); }
+            let secs = t.elapsed().as_secs_f64() / iters as f64;
+            let mut out = vec![0f32; n * m];
+            gpu.submit_recorded(&cmd).unwrap();
+            gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut out)).unwrap();
+            (secs, out)
+        };
+        // Two alternating rounds: the GPU power profile drifts, so compare paired samples.
+        let (s64a, a) = time(&px, (n as u32).div_ceil(64));
+        let (s128a, b) = time(&px128, (n as u32).div_ceil(128));
+        let (s128b, _) = time(&px128, (n as u32).div_ceil(128));
+        let (s64b, a2) = time(&px, (n as u32).div_ceil(64));
+        assert!(a == b && a == a2, "t128 output differs from t64 at m={m} k={k} n={n}");
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        let r64 = (s64a + s64b) / 2.0;
+        let r128 = (s128a + s128b) / 2.0;
+        eprintln!(
+            "Q4_K {m:5}x{k:5}x{n:4}: t64 {:.2} ms ({:.2} TF/s; {:.2}/{:.2}) | t128 {:.2} ms ({:.2} TF/s; {:.2}/{:.2}) | {:.2}x",
+            r64 * 1e3, flops / r64 / 1e12, s64a * 1e3, s64b * 1e3,
+            r128 * 1e3, flops / r128 / 1e12, s128a * 1e3, s128b * 1e3, r64 / r128
+        );
+    }
+}

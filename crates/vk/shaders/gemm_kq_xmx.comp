@@ -20,7 +20,20 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
+// Default tile: 64 rows x 64 tokens, WG 128 = 8 SIMD16 subgroups (4 rows x 2 tokens).
+// `-DXMX_T128=1` builds the 128-token variant (WG 256 = 4 rows x 4 token subgroups); each
+// subgroup still covers 16 rows x 32 tokens with the same 32 f32 accumulators per thread, but
+// one 64-row weight tile now serves 128 tokens so the global weight/param loads halve per
+// output and the shared `sh_a`/`sh_sa`/`sh_asum2` tiles double.
+#ifdef XMX_T128
+const uint NTS = 4u; // token subgroups along N (32 tokens each)
+layout(local_size_x = 256) in;
+#else
+const uint NTS = 2u;
 layout(local_size_x = 128) in;
+#endif
+const uint WG = 64u * NTS; // threads: 4 row subgroups x NTS token subgroups x 16 lanes
+const uint TB = 32u * NTS; // tokens per tile / per shared buffer
 layout(constant_id = 0) const uint FORMAT = 0u; // 0 = Q8_0, 8 = IQ4_XS, 5 = Q4_K, 6 = Q5_K
 layout(constant_id = 1) const uint CB = 32u;
 layout(constant_id = 2) const uint PB = 2u;
@@ -41,12 +54,12 @@ layout(push_constant) uniform PC {
 } pc;
 
 // Two ping-pong buffers per stage: stratum `cb = k32 & 1`.
-shared uint  sh_w[128u * 8u];
-shared uint  sh_a[128u * 8u];
+shared uint  sh_w[2u * 512u];           // 64 rows x 8 uints per buffer
+shared uint  sh_a[2u * TB * 8u];        // TB tokens x 8 uints per buffer
 shared float sh_dw[128u];
 shared float sh_dmin[128u]; // Q4_K/Q5_K additive min term (`-dmin*mn`)
-shared float sh_sa[128u];
-shared float sh_asum2[256u]; // per token (2 lanes x 16 int8) sum of the int8 activations
+shared float sh_sa[2u * TB];
+shared float sh_asum2[2u * TB * 2u]; // per token (2 lanes x 16 int8) sum of the int8 activations
 shared int   pair_tab[256];
 
 uint p8(uint off) { return (p.params[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
@@ -154,51 +167,60 @@ ALoad load_a(uint m_load, uint k32, uint lh, bool m_ok, uint n_q8) {
     return r;
 }
 
-void stage_shared(uint cb, uint lr, uint lh, WLoad w, ALoad a) {
-    uint wo = cb * 512u + lr * 8u + lh * 4u;
-    sh_w[wo + 0u] = w.wv.x;
-    sh_w[wo + 1u] = w.wv.y;
-    sh_w[wo + 2u] = w.wv.z;
-    sh_w[wo + 3u] = w.wv.w;
-    sh_a[wo + 0u] = a.av.x;
-    sh_a[wo + 1u] = a.av.y;
-    sh_a[wo + 2u] = a.av.z;
-    sh_a[wo + 3u] = a.av.w;
-    if (lh == 0u) {
-        sh_dw[cb * 64u + lr] = w.dw;
-        sh_dmin[cb * 64u + lr] = w.dmin;
-        sh_sa[cb * 64u + lr] = a.sa;
+// `wr`/`wlh`: weight row 0..63 and its 4-uint half (only threads with `wr < 64`);
+// `tr`/`alh`: activation token 0..TB-1 and its half.
+void stage_shared(uint cb, uint wr, uint wlh, WLoad w, bool w_act, uint tr, uint alh, ALoad a) {
+    if (w_act) {
+        uint wo = cb * 512u + wr * 8u + wlh * 4u;
+        sh_w[wo + 0u] = w.wv.x;
+        sh_w[wo + 1u] = w.wv.y;
+        sh_w[wo + 2u] = w.wv.z;
+        sh_w[wo + 3u] = w.wv.w;
+        if (wlh == 0u) {
+            sh_dw[cb * 64u + wr] = w.dw;
+            sh_dmin[cb * 64u + wr] = w.dmin;
+        }
+    }
+    uint ao = cb * (TB * 8u) + tr * 8u + alh * 4u;
+    sh_a[ao + 0u] = a.av.x;
+    sh_a[ao + 1u] = a.av.y;
+    sh_a[ao + 2u] = a.av.z;
+    sh_a[ao + 3u] = a.av.w;
+    if (alh == 0u) {
+        sh_sa[cb * TB + tr] = a.sa;
     }
     if (FORMAT == 5u || FORMAT == 6u) {
-        sh_asum2[cb * 128u + lr * 2u + lh] = a.asum;
+        sh_asum2[cb * (TB * 2u) + tr * 2u + alh] = a.asum;
     }
 }
 
 void main() {
     uint t = gl_LocalInvocationIndex;
-    uint sg = gl_SubgroupID;             // 0..7 (SIMD16)
+    uint sg = gl_SubgroupID;             // 0..(4*NTS-1) (SIMD16)
     uint lane = gl_SubgroupInvocationID; // 0..15
-    uint sm = sg >> 1u;                  // 0..3 -> rows [sm*16, +16)
-    uint sn = sg & 1u;                   // 0..1 -> tokens [sn*32, +32)
-    uint lr = t >> 1u;                   // 0..63 staged row / token
+    uint sm = sg / NTS;                  // 0..3 -> rows [sm*16, +16)
+    uint sn = sg % NTS;                  // 0..NTS-1 -> tokens [sn*32, +32)
     uint lh = t & 1u;                    // 0/1 -> uints [0..4) / [4..8) of the 32-int8 row
+    uint tr = t >> 1u;                   // staged token row 0..TB-1 (= WG / 2)
+    uint wr = tr;                        // staged weight row 0..63 (threads with wr < 64)
+    bool w_act = wr < 64u;
 
     uint row0 = (pc.swap != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x) * 64u;
-    uint tok0 = (pc.swap != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y) * 64u;
+    uint tok0 = (pc.swap != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y) * TB;
     uint n_rows = pc.n_rows;
     uint n_tok = pc.n_tok;
     uint n_q8 = pc.n_blocks * 8u;
 
     if (FORMAT == 8u) {
-        for (uint i = t; i < 256u; i += 128u) {
+        for (uint i = t; i < 256u; i += WG) {
             pair_tab[i] = int((uint(IQ4NL[i & 15u]) & 0xFFu) | ((uint(IQ4NL[i >> 4u]) & 0xFFu) << 8u));
         }
         barrier();
     }
 
-    uint r_load = row0 + lr;
-    uint m_load = tok0 + lr;
-    bool r_ok = r_load < n_rows;
+    uint r_load = row0 + wr;
+    uint m_load = tok0 + tr;
+    bool r_ok = w_act && r_load < n_rows;
     bool m_ok = m_load < n_tok;
 
     uint w_r0 = sm * 16u;
@@ -211,7 +233,7 @@ void main() {
     for (uint e = 0u; e < 8u; ++e) { a00[e] = 0.0; a01[e] = 0.0; a10[e] = 0.0; a11[e] = 0.0; }
 
     // Prologue: stage k32 = 0 into buffer 0.
-    stage_shared(0u, lr, lh, load_w(r_load, 0u, 0u, lh, r_ok), load_a(m_load, 0u, lh, m_ok, n_q8));
+    stage_shared(0u, wr, lh, load_w(r_load, 0u, 0u, lh, r_ok), w_act, tr, lh, load_a(m_load, 0u, lh, m_ok, n_q8));
     barrier();
 
     for (uint k32 = 0u; k32 < n_q8; ++k32) {
@@ -226,15 +248,18 @@ void main() {
 
         uint cb = k32 & 1u;
         uint woff = cb * 512u;
-        uint soff = cb * 64u;
+        uint aoff = cb * (TB * 8u);
+        uint soff = cb * TB;
+        uint doff = cb * 64u;
+        uint asoff = cb * (TB * 2u);
 
         // ---- one XMX instruction per (row tile, token tile) ----
         coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> ma0, ma1;
         coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mb0, mb1;
         coopMatLoad(ma0, sh_w, woff + w_r0 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(ma1, sh_w, woff + w_r1 * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(mb0, sh_a, woff + a_c0 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(mb1, sh_a, woff + a_c1 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mb0, sh_a, aoff + a_c0 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mb1, sh_a, aoff + a_c1 * 8u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
         coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s00 =
             coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0);
         coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> s01 =
@@ -250,18 +275,18 @@ void main() {
 
         float sa0 = sh_sa[soff + a_c0 + lane];
         float sa1 = sh_sa[soff + a_c1 + lane];
-        float as0 = kq ? (sh_asum2[cb * 128u + (a_c0 + lane) * 2u] + sh_asum2[cb * 128u + (a_c0 + lane) * 2u + 1u]) : 0.0;
-        float as1 = kq ? (sh_asum2[cb * 128u + (a_c1 + lane) * 2u] + sh_asum2[cb * 128u + (a_c1 + lane) * 2u + 1u]) : 0.0;
+        float as0 = kq ? (sh_asum2[asoff + (a_c0 + lane) * 2u] + sh_asum2[asoff + (a_c0 + lane) * 2u + 1u]) : 0.0;
+        float as1 = kq ? (sh_asum2[asoff + (a_c1 + lane) * 2u] + sh_asum2[asoff + (a_c1 + lane) * 2u + 1u]) : 0.0;
         for (uint e = 0u; e < 8u; ++e) {
-            float sw0 = sh_dw[soff + w_r0 + e];
-            float sw1 = sh_dw[soff + w_r1 + e];
+            float sw0 = sh_dw[doff + w_r0 + e];
+            float sw1 = sh_dw[doff + w_r1 + e];
             a00[e] = fma(float(s00[e]), sw0 * sa0, a00[e]);
             a01[e] = fma(float(s01[e]), sw0 * sa1, a01[e]);
             a10[e] = fma(float(s10[e]), sw1 * sa0, a10[e]);
             a11[e] = fma(float(s11[e]), sw1 * sa1, a11[e]);
             if (kq) {
-                float sm0 = sh_dmin[soff + w_r0 + e];
-                float sm1 = sh_dmin[soff + w_r1 + e];
+                float sm0 = sh_dmin[doff + w_r0 + e];
+                float sm1 = sh_dmin[doff + w_r1 + e];
                 a00[e] = fma(sm0, sa0 * as0, a00[e]);
                 a01[e] = fma(sm0, sa1 * as1, a01[e]);
                 a10[e] = fma(sm1, sa0 * as0, a10[e]);
@@ -270,7 +295,7 @@ void main() {
         }
 
         if (nxt < n_q8) {
-            stage_shared(nxt & 1u, lr, lh, wn, an);
+            stage_shared(nxt & 1u, wr, lh, wn, w_act, tr, lh, an);
             barrier();
         }
     }

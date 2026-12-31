@@ -14,6 +14,7 @@ pub const GEMM_Q8_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ge
 pub const GEMM_KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq.spv"));
 pub const GEMM_KQ_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_wmma.spv"));
 pub const GEMM_KQ_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx.spv"));
+pub const GEMM_KQ_XMX_T128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx_t128.spv"));
 pub const GEMM_NVFP4_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe.spv"));
 pub const GEMM_NVFP4_MOE_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_nvfp4_moe_wmma.spv"));
 pub const GEMM_MISC_MOE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_misc_moe.spv"));
@@ -352,6 +353,39 @@ pub fn pipe_gemm_kq(
     } else {
         gpu.new_pipe(GEMM_KQ_SPV, &[codes, params, q8, sa, out], 16, 256, &[(0, fmt), (1, cb), (2, pb)])
     }
+}
+
+/// 128-token-tile variant of the Intel XMX `gemm_kq_xmx` pipeline (`-DXMX_T128=1`, WG 256 = 4
+/// row x 4 token SIMD16 subgroups, 64 rows x 128 tokens per workgroup). Returns `None` unless
+/// the GPU and quantization take the XMX int8 path (`pipe_gemm_kq` selects it there).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_gemm_kq_xmx_t128(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Option<Pipe>> {
+    let (fmt, cb, pb) = match canon {
+        quant::Canonical::Q4K => (5u32, 128u32, 16u32),
+        quant::Canonical::Q5K => (6, 160, 16),
+        quant::Canonical::Q8 => (0, 32, 2),
+        quant::Canonical::Iq4Xs => (8, 128, 8),
+        _ => return Ok(None),
+    };
+    if !gpu.coop_mat_i8_xmx {
+        return Ok(None);
+    }
+    Ok(Some(gpu.new_pipe_sg(
+        GEMM_KQ_XMX_T128_SPV,
+        &[codes, params, q8, sa, out],
+        16,
+        256,
+        &[(0, fmt), (1, cb), (2, pb)],
+        Some(16),
+    )?))
 }
 
 #[allow(clippy::too_many_arguments)]
