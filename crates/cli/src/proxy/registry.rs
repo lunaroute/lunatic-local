@@ -628,6 +628,15 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                 trained_ctx,
             }));
         }
+        if model::nemotron_decision_hf::is_nemotron_decision_hf_dir(path) {
+            let sum = model::nemotron_decision_hf::summarize_nemotron_decision_hf(path)
+                .with_context(|| format!("{field}: inspect Nemotron-3.5-Decision HF dir {}", path.display()))?;
+            return Ok(Facts::Decision {
+                trained_ctx: sum.ctx_len,
+                supports_vision: false,
+                supports_locate: false,
+            });
+        }
         if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(path) {
             let cfg_val = std::fs::read_to_string(path.join("config.json"))
                 .ok()
@@ -1899,5 +1908,27 @@ groups:
             let surfaces = reg.entries[id].cold["surfaces"].as_array().unwrap();
             assert_eq!(surfaces, &vec![serde_json::json!("decisions"), serde_json::json!("systemone")]);
         }
+
+        // Nemotron-3.5-Decision HF safetensors directory resolves cold as Decision
+        let nd_hf = dir.path().join("nemotron-decision-hf");
+        std::fs::create_dir_all(&nd_hf).unwrap();
+        std::fs::write(
+            nd_hf.join("config.json"),
+            r#"{"architectures":["NemotronForDecision"],"model_type":"ministral3","is_causal":false,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"max_position_embeddings":262144,"model_max_length":131072}"#,
+        )
+        .unwrap();
+        std::fs::write(nd_hf.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(nd_hf.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+        let yaml_nd = format!(
+            "models:\n  nd_hf: {{path: {}, args: [\"--quant\", \"q4_1\"]}}\ngroups:\n  g: {{models: [nd_hf]}}\n",
+            nd_hf.display()
+        );
+        let reg_nd = inspect_yaml(dir.path(), &yaml_nd, host(true, &[], None)).unwrap();
+        assert_eq!(
+            reg_nd.entries["nd_hf"].cold["surfaces"],
+            serde_json::json!(["decisions", "systemone"])
+        );
+        assert_eq!(reg_nd.entries["nd_hf"].cold["vision"], false);
+        assert_eq!(reg_nd.entries["nd_hf"].cold["capabilities"]["locate"]["supported"], false);
     }
 }

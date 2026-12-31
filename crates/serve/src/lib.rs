@@ -1870,6 +1870,85 @@ impl Engine {
                 );
             }
         }
+        if model::nemotron_decision_hf::is_nemotron_decision_hf_dir(model) {
+            anyhow::ensure!(tp_size == 1, "Nemotron-3.5-Decision supports single GPU only (got --tp {tp_size})");
+            anyhow::ensure!(
+                draft_path.is_none() && mmproj_path.is_none(),
+                "Nemotron-3.5-Decision is a text-only decision model (no drafter or mmproj)"
+            );
+            let quant = if bf16 {
+                model::nemotron_decision_hf::NemotronDecisionQuant::Bf16
+            } else {
+                model::nemotron_decision_hf::NemotronDecisionQuant::from_env()?
+            };
+            let page_align = if cfg!(target_os = "macos") { 16_384 } else { 4096 };
+            let cache = model::nemotron_decision_hf::ensure_nemotron_decision_hf_cache(model, quant, page_align)?;
+            let g = gguf::Gguf::open(&cache.gguf_path)?;
+            let sc = sidecar::Sidecar::open(&cache.qsc_path)?;
+            let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+            let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
+            let mut label_token_ids = Vec::with_capacity(cfg.labels.len());
+            for lbl in &cfg.labels {
+                let ids = tok.encode_no_special(lbl)?;
+                if ids.len() != 1 {
+                    bail!("Nemotron-3.5-Decision label {lbl:?} tokenized to {} tokens (expected 1)", ids.len());
+                }
+                label_token_ids.push(ids[0]);
+            }
+            let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+
+            #[cfg(feature = "cuda")]
+            if !force_vulkan && cuda::cuda_available() {
+                let nd = cuda::NemotronDecisionCuda::open_default(
+                    &g,
+                    &sc,
+                    label_token_ids,
+                    first_cuda_device_ordinal(devices_spec),
+                )?;
+                let max_model_len = (ctx as usize).min(nd.cfg.ctx_len as usize) as u32;
+                return Ok(Self {
+                    backend: Backend::Cuda {
+                        graph: CudaGraph::NemotronDecision(Box::new(nd)),
+                        vision: None,
+                    },
+                    tok,
+                    model_name,
+                    max_model_len,
+                    extra_stops: Vec::new(),
+                });
+            }
+
+            #[cfg(feature = "vulkan")]
+            {
+                let gpu = vk::Gpu::new()?;
+                let label_weights_f32 =
+                    model::nemotron_decision_gpu::read_decision_output_rows(&g, &cfg, &label_token_ids)?;
+                let nd_gpu = model::nemotron_decision_gpu::NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+                let max_model_len = (ctx as usize).min(cfg.ctx_len as usize) as u32;
+                return Ok(Self {
+                    backend: Backend::Vulkan {
+                        graph: ModelGraph::NemotronDecision {
+                            engine: Box::new(nd_gpu),
+                            label_token_ids,
+                            label_weights_f32,
+                        },
+                        vision: None,
+                        gpu,
+                        sc: Some(sc),
+                        g: Some(g),
+                    },
+                    tok,
+                    model_name,
+                    max_model_len,
+                    extra_stops: Vec::new(),
+                });
+            }
+
+            #[allow(unreachable_code)]
+            {
+                bail!("Nemotron-3.5-Decision requires Apple Silicon Metal, Linux Vulkan, or NVIDIA CUDA");
+            }
+        }
         if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(model) {
             #[cfg(feature = "vulkan")]
             {

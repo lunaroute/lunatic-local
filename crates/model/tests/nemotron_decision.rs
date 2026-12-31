@@ -527,3 +527,428 @@ fn nemotron_decision_real_8b_gpu_vs_cpu_parity() -> Result<()> {
     assert!(cos > 0.999 && mad < 5e-2, "real 8B Q8_0 parity exceeded threshold: cos={cos:.6} mad={mad:.6}");
     Ok(())
 }
+
+#[test]
+fn nemotron_decision_hf_bf16_and_nvfp4_fp8_import_rope_perm_and_gpu_parity() -> Result<()> {
+    use half::bf16;
+    use model::nemotron_decision_hf::{
+        ensure_nemotron_decision_hf_cache, is_nemotron_decision_hf_dir,
+        summarize_nemotron_decision_hf, NemotronDecisionQuant,
+    };
+    use serde_json::json;
+
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+
+    fn det_f32(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+    fn write_st(path: &Path, items: Vec<(String, &str, Vec<usize>, Vec<u8>)>) -> Result<()> {
+        let mut hdr = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in items {
+            let start = data.len();
+            data.extend_from_slice(&bytes);
+            hdr.insert(name, json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, data.len()] }));
+        }
+        let hb = serde_json::to_vec(&serde_json::Value::Object(hdr))?;
+        let mut out = Vec::with_capacity(8 + hb.len() + data.len());
+        out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&data);
+        std::fs::write(path, out)?;
+        Ok(())
+    }
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+        let bits: Vec<u16> = v.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+        bytemuck::cast_slice(&bits).to_vec()
+    }
+    fn fp8_e4m3_to_f32(b: u8) -> f32 {
+        let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (b >> 3) & 0x0F;
+        let mant = b & 0x07;
+        if exp == 0 {
+            sign * (mant as f32) / 512.0
+        } else if exp == 15 && mant == 7 {
+            0.0
+        } else {
+            sign * (1.0 + (mant as f32) * 0.125) * (2.0f32).powi(exp as i32 - 7)
+        }
+    }
+    const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+
+    // Independent HF rotate_half F32 reference for 2-layer Ministral-3 bidirectional model
+    let hf_eval = |emb: &[f32],
+                   lm_head: &[f32],
+                   out_norm: &[f32],
+                   layers: &[(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)],
+                   cfg: &NemotronDecisionConfig,
+                   ids: &[u32],
+                   pos: &[u32],
+                   segs: &[DecisionSegment],
+                   ros: &[u32]|
+     -> Vec<Vec<f32>> {
+        let e = cfg.n_embd as usize;
+        let nh = cfg.n_head as usize;
+        let nkv = cfg.n_kv as usize;
+        let hd = cfg.head_dim as usize;
+        let n_ff = cfg.n_ff as usize;
+        let n_tok = ids.len();
+        let (inv_f, af) = model::nemotron_decision::yarn_inv_freqs(cfg);
+        let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let ss: f32 = x.iter().map(|&v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0 / (ss + cfg.rms_eps).sqrt();
+            x.iter().zip(w).map(|(&a, &b)| a * inv * b).collect()
+        };
+        let mm = |x: &[f32], w: &[f32], rows: usize, k: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; n_tok * rows];
+            for t in 0..n_tok {
+                for r in 0..rows {
+                    let mut s = 0.0f64;
+                    for j in 0..k {
+                        s += x[t * k + j] as f64 * w[r * k + j] as f64;
+                    }
+                    out[t * rows + r] = s as f32;
+                }
+            }
+            out
+        };
+        let rope_half = |buf: &mut [f32], n_h: usize| {
+            let half = hd / 2;
+            for (t, &p) in pos.iter().enumerate() {
+                for h in 0..n_h {
+                    let sl = &mut buf[(t * n_h + h) * hd..(t * n_h + h + 1) * hd];
+                    for k in 0..half {
+                        let ang = p as f32 * inv_f[k];
+                        let c = ang.cos() * af;
+                        let s = ang.sin() * af;
+                        let x0 = sl[k];
+                        let x1 = sl[half + k];
+                        sl[k] = x0 * c - x1 * s;
+                        sl[half + k] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        };
+
+        let mut h = Vec::with_capacity(n_tok * e);
+        for &id in ids {
+            h.extend_from_slice(&emb[id as usize * e..(id as usize + 1) * e]);
+        }
+        for (an, fnw, wq, wk, wv, wo, wg, wu, wd) in layers {
+            let mut xn = vec![0.0f32; n_tok * e];
+            for t in 0..n_tok {
+                xn[t * e..(t + 1) * e].copy_from_slice(&rms(&h[t * e..(t + 1) * e], an));
+            }
+            let mut q = mm(&xn, wq, nh * hd, e);
+            let mut k = mm(&xn, wk, nkv * hd, e);
+            let v = mm(&xn, wv, nkv * hd, e);
+            rope_half(&mut q, nh);
+            rope_half(&mut k, nkv);
+            for (t, &p) in pos.iter().enumerate() {
+                let l4 = model::nemotron_decision::llama4_q_scale(p, cfg.attn_temp_scale, cfg.rope_orig_ctx);
+                for x in &mut q[t * nh * hd..(t + 1) * nh * hd] {
+                    *x *= l4;
+                }
+            }
+            let gqa = nh / nkv;
+            let sc = (hd as f32).sqrt().recip();
+            let mut aout = vec![0.0f32; n_tok * nh * hd];
+            for seg in segs {
+                let spans = [(seg.k0_start as usize, seg.k0_end as usize), (seg.k1_start as usize, seg.k1_end as usize)];
+                for qi in seg.q_start as usize..seg.q_end as usize {
+                    for hi in 0..nh {
+                        let kh = hi / gqa;
+                        let qv = &q[(qi * nh + hi) * hd..(qi * nh + hi + 1) * hd];
+                        let mut mx = f32::NEG_INFINITY;
+                        let mut scores = Vec::new();
+                        for &(ks, ke) in &spans {
+                            for ki in ks..ke {
+                                let kv = &k[(ki * nkv + kh) * hd..(ki * nkv + kh + 1) * hd];
+                                let dot: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * sc;
+                                mx = mx.max(dot);
+                                scores.push((ki, dot));
+                            }
+                        }
+                        let mut den = 0.0f32;
+                        let mut acc = vec![0.0f32; hd];
+                        for &(ki, s) in &scores {
+                            let w = (s - mx).exp();
+                            den += w;
+                            let vv = &v[(ki * nkv + kh) * hd..(ki * nkv + kh + 1) * hd];
+                            for j in 0..hd { acc[j] += w * vv[j]; }
+                        }
+                        for j in 0..hd { aout[(qi * nh + hi) * hd + j] = acc[j] / den; }
+                    }
+                }
+            }
+            let ao = mm(&aout, wo, e, nh * hd);
+            for i in 0..n_tok * e { h[i] += ao[i]; }
+            let mut x2 = vec![0.0f32; n_tok * e];
+            for t in 0..n_tok {
+                x2[t * e..(t + 1) * e].copy_from_slice(&rms(&h[t * e..(t + 1) * e], fnw));
+            }
+            let g1 = mm(&x2, wg, n_ff, e);
+            let u1 = mm(&x2, wu, n_ff, e);
+            let mid: Vec<f32> = g1.iter().zip(&u1).map(|(&a, &b)| (a / (1.0 + (-a).exp())) * b).collect();
+            let dn = mm(&mid, wd, e, n_ff);
+            for i in 0..n_tok * e { h[i] += dn[i]; }
+        }
+        let vocab = cfg.vocab_size as usize;
+        ros.iter()
+            .map(|&r| {
+                let rn = rms(&h[r as usize * e..(r as usize + 1) * e], out_norm);
+                (0..vocab)
+                    .map(|vi| rn.iter().zip(&lm_head[vi * e..(vi + 1) * e]).map(|(a, b)| a * b).sum())
+                    .collect()
+            })
+            .collect()
+    };
+
+    let e = 256usize;
+    let n_ff = 512usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+    let vocab = 64usize;
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+
+    let dir = tempfile::tempdir()?;
+    let emb = det_f32(1, vocab * e, 0.25);
+    let lm_head = det_f32(2, vocab * e, 0.2);
+    let out_norm = vec![1.0f32; e];
+    let state_ids = [1u32, 2, 3, 4, 5, 6];
+    let suf0 = [7u32, 8, 9];
+    let suf1 = [10u32, 11, 12, 13];
+    let (ids, pos, segs, ros) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesOwnQuestion, &state_ids, &[&suf0, &suf1]);
+
+    // 1) Synthetic BF16 HF directory: Native (BF16), Q8_0, Q4_1 + cache hit
+    let bf_dir = dir.path().join("nd_hf_bf16");
+    std::fs::create_dir_all(&bf_dir)?;
+    std::fs::write(
+        bf_dir.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "architectures": ["NemotronForDecision"],
+            "model_type": "ministral3",
+            "is_causal": false,
+            "hidden_size": e,
+            "intermediate_size": n_ff,
+            "num_hidden_layers": 2,
+            "num_attention_heads": nh,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": vocab,
+            "max_position_embeddings": 262144,
+            "model_max_length": 131072,
+            "mask_token_id": 10,
+            "state_end_token_id": 11,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "factor": 16.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "llama_4_scaling_beta": 0.1,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 16384,
+                "rope_theta": 5000000.0
+            }
+        }))?,
+    )?;
+    std::fs::write(
+        bf_dir.join("decision.json"),
+        serde_json::to_string_pretty(&json!({
+            "labels": { "choice": ["A", "B", "C", "D"], "score": ["A", "B", "C", "D"], "noul": ["A", "B"] },
+            "temperature": { "choice": 1.25, "score": 0.9, "noul": 1.1 },
+            "readout_token_id": 10,
+            "state_end_token_id": 11
+        }))?,
+    )?;
+    std::fs::write(bf_dir.join("tokenizer.json"), "{}")?;
+
+    let mut bf_layers = Vec::new();
+    let mut bf_items = vec![
+        ("model.embed_tokens.weight".into(), "BF16", vec![vocab, e], bf16_bytes(&emb)),
+        ("lm_head.weight".into(), "BF16", vec![vocab, e], bf16_bytes(&lm_head)),
+        ("model.norm.weight".into(), "BF16", vec![e], bf16_bytes(&out_norm)),
+    ];
+    for il in 0..2usize {
+        let s = 100 + il as u64 * 20;
+        let an = vec![1.0f32; e];
+        let fnw = vec![1.0f32; e];
+        let wq = det_f32(s + 1, q_dim * e, 0.1);
+        let wk = det_f32(s + 2, kv_dim * e, 0.1);
+        let wv = det_f32(s + 3, kv_dim * e, 0.1);
+        let wo = det_f32(s + 4, e * q_dim, 0.1);
+        let wg = det_f32(s + 5, n_ff * e, 0.1);
+        let wu = det_f32(s + 6, n_ff * e, 0.1);
+        let wd = det_f32(s + 7, e * n_ff, 0.1);
+        bf_items.push((format!("model.layers.{il}.input_layernorm.weight"), "BF16", vec![e], bf16_bytes(&an)));
+        bf_items.push((format!("model.layers.{il}.post_attention_layernorm.weight"), "BF16", vec![e], bf16_bytes(&fnw)));
+        bf_items.push((format!("model.layers.{il}.self_attn.q_proj.weight"), "BF16", vec![q_dim, e], bf16_bytes(&wq)));
+        bf_items.push((format!("model.layers.{il}.self_attn.k_proj.weight"), "BF16", vec![kv_dim, e], bf16_bytes(&wk)));
+        bf_items.push((format!("model.layers.{il}.self_attn.v_proj.weight"), "BF16", vec![kv_dim, e], bf16_bytes(&wv)));
+        bf_items.push((format!("model.layers.{il}.self_attn.o_proj.weight"), "BF16", vec![e, q_dim], bf16_bytes(&wo)));
+        bf_items.push((format!("model.layers.{il}.mlp.gate_proj.weight"), "BF16", vec![n_ff, e], bf16_bytes(&wg)));
+        bf_items.push((format!("model.layers.{il}.mlp.up_proj.weight"), "BF16", vec![n_ff, e], bf16_bytes(&wu)));
+        bf_items.push((format!("model.layers.{il}.mlp.down_proj.weight"), "BF16", vec![e, n_ff], bf16_bytes(&wd)));
+        bf_layers.push((an, fnw, wq, wk, wv, wo, wg, wu, wd));
+    }
+    write_st(&bf_dir.join("model.safetensors"), bf_items)?;
+
+    assert!(is_nemotron_decision_hf_dir(&bf_dir));
+    let sum_bf = summarize_nemotron_decision_hf(&bf_dir)?;
+    assert!(!sum_bf.is_nvfp4);
+    assert_eq!(sum_bf.n_layer, 2);
+    assert_eq!(sum_bf.ctx_len, 131_072);
+
+    for qmode in [NemotronDecisionQuant::Native, NemotronDecisionQuant::Q8_0, NemotronDecisionQuant::Q4_1] {
+        let cache = ensure_nemotron_decision_hf_cache(&bf_dir, qmode, 4096)?;
+        let cache2 = ensure_nemotron_decision_hf_cache(&bf_dir, qmode, 4096)?;
+        assert_eq!(cache.qsc_path, cache2.qsc_path);
+        let g = Gguf::open(&cache.gguf_path)?;
+        let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+        assert_eq!(cfg.labels, vec!["A", "B", "C", "D"]);
+        assert!((cfg.temp_choice - 1.25).abs() < 1e-6);
+        assert!((cfg.temp_score - 0.9).abs() < 1e-6);
+        assert!((cfg.temp_noul - 1.1).abs() < 1e-6);
+        assert_eq!(cfg.readout_token_id, 10);
+        assert_eq!(cfg.state_end_token_id, Some(11));
+        let sc = Sidecar::open(&cache.qsc_path)?;
+        let mut eng = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+        let gpu_logits = eng.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &ros)?;
+        let ref_logits = hf_eval(&emb, &lm_head, &out_norm, &bf_layers, &cfg, &ids, &pos, &segs, &ros);
+        let min_cos = if qmode == NemotronDecisionQuant::Q4_1 { 0.95 } else { 0.9995 };
+        for (gl, rl) in gpu_logits.iter().zip(ref_logits.iter()) {
+            let c = cosine(gl, rl);
+            assert!(c > min_cos, "HF BF16 quant={qmode:?} cos={c:.6} < {min_cos}");
+        }
+    }
+
+    // 2) Synthetic mixed NVFP4 + per-tensor FP8 HF directory (matches NVIDIA-Nemotron-3.5-Decision-8B-NVFP4!)
+    let nv_dir = dir.path().join("nd_hf_nvfp4");
+    std::fs::create_dir_all(&nv_dir)?;
+    let mut nv_cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(bf_dir.join("config.json"))?)?;
+    nv_cfg["quantization_config"] = json!({"quant_method": "modelopt"});
+    std::fs::write(nv_dir.join("config.json"), serde_json::to_string_pretty(&nv_cfg)?)?;
+    std::fs::copy(bf_dir.join("decision.json"), nv_dir.join("decision.json"))?;
+    std::fs::write(nv_dir.join("tokenizer.json"), "{}")?;
+
+    let mut nv_items = vec![
+        ("model.embed_tokens.weight".into(), "BF16", vec![vocab, e], bf16_bytes(&emb)),
+        ("lm_head.weight".into(), "BF16", vec![vocab, e], bf16_bytes(&lm_head)),
+        ("model.norm.weight".into(), "BF16", vec![e], bf16_bytes(&out_norm)),
+    ];
+    let mut nv_ref_layers = Vec::new();
+
+    // Helper: make a deterministic FP8 tensor + scalar scale and return exact dequantized f32
+    let make_fp8 = |items: &mut Vec<(String, &str, Vec<usize>, Vec<u8>)>, base: String, rows: usize, cols: usize, seed: u64| -> Vec<f32> {
+        let mut s = seed ^ 0x517C_C1B7_2722_0A95;
+        let sc = 0.08f32;
+        let mut raw = vec![0u8; rows * cols];
+        let mut f32v = vec![0.0f32; rows * cols];
+        for i in 0..rows * cols {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let sign = ((s >> 63) as u8) << 7;
+            let exp = (((s >> 58) & 0x7) as u8) + 4; // 4..11 (finite small)
+            let mant = ((s >> 55) & 0x7) as u8;
+            let b = sign | (exp << 3) | mant;
+            raw[i] = b;
+            f32v[i] = fp8_e4m3_to_f32(b) * sc;
+        }
+        items.push((format!("{base}.weight"), "F8_E4M3", vec![rows, cols], raw));
+        items.push((format!("{base}.weight_scale"), "F32", vec![], sc.to_le_bytes().to_vec()));
+        f32v
+    };
+    // Helper: make a deterministic ModelOpt NVFP4 tensor (U8 + F8_E4M3 weight_scale + F32 weight_scale_2)
+    let make_nvfp4 = |items: &mut Vec<(String, &str, Vec<usize>, Vec<u8>)>, base: String, rows: usize, cols: usize, seed: u64| -> Vec<f32> {
+        let mut s = seed ^ 0xA5A5_1234_5678_9ABC;
+        let s2 = 0.04f32;
+        let mut w_u8 = vec![0u8; rows * (cols / 2)];
+        let mut sc_u8 = vec![0u8; rows * (cols / 16)];
+        let mut f32v = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..cols / 16 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let sb = ((((s >> 60) & 0x3) as u8) + 6) << 3 | (((s >> 57) & 0x7) as u8); // positive E4M3
+                sc_u8[r * (cols / 16) + g] = sb;
+                let gs = fp8_e4m3_to_f32(sb) * s2;
+                for j in 0..8 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let lo = ((s >> 56) & 0x0F) as u8;
+                    let hi = ((s >> 52) & 0x0F) as u8;
+                    w_u8[r * (cols / 2) + g * 8 + j] = lo | (hi << 4);
+                    f32v[r * cols + g * 16 + j * 2] = E2M1[lo as usize] * gs;
+                    f32v[r * cols + g * 16 + j * 2 + 1] = E2M1[hi as usize] * gs;
+                }
+            }
+        }
+        items.push((format!("{base}.weight"), "U8", vec![rows, cols / 2], w_u8));
+        items.push((format!("{base}.weight_scale"), "F8_E4M3", vec![rows, cols / 16], sc_u8));
+        items.push((format!("{base}.weight_scale_2"), "F32", vec![], s2.to_le_bytes().to_vec()));
+        f32v
+    };
+
+    // Layer 0: FP8 everywhere; Layer 1: NVFP4 everywhere (exercises RoPE perm on BOTH FP8 and NVFP4!)
+    for il in 0..2usize {
+        let an = vec![1.0f32; e];
+        let fnw = vec![1.0f32; e];
+        nv_items.push((format!("model.layers.{il}.input_layernorm.weight"), "BF16", vec![e], bf16_bytes(&an)));
+        nv_items.push((format!("model.layers.{il}.post_attention_layernorm.weight"), "BF16", vec![e], bf16_bytes(&fnw)));
+        let (wq, wk, wv, wo, wg, wu, wd) = if il == 0 {
+            (
+                make_fp8(&mut nv_items, format!("model.layers.{il}.self_attn.q_proj"), q_dim, e, 11),
+                make_fp8(&mut nv_items, format!("model.layers.{il}.self_attn.k_proj"), kv_dim, e, 12),
+                make_fp8(&mut nv_items, format!("model.layers.{il}.self_attn.v_proj"), kv_dim, e, 13),
+                make_fp8(&mut nv_items, format!("model.layers.{il}.self_attn.o_proj"), e, q_dim, 14),
+                make_fp8(&mut nv_items, format!("model.layers.{il}.mlp.gate_proj"), n_ff, e, 15),
+                make_fp8(&mut nv_items, format!("model.layers.{il}.mlp.up_proj"), n_ff, e, 16),
+                make_fp8(&mut nv_items, format!("model.layers.{il}.mlp.down_proj"), e, n_ff, 17),
+            )
+        } else {
+            (
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.self_attn.q_proj"), q_dim, e, 21),
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.self_attn.k_proj"), kv_dim, e, 22),
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.self_attn.v_proj"), kv_dim, e, 23),
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.self_attn.o_proj"), e, q_dim, 24),
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.mlp.gate_proj"), n_ff, e, 25),
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.mlp.up_proj"), n_ff, e, 26),
+                make_nvfp4(&mut nv_items, format!("model.layers.{il}.mlp.down_proj"), e, n_ff, 27),
+            )
+        };
+        nv_ref_layers.push((an, fnw, wq, wk, wv, wo, wg, wu, wd));
+    }
+    write_st(&nv_dir.join("model.safetensors"), nv_items)?;
+
+    assert!(is_nemotron_decision_hf_dir(&nv_dir));
+    let sum_nv = summarize_nemotron_decision_hf(&nv_dir)?;
+    assert!(sum_nv.is_nvfp4);
+    assert!(sum_nv.native_trunk_bytes < sum_nv.bf16_trunk_bytes);
+
+    let nv_cache = ensure_nemotron_decision_hf_cache(&nv_dir, NemotronDecisionQuant::Native, 4096)?;
+    let g_nv = Gguf::open(&nv_cache.gguf_path)?;
+    let cfg_nv = NemotronDecisionConfig::from_gguf(&g_nv)?;
+    let sc_nv = Sidecar::open(&nv_cache.qsc_path)?;
+    assert_eq!(sc_nv.tensor("blk.0.attn_q.weight").unwrap().canonical, Canonical::Q8);
+    assert_eq!(sc_nv.tensor("blk.1.attn_q.weight").unwrap().canonical, Canonical::Nvfp4);
+    let mut eng_nv = NemotronDecisionGpu::new(&g_nv, &cfg_nv, &sc_nv, &gpu)?;
+    let gpu_nv = eng_nv.eval_readout_full_logits(&gpu, &g_nv, &ids, &pos, &segs, &ros)?;
+    let ref_nv = hf_eval(&emb, &lm_head, &out_norm, &nv_ref_layers, &cfg_nv, &ids, &pos, &segs, &ros);
+    for (gl, rl) in gpu_nv.iter().zip(ref_nv.iter()) {
+        let c = cosine(gl, rl);
+        assert!(c > 0.999, "HF NVFP4+FP8 native GPU vs HF rotate_half oracle cos={c:.6}");
+    }
+    Ok(())
+}

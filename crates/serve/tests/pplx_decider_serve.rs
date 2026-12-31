@@ -524,3 +524,121 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn nemotron_decision_hf_dir_serve_systemone_and_decisions() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("nd_hf_serve_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let (tokens, tok_json) = build_byte_level_vocab();
+    let vocab = tokens.len();
+    let e = 256usize;
+    let ff = 512usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok_json)?)?;
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "architectures": ["NemotronForDecision"],
+            "model_type": "ministral3",
+            "is_causal": false,
+            "hidden_size": e,
+            "intermediate_size": ff,
+            "num_hidden_layers": 2,
+            "num_attention_heads": nh,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": vocab,
+            "max_position_embeddings": 262144,
+            "model_max_length": 131072,
+            "mask_token_id": 100,
+            "state_end_token_id": 101,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "factor": 16.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "llama_4_scaling_beta": 0.1,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 16384,
+                "rope_theta": 5000000.0
+            }
+        }))?,
+    )?;
+    std::fs::write(
+        dir.join("decision.json"),
+        serde_json::to_string_pretty(&json!({
+            "labels": { "choice": ["A", "B", "C", "D"], "score": ["A", "B", "C", "D"], "noul": ["A", "B"] },
+            "temperature": { "choice": 1.0, "score": 1.0, "noul": 1.0 },
+            "readout_token_id": 100,
+            "state_end_token_id": 101
+        }))?,
+    )?;
+
+    let mut st: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
+        ("model.embed_tokens.weight".into(), "BF16", vec![vocab, e], synth_bf16(vocab * e, 11, 0.1)),
+        ("lm_head.weight".into(), "BF16", vec![vocab, e], synth_bf16(vocab * e, 12, 0.1)),
+        ("model.norm.weight".into(), "BF16", vec![e], bf16_from_f32(&vec![1.0; e])),
+    ];
+    for il in 0..2usize {
+        let s = 200 + il as u64 * 20;
+        st.push((format!("model.layers.{il}.input_layernorm.weight"), "BF16", vec![e], bf16_from_f32(&vec![1.0; e])));
+        st.push((format!("model.layers.{il}.post_attention_layernorm.weight"), "BF16", vec![e], bf16_from_f32(&vec![1.0; e])));
+        st.push((format!("model.layers.{il}.self_attn.q_proj.weight"), "BF16", vec![nh * hd, e], synth_bf16(nh * hd * e, s + 1, 0.08)));
+        st.push((format!("model.layers.{il}.self_attn.k_proj.weight"), "BF16", vec![nkv * hd, e], synth_bf16(nkv * hd * e, s + 2, 0.08)));
+        st.push((format!("model.layers.{il}.self_attn.v_proj.weight"), "BF16", vec![nkv * hd, e], synth_bf16(nkv * hd * e, s + 3, 0.08)));
+        st.push((format!("model.layers.{il}.self_attn.o_proj.weight"), "BF16", vec![e, nh * hd], synth_bf16(e * nh * hd, s + 4, 0.08)));
+        st.push((format!("model.layers.{il}.mlp.gate_proj.weight"), "BF16", vec![ff, e], synth_bf16(ff * e, s + 5, 0.08)));
+        st.push((format!("model.layers.{il}.mlp.up_proj.weight"), "BF16", vec![ff, e], synth_bf16(ff * e, s + 6, 0.08)));
+        st.push((format!("model.layers.{il}.mlp.down_proj.weight"), "BF16", vec![e, ff], synth_bf16(e * ff, s + 7, 0.08)));
+    }
+    let write_st = |path: &Path, items: Vec<(String, &str, Vec<usize>, Vec<u8>)>| -> Result<()> {
+        let mut hdr = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in items {
+            let start = data.len();
+            data.extend_from_slice(&bytes);
+            hdr.insert(name, json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, data.len()] }));
+        }
+        let hb = serde_json::to_vec(&serde_json::Value::Object(hdr))?;
+        let mut out = Vec::with_capacity(8 + hb.len() + data.len());
+        out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&data);
+        std::fs::write(path, out)?;
+        Ok(())
+    };
+    write_st(&dir.join("model.safetensors"), st)?;
+
+    let eng = serve::Engine::open(&dir, 512)?;
+    assert!(eng.is_decision_only());
+    assert_eq!(eng.model_dialect(), serve::ModelDialect::NemotronDecision);
+    assert!(!eng.supports_vision());
+    assert!(!eng.supports_locate());
+    let shared = Arc::new(Mutex::new(eng));
+
+    let s1_body = serde_json::to_vec(&json!({
+        "state": "Refund requested for duplicate charge.",
+        "questions": {
+            "is_dup": { "type": "noul", "instructions": "Duplicate charge?" },
+            "team": { "type": "choice", "criteria": { "billing": "Invoices", "support": "Auth" } },
+            "sev": { "type": "score", "criteria": ["Low", "Med", "High"] }
+        }
+    }))?;
+    let p_s1 = serve::decisions::parse_systemone_request("application/json", false, &s1_body).unwrap();
+    let m_s1 = serve::decisions::evaluate_decisions(&shared, &p_s1.input, &p_s1.questions, true)
+        .map_err(|e| anyhow::anyhow!("s1: {:?}", e.body))?;
+    let r_s1 = serve::decisions::format_systemone_response(&m_s1.model_name, &p_s1.questions, &m_s1.answers, m_s1.input_tokens, 0);
+    let p_dup = r_s1["answers"]["is_dup"]["noul"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&p_dup));
+    assert!(r_s1["answers"]["team"]["choice"].is_string());
+    assert!(r_s1["answers"]["sev"]["score"].is_f64());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
