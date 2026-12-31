@@ -385,3 +385,43 @@ fn gemm_kq_swap_grid_bit_identical() {
     gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut b)).unwrap();
     assert_eq!(a, b, "pipe_gemm_kq swap=1 grid must be bit-identical to swap=0 on non-square grid");
 }
+
+/// `qwen4_mm` Q4_K F16: row-major vs N-tile-major (`SWAP_GRID`) at Qwen prefill shapes.
+#[test]
+#[ignore]
+fn qwen4_mm_f16_swap_bench() {
+    use kernels::qwen4::{pipe_q4_mm_acc_grid, PcQ4Mm, Q4_MM_Q4K};
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    let dummy = gpu.alloc(16).unwrap();
+    for &(m, k, n, bm, bn) in &[
+        (5120usize, 6656usize, 483usize, 128u32, 128u32),
+        (5120, 6656, 483, 128, 256),
+        (5120, 6656, 256, 128, 128),
+        (19968, 6656, 512, 128, 128),
+        (6656, 19968, 512, 128, 128),
+    ] {
+        let (codes, params) = q4k_rows(m, k);
+        let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bc, &codes).unwrap();
+        let bp = gpu.alloc((params.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bp, &params).unwrap();
+        let x16: Vec<u16> = (0..n * k).map(|i| half::f16::from_f32((((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let by = gpu.alloc((n * m * 4) as u64).unwrap();
+        let mut time = |swap: bool| -> f64 {
+            let pf = pipe_q4_mm_acc_grid(&gpu, Q4_MM_Q4K, true, 0, bm, bn, false, swap, &bc, &bp, &bx16, &by, &dummy, &dummy).unwrap();
+            let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+            let (gx, gy) = if swap { ((n as u32).div_ceil(bn), (m as u32).div_ceil(bm)) } else { ((m as u32).div_ceil(bm), (n as u32).div_ceil(bn)) };
+            let cmd = gpu.record_items(&[Item::Dispatch3(&pf, bytemuck::bytes_of(&pc), gx, gy, 1, true)]).unwrap();
+            for _ in 0..2 { gpu.submit_recorded(&cmd).unwrap(); }
+            let t = Instant::now();
+            for _ in 0..10 { gpu.submit_recorded(&cmd).unwrap(); }
+            t.elapsed().as_secs_f64() / 10.0
+        };
+        let s0 = time(false);
+        let s1 = time(true);
+        eprintln!("qwen4_mm F16 {m:5}x{k:5}x{n:3} {bm}x{bn}: row {:.2} ms | swap {:.2} ms | {:.2}x", s0*1e3, s1*1e3, s0/s1);
+    }
+}

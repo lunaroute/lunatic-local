@@ -288,6 +288,16 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 - **UMA Stability:** Auto-enables `Q8_0` KV cache (`ctx > 8192`, MoE, or `n_embd >= 4096`) and caps
   27B dense prefill chunks to `128` tokens so every Vulkan submit stays safely below Linux `xe` DRM
   job timeouts.
+- **Prefill `SWAP_GRID` on Intel Xe:** dense `qwen4_mm` prefill GEMMs in `Qwen35Prefill` dispatch
+  token-tile-major (grid `(token tiles, row tiles)`) on `coop_mat_i8_xmx`, so one weight block stays
+  in L2 across its N tiles (`LUNATIC_PREFILL_SWAP=0` opts out; same trick as the Glimmer prefill
+  grid swap). Kernel A/B (`qwen4_mm` F16 128×128, `qwen4_mm_f16_swap_bench`, bit-identical):
+  `5120×6656×483` 5.64–5.91 → 3.85–3.87 ms (**1.45–1.54×**), `5120×6656×256` 2.72–2.80 → 2.21–2.66 ms
+  (1.05–1.23×), `19968×6656×512` 13.39–13.62 → 11.99–13.06 ms (1.04–1.12×), `6656×19968×512`
+  13.84–13.91 → 13.53–13.62 ms (1.02×). End to end
+  (`--no-draft`, fresh ~800-token prompt, A–B–A–B): `Qwen3.5-4B-MTP-NVFP4` (1024-token chunks)
+  0.41–0.48 s vs 0.43–0.52 s (**~5–8 % faster**, identical greedy text); `Qwen3.8-27B-NVFP4` is
+  unchanged because its 128-token chunks are a single 128-token tile (swap is a no-op there).
 
 ## MoE NVFP4 on Arc B390 (verified 2026-12-29)
 
