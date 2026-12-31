@@ -49,8 +49,8 @@ pub enum TpDraftSync {
         slots: [[AtomicU32; 18]; 4],
         post_seq: AtomicU64,
         post_slots: [[AtomicU32; 4]; 4],
-        peer_logits_seq: AtomicU64,
-        peer_logits: std::sync::Mutex<Vec<f32>>,
+        peer_logits_seq: [AtomicU64; 3],
+        peer_logits: [std::sync::Mutex<Vec<f32>>; 3],
         mismatches: AtomicU64,
     },
     Remote {
@@ -80,8 +80,8 @@ impl TpDraftSync {
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             post_seq: AtomicU64::new(0),
             post_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
-            peer_logits_seq: AtomicU64::new(0),
-            peer_logits: std::sync::Mutex::new(Vec::new()),
+            peer_logits_seq: std::array::from_fn(|_| AtomicU64::new(0)),
+            peer_logits: std::array::from_fn(|_| std::sync::Mutex::new(Vec::new())),
             mismatches: AtomicU64::new(0),
         }
     }
@@ -104,32 +104,49 @@ impl TpDraftSync {
         matches!(self, Self::Remote { .. })
     }
 
-    /// Publish Rank 1's `[m * local_vocab]` logits for sampled local `TP=2` DFlash-2 verification.
-    pub fn publish_peer_logits(&self, round1: u64, logits: Vec<f32>) {
+    /// Publish Rank `rank` (`1..=3`)'s `[m * local_vocab]` logits for sampled local `TP=2/4` DFlash-2 verification.
+    pub fn publish_peer_logits_rank(&self, rank: usize, round1: u64, logits: Vec<f32>) {
         if let Self::Local { peer_logits_seq, peer_logits, .. } = self {
-            *peer_logits.lock().unwrap() = logits;
-            peer_logits_seq.store(round1, Ordering::Release);
+            let idx = rank.saturating_sub(1);
+            if idx < 3 {
+                *peer_logits[idx].lock().unwrap() = logits;
+                peer_logits_seq[idx].store(round1, Ordering::Release);
+            }
         }
     }
 
-    /// Wait for Rank 1's logits for `round1` (local `TP=2`), returning `None` if aborted or remote.
-    pub fn wait_peer_logits(&self, round1: u64) -> Option<Vec<f32>> {
+    /// Wait for Rank `rank` (`1..=3`)'s logits for `round1` (local `TP=2/4`), returning `None` if aborted or remote.
+    pub fn wait_peer_logits_rank(&self, rank: usize, round1: u64) -> Option<Vec<f32>> {
         let Self::Local { peer_logits_seq, peer_logits, aborted, .. } = self else {
             return None;
         };
+        let idx = rank.saturating_sub(1);
+        if idx >= 3 {
+            return None;
+        }
         loop {
-            if peer_logits_seq.load(Ordering::Acquire) >= round1 {
+            if peer_logits_seq[idx].load(Ordering::Acquire) >= round1 {
                 break;
             }
             if aborted.load(Ordering::Acquire) {
-                if peer_logits_seq.load(Ordering::Acquire) >= round1 {
+                if peer_logits_seq[idx].load(Ordering::Acquire) >= round1 {
                     break;
                 }
                 return None;
             }
             std::hint::spin_loop();
         }
-        Some(std::mem::take(&mut *peer_logits.lock().unwrap()))
+        Some(std::mem::take(&mut *peer_logits[idx].lock().unwrap()))
+    }
+
+    /// Publish Rank 1's `[m * local_vocab]` logits for sampled local `TP=2` DFlash-2 verification.
+    pub fn publish_peer_logits(&self, round1: u64, logits: Vec<f32>) {
+        self.publish_peer_logits_rank(1, round1, logits);
+    }
+
+    /// Wait for Rank 1's logits for `round1` (local `TP=2`), returning `None` if aborted or remote.
+    pub fn wait_peer_logits(&self, round1: u64) -> Option<Vec<f32>> {
+        self.wait_peer_logits_rank(1, round1)
     }
 
     /// Resets per-request state (on `Remote`, advances the monotonic epoch counter so previous
@@ -139,7 +156,9 @@ impl TpDraftSync {
             Self::Local { seq, aborted, post_seq, peer_logits_seq, .. } => {
                 seq.store(0, Ordering::Release);
                 post_seq.store(0, Ordering::Release);
-                peer_logits_seq.store(0, Ordering::Release);
+                for s in peer_logits_seq {
+                    s.store(0, Ordering::Release);
+                }
                 aborted.store(false, Ordering::Release);
             }
             Self::Remote { epoch, .. } => {
@@ -12871,11 +12890,14 @@ impl Qwen4Cuda {
         } else {
             self.scratch.d_logits.ptr()
         };
-        let w_out = self
-            .dflash
-            .as_ref()
-            .and_then(|df| df.dflash_w_out.as_ref())
-            .unwrap_or(&head.w_output);
+        let w_out = if self.tp_ep.is_some() {
+            &head.w_output
+        } else {
+            self.dflash
+                .as_ref()
+                .and_then(|df| df.dflash_w_out.as_ref())
+                .unwrap_or(&head.w_output)
+        };
         self.launch_hc_mix(
             m,
             res_ptr,
@@ -12899,6 +12921,65 @@ impl Qwen4Cuda {
             0.0,
             0,
         )
+    }
+
+    /// Verify `m` tokens in a DFlash-2 block and return this rank's `[m * local_vocab]` FP32 logits
+    /// on host (for local `TP=2/4` sampled `T > 0` DFlash-2 verification).
+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        let m = toks.len();
+        let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
+        ensure!((2..=max_b).contains(&m), "verify_dflash_local_logits m={m} out of 2..={max_b}");
+        ensure!(pos0 + m <= self.ctx_cap, "verify_dflash_local_logits exceeds ctx_cap");
+        self.ctx.bind()?;
+        self.stage_trunk_inputs_ex(toks, pos0, false, false)?;
+        {
+            let flag = if self.mrope_delta == 0 { 2u32 } else { 2u32 | 0x8000_0000u32 };
+            let rpos = (pos0 as i32 - self.mrope_delta).max(0) as u32;
+            let frame = if self.mrope_delta == 0 {
+                [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, flag, 0u32, 0u32, 0u32, 0u32]
+            } else {
+                [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, flag, 1u32, rpos, 0u32, 0u32]
+            };
+            self.scratch.h_frame.as_mut_slice()[..32].copy_from_slice(bytemuck::cast_slice(&frame));
+            unsafe {
+                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 32, &self.stream)?;
+            }
+        }
+        let cap_taps = self.has_dflash();
+        let use_graph = !env_flag("QWEN4_NO_GRAPH") && self.moe_stream.is_none() && self.pp.pp_stages == 1 && m < 32;
+        let res_ptr = self.scratch.d_res_hc.ptr();
+        if use_graph {
+            let bit = 1u32 << m;
+            let warmed = (self.dflash.as_ref().unwrap().verify_sample_warmed_mask & bit) != 0;
+            if let Some(ge) = self.dflash.as_ref().unwrap().verify_sample_graphs.get(&m) {
+                ge.launch(&self.stream)?;
+            } else if !warmed {
+                self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
+                self.launch_output_logits_dflash(m, res_ptr)?;
+                self.dflash.as_mut().unwrap().verify_sample_warmed_mask |= bit;
+            } else if let Some(ge) = try_capture_graph(&self.stream, || {
+                self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
+                self.launch_output_logits_dflash(m, res_ptr)
+            })? {
+                self.dflash.as_mut().unwrap().verify_sample_graphs.insert(m, ge);
+            }
+        } else {
+            self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
+            self.launch_output_logits_dflash(m, res_ptr)?;
+        }
+        self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
+        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
+        let lv = self.weights.local_vocab;
+        let mut out = vec![0.0f32; m * lv];
+        if use_df_head {
+            let df = self.dflash.as_ref().unwrap();
+            df.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        } else {
+            self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        }
+        Ok(out)
     }
 
     fn verify_dflash_ex(
@@ -13514,6 +13595,18 @@ impl Qwen4Cuda {
         self.generate_stream_dflash_ex(prompt, max_new, draft_sync, None, sink)
     }
 
+    pub fn generate_stream_dflash_synced_sampled(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        draft_sync: Option<(&TpDraftSync, bool)>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<CudaSpecStats> {
+        let row_sample = sample.filter(|(sc, _)| sc.temp > 0.0 && !sc.has_presence_penalty());
+        self.generate_stream_dflash_ex(prompt, max_new, draft_sync, row_sample, sink)
+    }
+
     fn generate_stream_dflash_ex(
         &mut self,
         prompt: &[u32],
@@ -13529,8 +13622,47 @@ impl Qwen4Cuda {
         }
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
+        let tp_sampled = row_sample.is_some() && self.tp_ep.is_some();
+        let mut sync_round = 0u64;
         let mut next_tok = if let Some((sc, seed)) = row_sample {
-            self.prefill_row_sampled(prompt, false, sc, seed)?
+            if tp_sampled {
+                sync_round += 1;
+                let _ = self.prefill(prompt, false)?;
+                let local_logits = self.read_local_logits()?;
+                let (sync, is_rank0) = draft_sync.unwrap();
+                if is_rank0 {
+                    let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);
+                    let full_v = self.full_cfg.vocab_size as usize;
+                    let mut row_buf = vec![0.0f32; full_v];
+                    let take0 = local_logits.len().min(full_v);
+                    row_buf[..take0].copy_from_slice(&local_logits[..take0]);
+                    let mut off = take0;
+                    for r in 1..world {
+                        let Some(p) = sync.wait_peer_logits_rank(r, sync_round) else {
+                            return Ok(stats);
+                        };
+                        let take = p.len().min(full_v.saturating_sub(off));
+                        if take > 0 {
+                            row_buf[off..off + take].copy_from_slice(&p[..take]);
+                            off += take;
+                        }
+                    }
+                    let pp_zero = model::sample::PresencePenalty::new(0.0, full_v);
+                    let mut rng = crate::runner::inkling_sample_seed(seed, 0);
+                    let tok = crate::runner::sample_host_logits_with_presence(&mut row_buf, sc, &mut rng, &pp_zero);
+                    sync.publish_post(sync_round, 0, tok as usize, false);
+                    tok
+                } else {
+                    let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);
+                    sync.publish_peer_logits_rank(rank, sync_round, local_logits);
+                    let Some((_, tok, _)) = sync.wait_post(sync_round) else {
+                        return Ok(stats);
+                    };
+                    tok as u32
+                }
+            } else {
+                self.prefill_row_sampled(prompt, false, sc, seed)?
+            }
         } else {
             self.prefill(prompt, false)?
         };
@@ -13553,7 +13685,6 @@ impl Qwen4Cuda {
             .and_then(|s| s.parse().ok())
             .unwrap_or(cfg_bs)
             .clamp(2, cfg_bs);
-        let mut sync_round = 0u64;
         let burst_ok = !env_flag("LUNATIC_NO_BURST");
         let mut burst_cooldown = 0usize;
 
@@ -13569,7 +13700,18 @@ impl Qwen4Cuda {
                 }
                 if verify_m == 1 {
                     let tv = std::time::Instant::now();
-                    let pred = self.step_m1(recv_blk[0], pos)?;
+                    let pred = if tp_sampled {
+                        let _ = self.step_m1(recv_blk[0], pos)?;
+                        let local_logits = self.read_local_logits()?;
+                        let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);
+                        sync.publish_peer_logits_rank(rank, sync_round, local_logits);
+                        let Some((_, tok, _)) = sync.wait_post(sync_round) else {
+                            break;
+                        };
+                        tok as u32
+                    } else {
+                        self.step_m1(recv_blk[0], pos)?
+                    };
                     stats.verify_secs += tv.elapsed().as_secs_f64();
                     stats.rounds += 1;
                     pos += 1;
@@ -13582,9 +13724,19 @@ impl Qwen4Cuda {
                 }
                 let batch = &recv_blk[..verify_m];
                 let tv = std::time::Instant::now();
-                let preds = self.verify_dflash(batch, pos)?;
-                let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
-                let bonus = preds[n_acc];
+                let (n_acc, bonus) = if tp_sampled {
+                    let local_logits = self.verify_dflash_local_logits(batch, pos)?;
+                    let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);
+                    sync.publish_peer_logits_rank(rank, sync_round, local_logits);
+                    let Some((na, b_tok, _)) = sync.wait_post(sync_round) else {
+                        break;
+                    };
+                    (na, b_tok as u32)
+                } else {
+                    let preds = self.verify_dflash(batch, pos)?;
+                    let na = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                    (na, preds[na])
+                };
 
                 let mut stopped_at: Option<usize> = None;
                 for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {
@@ -13635,7 +13787,43 @@ impl Qwen4Cuda {
                 }
                 let tv = std::time::Instant::now();
                 let pred = if let Some((sc, seed)) = row_sample {
-                    self.step_m1_row_sampled(next_tok, pos, sc, seed, emitted)?
+                    if tp_sampled {
+                        let _ = self.step_m1(next_tok, pos)?;
+                        let local_logits = self.read_local_logits()?;
+                        let sync = draft_sync.unwrap().0;
+                        let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);
+                        let full_v = self.full_cfg.vocab_size as usize;
+                        let mut row_buf = vec![0.0f32; full_v];
+                        let take0 = local_logits.len().min(full_v);
+                        row_buf[..take0].copy_from_slice(&local_logits[..take0]);
+                        let mut off = take0;
+                        let mut aborted = false;
+                        for r in 1..world {
+                            match sync.wait_peer_logits_rank(r, sync_round) {
+                                Some(p) => {
+                                    let take = p.len().min(full_v.saturating_sub(off));
+                                    if take > 0 {
+                                        row_buf[off..off + take].copy_from_slice(&p[..take]);
+                                        off += take;
+                                    }
+                                }
+                                None => {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if aborted {
+                            break;
+                        }
+                        let pp_zero = model::sample::PresencePenalty::new(0.0, full_v);
+                        let mut rng = crate::runner::inkling_sample_seed(seed, emitted);
+                        let tok = crate::runner::sample_host_logits_with_presence(&mut row_buf, sc, &mut rng, &pp_zero);
+                        sync.publish_post(sync_round, 0, tok as usize, false);
+                        tok
+                    } else {
+                        self.step_m1_row_sampled(next_tok, pos, sc, seed, emitted)?
+                    }
                 } else {
                     self.step_m1(next_tok, pos)?
                 };
@@ -13812,16 +14000,70 @@ impl Qwen4Cuda {
             }
 
             let tv = std::time::Instant::now();
-            let preds = self.verify_dflash_ex(
-                &batch,
-                pos,
-                row_sample.map(|(sc, seed)| (sc, seed, emitted)),
-            )?;
-            let n_acc = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+            let (n_acc, bonus) = if tp_sampled {
+                let (sc, seed) = row_sample.unwrap();
+                let sync = draft_sync.unwrap().0;
+                let local_logits = self.verify_dflash_local_logits(&batch, pos)?;
+                let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);
+                let mut peer_bufs = Vec::with_capacity(world - 1);
+                let mut aborted = false;
+                for r in 1..world {
+                    match sync.wait_peer_logits_rank(r, sync_round) {
+                        Some(v) => peer_bufs.push(v),
+                        None => {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+                if aborted {
+                    break;
+                }
+                let m = batch.len();
+                let full_v = self.full_cfg.vocab_size as usize;
+                let lv0 = self.weights.local_vocab;
+                let mut row_buf = vec![0.0f32; full_v];
+                let pp_zero = model::sample::PresencePenalty::new(0.0, full_v);
+                let mut na = 0usize;
+                let mut bonus_tok = 0u32;
+                for j in 0..m {
+                    let mut off = 0usize;
+                    let s0 = &local_logits[j * lv0..(j + 1) * lv0];
+                    let take0 = s0.len().min(full_v - off);
+                    row_buf[off..off + take0].copy_from_slice(&s0[..take0]);
+                    off += take0;
+                    for p in &peer_bufs {
+                        let plv = p.len() / m;
+                        let sp = &p[j * plv..(j + 1) * plv];
+                        let take = sp.len().min(full_v.saturating_sub(off));
+                        if take > 0 {
+                            row_buf[off..off + take].copy_from_slice(&sp[..take]);
+                            off += take;
+                        }
+                    }
+                    let mut rng = crate::runner::inkling_sample_seed(seed, emitted + j);
+                    let pred = crate::runner::sample_host_logits_with_presence(&mut row_buf, sc, &mut rng, &pp_zero);
+                    if j < d_use && pred == batch[j + 1] {
+                        na += 1;
+                    } else {
+                        bonus_tok = pred;
+                        break;
+                    }
+                }
+                sync.publish_post(sync_round, na, bonus_tok as usize, false);
+                (na, bonus_tok)
+            } else {
+                let preds = self.verify_dflash_ex(
+                    &batch,
+                    pos,
+                    row_sample.map(|(sc, seed)| (sc, seed, emitted)),
+                )?;
+                let na = (0..d_use).take_while(|&j| preds[j] == batch[j + 1]).count();
+                (na, preds[na])
+            };
             if suf_bypass && ((suf_wide && n_acc < 12) || (!suf_wide && n_acc * 2 < d_use)) {
                 burst_cooldown = 4;
             }
-            let bonus = preds[n_acc];
 
             let mut stopped_at: Option<usize> = None;
             for (j, &dt) in batch[1..1 + n_acc].iter().enumerate() {

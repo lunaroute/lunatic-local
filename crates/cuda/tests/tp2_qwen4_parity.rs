@@ -615,3 +615,115 @@ fn qwen4_dflash_m8_preserves_idx_raw_across_sparse_boundary() -> Result<()> {
     assert_eq!(got, want, "DFlash m=8 partial-accept decode must match plain M=1 across the sparse indexer boundary");
     Ok(())
 }
+
+#[test]
+fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
+    if Device::count().unwrap_or(0) < 2 {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    let g = gguf::Gguf::open(&shard1)?;
+    let qsc = shard1.with_extension("qsc");
+    sidecar::build(&g, &qsc, 4096)?;
+
+    let df_path = tmp.path().join("dflash-toy-tp2.gguf");
+    {
+        use common::{gen_f32, pack_q8_0, put_kv_bool_arr, put_kv_f32, put_kv_str, put_kv_u32, put_kv_u32_arr, write_gguf, TensorDef};
+        let (h, n_ff, nh, nkv, hd) = (64usize, 128usize, 2usize, 1usize, 128usize);
+        let target_layers = [0u32, 1u32];
+        let mut kv = Vec::new();
+        let mut n_kv = 0u64;
+        macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+        kv!(put_kv_str(&mut kv, "general.architecture", "dflash"));
+        kv!(put_kv_u32(&mut kv, "dflash.block_count", 1));
+        kv!(put_kv_u32(&mut kv, "dflash.embedding_length", h as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.feed_forward_length", n_ff as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.head_count", nh as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.head_count_kv", nkv as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.key_length", hd as u32));
+        kv!(put_kv_u32(&mut kv, "dflash.rope.dimension_count", 64));
+        kv!(put_kv_f32(&mut kv, "dflash.rope.freq_base", 1_000_000.0));
+        kv!(put_kv_u32(&mut kv, "dflash.attention.sliding_window", 64));
+        kv!(put_kv_bool_arr(&mut kv, "dflash.attention.sliding_window_pattern", &[true]));
+        kv!(put_kv_u32(&mut kv, "dflash.block_size", 8));
+        kv!(put_kv_u32_arr(&mut kv, "dflash.target_layers", &target_layers));
+        kv!(put_kv_u32(&mut kv, "tokenizer.ggml.mask_token_id", 3));
+
+        let mut ts = Vec::new();
+        let mut sd = 7100u64;
+        macro_rules! add_q8 { ($name:expr, $rows:expr, $cols:expr) => {{
+            sd += 1;
+            let data = pack_q8_0(&gen_f32($rows * $cols, sd, 0.05));
+            ts.push(TensorDef { name: $name.into(), dims: vec![$cols as u64, $rows as u64], ty: 8, bytes: data });
+        }}; }
+        macro_rules! add_f32 { ($name:expr, $n:expr) => {{
+            sd += 1;
+            let v: Vec<f32> = gen_f32($n, sd, 0.05).into_iter().map(|x| x + 1.0).collect();
+            let mut data = Vec::with_capacity($n * 4);
+            for x in v { data.extend_from_slice(&x.to_le_bytes()); }
+            ts.push(TensorDef { name: $name.into(), dims: vec![$n as u64], ty: 0, bytes: data });
+        }}; }
+        add_q8!("fc.weight", h, target_layers.len() * h);
+        add_f32!("enc.output_norm.weight", h);
+        add_f32!("output_norm.weight", h);
+        add_f32!("blk.0.attn_norm.weight", h);
+        add_f32!("blk.0.ffn_norm.weight", h);
+        add_f32!("blk.0.attn_q_norm.weight", hd);
+        add_f32!("blk.0.attn_k_norm.weight", hd);
+        add_q8!("blk.0.attn_q.weight", nh * hd, h);
+        add_q8!("blk.0.attn_k.weight", nkv * hd, h);
+        add_q8!("blk.0.attn_v.weight", nkv * hd, h);
+        add_q8!("blk.0.attn_output.weight", h, nh * hd);
+        add_q8!("blk.0.ffn_gate.weight", n_ff, h);
+        add_q8!("blk.0.ffn_up.weight", n_ff, h);
+        add_q8!("blk.0.ffn_down.weight", h, n_ff);
+        write_gguf(&df_path, &kv, n_kv, &ts)?;
+        let g_df = gguf::Gguf::open(&df_path)?;
+        sidecar::build(&g_df, &df_path.with_extension("qsc"), 4096)?;
+    }
+
+    let sc = sidecar::Sidecar::open(&qsc)?;
+    let mut eng = CudaEngine::open_qwen4_from_loaded(
+        &g, &sc, 1024, 32, 1, Some(&shard2), PleModePref::GpuVram, 2, Some("0,1"),
+    )?;
+    eng.attach_dflash(&df_path, &g, &sc)?;
+    let prompt: Vec<u32> = (0..12u32).map(|i| 1 + (i * 7) % 85).collect();
+    let cfg = cuda::CudaSampleCfg {
+        temp: 0.6,
+        top_p: 0.95,
+        top_k: 40,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+    };
+
+    eng.reset()?;
+    let (toks_a, stats_a) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
+    assert_eq!(toks_a.len(), 24);
+    assert!(stats_a.drafted > 0, "expected TP=2 sampled DFlash to draft tokens, got {stats_a:?}");
+
+    eng.reset()?;
+    let (toks_b, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
+    assert_eq!(toks_a, toks_b, "TP=2 sampled DFlash-2 must be reproducible for identical seed");
+
+    // Early stop via sink returning false at 5 tokens.
+    eng.reset()?;
+    let mut seen = 0usize;
+    let (toks_early, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| {
+        seen += 1;
+        seen < 5
+    })?;
+    assert_eq!(toks_early.len(), 5);
+    assert_eq!(&toks_early[..], &toks_a[..5]);
+
+    // Follow-up greedy run works cleanly without lingering worker desync.
+    eng.reset()?;
+    let (toks_greedy, stats_g) = eng.chat_stream(&prompt, 12, None, &mut |_| true)?;
+    assert_eq!(toks_greedy.len(), 12);
+    assert!(stats_g.drafted > 0);
+    eprintln!(
+        "Qwen4 TP=2 sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!",
+        stats_a.drafted, stats_a.accepted
+    );
+    Ok(())
+}
