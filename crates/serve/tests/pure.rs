@@ -2490,8 +2490,7 @@ fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow
         return Ok(());
     }
 
-    // Build a minimal 1-layer Qwen4 GGUF (same compact geometry as issue27 test) and open with `--slots 2`
-    // so AttentionBanks + PinnedBase + multi-turn + /v1/decisions + attribution headers run live over TCP!
+    // Build a minimal 1-layer Qwen4 GGUF with the same compact geometry as the issue27 test.
     let dir = tempfile::tempdir()?;
     let gguf_path = dir.path().join("qwen4-prefix-live.gguf");
     let vocab_size = 140usize;
@@ -2721,17 +2720,13 @@ fn live_http_prefix_cache_multi_turn_attribution_and_anthropic_usage() -> anyhow
     let g_open = gguf::Gguf::open(&gguf_path)?;
     sidecar::build(&g_open, &gguf_path.with_extension("qsc"), 16384)?;
     drop(g_open);
-    let prev_slots = std::env::var("LUNATIC_SLOTS").ok();
-    unsafe { std::env::set_var("LUNATIC_SLOTS", "2"); }
+    // The default single slot enables history banks for the PinnedBase checks below.
+    // This model cannot use Metal lanes, so two slots would select concurrent decode
+    // with per-slot prompt snapshots and no history banks on both Metal and Vulkan.
     let eng = serve::Engine::open_with_all_opts(
         &gguf_path, None, 0, 512, Some(64), false, false, false, 1, None, None, true,
     )?;
-    unsafe {
-        match prev_slots {
-            Some(v) => std::env::set_var("LUNATIC_SLOTS", v),
-            None => std::env::remove_var("LUNATIC_SLOTS"),
-        }
-    }
+    assert_eq!(eng.num_slots(), 1, "history bank test requires LUNATIC_SLOTS=1");
     let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
