@@ -440,7 +440,8 @@ struct NhPrefixSlot {
     tokens: Vec<u32>,
     d_conv_copy: DeviceBuffer,
     d_ssm_copy: DeviceBuffer,
-    mtp_primed: bool,
+    d_h_last_copy: DeviceBuffer,
+    mtp_kv_len: usize,
 }
 
 struct NhScratch {
@@ -1130,7 +1131,8 @@ impl NemotronHCuda {
                 tokens: Vec::new(),
                 d_conv_copy: DeviceBuffer::alloc(&ctx, align256(conv_bank_bytes))?,
                 d_ssm_copy: DeviceBuffer::alloc(&ctx, align256(ssm_bank_bytes))?,
-                mtp_primed: false,
+                d_h_last_copy: DeviceBuffer::alloc(&ctx, align256(cfg.n_embd as usize * 4))?,
+                mtp_kv_len: 0,
             });
         }
 
@@ -1339,9 +1341,10 @@ impl NemotronHCuda {
             w.bytes(&buf);
         }
         w.usize(valid_anchors.len());
+        let h_last_bytes = self.cfg.n_embd as usize * 4;
         for ps in &valid_anchors {
             w.usize(ps.tokens.len());
-            w.bool(ps.mtp_primed);
+            w.usize(ps.mtp_kv_len);
             w.tokens(&ps.tokens);
             if self.conv_bank_bytes > 0 {
                 let mut buf = vec![0u8; self.conv_bank_bytes];
@@ -1355,6 +1358,14 @@ impl NemotronHCuda {
                 let mut buf = vec![0u8; self.ssm_bank_bytes];
                 unsafe {
                     crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), ps.d_ssm_copy.ptr(), self.ssm_bank_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+            if h_last_bytes > 0 {
+                let mut buf = vec![0u8; h_last_bytes];
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), ps.d_h_last_copy.ptr(), h_last_bytes, &self.stream)?;
                 }
                 self.stream.synchronize()?;
                 w.bytes(&buf);
@@ -1454,17 +1465,19 @@ impl NemotronHCuda {
             }
         }
         let n_anchors = r.usize()?;
+        let h_last_bytes = self.cfg.n_embd as usize * 4;
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
-            ps.mtp_primed = false;
+            ps.mtp_kv_len = 0;
         }
         let mut restored_anchors = 0usize;
         for _ in 0..n_anchors {
             let alen = r.usize()?;
-            let amtp = r.bool()?;
+            let amtp_len = r.usize()?;
             let atoks = r.tokens(alen)?;
             let conv_s = r.bytes(self.conv_bank_bytes)?;
             let ssm_s = r.bytes(self.ssm_bank_bytes)?;
+            let h_s = r.bytes(h_last_bytes)?;
             if restored_anchors < self.prefix_slots.len() {
                 let ps = &mut self.prefix_slots[restored_anchors];
                 if self.conv_bank_bytes > 0 {
@@ -1477,8 +1490,13 @@ impl NemotronHCuda {
                         crate::runtime::copy_htod_raw_async(ps.d_ssm_copy.ptr(), ssm_s.as_ptr(), self.ssm_bank_bytes, &self.stream)?;
                     }
                 }
+                if h_last_bytes > 0 {
+                    unsafe {
+                        crate::runtime::copy_htod_raw_async(ps.d_h_last_copy.ptr(), h_s.as_ptr(), h_last_bytes, &self.stream)?;
+                    }
+                }
                 ps.tokens = atoks;
-                ps.mtp_primed = amtp && self.d_mtp_kv_cache.is_some();
+                ps.mtp_kv_len = if self.d_mtp_kv_cache.is_some() { amtp_len.min(alen) } else { 0 };
                 restored_anchors += 1;
             }
         }
@@ -1511,7 +1529,7 @@ impl NemotronHCuda {
         self.last_prefix_hit = 0;
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
-            ps.mtp_primed = false;
+            ps.mtp_kv_len = 0;
         }
         Ok(())
     }
@@ -1545,13 +1563,17 @@ impl NemotronHCuda {
         self.ctx.bind()?;
         let src_conv = self.d_conv_state.ptr() + (self.live_bank * self.conv_bank_bytes) as u64;
         let src_ssm = self.d_ssm_state.ptr() + (self.live_bank * self.ssm_bank_bytes) as u64;
+        let h_last_bytes = self.cfg.n_embd as usize * 4;
         copy_dtod_async(self.prefix_slots[slot_idx].d_conv_copy.ptr(), src_conv, self.conv_bank_bytes, &self.stream)?;
         copy_dtod_async(self.prefix_slots[slot_idx].d_ssm_copy.ptr(), src_ssm, self.ssm_bank_bytes, &self.stream)?;
+        if self.has_mtp && h_last_bytes > 0 {
+            copy_dtod_async(self.prefix_slots[slot_idx].d_h_last_copy.ptr(), self.scratch.d_h_last.ptr(), h_last_bytes, &self.stream)?;
+        }
         self.stream.synchronize()?;
         let ps = &mut self.prefix_slots[slot_idx];
         ps.tokens.clear();
         ps.tokens.extend_from_slice(&self.tok_hist);
-        ps.mtp_primed = self.mtp_kv_len >= len;
+        ps.mtp_kv_len = if self.has_mtp { self.mtp_kv_len.min(len) } else { 0 };
         Ok(())
     }
 
@@ -1562,7 +1584,7 @@ impl NemotronHCuda {
             if l == 0 || l > prompt.len() || (!allow_exact && l == prompt.len()) {
                 continue;
             }
-            if need_mtp && !ps.mtp_primed {
+            if need_mtp && ps.mtp_kv_len < l.saturating_sub(1) {
                 continue;
             }
             if prompt[..l] != ps.tokens[..l] {
@@ -1579,15 +1601,26 @@ impl NemotronHCuda {
             self.reset()?;
             return Ok(0);
         };
+        let ps_mtp_len = self.prefix_slots[si].mtp_kv_len;
+        let ps_h_last_ptr = self.prefix_slots[si].d_h_last_copy.ptr();
         self.ctx.bind()?;
         copy_dtod_async(self.d_conv_state.ptr(), self.prefix_slots[si].d_conv_copy.ptr(), self.conv_bank_bytes, &self.stream)?;
         copy_dtod_async(self.d_ssm_state.ptr(), self.prefix_slots[si].d_ssm_copy.ptr(), self.ssm_bank_bytes, &self.stream)?;
+        if need_mtp && self.has_mtp && ps_mtp_len + 1 == l && l < prompt.len() {
+            // Prime the exact boundary pair `(prompt[l], h[l - 1])` into `d_mtp_kv_cache[l - 1]`
+            // so follow-up `prefill(&prompt[l..], true)` has contiguous MTP KV `[0..l]`.
+            let _ = self.run_mtp_step(prompt[l], ps_h_last_ptr, l - 1, false)?;
+        }
         self.stream.synchronize()?;
         self.live_bank = 0;
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
         self.gpu_kv_tokens.truncate(l);
-        self.mtp_kv_len = if self.prefix_slots[si].mtp_primed { l } else { 0 };
+        self.mtp_kv_len = if need_mtp && self.has_mtp {
+            if ps_mtp_len + 1 == l && l < prompt.len() { l } else { ps_mtp_len }
+        } else {
+            ps_mtp_len.min(l)
+        };
         self.last_prefix_hit = l;
         Ok(l)
     }

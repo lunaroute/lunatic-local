@@ -425,6 +425,44 @@ fn glm5_tp2_matches_tp1() -> Result<()> {
     assert_eq!(toks1, toks2, "TP=2 vs TP=1 greedy tokens diverged");
     e2.shutdown_cluster();
 
+    // Presence penalty (T=0, presence_penalty=2.0) on TP=1 and TP=2 must match step-by-step oracle!
+    let mut oracle_toks = Vec::new();
+    let mut seq = prompt.clone();
+    let mut pp = model::sample::PresencePenalty::new(2.0, e1.cfg().vocab_size);
+    for _ in 0..10 {
+        e1.reset()?;
+        let mut l = e1.eval_logits(&seq)?;
+        pp.apply_f32(&mut l);
+        let best = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        pp.record(best);
+        oracle_toks.push(best);
+        seq.push(best);
+    }
+
+    let pp_cfg = CudaSampleCfg {
+        temp: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        min_p: 0.0,
+        presence_penalty: 2.0,
+    };
+    let mut pp_tp1 = Vec::new();
+    e1.reset()?;
+    e1.generate_stream(&prompt, 10, pp_cfg, |t| {
+        pp_tp1.push(t);
+        true
+    })?;
+    assert_eq!(pp_tp1, oracle_toks, "Glm5 TP=1 presence_penalty diverged from step oracle");
+
+    let mut e2_pp = cuda::Glm5Engine::open(&dir, 128, 8, CudaOpts::fast(false), 2, Some(&[0, 0]))?;
+    let mut pp_tp2 = Vec::new();
+    e2_pp.generate_stream(&prompt, 10, pp_cfg, |t| {
+        pp_tp2.push(t);
+        true
+    })?;
+    assert_eq!(pp_tp2, oracle_toks, "Glm5 TP=2 presence_penalty diverged from step oracle");
+    e2_pp.shutdown_cluster();
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

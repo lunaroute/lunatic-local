@@ -1006,17 +1006,29 @@ fn nemotron_h_cuda_kv_snapshot_round_trip() -> anyhow::Result<()> {
     sidecar::build(&g, &sc_path, 4096)?;
     let sc = sidecar::Sidecar::open(&sc_path)?;
     let snap = tmp.path().join("nh.kv");
-    let prompt: Vec<u32> = vec![3, 7, 15, 29, 41, 63, 97, 131, 17, 25, 33, 49];
+    let prompt: Vec<u32> = vec![3, 7, 15, 29, 41, 63, 97, 131, 17, 25, 33, 49, 55, 61, 73, 89, 101, 113];
 
     let mut s1 = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 256, 64, None, true)?;
     s1.set_kv_snapshot_path(Some(snap.clone()))?;
-    let (_t1, _) = s1.generate_stream(&prompt, 6, None, false, &mut |_| true)?;
+    let (_t1, _) = s1.generate_stream(&prompt, 6, None, true, &mut |_| true)?;
     let saved_hist = s1.tok_hist().to_vec();
     assert!(s1.save_kv_snapshot()?);
 
     let mut turn2 = saved_hist.clone();
     turn2.extend_from_slice(&[5, 11, 17, 23]);
-    let (ref_t2, _) = s1.generate_stream(&turn2, 8, None, false, &mut |_| true)?;
+    let (ref_t2, st1) = s1.generate_stream(&turn2, 8, None, true, &mut |_| true)?;
+    assert!(
+        st1.cached_tokens >= prompt.len(),
+        "NemotronHCuda Turn-2 MTP should hit PromptEnd anchor (>= {}), got {}",
+        prompt.len(),
+        st1.cached_tokens
+    );
+
+    // Cold Turn-2 MTP reference must match warm-prefix Turn-2 MTP bit-exact!
+    s1.reset()?;
+    let (cold_t2, st_cold) = s1.generate_stream(&turn2, 8, None, true, &mut |_| true)?;
+    assert_eq!(st_cold.cached_tokens, 0);
+    assert_eq!(ref_t2, cold_t2, "NemotronHCuda warm-prefix Turn-2 MTP diverged from cold MTP");
     drop(s1);
 
     let mut s2 = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 256, 64, None, true)?;
@@ -1024,9 +1036,9 @@ fn nemotron_h_cuda_kv_snapshot_round_trip() -> anyhow::Result<()> {
     assert!(s2.restore_kv_snapshot()?);
     assert_eq!(s2.tok_hist(), saved_hist.as_slice());
 
-    let (got_t2, st2) = s2.generate_stream(&turn2, 8, None, false, &mut |_| true)?;
-    assert_eq!(st2.cached_tokens, saved_hist.len());
-    assert_eq!(got_t2, ref_t2, "NemotronHCuda restored Turn-2 output must be bit-exact");
+    let (got_t2, st2) = s2.generate_stream(&turn2, 8, None, true, &mut |_| true)?;
+    assert_eq!(st2.cached_tokens, st1.cached_tokens);
+    assert_eq!(got_t2, ref_t2, "NemotronHCuda restored Turn-2 MTP output must be bit-exact");
 
     let mut s_bad = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 512, 64, None, true)?;
     s_bad.set_kv_snapshot_path(Some(snap.clone()))?;

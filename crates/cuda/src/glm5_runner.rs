@@ -2235,13 +2235,15 @@ impl Glm5Runner {
         if max_new == 0 {
             return Ok(stats);
         }
-        let logits = self.prefill_mm_to_logits_local(prompt, mm_bytes)?;
-        let mut tok = sample_logits_cpu(&logits, &sample, self.pos);
+        let mut logits = self.prefill_mm_to_logits_local(prompt, mm_bytes)?;
+        let mut pp = model::sample::PresencePenalty::new(sample.presence_penalty, self.cfg.vocab_size);
+        let mut tok = sample_logits_cpu_with_presence(&mut logits, &sample, self.pos, &pp);
+        pp.record(tok);
         if !sink(tok) {
             return Ok(stats);
         }
         let mut emitted = 1usize;
-        if self.dflash_ready() {
+        if self.dflash_ready() && !sample.has_presence_penalty() {
             let inv_t = if sample.is_greedy() { 1.0 } else { 1.0 / sample.temp.max(1e-6) };
             while emitted < max_new && self.pos + 8 <= self.ctx_len {
                 let (draft, m_verify) = self.propose_block_adaptive(tok)?;
@@ -2290,9 +2292,10 @@ impl Glm5Runner {
             tok = if sample.is_greedy() {
                 greedy_tok
             } else {
-                let l = self.read_local_logits()?;
-                sample_logits_cpu(&l, &sample, self.pos)
+                let mut l = self.read_local_logits()?;
+                sample_logits_cpu_with_presence(&mut l, &sample, self.pos, &pp)
             };
+            pp.record(tok);
             stats.rounds += 1;
             emitted += 1;
             if !sink(tok) {
@@ -2316,13 +2319,15 @@ impl Glm5Runner {
         if max_new == 0 {
             return Ok(stats);
         }
-        let logits = self.prefill_to_logits_local(prompt)?;
-        let mut tok = sample_logits_cpu(&logits, &sample, self.pos);
+        let mut logits = self.prefill_to_logits_local(prompt)?;
+        let mut pp = model::sample::PresencePenalty::new(sample.presence_penalty, self.cfg.vocab_size);
+        let mut tok = sample_logits_cpu_with_presence(&mut logits, &sample, self.pos, &pp);
+        pp.record(tok);
         if !sink(tok) {
             return Ok(stats);
         }
         let mut emitted = 1usize;
-        if self.dflash_ready() {
+        if self.dflash_ready() && !sample.has_presence_penalty() {
             let inv_t = if sample.is_greedy() { 1.0 } else { 1.0 / sample.temp.max(1e-6) };
             while emitted < max_new && self.pos + 8 <= self.ctx_len {
                 let (draft, m_verify) = self.propose_block_adaptive(tok)?;
@@ -2371,9 +2376,10 @@ impl Glm5Runner {
             tok = if sample.is_greedy() {
                 greedy_tok
             } else {
-                let l = self.read_local_logits()?;
-                sample_logits_cpu(&l, &sample, self.pos)
+                let mut l = self.read_local_logits()?;
+                sample_logits_cpu_with_presence(&mut l, &sample, self.pos, &pp)
             };
+            pp.record(tok);
             stats.rounds += 1;
             emitted += 1;
             if !sink(tok) {
@@ -2607,6 +2613,27 @@ fn verify_sampled_rows(
     let probs = merged_target_probs(r0, r1, cfg);
     let u = draw_uniform(pos0 + m_verify, 3);
     (m_verify, sample_from_probs(&probs, u, None))
+}
+
+pub(crate) fn sample_logits_cpu_with_presence(
+    logits: &mut [f32],
+    cfg: &CudaSampleCfg,
+    step: usize,
+    pp: &model::sample::PresencePenalty,
+) -> u32 {
+    pp.apply_f32(logits);
+    if cfg.temp <= 0.0 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as u32;
+    }
+    sample_logits_cpu(logits, cfg, step)
 }
 
 pub(crate) fn sample_logits_cpu(logits: &[f32], cfg: &CudaSampleCfg, step: usize) -> u32 {
@@ -3144,6 +3171,7 @@ impl Glm5Tp2 {
                     })
                     .map_err(|_| anyhow!("rank 1 closed"))?;
 
+                let mut pp = model::sample::PresencePenalty::new(sample.presence_penalty, self.rank0.cfg.vocab_size);
                 let mut l0 = self.rank0.prefill_to_logits_local(prompt)?;
                 let mut tok = if greedy {
                     let (v0, i0) = self.rank0.read_local_argmax()?;
@@ -3156,8 +3184,9 @@ impl Glm5Tp2 {
                         bail!("expected logits from rank 1");
                     };
                     l0.extend_from_slice(&l1);
-                    sample_logits_cpu(&l0, &sample, self.rank0.pos)
+                    sample_logits_cpu_with_presence(&mut l0, &sample, self.rank0.pos, &pp)
                 };
+                pp.record(tok);
                 let mut keep = sink(tok) && max_new > 1 && self.rank0.pos < self.rank0.ctx_len;
                 let _ = rep_tx_local.send(LocalStepReply { tok, keep_going: keep });
 
@@ -3175,8 +3204,9 @@ impl Glm5Tp2 {
                             bail!("expected logits from rank 1");
                         };
                         full.extend_from_slice(&l1);
-                        sample_logits_cpu(&full, &sample, self.rank0.pos)
+                        sample_logits_cpu_with_presence(&mut full, &sample, self.rank0.pos, &pp)
                     };
+                    pp.record(tok);
                     stats.rounds += 1;
                     emitted += 1;
                     keep = sink(tok) && emitted < max_new && self.rank0.pos < self.rank0.ctx_len;
