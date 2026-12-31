@@ -565,9 +565,10 @@ impl Df2W {
         let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
         keep.push(cb);
         let ci = keep.len() - 1;
-        // Intel Xe XMX packs uniform Q4_K params into `Q4_MM_Q4K_UNIFORM`; on AMD RDNA 3/3.5
-        // (`coop_mat_i8_rdna3`), keep canonical Q4_K so `propose` and `commit` stay on Wave32 `gemv_kq`.
-        let xe_uniform_q4k = glimmer && !gpu.coop_mat_i8_rdna3 && e.canonical == Canonical::Q4K;
+        // AMD RDNA 3/3.5 (`coop_mat_i8_rdna3`) and Intel Xe2/Xe3 (`coop_mat_i8_xmx`) keep canonical
+        // Q4_K so `propose` runs the batched dp4a `gemm_kq` kernels (~90 GB/s at M = 16 tokens vs
+        // ~38 GB/s for `qwen4_mm` Q4_K uniform); `Q4_MM_Q4K_UNIFORM` stays for the Metal engine.
+        let xe_uniform_q4k = glimmer && !gpu.coop_mat_i8_rdna3 && !gpu.coop_mat_i8_xmx && e.canonical == Canonical::Q4K;
         let pi = if e.params_len > 0 {
             let pb = if xe_uniform_q4k {
                 #[cfg(target_os = "linux")]
@@ -2031,9 +2032,9 @@ impl Qwen4DFlash2Gpu {
                         return Ok(());
                     }
                 }
-                // On AMD RDNA 3 / 3.5, coalesced Wave32 dp4a `gemv_kq` (M=bs, CONTIG=1) is 3-4x faster
-                // than FP16 `qwen4_mm_wmma` for K-quant (Q4_K etc.) weights!
-                if gpu.coop_mat_i8_rdna3 {
+                // On AMD RDNA 3 / 3.5 and Intel Xe2/Xe3, coalesced dp4a `gemv_kq` (M=bs, CONTIG=1) is
+                // 3-4x faster than FP16 `qwen4_mm` / `qwen4_mm_wmma` for K-quant (Q4_K etc.) weights!
+                if gpu.coop_mat_i8_rdna3 || gpu.coop_mat_i8_xmx {
                     if let Some((kq_fmt, cb, pb)) = kq_layout(w.fmt) {
                         if w.k % 256 == 0 {
                             let has_asum = u32::from(w.fmt == Q4_MM_Q4K);
@@ -2062,7 +2063,11 @@ impl Qwen4DFlash2Gpu {
                                 false
                             };
                             let nb = w.k / 256;
-                            let nr = if has_asum == 1 && bs32 <= 8 && w.rows >= 1024 { 2u32 } else { 1u32 };
+                            // `nr = 2` wins at the 16-token propose batch on both RDNA and Xe (Arc B390:
+                            // propose 28 ms vs 35 ms at nr 1; the 8/16-token verify path in `glimmer_gpu.rs`
+                            // defaults to nr 1 on Xe instead, 166 ms vs 188 ms).
+                            let nr_max = if gpu.coop_mat_i8_xmx { 16 } else { 8 };
+                            let nr = if has_asum == 1 && bs32 <= nr_max && w.rows >= 1024 { 2u32 } else { 1u32 };
                             let bufs = [
                                 &keep[w.ci], &keep[w.pi], &keep[i_blk_q8], &keep[i_blk_sa],
                                 &keep[y_idx], &keep[y_idx], &keep[y_idx], &keep[y_idx],
@@ -2085,7 +2090,7 @@ impl Qwen4DFlash2Gpu {
                             labels.push(label);
                             return Ok(());
                         }
-                    } else if (w.fmt == Q4_MM_Q8 || w.fmt == Q4_MM_IQ4XS) && w.k % 256 == 0 {
+                    } else if gpu.coop_mat_i8_rdna3 && (w.fmt == Q4_MM_Q8 || w.fmt == Q4_MM_IQ4XS) && w.k % 256 == 0 {
                         let need_q8 = bar || last_q8_src != Some((x_idx, w.k, 0));
                         let mm_bar = if need_q8 {
                             let pq = push_pipe(

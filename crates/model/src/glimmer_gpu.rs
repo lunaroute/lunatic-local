@@ -220,10 +220,15 @@ impl GlDenseW {
                     &keep[out], &keep[out], &keep[out], &keep[out],
                 ];
                 let has_asum = u32::from(asum_ok && self.canon == Canonical::Q4K);
+                // `nr = 2` rows per workgroup doubles the weight reuse on RDNA. On Intel Xe (XMX,
+                // 12 cores) the 8-token verify wants the wider workgroup grid (`nr = 1`: Arc B390
+                // N=8 167 ms vs 188 ms at nr 2, 94 GB/s = DRAM ceiling) while the 16-token verify
+                // needs `nr = 2` (230 ms vs 313 ms at nr 1).
+                let default_nr = if gpu.coop_mat_i8_xmx && batch <= 8 { 1 } else { 2 };
                 let req_nr: u32 = std::env::var("LUNATIC_GLIMMER_NR")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(2);
+                    .unwrap_or(default_nr);
                 let nr = if has_asum == 1 && batch <= 16 && self.rows >= 1024 {
                     match req_nr {
                         4 => 4,
@@ -2064,16 +2069,22 @@ impl GlimmerGpu {
                     }
                 }
                 let n_commit = kept.min(path.len()).max(1);
+                let tc = prof.then(std::time::Instant::now);
                 if is_tree {
                     self.compact_tree_kv(gpu, old_pos, &path[..n_commit], &accepted_inputs[..n_commit])?;
                 } else {
                     self.set_pos(old_pos + n_commit as u32);
                 }
+                let compact_ms = tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                let tc = prof.then(std::time::Instant::now);
                 drafter.push_committed(&accepted_inputs[..n_commit]);
                 let bytes = (n_commit as u64) * tap_row_bytes;
                 gpu.run_items(&[Item::Copy(self.verify_tap_f16_buf(), 0, df.taps_buf(), 0, bytes)], 1)?;
                 df.commit_staged_taps(gpu, n_commit, old_pos)?;
                 df.observe_tokens(gpu, sc, &emitted[..kept])?;
+                if prof {
+                    eprintln!("[df2] post compact {compact_ms:.1} ms commit {:.1} ms", tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3));
+                }
                 anchor = bonus;
                 if stop {
                     break;
