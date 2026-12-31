@@ -299,6 +299,38 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("eval_oai: {:?}", e.body))?;
     assert_eq!(oai_metrics.answers.len(), 2);
 
+    // JSON-array batching & multi-request coalescing match solo Separate probabilities cleanly
+    let arr_body = serde_json::to_vec(&json!([
+        {
+            "state": "Customer reports 401 error <|fim_suffix|> after key rotation.",
+            "questions": { "urgent": { "type": "noul", "instructions": "Is the customer blocked?" } }
+        },
+        {
+            "state": "Please send an invoice copy for last month.",
+            "questions": {
+                "team": { "type": "choice", "criteria": { "billing": "Charges", "support": "API errors" } }
+            }
+        }
+    ]))?;
+    let batch_parsed = serve::decisions::parse_systemone_batch_if_array("application/json", false, &arr_body)
+        .map_err(|e| anyhow::anyhow!("parse_batch: {:?}", e.body))?
+        .expect("expected JSON array batch");
+    assert_eq!(batch_parsed.len(), 2);
+    let refs: Vec<_> = batch_parsed
+        .iter()
+        .map(|r| (&r.input, r.questions.as_slice(), true))
+        .collect();
+    let batch_outs = serve::decisions::evaluate_pplx_decisions_batch(&shared, &refs);
+    assert_eq!(batch_outs.len(), 2);
+    let m0 = batch_outs[0].as_ref().expect("batch[0] ok");
+    let solo0 = serve::decisions::evaluate_decisions(&shared, &batch_parsed[0].input, &batch_parsed[0].questions, true)
+        .map_err(|e| anyhow::anyhow!("solo0: {:?}", e.body))?;
+    let r_b0 = serve::decisions::format_systemone_response(&m0.model_name, &batch_parsed[0].questions, &m0.answers, m0.input_tokens, 0);
+    let r_s0 = serve::decisions::format_systemone_response(&solo0.model_name, &batch_parsed[0].questions, &solo0.answers, solo0.input_tokens, 0);
+    let p_b0 = r_b0["answers"]["urgent"]["noul"].as_f64().unwrap();
+    let p_s0 = r_s0["answers"]["urgent"]["noul"].as_f64().unwrap();
+    assert!((p_b0 - p_s0).abs() < 1e-4, "batched vs solo drifted: {p_b0} vs {p_s0}");
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

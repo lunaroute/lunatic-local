@@ -4372,6 +4372,75 @@ impl Engine {
         capped.max(self.max_model_len)
     }
 
+    #[allow(unused_variables)]
+    pub fn embed_pplx_tokens(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { g, graph: ModelGraph::PplxDecider { engine, .. }, .. } = &self.backend {
+            let g_ref = g.as_ref().ok_or_else(|| anyhow::anyhow!("missing GGUF for PplxDecider"))?;
+            return engine.embed_tokens(g_ref, ids);
+        }
+        bail!("embed_pplx_tokens called on non-PplxDecider engine")
+    }
+
+    /// Evaluate multiple completely independent `(ctx + question)` units from one or more HTTP
+    /// requests in bounded packed GPU passes (`pack_cap` tokens per pass, zero cross-unit leakage).
+    #[allow(unused_variables)]
+    pub fn eval_pplx_decision_multi_units(
+        &mut self,
+        all_embeds: &[f32],
+        units: &[(usize, &[[u32; 3]])],
+    ) -> Result<(Vec<Vec<f32>>, usize, f32)> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan {
+            gpu,
+            graph: ModelGraph::PplxDecider { engine, readout_weights_f32, .. },
+            ..
+        } = &mut self.backend
+        {
+            let e = engine.cfg.qwen35.n_embd as usize;
+            let default_cap = if e >= 4096 { 1024usize } else { 2048usize };
+            let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default_cap)
+                .min(engine.max_ctx);
+            let mut all_logits = Vec::with_capacity(units.len());
+            let mut total_toks = 0usize;
+            let mut ui = 0usize;
+            while ui < units.len() {
+                let first_len = units[ui].1.len();
+                anyhow::ensure!(
+                    first_len <= engine.max_ctx,
+                    "pplx-decider sequence length {first_len} exceeds --ctx {}",
+                    engine.max_ctx
+                );
+                let mut end_u = ui + 1;
+                let mut sub_toks = first_len;
+                while end_u < units.len() {
+                    let next_len = units[end_u].1.len();
+                    if sub_toks + next_len <= pack_cap && (end_u - ui) < 256 {
+                        sub_toks += next_len;
+                        end_u += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let batch = model::pplx_decider::pack_pplx_multi_units(&units[ui..end_u]);
+                let mut packed = Vec::with_capacity(batch.n_tokens() * e);
+                for &idx in &batch.token_indices {
+                    packed.extend_from_slice(&all_embeds[idx * e..(idx + 1) * e]);
+                }
+                let sub_out = engine.eval_readouts(gpu, &packed, &batch, readout_weights_f32)?;
+                all_logits.extend(sub_out);
+                total_toks += batch.n_tokens();
+                ui = end_u;
+            }
+            return Ok((all_logits, total_toks, engine.cfg.temperature));
+        }
+        bail!("eval_pplx_decision_multi_units called on non-PplxDecider engine")
+    }
+
     pub fn pplx_decision_meta(&self) -> Option<(&[String], u32, u32, &[String], f32)> {
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan {

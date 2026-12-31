@@ -14,6 +14,7 @@
 //!   `RecordedCmd` caching, zero persistent KV cache.
 
 use crate::flint::read_weight_scale_scalar;
+use crate::nemotron_decision::DecisionSegment;
 use crate::pplx_decider::{PackedPplxBatch, PplxDeciderConfig};
 use crate::qwen35::Qwen35Ffn;
 use anyhow::{bail, Context, Result};
@@ -28,10 +29,11 @@ use kernels::qwen4::{
     canonical_mm_fmt, gdn_nax_scratch, mm_prefill_int8_nax_supported, mm_prefill_nax_supported,
     pipe_q4_gdn_chunk_opt, pipe_q4_gdn_nax_fast, pipe_q4_mm_acc, pipe_q4_mm_prefill_nax_opt,
     pipe_q4_op, pipe_q4_pf_gdn_conv_nax, pipe_q4_pf_int8_matmul, pipe_q4_pf_int8_quant_x,
-    pipe_q4_pf_int8_repack_q4_0, pipe_q4_pf_int8_repack_q8, pipe_q4_pf_op, prefill_nax_ok,
-    q4_op_push, verify_nax_ok, PcQ4GdnChunk, PcQ4Mm, PcQ4PfInt8, GDN_NAX_BLOCK,
-    PF_CONV_NAX_CHANNELS, PF_CONV_NAX_TOKENS, PF_OP_GDN_CONV_SILU, PF_OP_GDN_NORM_GATE_F16,
-    PREFILL_NAX_ROWS, PREFILL_NAX_TOKENS, Q4_GDN_CHUNK_GY, Q4_OP_GDN_QK_NORM_GB,
+    pipe_q4_pf_int8_repack_q4_0, pipe_q4_pf_int8_repack_q4_1, pipe_q4_pf_int8_repack_q8,
+    pipe_q4_pf_op, prefill_nax_ok, q4_op_push, verify_nax_ok, PcQ4GdnChunk, PcQ4Mm, PcQ4PfInt8,
+    GDN_NAX_BLOCK, PF_CONV_NAX_CHANNELS, PF_CONV_NAX_TOKENS, PF_OP_GDN_CONV_SILU,
+    PF_OP_GDN_NORM_GATE_F16, PREFILL_NAX_ROWS, PREFILL_NAX_TOKENS, Q4_GDN_CHUNK_GY,
+    Q4_OP_GDN_QK_NORM_GB,
 };
 use kernels::tables_u32;
 use quant::{dequant_row, Canonical};
@@ -39,7 +41,9 @@ use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 const MAX_SEGS: usize = 512;
-const PF_INT8_MIN_N: usize = 256;
+const PF_INT8_MIN_N: usize = 128;
+const PF_INT8_KGRP: u32 = 256;
+const REC_CACHE_CAP: usize = 16;
 
 fn alloc_bytes(bufs: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
     let b = gpu.alloc(bytes.max(4).next_multiple_of(4))?;
@@ -105,6 +109,9 @@ struct DenseW {
     ci: usize,
     pi: usize,
     i_ws: usize,
+    /// On M5+ NAX, Q8_0 / Q4_0 weights are pre-packed ONCE at load into `(i_w_i8, i_w_sc, kgrp)`
+    /// so inference pays ZERO repack dispatches!
+    prepacked_i8: Option<(usize, usize, u32)>,
     canon: Canonical,
     k: u32,
     rows: u32,
@@ -112,7 +119,7 @@ struct DenseW {
 
 #[derive(Clone, Copy)]
 struct Int8NaxMm {
-    pi_repack: usize,
+    pi_repack: Option<usize>,
     pi_quant_x: Option<usize>,
     pi_matmul: usize,
     tn: u32,
@@ -144,7 +151,26 @@ impl DenseW {
         let rows = dims.get(1).copied().unwrap_or(1) as u32;
         let scale = read_weight_scale_scalar(g, name)?;
         let i_ws = upload_f32(keep, gpu, &[scale])?;
-        Ok(Self { ci, pi, i_ws, canon, k, rows })
+        let prepacked_i8 = if matches!(canon, Canonical::Q8 | Canonical::Q4_0)
+            && mm_prefill_int8_nax_supported(gpu, canon, 0, rows, k, PF_INT8_KGRP)
+        {
+            let kgrp = PF_INT8_KGRP;
+            let n_grp = k / kgrp;
+            let i_wi8 = alloc_bytes(keep, gpu, (rows as u64) * (k as u64))?;
+            let i_wsc = alloc_f32(keep, gpu, (rows * n_grp) as usize)?;
+            let p_rep = if canon == Canonical::Q4_0 {
+                pipe_q4_pf_int8_repack_q4_0(gpu, kgrp, &keep[ci], &keep[pi], &keep[i_wi8], &keep[i_wsc], &keep[i_dummy])?
+            } else {
+                pipe_q4_pf_int8_repack_q8(gpu, kgrp, &keep[ci], &keep[pi], &keep[i_wi8], &keep[i_wsc], &keep[i_dummy])?
+            };
+            let pc = PcQ4PfInt8 { m: rows, n: 1, k, pad: 0 };
+            let pc_b = bytemuck::bytes_of(&pc).to_vec();
+            gpu.run_items(&[Item::Dispatch3(&p_rep, &pc_b, (rows * n_grp).div_ceil(4), 1, 1, true)], 1)?;
+            Some((i_wi8, i_wsc, kgrp))
+        } else {
+            None
+        };
+        Ok(Self { ci, pi, i_ws, prepacked_i8, canon, k, rows })
     }
 
     /// Concatenate `[e, nv] ssm_beta` + `[e, nv] ssm_alpha` -> `[e, 2*nv]` F16 into one `DenseW`.
@@ -196,6 +222,7 @@ impl DenseW {
             ci,
             pi: i_dummy,
             i_ws,
+            prepacked_i8: None,
             canon: Canonical::F16,
             k: e,
             rows: 2 * nv,
@@ -224,18 +251,24 @@ impl DenseW {
         };
         let dummy = &keep[i_dummy];
 
-        // Optional M5+ INT8xINT8->INT32 NAX path for Q8_0 / Q4_0 weights at N >= 256.
-        let int8 = if let Some((w_i8, w_sc, x_i8, x_sc)) = int8_bufs {
-            let kgrp = 0u32;
+        // Optional M5+ INT8xINT8->INT32 NAX path (kgrp = 256):
+        // - Q8_0 / Q4_0: pre-packed ONCE at load -> ZERO repack dispatches per request!
+        // - Q4_1: repacked into shared transient (w_i8, w_sc) so 27B stays ~16 GiB while hitting INT8 NAX!
+        let int8 = if let Some((tmp_wi8, tmp_wsc, x_i8, x_sc)) = int8_bufs {
+            let kgrp = PF_INT8_KGRP;
             if mm_prefill_int8_nax_supported(gpu, self.canon, om, self.rows, self.k, kgrp) {
                 let tn = if self.rows >= 128 && self.rows % 128 == 0 { 128u32 } else { 64u32 };
-                let p_rep = if self.canon == Canonical::Q4_0 {
-                    pipe_q4_pf_int8_repack_q4_0(gpu, kgrp, &keep[self.ci], &keep[self.pi], w_i8, w_sc, dummy)?
+                let (w_i8_buf, w_sc_buf, pi_repack) = if let Some((i_wi8, i_wsc, _)) = self.prepacked_i8 {
+                    (&keep[i_wi8], &keep[i_wsc], None)
                 } else {
-                    pipe_q4_pf_int8_repack_q8(gpu, kgrp, &keep[self.ci], &keep[self.pi], w_i8, w_sc, dummy)?
+                    let p_rep = match self.canon {
+                        Canonical::Q4_0 => pipe_q4_pf_int8_repack_q4_0(gpu, kgrp, &keep[self.ci], &keep[self.pi], tmp_wi8, tmp_wsc, dummy)?,
+                        Canonical::Q4_1 => pipe_q4_pf_int8_repack_q4_1(gpu, kgrp, &keep[self.ci], &keep[self.pi], tmp_wi8, tmp_wsc, dummy)?,
+                        _ => pipe_q4_pf_int8_repack_q8(gpu, kgrp, &keep[self.ci], &keep[self.pi], tmp_wi8, tmp_wsc, dummy)?,
+                    };
+                    pipes.push(p_rep);
+                    (tmp_wi8, tmp_wsc, Some(pipes.len() - 1))
                 };
-                pipes.push(p_rep);
-                let pi_repack = pipes.len() - 1;
                 let pi_quant_x = if reuse_x_i8 {
                     None
                 } else {
@@ -243,7 +276,7 @@ impl DenseW {
                     pipes.push(pqx);
                     Some(pipes.len() - 1)
                 };
-                let p_mm = pipe_q4_pf_int8_matmul(gpu, tn, out_f16, kgrp, w_i8, w_sc, x_i8, x_sc, y_buf)?;
+                let p_mm = pipe_q4_pf_int8_matmul(gpu, tn, out_f16, kgrp, w_i8_buf, w_sc_buf, x_i8, x_sc, y_buf)?;
                 pipes.push(p_mm);
                 let pi_matmul = pipes.len() - 1;
                 Some(Int8NaxMm { pi_repack, pi_quant_x, pi_matmul, tn, kgrp })
@@ -270,19 +303,24 @@ impl DenseW {
             return Ok(MmPipes { pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8 });
         }
 
-        // M1–M4 Metal / Vulkan: 64×64 for N <= 512, 64×128 for N > 512 (2× less weight traffic on long/vision prompts).
+        // M1–M4 Metal 4 keeps 64×64 (WG=128) for ALL N so `USE_DIRECT_MPP` stays active on long/vision prompts;
+        // Linux Vulkan uses 64×128 for N > 512.
         let fmt = canonical_mm_fmt(self.canon);
         let p_sm = pipe_q4_mm_acc(
             gpu, fmt, true, om, 64, 64, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
         )?;
         pipes.push(p_sm);
         let pi_sm = pipes.len() - 1;
-        let p_lg = pipe_q4_mm_acc(
-            gpu, fmt, true, om, 64, 128, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
-        )?;
-        pipes.push(p_lg);
-        let pi_lg = pipes.len() - 1;
-        Ok(MmPipes { pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8 })
+        if cfg!(target_os = "macos") {
+            Ok(MmPipes { pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8 })
+        } else {
+            let p_lg = pipe_q4_mm_acc(
+                gpu, fmt, true, om, 64, 128, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
+            )?;
+            pipes.push(p_lg);
+            let pi_lg = pipes.len() - 1;
+            Ok(MmPipes { pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8 })
+        }
     }
 }
 
@@ -345,8 +383,10 @@ enum LayerPipes {
         p_k: MmPipes,
         p_v: MmPipes,
         p_q_prep: usize,
+        p_q_prep_last: usize,
         p_kv_prep: usize,
         p_attn: usize,
+        p_attn_last: usize,
         p_agate: usize,
         p_out: MmPipes,
         p_pn: usize,
@@ -394,9 +434,11 @@ struct Workspace {
     i_gdn_conv: usize,
     i_fr_ctx: usize,
     i_fr_seg: usize,
-    // Full-attention metadata + readout scratch
+    // Full-attention metadata + last-layer pruned readout metadata
     i_mrope_pos: usize,
+    i_mrope_last: usize,
     i_seg_table: usize,
+    i_seg_table_last: usize,
     i_readout_pos: usize,
     i_out_f16: usize,
     i_out_f32: usize,
@@ -406,9 +448,8 @@ struct Workspace {
     p_swiglu: usize,
     p_final_add: usize,
     p_gather_norm: usize,
-    // Cached recorded command buffer for repeated shapes
-    rec_key: Option<RecKey>,
-    rec_cmd: Option<RecordedCmd>,
+    // 16-entry LRU cache of recorded command buffers for repeated / bucketed shapes
+    rec_cache: Vec<(RecKey, RecordedCmd)>,
 }
 
 pub struct PplxDeciderGpu {
@@ -624,16 +665,18 @@ impl PplxDeciderGpu {
             None
         };
 
-        // Optional M5+ INT8xINT8->INT32 NAX scratch (only allocated when >=1 projection is Q8_0/Q4_0 on M5+).
-        let mut max_i8_w_bytes = 0usize;
-        let mut max_i8_w_rows = 0usize;
+        // Optional M5+ INT8xINT8->INT32 NAX scratch (only allocated when >=1 projection uses INT8 NAX on M5+).
+        let mut max_tmp_w_bytes = 0usize;
+        let mut max_tmp_w_sc = 0usize;
         let mut max_i8_k = 0usize;
         if prefill_nax_ok(gpu) {
             let mut consider = |w: &DenseW, om: u32| {
-                if mm_prefill_int8_nax_supported(gpu, w.canon, om, w.rows, w.k, 0) {
-                    max_i8_w_bytes = max_i8_w_bytes.max(w.rows as usize * w.k as usize);
-                    max_i8_w_rows = max_i8_w_rows.max(w.rows as usize);
+                if mm_prefill_int8_nax_supported(gpu, w.canon, om, w.rows, w.k, PF_INT8_KGRP) {
                     max_i8_k = max_i8_k.max(w.k as usize);
+                    if w.prepacked_i8.is_none() {
+                        max_tmp_w_bytes = max_tmp_w_bytes.max(w.rows as usize * w.k as usize);
+                        max_tmp_w_sc = max_tmp_w_sc.max((w.rows * (w.k / PF_INT8_KGRP)) as usize);
+                    }
                 }
             };
             for lw in &self.layers {
@@ -656,18 +699,20 @@ impl PplxDeciderGpu {
                 consider(&lw.w_down, 0);
             }
         }
-        let int8_idx = if max_i8_w_bytes > 0 {
-            let i_wi8 = alloc_bytes(&mut bufs, gpu, max_i8_w_bytes as u64)?;
-            let i_wsc = alloc_f32(&mut bufs, gpu, max_i8_w_rows)?;
+        let int8_idx = if max_i8_k > 0 {
+            let i_wi8 = alloc_bytes(&mut bufs, gpu, max_tmp_w_bytes.max(64) as u64)?;
+            let i_wsc = alloc_f32(&mut bufs, gpu, max_tmp_w_sc.max(16))?;
             let i_xi8 = alloc_bytes(&mut bufs, gpu, (cap_n * max_i8_k) as u64)?;
-            let i_xsc = alloc_f32(&mut bufs, gpu, cap_n)?;
+            let i_xsc = alloc_f32(&mut bufs, gpu, cap_n * (max_i8_k / PF_INT8_KGRP as usize).max(1))?;
             Some((i_wi8, i_wsc, i_xi8, i_xsc))
         } else {
             None
         };
 
         let i_mrope_pos = alloc_u32(&mut bufs, gpu, cap_n * 3)?;
+        let i_mrope_last = alloc_u32(&mut bufs, gpu, cap_q * 3)?;
         let i_seg_table = alloc_u32(&mut bufs, gpu, MAX_SEGS * 8)?;
+        let i_seg_table_last = alloc_u32(&mut bufs, gpu, cap_q * 8)?;
         let i_readout_pos = alloc_u32(&mut bufs, gpu, cap_q)?;
         let i_out_f16 = alloc_u32(&mut bufs, gpu, cap_q * (e / 2))?;
         let i_out_f32 = alloc_f32(&mut bufs, gpu, cap_q * e)?;
@@ -776,9 +821,11 @@ impl PplxDeciderGpu {
                     });
                 }
                 MixerW::Attn { w_q, w_k, w_v, i_q_norm, i_k_norm, w_out } => {
+                    let is_last = il + 1 == self.layers.len();
+                    // On the final layer (`prune_last`), K/V run before Q on full N while Q runs later on compacted `n_readouts`.
                     let p_q = w_q.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], false, int8_refs, false)?;
-                    let p_k = w_k.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s0], false, int8_refs, p_q.int8.is_some())?;
-                    let p_v = w_v.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s1], false, int8_refs, p_q.int8.is_some() || p_k.int8.is_some())?;
+                    let p_k = w_k.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s0], false, int8_refs, !is_last && p_q.int8.is_some())?;
+                    let p_v = w_v.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s1], false, int8_refs, (!is_last && p_q.int8.is_some()) || p_k.int8.is_some())?;
 
                     let p = pipe_nd_op(
                         gpu, ND_OP_Q35_Q_NORM_MROPE_F16, &bufs[i_a0], &self.keep[*i_q_norm], &bufs[i_mrope_pos],
@@ -786,6 +833,13 @@ impl PplxDeciderGpu {
                     )?;
                     pipes.push(p);
                     let p_q_prep = pipes.len() - 1;
+
+                    let p = pipe_nd_op(
+                        gpu, ND_OP_Q35_Q_NORM_MROPE_F16, &bufs[i_a0], &self.keep[*i_q_norm], &bufs[i_mrope_last],
+                        &bufs[i_a1], &bufs[i_a2], dummy, dummy, dummy,
+                    )?;
+                    pipes.push(p);
+                    let p_q_prep_last = pipes.len() - 1;
 
                     let p = pipe_nd_op(
                         gpu, ND_OP_Q35_KV_NORM_MROPE_F16, &bufs[i_s0], &bufs[i_s1], &self.keep[*i_k_norm],
@@ -801,6 +855,13 @@ impl PplxDeciderGpu {
                     pipes.push(p);
                     let p_attn = pipes.len() - 1;
 
+                    let p = pipe_nd_attn(
+                        gpu, q.head_dim, &bufs[i_a1], &bufs[i_a3], &bufs[i_a4],
+                        &bufs[i_a0], &bufs[i_seg_table_last],
+                    )?;
+                    pipes.push(p);
+                    let p_attn_last = pipes.len() - 1;
+
                     let p = pipe_nd_op(
                         gpu, ND_OP_Q35_ATTN_GATE_F16, &bufs[i_a0], &bufs[i_a2], &bufs[i_a1],
                         dummy, dummy, dummy, dummy, dummy,
@@ -810,7 +871,7 @@ impl PplxDeciderGpu {
 
                     let p_out = w_out.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a1], &bufs[i_sub], false, int8_refs, false)?;
                     layer_pipes.push(LayerPipes::Attn {
-                        p_an, p_q, p_k, p_v, p_q_prep, p_kv_prep, p_attn, p_agate, p_out,
+                        p_an, p_q, p_k, p_v, p_q_prep, p_q_prep_last, p_kv_prep, p_attn, p_attn_last, p_agate, p_out,
                         p_pn, p_ff_g, p_ff_u, p_ff_d,
                     });
                 }
@@ -861,7 +922,9 @@ impl PplxDeciderGpu {
             i_fr_ctx,
             i_fr_seg,
             i_mrope_pos,
+            i_mrope_last,
             i_seg_table,
+            i_seg_table_last,
             i_readout_pos,
             i_out_f16,
             i_out_f32,
@@ -870,8 +933,7 @@ impl PplxDeciderGpu {
             p_swiglu,
             p_final_add,
             p_gather_norm,
-            rec_key: None,
-            rec_cmd: None,
+            rec_cache: Vec::new(),
         });
         Ok(())
     }
@@ -912,9 +974,10 @@ impl PplxDeciderGpu {
         self.ensure_workspace(gpu, n_tok, n_readouts)?;
         let ws = self.ws.as_mut().unwrap();
 
-        // Last-layer readout pruning: when the final layer is full attention and readout_positions
-        // are strictly increasing (so in-place compaction rpos -> 0..n_readouts is overlap-safe),
-        // run final attn_output + final SwiGLU MLP on ONLY the `n_readouts` rows!
+        // Full last-layer readout pruning: when the final layer is full attention and readout_positions
+        // are strictly increasing, compute K/V on all N tokens, then compact ONLY the `n_readouts`
+        // rows of `i_xn_f16` and `i_h` and run final `attn_q`, `q_prep`, `attn` (1-Q segments),
+        // `attn_gate`, `attn_output`, and final SwiGLU MLP on ONLY `n_readouts` rows!
         let last_is_attn = matches!(ws.layers.last(), Some(LayerPipes::Attn { .. }));
         let strictly_inc = batch
             .readout_positions
@@ -929,6 +992,27 @@ impl PplxDeciderGpu {
         if prune_last {
             let compacted: Vec<u32> = (0..n_readouts as u32).collect();
             gpu.write_buf(&ws.bufs[ws.i_readout_pos], bytemuck::cast_slice(&compacted))?;
+            let mut mrope_last = Vec::with_capacity(n_readouts * 3);
+            let mut segs_last = Vec::with_capacity(n_readouts);
+            for (ri, &rpos) in batch.readout_positions.iter().enumerate() {
+                mrope_last.extend_from_slice(&batch.mrope_pos[rpos as usize]);
+                let owner = batch
+                    .attn_segments
+                    .iter()
+                    .find(|s| rpos >= s.q_start && rpos < s.q_end)
+                    .copied()
+                    .unwrap_or_else(|| DecisionSegment::new(0, 1, 0, n_tok as u32, 0, 0));
+                segs_last.push(DecisionSegment::new(
+                    ri as u32,
+                    (ri + 1) as u32,
+                    owner.k0_start,
+                    owner.k0_end,
+                    owner.k1_start,
+                    owner.k1_end,
+                ));
+            }
+            gpu.write_buf(&ws.bufs[ws.i_mrope_last], bytemuck::cast_slice(&mrope_last))?;
+            gpu.write_buf(&ws.bufs[ws.i_seg_table_last], bytemuck::cast_slice(&segs_last))?;
         } else {
             gpu.write_buf(&ws.bufs[ws.i_readout_pos], bytemuck::cast_slice(&batch.readout_positions))?;
         }
@@ -986,9 +1070,11 @@ impl PplxDeciderGpu {
         };
 
         let can_record = cfg!(target_os = "macos");
-        if can_record && ws.rec_key.as_ref() == Some(&key) {
-            if let Some(ref cmd) = ws.rec_cmd {
-                gpu.submit_recorded(cmd)?;
+        if can_record {
+            if let Some(pos) = ws.rec_cache.iter().position(|(k, _)| k == &key) {
+                let entry = ws.rec_cache.remove(pos);
+                gpu.submit_recorded(&entry.1)?;
+                ws.rec_cache.push(entry);
                 return Self::read_and_project_readouts(gpu, &ws.bufs[ws.i_out_f32], n_readouts, e, n_codes, readout_weights_f32);
             }
         }
@@ -1029,11 +1115,16 @@ impl PplxDeciderGpu {
                     let n_grp = k / grp_sz;
                     let pc = PcQ4PfInt8 { m, n: n_eff, k, pad: 0 };
                     let pc_b = bytemuck::bytes_of(&pc).to_vec();
-                    steps.push(Step::Dispatch(i8.pi_repack, pc_b.clone(), (m * n_grp).div_ceil(4), 1, 1, bar));
-                    if let Some(pqx) = i8.pi_quant_x {
-                        steps.push(Step::Dispatch(pqx, pc_b.clone(), (n_eff * n_grp).div_ceil(4), 1, 1, false));
+                    let mut next_bar = bar;
+                    if let Some(prep) = i8.pi_repack {
+                        steps.push(Step::Dispatch(prep, pc_b.clone(), (m * n_grp).div_ceil(4), 1, 1, next_bar));
+                        next_bar = false;
                     }
-                    steps.push(Step::Dispatch(i8.pi_matmul, pc_b, m.div_ceil(i8.tn), n_eff.div_ceil(64), 1, true));
+                    if let Some(pqx) = i8.pi_quant_x {
+                        steps.push(Step::Dispatch(pqx, pc_b.clone(), (n_eff * n_grp).div_ceil(4), 1, 1, next_bar));
+                    }
+                    let matmul_bar = i8.pi_repack.is_some() || i8.pi_quant_x.is_some() || bar;
+                    steps.push(Step::Dispatch(i8.pi_matmul, pc_b, m.div_ceil(i8.tn), n_eff.div_ceil(64), 1, matmul_bar));
                     return;
                 }
             }
@@ -1144,69 +1235,103 @@ impl PplxDeciderGpu {
                     push_mm(&mut steps, *p_ff_d, e32, n32, n_ff, true);
                 }
                 LayerPipes::Attn {
-                    p_an, p_q, p_k, p_v, p_q_prep, p_kv_prep, p_attn, p_agate, p_out,
+                    p_an, p_q, p_k, p_v, p_q_prep, p_q_prep_last, p_kv_prep, p_attn, p_attn_last, p_agate, p_out,
                     p_pn, p_ff_g, p_ff_u, p_ff_d,
                 } => {
                     steps.push(Step::Dispatch(*p_an, an_push, 1, n32, 1, il > 0));
-                    push_mm(&mut steps, *p_q, 2 * nh * hd, n32, e32, true);
-                    push_mm(&mut steps, *p_k, nkv * hd, n32, e32, false);
-                    push_mm(&mut steps, *p_v, nkv * hd, n32, e32, false);
-
-                    steps.push(Step::Dispatch(
-                        *p_q_prep,
-                        nd_op_push(ND_OP_Q35_Q_NORM_MROPE_F16, nh, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
-                        nh, n32, 1, true,
-                    ));
-                    steps.push(Step::Dispatch(
-                        *p_kv_prep,
-                        nd_op_push(ND_OP_Q35_KV_NORM_MROPE_F16, nkv, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
-                        nkv, n32, 1, false,
-                    ));
-
-                    let pc_attn = PcNdAttn {
-                        n_head: nh,
-                        n_kv: nkv,
-                        n_segs: batch.attn_segments.len() as u32,
-                        pad: 0,
-                        scale: attn_scale,
-                    };
-                    steps.push(Step::Dispatch(
-                        *p_attn,
-                        bytemuck::bytes_of(&pc_attn).to_vec(),
-                        max_seg_q.div_ceil(br), nh, batch.attn_segments.len() as u32, true,
-                    ));
-
-                    let total_pairs = n32 * nh * (hd / 2);
-                    steps.push(Step::Dispatch(
-                        *p_agate,
-                        nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0),
-                        total_pairs.div_ceil(256), 1, 1, true,
-                    ));
-
-                    // Final-layer readout pruning: compact only `n_readouts` rows before attn_output + MLP!
-                    let tail_n = if il == last_il && prune_last {
+                    if il == last_il && prune_last {
+                        // Full last-layer readout pruning: K/V over all N tokens; Q, attention, O, and MLP over ONLY `n_readouts`!
+                        let nq = n_readouts as u32;
+                        push_mm(&mut steps, *p_k, nkv * hd, n32, e32, true);
+                        push_mm(&mut steps, *p_v, nkv * hd, n32, e32, false);
+                        steps.push(Step::Dispatch(
+                            *p_kv_prep,
+                            nd_op_push(ND_OP_Q35_KV_NORM_MROPE_F16, nkv, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
+                            nkv, n32, 1, true,
+                        ));
                         let h_row = (e * 4) as u64;
-                        let a_row = (nh as u64) * (hd as u64) * 2;
+                        let x_row = (e * 2) as u64;
                         for (dst_i, &rpos) in batch.readout_positions.iter().enumerate() {
                             let src_i = rpos as u64;
                             let dst_u = dst_i as u64;
                             if src_i != dst_u {
                                 steps.push(Step::Copy(ws.i_h, src_i * h_row, ws.i_h, dst_u * h_row, h_row));
-                                steps.push(Step::Copy(ws.i_a1, src_i * a_row, ws.i_a1, dst_u * a_row, a_row));
+                                steps.push(Step::Copy(ws.i_xn_f16, src_i * x_row, ws.i_xn_f16, dst_u * x_row, x_row));
                             }
                         }
-                        n_readouts as u32
+                        push_mm(&mut steps, *p_q, 2 * nh * hd, nq, e32, true);
+                        steps.push(Step::Dispatch(
+                            *p_q_prep_last,
+                            nd_op_push(ND_OP_Q35_Q_NORM_MROPE_F16, nh, hd, q.rope_dims, packed_sec, nq, eps, q.rope_base),
+                            nh, nq, 1, true,
+                        ));
+                        let pc_attn = PcNdAttn {
+                            n_head: nh,
+                            n_kv: nkv,
+                            n_segs: nq,
+                            pad: 0,
+                            scale: attn_scale,
+                        };
+                        steps.push(Step::Dispatch(
+                            *p_attn_last,
+                            bytemuck::bytes_of(&pc_attn).to_vec(),
+                            1, nh, nq, true,
+                        ));
+                        let total_pairs = nq * nh * (hd / 2);
+                        steps.push(Step::Dispatch(
+                            *p_agate,
+                            nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0),
+                            total_pairs.div_ceil(256), 1, 1, true,
+                        ));
+                        push_mm(&mut steps, *p_out, e32, nq, nh * hd, true);
+                        steps.push(Step::Dispatch(*p_pn, p_res_norm.clone(), 1, nq, 1, true));
+                        push_mm(&mut steps, *p_ff_g, n_ff, nq, e32, true);
+                        push_mm(&mut steps, *p_ff_u, n_ff, nq, e32, false);
+                        steps.push(Step::Dispatch(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), nq, 1, true));
+                        push_mm(&mut steps, *p_ff_d, e32, nq, n_ff, true);
                     } else {
-                        n32
-                    };
+                        push_mm(&mut steps, *p_q, 2 * nh * hd, n32, e32, true);
+                        push_mm(&mut steps, *p_k, nkv * hd, n32, e32, false);
+                        push_mm(&mut steps, *p_v, nkv * hd, n32, e32, false);
 
-                    push_mm(&mut steps, *p_out, e32, tail_n, nh * hd, true);
+                        steps.push(Step::Dispatch(
+                            *p_q_prep,
+                            nd_op_push(ND_OP_Q35_Q_NORM_MROPE_F16, nh, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
+                            nh, n32, 1, true,
+                        ));
+                        steps.push(Step::Dispatch(
+                            *p_kv_prep,
+                            nd_op_push(ND_OP_Q35_KV_NORM_MROPE_F16, nkv, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
+                            nkv, n32, 1, false,
+                        ));
 
-                    steps.push(Step::Dispatch(*p_pn, p_res_norm.clone(), 1, tail_n, 1, true));
-                    push_mm(&mut steps, *p_ff_g, n_ff, tail_n, e32, true);
-                    push_mm(&mut steps, *p_ff_u, n_ff, tail_n, e32, false);
-                    steps.push(Step::Dispatch(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), tail_n, 1, true));
-                    push_mm(&mut steps, *p_ff_d, e32, tail_n, n_ff, true);
+                        let pc_attn = PcNdAttn {
+                            n_head: nh,
+                            n_kv: nkv,
+                            n_segs: batch.attn_segments.len() as u32,
+                            pad: 0,
+                            scale: attn_scale,
+                        };
+                        steps.push(Step::Dispatch(
+                            *p_attn,
+                            bytemuck::bytes_of(&pc_attn).to_vec(),
+                            max_seg_q.div_ceil(br), nh, batch.attn_segments.len() as u32, true,
+                        ));
+
+                        let total_pairs = n32 * nh * (hd / 2);
+                        steps.push(Step::Dispatch(
+                            *p_agate,
+                            nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0),
+                            total_pairs.div_ceil(256), 1, 1, true,
+                        ));
+                        push_mm(&mut steps, *p_out, e32, n32, nh * hd, true);
+
+                        steps.push(Step::Dispatch(*p_pn, p_res_norm.clone(), 1, n32, 1, true));
+                        push_mm(&mut steps, *p_ff_g, n_ff, n32, e32, true);
+                        push_mm(&mut steps, *p_ff_u, n_ff, n32, e32, false);
+                        steps.push(Step::Dispatch(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), n32, 1, true));
+                        push_mm(&mut steps, *p_ff_d, e32, n32, n_ff, true);
+                    }
                 }
             }
         }
@@ -1235,8 +1360,10 @@ impl PplxDeciderGpu {
         if can_record {
             let cmd = gpu.record_items(&items)?;
             gpu.submit_recorded(&cmd)?;
-            ws.rec_key = Some(key);
-            ws.rec_cmd = Some(cmd);
+            if ws.rec_cache.len() >= REC_CACHE_CAP {
+                ws.rec_cache.remove(0);
+            }
+            ws.rec_cache.push((key, cmd));
         } else {
             for chunk in items.chunks(128) {
                 gpu.run_items(chunk, 1)?;

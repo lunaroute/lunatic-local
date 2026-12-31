@@ -822,6 +822,46 @@ pub fn parse_systemone_request(
 
     let v: Value = serde_json::from_slice(&json_bytes)
         .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    parse_systemone_value(&v, &mp_parts, danger_zone_images)
+}
+
+/// Parse a JSON array batch `[req1, req2, ...]` for `/v1/systemone` (returns `None` if body is an object).
+pub fn parse_systemone_batch_if_array(
+    content_type: &str,
+    danger_zone_images: bool,
+    body: &[u8],
+) -> Result<Option<Vec<ParsedSystemOne>>, DecisionErr> {
+    if content_type.to_ascii_lowercase().starts_with("multipart/form-data") {
+        return Ok(None);
+    }
+    let trimmed = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if trimmed != Some(b'[') {
+        return Ok(None);
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(DecisionErr::systemone_bad(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 32 MiB"));
+    }
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "expected JSON array"))?;
+    if arr.is_empty() || arr.len() > 256 {
+        return Err(DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "batch array must contain 1..=256 requests"));
+    }
+    let empty_parts = HashMap::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_systemone_value(item, &empty_parts, danger_zone_images)?);
+    }
+    Ok(Some(out))
+}
+
+fn parse_systemone_value(
+    v: &Value,
+    mp_parts: &HashMap<String, Vec<u8>>,
+    danger_zone_images: bool,
+) -> Result<ParsedSystemOne, DecisionErr> {
     if !v.is_object() {
         return Err(DecisionErr::systemone_bad(StatusCode::BAD_REQUEST, "request body must be a JSON object"));
     }
@@ -1757,6 +1797,338 @@ fn build_decision_answer(q: &DecisionQuestion, probs: Vec<f64>) -> DecisionAnswe
         }
         QuestionKind::Box { .. } => unreachable!(),
     }
+}
+
+/// Evaluate multiple independent `pplx-decider-v4` requests together in packed GPU forward passes
+/// (used by both JSON-array `/v1/systemone` batches and concurrent HTTP request coalescing).
+/// In `Isolated` mode, falls back per-request so each request keeps its exact isolated layout.
+pub fn evaluate_pplx_decisions_batch(
+    engine: &SharedEngine,
+    items: &[(&DecisionInput, &[DecisionQuestion], bool)],
+) -> Vec<Result<EvalMetrics, DecisionErr>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() == 1 || model::pplx_decider::PplxDeciderMode::from_env() == model::pplx_decider::PplxDeciderMode::Isolated {
+        return items
+            .iter()
+            .map(|&(inp, qs, is_s1)| evaluate_decisions(engine, inp, qs, is_s1))
+            .collect();
+    }
+
+    let t0 = Instant::now();
+    let mut eng = match engine.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return items
+                .iter()
+                .map(|&(_, _, is_s1)| {
+                    Err(if is_s1 {
+                        DecisionErr::systemone_bad(StatusCode::INTERNAL_SERVER_ERROR, "engine lock poisoned")
+                    } else {
+                        DecisionErr::openai(StatusCode::INTERNAL_SERVER_ERROR, "engine lock poisoned")
+                    })
+                })
+                .collect();
+        }
+    };
+
+    let Some((codes, marker_id, separator_id, escape_tokens, _)) = eng.pplx_decision_meta() else {
+        drop(eng);
+        return items
+            .iter()
+            .map(|&(inp, qs, is_s1)| evaluate_decisions(engine, inp, qs, is_s1))
+            .collect();
+    };
+    let codes_owned = codes.to_vec();
+    let escapes_owned = escape_tokens.to_vec();
+    let model_name = eng.model_name.clone();
+    let supports_vision = eng.supports_vision();
+
+    struct ReqPrep {
+        ordered: Vec<Option<DecisionAnswer>>,
+        active: Vec<(usize, usize, usize)>,
+        input_tokens: usize,
+    }
+    let mut results: Vec<Option<Result<EvalMetrics, DecisionErr>>> = (0..items.len()).map(|_| None).collect();
+    let mut preps: Vec<(usize, ReqPrep)> = Vec::with_capacity(items.len());
+    let mut all_embeds: Vec<f32> = Vec::new();
+    let mut unit_offsets: Vec<usize> = Vec::new();
+    let mut unit_mropes: Vec<Vec<[u32; 3]>> = Vec::new();
+    let mut cur_tok_off = 0usize;
+
+    for (ri, &(input, questions, is_systemone)) in items.iter().enumerate() {
+        let mk_err = |st: StatusCode, msg: String| {
+            if is_systemone {
+                DecisionErr::systemone_bad(st, msg)
+            } else {
+                DecisionErr::openai(st, msg)
+            }
+        };
+        let has_box = questions.iter().any(|q| matches!(q.kind, QuestionKind::Box { .. }));
+        if (!input.images.is_empty() || has_box) && !supports_vision {
+            results[ri] = Some(Err(mk_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "image assets and box questions require a vision-capable model (no mmproj vision encoder loaded)".into(),
+            )));
+            continue;
+        }
+        let mut ordered: Vec<Option<DecisionAnswer>> = vec![None; questions.len()];
+        let mut active_qs: Vec<(usize, &DecisionQuestion)> = Vec::new();
+        for (qi, q) in questions.iter().enumerate() {
+            if let Some(deg) = degenerate_answer(q) {
+                ordered[qi] = Some(deg);
+            } else {
+                active_qs.push((qi, q));
+            }
+        }
+        if active_qs.is_empty() {
+            let answers = ordered.into_iter().map(|a| a.unwrap()).collect();
+            results[ri] = Some(Ok(EvalMetrics {
+                model_name: model_name.clone(),
+                answers,
+                input_tokens: 0,
+                cached_tokens: 0,
+                inference_ms: t0.elapsed().as_secs_f64() * 1e3,
+            }));
+            continue;
+        }
+
+        let enc_imgs = if !input.images.is_empty() {
+            let mut enc = Vec::with_capacity(input.images.len());
+            let mut fail = None;
+            for img in &input.images {
+                match eng.encode_image_bytes(&img.bytes) {
+                    Ok(v) => enc.push(v),
+                    Err(e) => {
+                        fail = Some(mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("vision encode: {e}")));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = fail {
+                results[ri] = Some(Err(err));
+                continue;
+            }
+            enc
+        } else {
+            Vec::new()
+        };
+
+        let active_cloned: Vec<DecisionQuestion> = active_qs.iter().map(|(_, q)| (*q).clone()).collect();
+        let (ctx_text, q_texts, opt_counts) = match format_pplx_decider_v4_texts(
+            input,
+            &active_cloned,
+            &codes_owned,
+            &escapes_owned,
+        ) {
+            Ok(x) => x,
+            Err(m) => {
+                results[ri] = Some(Err(mk_err(StatusCode::BAD_REQUEST, m)));
+                continue;
+            }
+        };
+
+        let hdr = format!("<|im_start|>system\n{PPLX_V4_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n");
+        let body = ctx_text.strip_prefix(&hdr).unwrap_or(&ctx_text);
+        let mut ctx_emb: Vec<f32> = Vec::new();
+        let mut ctx_mrope: Vec<[u32; 3]> = Vec::new();
+        let mut rpos = 0u32;
+        let mut tok_err: Option<String> = None;
+
+        if enc_imgs.is_empty() {
+            match eng.tok.encode(&hdr).and_then(|mut ids| {
+                ids.extend_from_slice(&eng.tok.encode_no_special(body)?);
+                ids.push(separator_id);
+                Ok(ids)
+            }) {
+                Ok(ids) => match eng.embed_pplx_tokens(&ids) {
+                    Ok(emb) => {
+                        for _ in 0..ids.len() {
+                            ctx_mrope.push([rpos, rpos, rpos]);
+                            rpos += 1;
+                        }
+                        ctx_emb = emb;
+                    }
+                    Err(e) => tok_err = Some(format!("embed: {e}")),
+                },
+                Err(e) => tok_err = Some(format!("tok: {e}")),
+            }
+        } else {
+            match (
+                eng.tok.encode(&hdr),
+                eng.tok.encode("<|vision_start|>"),
+                eng.tok.encode("<|vision_end|>"),
+                eng.tok.encode_no_special(body),
+            ) {
+                (Ok(mut pre), Ok(vs), Ok(ve), Ok(b_ids)) => {
+                    pre.extend_from_slice(&vs);
+                    match eng.embed_pplx_tokens(&pre) {
+                        Ok(emb) => {
+                            ctx_emb.extend_from_slice(&emb);
+                            for _ in 0..pre.len() {
+                                ctx_mrope.push([rpos, rpos, rpos]);
+                                rpos += 1;
+                            }
+                            for (ii, img) in enc_imgs.iter().enumerate() {
+                                let base = rpos;
+                                let (gh, gw) = (img.ny as u32, img.nx as u32);
+                                for iy in 0..gh {
+                                    for ix in 0..gw {
+                                        ctx_mrope.push([base, base + iy, base + ix]);
+                                    }
+                                }
+                                rpos = base + gh.max(gw);
+                                ctx_emb.extend_from_slice(&img.embds);
+                                let mut bridge = ve.clone();
+                                if ii + 1 < enc_imgs.len() {
+                                    bridge.extend_from_slice(&vs);
+                                } else {
+                                    bridge.extend_from_slice(&b_ids);
+                                    bridge.push(separator_id);
+                                }
+                                match eng.embed_pplx_tokens(&bridge) {
+                                    Ok(bemb) => {
+                                        ctx_emb.extend_from_slice(&bemb);
+                                        for _ in 0..bridge.len() {
+                                            ctx_mrope.push([rpos, rpos, rpos]);
+                                            rpos += 1;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tok_err = Some(format!("embed: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => tok_err = Some(format!("embed: {e}")),
+                    }
+                }
+                _ => tok_err = Some("vision tokenization failed".into()),
+            }
+        }
+        if let Some(err) = tok_err {
+            results[ri] = Some(Err(mk_err(StatusCode::INTERNAL_SERVER_ERROR, err)));
+            continue;
+        }
+
+        let last_p = ctx_mrope.last().copied().unwrap_or([0, 0, 0]);
+        let next_base = [last_p[0] + 1, last_p[1] + 1, last_p[2] + 1];
+        let mut active_meta = Vec::with_capacity(active_qs.len());
+        let mut req_toks = 0usize;
+        let mut suf_err = None;
+        for (local_i, qt) in q_texts.iter().enumerate() {
+            let mut s_ids = match eng.tok.encode_no_special(qt) {
+                Ok(v) => v,
+                Err(e) => {
+                    suf_err = Some(format!("tok: {e}"));
+                    break;
+                }
+            };
+            s_ids.push(marker_id);
+            let s_emb = match eng.embed_pplx_tokens(&s_ids) {
+                Ok(v) => v,
+                Err(e) => {
+                    suf_err = Some(format!("embed: {e}"));
+                    break;
+                }
+            };
+            let mut u_mr = ctx_mrope.clone();
+            for j in 0..s_ids.len() as u32 {
+                u_mr.push([next_base[0] + j, next_base[1] + j, next_base[2] + j]);
+            }
+            let u_len = u_mr.len();
+            let unit_idx = unit_offsets.len();
+            unit_offsets.push(cur_tok_off);
+            unit_mropes.push(u_mr);
+            all_embeds.extend_from_slice(&ctx_emb);
+            all_embeds.extend_from_slice(&s_emb);
+            cur_tok_off += u_len;
+            req_toks += u_len;
+            active_meta.push((active_qs[local_i].0, opt_counts[local_i], unit_idx));
+        }
+        if let Some(err) = suf_err {
+            results[ri] = Some(Err(mk_err(StatusCode::INTERNAL_SERVER_ERROR, err)));
+            continue;
+        }
+        preps.push((ri, ReqPrep { ordered, active: active_meta, input_tokens: req_toks }));
+    }
+
+    if !unit_offsets.is_empty() {
+        let unit_refs: Vec<(usize, &[[u32; 3]])> = unit_offsets
+            .iter()
+            .zip(unit_mropes.iter())
+            .map(|(&off, mr)| (off, mr.as_slice()))
+            .collect();
+        match eng.eval_pplx_decision_multi_units(&all_embeds, &unit_refs) {
+            Ok((all_logits, _, temp)) => {
+                let inv_t = if temp > 0.0 && temp.is_finite() { 1.0f64 / temp as f64 } else { 1.0 };
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+                for (ri, mut prep) in preps {
+                    let questions = items[ri].1;
+                    for (orig_idx, n_opts, unit_idx) in prep.active {
+                        let q = &questions[orig_idx];
+                        let scaled: Vec<f64> = all_logits[unit_idx][..n_opts]
+                            .iter()
+                            .map(|&l| (l as f64) * inv_t)
+                            .collect();
+                        let probs = softmax(&scaled);
+                        let ans = match &q.kind {
+                            QuestionKind::Boolean { .. } => DecisionAnswer::Boolean { prob_true: probs[1] },
+                            QuestionKind::Choice { .. } => {
+                                let winner_idx = probs
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|a, b| a.1.total_cmp(b.1))
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                DecisionAnswer::Choice {
+                                    winner_idx,
+                                    confidence: confidence_from_probs(&probs),
+                                    probs,
+                                }
+                            }
+                            QuestionKind::Score { .. } => {
+                                let expected: f64 = probs.iter().enumerate().map(|(i, &p)| i as f64 * p).sum();
+                                DecisionAnswer::Score {
+                                    expected,
+                                    confidence: confidence_from_probs(&probs),
+                                    probs,
+                                }
+                            }
+                            QuestionKind::Box { .. } => unreachable!(),
+                        };
+                        prep.ordered[orig_idx] = Some(ans);
+                    }
+                    let answers = prep.ordered.into_iter().map(|a| a.unwrap()).collect();
+                    results[ri] = Some(Ok(EvalMetrics {
+                        model_name: model_name.clone(),
+                        answers,
+                        input_tokens: prep.input_tokens,
+                        cached_tokens: 0,
+                        inference_ms: elapsed_ms,
+                    }));
+                }
+            }
+            Err(e) => {
+                let msg = format!("pplx decision batch eval: {e}");
+                for (ri, _) in preps {
+                    let is_s1 = items[ri].2;
+                    results[ri] = Some(Err(if is_s1 {
+                        DecisionErr::systemone_bad(StatusCode::INTERNAL_SERVER_ERROR, msg.clone())
+                    } else {
+                        DecisionErr::openai(StatusCode::INTERNAL_SERVER_ERROR, msg.clone())
+                    }));
+                }
+            }
+        }
+    }
+
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(DecisionErr::systemone_bad(StatusCode::INTERNAL_SERVER_ERROR, "missing batch result"))))
+        .collect()
 }
 
 /// Execute all questions in a decision request against the loaded `Engine`.

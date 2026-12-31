@@ -263,6 +263,41 @@ impl PackedPplxBatch {
     }
 }
 
+/// Pack multiple completely independent `(ctx + question)` units (from one or more HTTP requests)
+/// into a single `PackedPplxBatch` with disjoint attention & GDN segments (`isolated = false`).
+/// Each unit `u` supplies `(src_token_offset, mrope_pos_slice)`; its readout is its final token.
+pub fn pack_pplx_multi_units(units: &[(usize, &[[u32; 3]])]) -> PackedPplxBatch {
+    let total: usize = units.iter().map(|(_, m)| m.len()).sum();
+    let mut token_indices = Vec::with_capacity(total);
+    let mut mrope_pos = Vec::with_capacity(total);
+    let mut attn_segments = Vec::with_capacity(units.len());
+    let mut gdn_seg_starts = Vec::with_capacity(units.len());
+    let mut readout_positions = Vec::with_capacity(units.len());
+
+    for &(src_off, mrope) in units {
+        let s = token_indices.len();
+        gdn_seg_starts.push(s);
+        for (i, &pos) in mrope.iter().enumerate() {
+            token_indices.push(src_off + i);
+            mrope_pos.push(pos);
+        }
+        let e = token_indices.len();
+        attn_segments.push(DecisionSegment::new(s as u32, e as u32, s as u32, e as u32, 0, 0));
+        if e > s {
+            readout_positions.push((e - 1) as u32);
+        }
+    }
+    PackedPplxBatch {
+        token_indices,
+        mrope_pos,
+        attn_segments,
+        gdn_ctx_len: 0,
+        gdn_seg_starts,
+        readout_positions,
+        isolated: false,
+    }
+}
+
 /// Pack a shared context (`ctx_len` tokens with 3D M-RoPE positions `ctx_mrope`) and
 /// `suffix_lens.len()` question chunks into a `PackedPplxBatch`.
 pub fn pack_pplx_batch(

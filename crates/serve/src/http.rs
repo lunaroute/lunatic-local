@@ -1,8 +1,9 @@
 //! hyper wiring: routing, the two dialects, SSE bodies.
 
 use crate::decisions::{
-    evaluate_decisions, format_openai_response, format_systemone_response,
-    parse_openai_decision_gated, parse_systemone_request, DecisionErr,
+    evaluate_decisions, evaluate_pplx_decisions_batch, format_openai_response,
+    format_systemone_response, parse_openai_decision_gated, parse_systemone_batch_if_array,
+    parse_systemone_request, DecisionErr, DecisionInput, DecisionQuestion, EvalMetrics,
 };
 use crate::{drain_generation_queue, GenReq, ModelDialect, QueuedGenReq, SharedEngine};
 use bytes::Bytes;
@@ -189,6 +190,13 @@ fn sse_channel(cancel: Arc<AtomicBool>) -> (SseSender, Response<Body>) {
     (sender, resp)
 }
 
+struct QueuedPplxDecision {
+    input: DecisionInput,
+    questions: Vec<DecisionQuestion>,
+    is_systemone: bool,
+    tx: tokio::sync::oneshot::Sender<Result<EvalMetrics, DecisionErr>>,
+}
+
 struct SrvCtx {
     engine: SharedEngine,
     tok: Arc<tokenizer::Tokenizer>,
@@ -212,6 +220,9 @@ struct SrvCtx {
     /// `--default-temperature 0` keeps the previous greedy behaviour.
     default_temperature: f32,
     queue: Mutex<VecDeque<QueuedGenReq>>,
+    /// Concurrent HTTP micro-batching queue for `PplxDeciderV4` (`/v1/systemone` & `/v1/decisions`).
+    pplx_queue: Mutex<VecDeque<QueuedPplxDecision>>,
+    pplx_active: AtomicBool,
     /// Server-lifetime request counters, reported by `/status`.
     status: Arc<crate::status::StatusCounters>,
     worker_active: AtomicBool,
@@ -282,6 +293,8 @@ impl SrvCtx {
             default_effort,
             default_temperature,
             queue: Mutex::new(VecDeque::new()),
+            pplx_queue: Mutex::new(VecDeque::new()),
+            pplx_active: AtomicBool::new(false),
             status: Arc::new(crate::status::StatusCounters::default()),
             worker_active: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
@@ -5749,6 +5762,65 @@ fn decision_err_resp(e: DecisionErr) -> Response<Body> {
         .unwrap()
 }
 
+async fn submit_pplx_coalesced(
+    ctx: &Arc<SrvCtx>,
+    input: DecisionInput,
+    questions: Vec<DecisionQuestion>,
+    is_systemone: bool,
+) -> Result<EvalMetrics, DecisionErr> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut q = ctx.pplx_queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.push_back(QueuedPplxDecision { input, questions, is_systemone, tx });
+    }
+    if ctx
+        .pplx_active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let ctx_w = Arc::clone(ctx);
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let batch: Vec<QueuedPplxDecision> = {
+                    let mut q = ctx_w.pplx_queue.lock().unwrap_or_else(|p| p.into_inner());
+                    if q.is_empty() {
+                        ctx_w.pplx_active.store(false, Ordering::Release);
+                        if q.is_empty() {
+                            break;
+                        }
+                        if ctx_w
+                            .pplx_active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    q.drain(..).collect()
+                };
+                if batch.is_empty() {
+                    continue;
+                }
+                let refs: Vec<(&DecisionInput, &[DecisionQuestion], bool)> = batch
+                    .iter()
+                    .map(|r| (&r.input, r.questions.as_slice(), r.is_systemone))
+                    .collect();
+                let outs = evaluate_pplx_decisions_batch(&ctx_w.engine, &refs);
+                for (req, res) in batch.into_iter().zip(outs.into_iter()) {
+                    let _ = req.tx.send(res);
+                }
+            }
+        });
+    }
+    rx.await.unwrap_or_else(|_| {
+        Err(if is_systemone {
+            DecisionErr::systemone_bad(StatusCode::INTERNAL_SERVER_ERROR, "decision worker dropped")
+        } else {
+            DecisionErr::openai(StatusCode::INTERNAL_SERVER_ERROR, "decision worker dropped")
+        })
+    })
+}
+
 async fn decisions_openai(
     ctx: Arc<SrvCtx>,
     danger_zone_images: bool,
@@ -5758,16 +5830,23 @@ async fn decisions_openai(
         Ok(p) => p,
         Err(e) => return Ok(decision_err_resp(e)),
     };
-    let engine = ctx.engine.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        evaluate_decisions(&engine, &parsed.input, &parsed.questions, false).map(|m| (parsed, m))
-    })
-    .await?;
+    let res = if ctx.dialect == ModelDialect::PplxDeciderV4 {
+        let qs_clone = parsed.questions.clone();
+        submit_pplx_coalesced(&ctx, parsed.input, parsed.questions, false)
+            .await
+            .map(|m| (qs_clone, m))
+    } else {
+        let engine = ctx.engine.clone();
+        tokio::task::spawn_blocking(move || {
+            evaluate_decisions(&engine, &parsed.input, &parsed.questions, false).map(|m| (parsed.questions, m))
+        })
+        .await?
+    };
     match res {
-        Ok((parsed, m)) => {
+        Ok((questions, m)) => {
             let payload = format_openai_response(
                 &m.model_name,
-                &parsed.questions,
+                &questions,
                 &m.answers,
                 m.input_tokens,
                 m.cached_tokens,
@@ -5791,21 +5870,64 @@ async fn decisions_systemone(
     body: &[u8],
 ) -> anyhow::Result<Response<Body>> {
     let t_req = std::time::Instant::now();
+    if ctx.dialect == ModelDialect::PplxDeciderV4 {
+        match parse_systemone_batch_if_array(content_type, danger_zone_images, body) {
+            Ok(Some(batch_reqs)) => {
+                let engine = ctx.engine.clone();
+                let outs = tokio::task::spawn_blocking(move || {
+                    let refs: Vec<(&DecisionInput, &[DecisionQuestion], bool)> = batch_reqs
+                        .iter()
+                        .map(|r| (&r.input, r.questions.as_slice(), true))
+                        .collect();
+                    let res = evaluate_pplx_decisions_batch(&engine, &refs);
+                    (batch_reqs, res)
+                })
+                .await?;
+                let mut payloads = Vec::with_capacity(outs.0.len());
+                for (parsed, r) in outs.0.into_iter().zip(outs.1.into_iter()) {
+                    match r {
+                        Ok(m) => payloads.push(format_systemone_response(
+                            &m.model_name,
+                            &parsed.questions,
+                            &m.answers,
+                            m.input_tokens,
+                            0,
+                        )),
+                        Err(e) => return Ok(decision_err_resp(e)),
+                    }
+                }
+                return Ok(Response::builder()
+                    .header("content-type", "application/json")
+                    .header("server-timing", format!("total;dur={:.1}", t_req.elapsed().as_secs_f64() * 1e3))
+                    .body(full_body(Bytes::from(Value::Array(payloads).to_string())))
+                    .unwrap());
+            }
+            Ok(None) => {}
+            Err(e) => return Ok(decision_err_resp(e)),
+        }
+    }
     let parsed = match parse_systemone_request(content_type, danger_zone_images, body) {
         Ok(p) => p,
         Err(e) => return Ok(decision_err_resp(e)),
     };
-    let engine = ctx.engine.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        evaluate_decisions(&engine, &parsed.input, &parsed.questions, true).map(|m| (parsed, m))
-    })
-    .await?;
+    let res = if ctx.dialect == ModelDialect::PplxDeciderV4 {
+        let qs_clone = parsed.questions.clone();
+        submit_pplx_coalesced(&ctx, parsed.input, parsed.questions, true)
+            .await
+            .map(|m| (qs_clone, m))
+    } else {
+        let engine = ctx.engine.clone();
+        tokio::task::spawn_blocking(move || {
+            evaluate_decisions(&engine, &parsed.input, &parsed.questions, true).map(|m| (parsed.questions, m))
+        })
+        .await?
+    };
     let total_ms = t_req.elapsed().as_secs_f64() * 1e3;
     match res {
-        Ok((parsed, m)) => {
+        Ok((questions, m)) => {
             let payload = format_systemone_response(
                 &m.model_name,
-                &parsed.questions,
+                &questions,
                 &m.answers,
                 m.input_tokens,
                 0,
