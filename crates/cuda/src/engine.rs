@@ -5117,9 +5117,13 @@ impl CudaEngine {
             }
             Self::Qwen35Tp1 { runner, .. } => runner.set_prompt_hints(hints),
             Self::Qwen35Tp2(tp) => {
-                let _ = tp.send_rank1(Q35Rank1Cmd::SetPromptHints { hints: hints.clone() });
+                let sent = tp
+                    .send_rank1(Q35Rank1Cmd::SetPromptHints { hints: hints.clone() })
+                    .is_ok();
                 tp.rank0.set_prompt_hints(hints);
-                let _ = tp.wait_ok();
+                if sent {
+                    let _ = tp.wait_ok();
+                }
             }
             // Glimmer engines carry no prefix-cache hints.
             Self::Glimmer(_) | Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => {}
@@ -5833,7 +5837,7 @@ impl CudaEngine {
                         ok
                     });
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                         if tp.is_rdma_aborted() {
                             tp.abort_remote_transport();
                         }
@@ -6525,7 +6529,7 @@ impl CudaEngine {
                         ok
                     });
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                         if tp.is_rdma_aborted() {
                             tp.abort_remote_transport();
                         }
@@ -6552,7 +6556,7 @@ impl CudaEngine {
                         ok
                     });
                     if r0.is_err() {
-                        gate.publish(u64::MAX >> 1, false);
+                        gate.abort();
                         if tp.is_rdma_aborted() {
                             tp.abort_remote_transport();
                         }
@@ -6948,6 +6952,7 @@ struct Q4HfClusterOpts {
     adaptive_spec: bool,
     host_kv_mode: u8,
     peer_has_df2: bool,
+    state_is_bf16: bool,
     per_rank_host_kv_budget: usize,
     slot_stride_elems: usize,
     syncs_per_step: i32,
@@ -6990,6 +6995,8 @@ impl Q4HfClusterOpts {
 struct Q4HfWorkerReady {
     dev_name: String,
     slot_ctx_cap: usize,
+    chunk: usize,
+    state_is_bf16: bool,
     host_kv_bytes: usize,
     has_draft: bool,
 }
@@ -7247,6 +7254,7 @@ impl Tp2Qwen4Hf {
             adaptive_spec: opts.adaptive_spec,
             host_kv_mode: Q4HfClusterOpts::encode_host_kv_mode(opts.host_kv_mode),
             peer_has_df2: plan.peer_has_df2,
+            state_is_bf16: plan.state_is_bf16,
             per_rank_host_kv_budget: plan.per_rank_host_kv_budget,
             slot_stride_elems: plan.slot_stride_elems,
             syncs_per_step: plan.syncs_per_step,
@@ -7288,6 +7296,8 @@ impl Tp2Qwen4Hf {
             comm.endpoints[0].clone(),
             None,
             None,
+            Some(1),
+            Some(plan.state_is_bf16),
             None,
             Some(plan.per_rank_host_kv_budget),
         );
@@ -7324,16 +7334,24 @@ impl Tp2Qwen4Hf {
                 return Err(e).context("wait for cluster Rank 1 Qwen4 HF load");
             }
         };
-        if r0.slot_ctx_cap() != ready.slot_ctx_cap || r0.has_draft() != ready.has_draft {
+        if r0.slot_ctx_cap() != ready.slot_ctx_cap
+            || r0.has_draft() != ready.has_draft
+            || r0.chunk != ready.chunk
+            || r0.state_is_bf16() != ready.state_is_bf16
+        {
             mailbox.abort();
             comm.abort_rdma();
             master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
             bail!(
-                "cluster Qwen4 HF mismatch between nodes: rank0 (ctx={}, draft={}) vs rank1 (ctx={}, draft={})",
+                "cluster Qwen4 HF mismatch between nodes: rank0 (ctx={}, chunk={}, draft={}, bf16_state={}) vs rank1 (ctx={}, chunk={}, draft={}, bf16_state={})",
                 r0.slot_ctx_cap(),
+                r0.chunk,
                 r0.has_draft(),
+                r0.state_is_bf16(),
                 ready.slot_ctx_cap,
-                ready.has_draft
+                ready.chunk,
+                ready.has_draft,
+                ready.state_is_bf16
             );
         }
 
@@ -7650,7 +7668,7 @@ impl Tp2Qwen4Hf {
         });
         if r0.is_err() {
             draft_sync.abort();
-            gate.publish(u64::MAX >> 1, false);
+            gate.abort();
             if self.is_rdma_aborted() {
                 self.abort_remote_transport();
             }
@@ -7696,7 +7714,7 @@ impl Tp2Qwen4Hf {
         });
         if r0.is_err() {
             draft_sync.abort();
-            gate.publish(u64::MAX >> 1, false);
+            gate.abort();
             if self.is_rdma_aborted() {
                 self.abort_remote_transport();
             }
@@ -8403,6 +8421,8 @@ fn run_qwen4_hf_worker(
         comm.endpoints[1].clone(),
         None,
         Some(cluster_opts.peer_has_df2),
+        Some(1),
+        Some(cluster_opts.state_is_bf16),
         None,
         Some(cluster_opts.per_rank_host_kv_budget),
     );
@@ -8420,6 +8440,8 @@ fn run_qwen4_hf_worker(
     let ready = Q4HfWorkerReady {
         dev_name: runner.device_name().to_string(),
         slot_ctx_cap: runner.slot_ctx_cap(),
+        chunk: runner.chunk,
+        state_is_bf16: runner.state_is_bf16(),
         host_kv_bytes: runner.host_kv_bytes(),
         has_draft: runner.has_draft(),
     };

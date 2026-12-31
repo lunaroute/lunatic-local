@@ -618,9 +618,8 @@ pub struct Qwen4Cuda {
     kernels: Kernels,
     weights: Qwen4Weights,
     dflash2: Option<Qwen4DFlash2>,
-    /// Per-rank free memory measured right after weight + DFlash2 load (used to keep `open_tp2`
-    /// ranks aligned on `plan_hf_kv_tier`).
-    free_after_w: usize,
+    /// Whether GDN recurrent state buffers use BF16 (`n_slots > 1 || Q4_SSM_BF16` or cluster override).
+    state_is_bf16: bool,
     has_peer_df2: bool,
     slots: Vec<SeqSlot>,
     prefix: PromptCache,
@@ -657,6 +656,7 @@ pub struct Q4HfClusterPlan {
     pub slot_stride_elems: usize,
     pub syncs_per_step: i32,
     pub peer_has_df2: bool,
+    pub state_is_bf16: bool,
     pub per_rank_host_kv_budget: usize,
 }
 
@@ -717,6 +717,9 @@ impl Qwen4Cuda {
             None,
             None,
             None,
+            None,
+            None,
+            false,
             per_rank_host_kv_budget,
         )
     }
@@ -742,12 +745,14 @@ impl Qwen4Cuda {
         let syncs_per_step =
             ((2 * full_cfg.num_hidden_layers + 16) as i32).max(TP2_DEFAULT_SYNCS_PER_STEP);
         let peer_has_df2 = opts.load_mtp && DFlash2Config::resolve_dir(dir, draft_path).is_some();
+        let state_is_bf16 = env_flag("Q4_SSM_BF16");
         let per_rank_host_kv_budget = host_kv_budget_bytes_net(1, 0);
         Ok(Q4HfClusterPlan {
             eff_chunk,
             slot_stride_elems,
             syncs_per_step,
             peer_has_df2,
+            state_is_bf16,
             per_rank_host_kv_budget,
         })
     }
@@ -765,6 +770,8 @@ impl Qwen4Cuda {
         tp_ep: TpRankEndpoints,
         shared_embed: Option<&crate::runtime::MemBuffer>,
         peer_has_df2: Option<bool>,
+        slots_override: Option<usize>,
+        state_is_bf16_override: Option<bool>,
         shared_free_after_w: Option<usize>,
         per_rank_host_kv_budget: Option<usize>,
     ) -> Result<Self> {
@@ -778,11 +785,9 @@ impl Qwen4Cuda {
         let local_cfg = full_cfg.sharded(2)?;
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;
-        let (_, total) = ctx.mem_info().unwrap_or((0, 0));
         let stream = Stream::new(&ctx, 0)?;
         let kernels = Kernels::load_auto(&ctx, sm)?;
-        let max_ch = if total > 0 && total < 20 * (1usize << 30) { 1024 } else { 2048 };
-        let eff_chunk = chunk.clamp(64, max_ch);
+        let eff_chunk = chunk.clamp(64, 2048);
 
         let weights = Qwen4Weights::load_sharded_with_mode(
             &ctx,
@@ -816,7 +821,10 @@ impl Qwen4Cuda {
             Some(tp_ep),
             None,
             peer_has_df2,
+            slots_override,
+            state_is_bf16_override,
             shared_free_after_w,
+            true,
             host_kv_budget,
         )
     }
@@ -877,13 +885,15 @@ impl Qwen4Cuda {
         opts: CudaOpts,
     ) -> Result<(Self, Self, Arc<Tp2Comm>)> {
         let full_cfg = Qwen4HfConfig::load(dir)?;
-        let _ = full_cfg.sharded(2)?;
+        let local_cfg = full_cfg.sharded(2)?;
         let sm0 = Sm::from_cc(devices[0].compute_capability()?);
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
         let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
         let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        let s0 = Stream::new(&ctx0, 0)?;
+        let s1 = Stream::new(&ctx1, 0)?;
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
@@ -902,32 +912,106 @@ impl Qwen4Cuda {
             syncs_per_step.max(TP2_DEFAULT_SYNCS_PER_STEP),
         )?);
 
+        let w0 = Qwen4Weights::load_sharded_with_mode(
+            &ctx0,
+            &s0,
+            &k0,
+            dir,
+            &full_cfg,
+            &local_cfg,
+            opts.fp8_dense_in,
+            opts.fp8_unembed,
+            0,
+            2,
+            None,
+            opts.qwen4_nvfp4_moe,
+        )?;
+        let w1 = Qwen4Weights::load_sharded_with_mode(
+            &ctx1,
+            &s1,
+            &k1,
+            dir,
+            &full_cfg,
+            &local_cfg,
+            opts.fp8_dense_in,
+            opts.fp8_unembed,
+            1,
+            2,
+            Some(&w0.embed_w),
+            opts.qwen4_nvfp4_moe,
+        )?;
+
+        let n_slots = hf_num_slots();
+        let resolved_df_dir = if opts.load_mtp {
+            DFlash2Config::resolve_dir(dir, draft_path)
+        } else {
+            None
+        };
+        // Load rank 0's DFlash2 before measuring shared free VRAM so both ranks evaluate `plan_hf_kv_tier`
+        // with the exact same `min(free0, free1)` and host KV budget.
+        let df2_r0 = Self::load_dflash2_if_enabled(
+            dir,
+            resolved_df_dir.as_deref(),
+            &ctx0,
+            &s0,
+            &k0,
+            &full_cfg,
+            &w0,
+            eff_chunk,
+            n_slots,
+            opts,
+            true,
+        )?;
+        let free0 = ctx0.memory_for_slots()?;
+        let free1 = ctx1.memory_for_slots()?;
+        let shared_free_after_w = free0.min(free1);
         let per_rank_host_kv_budget = host_kv_budget_bytes_net(2, 0);
-        let r0 = Self::open_single_tp_rank(
+
+        let r0 = Self::finish_open(
             dir,
             draft_path,
             devices[0],
+            sm0,
+            ctx0,
+            s0,
+            k0,
+            full_cfg.clone(),
+            local_cfg.clone(),
+            w0,
             ctx_len,
             eff_chunk,
             opts,
-            comm.endpoints[0].clone(),
+            Some(comm.endpoints[0].clone()),
+            Some(df2_r0),
             None,
+            Some(n_slots),
             None,
-            None,
-            Some(per_rank_host_kv_budget),
+            Some(shared_free_after_w),
+            true,
+            per_rank_host_kv_budget,
         )?;
-        let r1 = Self::open_single_tp_rank(
+        let r1 = Self::finish_open(
             dir,
             draft_path,
             devices[1],
-            r0.slot_ctx_cap(),
+            sm1,
+            ctx1,
+            s1,
+            k1,
+            full_cfg,
+            local_cfg,
+            w1,
+            ctx_len,
             eff_chunk,
             opts,
-            comm.endpoints[1].clone(),
-            Some(&r0.weights.embed_w),
-            Some(r0.dflash2.is_some()),
-            Some(r0.free_after_w),
-            Some(per_rank_host_kv_budget),
+            Some(comm.endpoints[1].clone()),
+            Some(None),
+            Some(resolved_df_dir.is_some()),
+            Some(n_slots),
+            None,
+            Some(shared_free_after_w),
+            true,
+            per_rank_host_kv_budget,
         )?;
         Ok((r0, r1, comm))
     }
@@ -961,7 +1045,10 @@ impl Qwen4Cuda {
         tp_ep: Option<TpRankEndpoints>,
         preloaded_df2: Option<Option<Qwen4DFlash2>>,
         peer_has_df2_override: Option<bool>,
+        slots_override: Option<usize>,
+        state_is_bf16_override: Option<bool>,
         shared_free_after_w: Option<usize>,
+        chunk_exact: bool,
         per_rank_host_kv_budget: usize,
     ) -> Result<Self> {
         ctx.bind()?;
@@ -969,15 +1056,21 @@ impl Qwen4Cuda {
         let is_integrated = dev.is_integrated().unwrap_or(false) || matches!(sm, Sm::Sm121a);
         let (free_before, total_vram) = ctx.mem_info()?;
 
-        let n_slots = hf_num_slots();
-        let vram_ch_cap = if total_vram > 0 && total_vram < 20 * (1usize << 30) {
-            1024
-        } else if n_slots > 16 {
-            2048
+        let n_slots = slots_override
+            .map(|s| s.clamp(1, MAX_BATCH_SLOTS))
+            .unwrap_or_else(hf_num_slots);
+        let eff_chunk = if chunk_exact {
+            chunk.clamp(64, 4096)
         } else {
-            4096
+            let vram_ch_cap = if total_vram > 0 && total_vram < 20 * (1usize << 30) {
+                1024
+            } else if n_slots > 16 {
+                2048
+            } else {
+                4096
+            };
+            chunk.clamp(64, vram_ch_cap)
         };
-        let eff_chunk = chunk.clamp(64, vram_ch_cap);
 
         // Auto-load DFlash2 if enabled and found (bundled `dflash2/` or `--draft` or sibling `Qwen4-35B-A3B-Dflash2`).
         // On TP=2, only Rank 0 loads and runs DFlash2 (`~950 MiB` saved on Rank 1 + zero draft divergence!).
@@ -1013,7 +1106,7 @@ impl Qwen4Cuda {
         };
         let n_gdn = cfg.num_gdn_layers();
         let n_qsa = cfg.num_qsa_layers();
-        let state_is_bf16 = n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let state_is_bf16 = state_is_bf16_override.unwrap_or_else(|| n_slots > 1 || env_flag("Q4_SSM_BF16"));
         let kv_fp8 = opts.kv_fp8;
         let kv_elem = if kv_fp8 { 1 } else { 2 };
         let gdn_state_bytes_per_slot = n_gdn
@@ -1437,7 +1530,7 @@ impl Qwen4Cuda {
             kernels,
             weights,
             dflash2,
-            free_after_w,
+            state_is_bf16,
             has_peer_df2,
             slots,
             prefix: PromptCache::default(),
@@ -1469,6 +1562,7 @@ impl Qwen4Cuda {
     pub fn device_name(&self) -> &str { &self.device_name }
     pub fn sm(&self) -> Sm { self.sm }
     pub fn has_draft(&self) -> bool { self.dflash2.is_some() || self.has_peer_df2 }
+    pub fn state_is_bf16(&self) -> bool { self.state_is_bf16 }
 
     /// Length of the prefix `begin_prompt` would restore for `ids` (0 when none), without
     /// touching the cache (`lookup` itself drops keys the prompt does not match).
@@ -2319,7 +2413,7 @@ impl Qwen4Cuda {
         } else {
             None
         };
-        let state_is_bf16 = self.n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let state_is_bf16 = self.state_is_bf16;
         let hc_splits = hc_down_splits(m, self.hc_split_limit);
 
         if let Some(ep) = &self.tp_ep {
@@ -3544,7 +3638,7 @@ impl Qwen4Cuda {
         lcfg_acc.pdl = use_pdl;
         unsafe { self.kernels.launch("q4_df2_accept_advance", &lcfg_acc, &mut acc_a)? };
 
-        let state_is_bf16 = self.n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let state_is_bf16 = self.state_is_bf16;
         let mut gca = Q4GdnCommitAllArgs {
             k_taps: self.scratch.gdn_tap_k.ptr(),
             v_taps: self.scratch.gdn_tap_v.ptr(),
@@ -4250,7 +4344,7 @@ impl Qwen4Cuda {
         lcfg_acc.pdl = use_pdl;
         unsafe { self.kernels.launch("q4_df2_accept_advance", &lcfg_acc, &mut acc_a)? };
 
-        let state_is_bf16 = self.n_slots > 1 || env_flag("Q4_SSM_BF16");
+        let state_is_bf16 = self.state_is_bf16;
         let n_gdn = self.cfg.num_gdn_layers();
         let nv = self.cfg.linear_num_value_heads;
         let nk = self.cfg.linear_num_key_heads;

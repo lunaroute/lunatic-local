@@ -2058,13 +2058,15 @@ impl Qwen35Cuda {
         slots: usize,
     ) -> Result<(Self, Self, Arc<Tp2Comm>)> {
         let full_cfg = Qwen35CudaConfig::from_gguf(g)?;
+        let local_cfg = full_cfg.sharded(2)?;
         let sm0 = Sm::from_cc(devices[0].compute_capability()?);
         let sm1 = Sm::from_cc(devices[1].compute_capability()?);
         let ctx0 = Context::primary(&devices[0])?;
         let ctx1 = Context::primary(&devices[1])?;
-        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
-        let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
-        let cluster_total_vram = total0.min(total1);
+        let (free0_before, _) = ctx0.mem_info().unwrap_or((0, 0));
+        let (free1_before, _) = ctx1.mem_info().unwrap_or((0, 0));
+        let s0 = Stream::new(&ctx0, 0)?;
+        let s1 = Stream::new(&ctx1, 0)?;
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
@@ -2080,41 +2082,56 @@ impl Qwen35Cuda {
             syncs_per_step.max(TP2_DEFAULT_SYNCS_PER_STEP),
         )?);
 
-        let r0 = Self::open_single_tp_rank(
+        let mut w0 = Qwen35Weights::load(&ctx0, g, sc, &full_cfg, &local_cfg, None, load_mtp, 0, 2)?;
+        let mut w1 = Qwen35Weights::load(&ctx1, g, sc, &full_cfg, &local_cfg, Some(&w0.embed_w), load_mtp, 1, 2)?;
+        if load_mtp && !full_cfg.has_mtp {
+            w0.mtp = load_external_mtp(&ctx0, &g.path, &full_cfg, &local_cfg, 0, 2)?;
+            w1.mtp = load_external_mtp(&ctx1, &g.path, &full_cfg, &local_cfg, 1, 2)?;
+        }
+        // Measure both ranks after weights so the cluster-min free VRAM that drives prefix-slot
+        // count (and the cluster-min total that drives KV format) is identical on both ranks.
+        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        let free0_after = q35_effective_free(&ctx0, sm0, devices[0]);
+        let free1_after = q35_effective_free(&ctx1, sm1, devices[1]);
+        let cluster_total_vram = total0.min(total1);
+        let cluster_free_after = free0_after.min(free1_after);
+
+        let r0 = Self::finish_open(
             devices[0],
-            g,
-            sc,
+            sm0,
+            ctx0,
+            s0,
+            k0,
+            full_cfg.clone(),
+            local_cfg.clone(),
+            w0,
             ctx_len,
             eff_chunk,
-            load_mtp,
-            slots,
-            comm.endpoints[0].clone(),
-            None,
-            Q35RankOverrides {
-                cluster_total_vram: Some(cluster_total_vram),
-                ..Default::default()
-            },
+            Some(comm.endpoints[0].clone()),
+            free0_before,
+            cluster_total_vram,
+            Some(cluster_free_after),
+            Some(slots),
+            Q35RankOverrides::default(),
         )?;
-        // Force Rank 1 to mirror Rank 0's exact KV/GDN/prefix-slot/split-K choices so both ranks
-        // always stay strictly lockstepped (even on simulated single-GPU TP=2).
-        let r1 = Self::open_single_tp_rank(
+        let r1 = Self::finish_open(
             devices[1],
-            g,
-            sc,
+            sm1,
+            ctx1,
+            s1,
+            k1,
+            full_cfg,
+            local_cfg,
+            w1,
             ctx_len,
             eff_chunk,
-            load_mtp,
-            slots,
-            comm.endpoints[1].clone(),
-            Some(&r0.weights.embed_w),
-            Q35RankOverrides {
-                kv_q8: Some(r0.kv_q8),
-                gdn_fp16: Some(r0.gdn_fp16),
-                n_prefix_slots: Some(r0.prefix_slot_count()),
-                attn_split_k: Some(r0.attn_split_k),
-                cluster_total_vram: Some(cluster_total_vram),
-                cluster_free_after: None,
-            },
+            Some(comm.endpoints[1].clone()),
+            free1_before,
+            cluster_total_vram,
+            Some(cluster_free_after),
+            Some(slots),
+            Q35RankOverrides::default(),
         )?;
         Ok((r0, r1, comm))
     }
@@ -6639,6 +6656,7 @@ impl Qwen35Cuda {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(if cfg_bs > 8 { 0.25 } else { 0.0 });
 
+            let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
                 round += 1;
                 let rem_ctx = self.ctx_cap - pos;
@@ -6655,6 +6673,7 @@ impl Qwen35Cuda {
                     let stop = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
                     sync.publish_post(round, 1, next_tok as usize, stop);
                     if stop {
+                        sent_done = true;
                         break;
                     }
                     continue;
@@ -6741,10 +6760,13 @@ impl Qwen35Cuda {
                 };
                 sync.publish_post(round, eff_keep, bonus as usize, done);
                 if done {
+                    sent_done = true;
                     break;
                 }
             }
-            sync.abort();
+            if !sent_done {
+                sync.abort();
+            }
         } else {
             let mut batch = [0u32; 16];
             loop {
@@ -6826,6 +6848,7 @@ impl Qwen35Cuda {
                 shadow_views,
             );
             let mut gov = model::burst_draft::SpecGovernor::new();
+            let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
                 round += 1;
                 let cap = crate::host::max_burst_draft_tokens(emitted, max_new, pos, self.ctx_cap);
@@ -6877,6 +6900,7 @@ impl Qwen35Cuda {
                     };
                     sync.publish_post(round, eff_keep, bonus as usize, done);
                     if done {
+                        sent_done = true;
                         break;
                     }
                     continue;
@@ -6896,10 +6920,13 @@ impl Qwen35Cuda {
                 let done = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
                 sync.publish_post(round, 1, next_tok as usize, done);
                 if done {
+                    sent_done = true;
                     break;
                 }
             }
-            sync.abort();
+            if !sent_done {
+                sync.abort();
+            }
         } else {
             let mut batch = [0u32; 16];
             loop {
