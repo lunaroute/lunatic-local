@@ -283,6 +283,7 @@ fn cluster_master_exchange_rdma_and_unwired_dispatch_error() {
             rx_rail_flags: dummy_mr,
             mailbox_rx: Some(dummy_mr),
         }],
+        rdma_fp8: false,
     };
 
     // 1. Successful RDMA handshake exchange with a mock worker.

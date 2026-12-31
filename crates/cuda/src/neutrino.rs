@@ -1484,6 +1484,7 @@ impl NeutrinoRdmaComm {
             .collect();
         let peer_hs = exchange(RdmaRingHandshake {
             rails: local_rail_exchanges,
+            rdma_fp8: false,
         })?;
         ensure!(
             !peer_hs.rails.is_empty(),

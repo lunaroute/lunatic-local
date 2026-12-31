@@ -413,6 +413,7 @@ pub struct TpRankEndpoints {
     pub local_pkt_base: u64,
     pub slot_stride_elems: usize,
     pub syncs_per_step: i32,
+    pub rdma_fp8: bool,
 }
 
 impl TpRankEndpoints {
@@ -810,14 +811,13 @@ impl TpRankEndpoints {
         };
 
         // Optional SM-polled block-scaled FP8 E4M3 PCIe/RDMA AllReduce (`LUNATIC_TP_FP8_AR=1`,
-        // or `LUNATIC_RDMA_FP8=1` when `mode == TpTransportMode::RdmaProxy`).
+        // or `LUNATIC_RDMA_FP8=1` synchronized across ranks via `RdmaRingHandshake`).
         let use_fp8 = norm_w == 0
             && eps >= 0.0
             && (total & 31) == 0
             && total >= 16_384
-            && (std::env::var("LUNATIC_TP_FP8_AR").ok().as_deref() == Some("1")
-                || (self.mode == TpTransportMode::RdmaProxy
-                    && std::env::var("LUNATIC_RDMA_FP8").ok().as_deref() == Some("1")));
+            && (self.rdma_fp8
+                || std::env::var("LUNATIC_TP_FP8_AR").ok().as_deref() == Some("1"));
         if use_fp8 {
             let n_b32 = (total / 32) as u32;
             let ctas = n_b32.div_ceil(8 * 4).clamp(1, max_bulk_ctas);
@@ -1290,6 +1290,7 @@ impl Tp2Comm {
             local_pkt_base: pkts1.device_ptr_for(ctx0)?,
             slot_stride_elems,
             syncs_per_step,
+            rdma_fp8: false,
         };
         let ep1 = TpRankEndpoints {
             rank: 1,
@@ -1315,6 +1316,7 @@ impl Tp2Comm {
             local_pkt_base: pkts0.device_ptr_for(ctx1)?,
             slot_stride_elems,
             syncs_per_step,
+            rdma_fp8: false,
         };
         Ok((
             TpTransportMode::HostMappedPush,
@@ -1388,6 +1390,7 @@ impl Tp2Comm {
             local_pkt_base: pkts0.ptr(),
             slot_stride_elems,
             syncs_per_step,
+            rdma_fp8: false,
         };
         let ep1 = TpRankEndpoints {
             rank: 1,
@@ -1413,6 +1416,7 @@ impl Tp2Comm {
             local_pkt_base: pkts1.ptr(),
             slot_stride_elems,
             syncs_per_step,
+            rdma_fp8: false,
         };
         Ok((
             TpTransportMode::PeerBarPush,
@@ -1746,9 +1750,12 @@ impl Tp2Comm {
             .iter()
             .map(|r| r.data_qp.gid)
             .collect();
+        let local_fp8 = std::env::var("LUNATIC_RDMA_FP8").ok().as_deref() == Some("1");
         let peer_hs = exchange(RdmaRingHandshake {
             rails: local_rail_exchanges,
+            rdma_fp8: local_fp8,
         })?;
+        let rdma_fp8 = local_fp8 || peer_hs.rdma_fp8;
         ensure!(
             !peer_hs.rails.is_empty(),
             "Tp2Comm::open_rdma: peer handshake reported 0 RDMA rails"
@@ -2030,6 +2037,7 @@ impl Tp2Comm {
             local_pkt_base: rx_pkt.dev_ptr(),
             slot_stride_elems,
             syncs_per_step,
+            rdma_fp8,
         };
         let dummy_ep = TpRankEndpoints {
             rank: 1 - rank,
@@ -2055,6 +2063,7 @@ impl Tp2Comm {
             local_pkt_base: 0,
             slot_stride_elems,
             syncs_per_step,
+            rdma_fp8: false,
         };
 
         let (endpoints, states) = if rank == 0 {
@@ -2543,6 +2552,7 @@ impl Tp4Comm {
                 local_pkt_base: 0,
                 slot_stride_elems,
                 syncs_per_step,
+                rdma_fp8: false,
             })
         };
 

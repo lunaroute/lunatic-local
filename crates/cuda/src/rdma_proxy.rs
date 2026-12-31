@@ -74,6 +74,8 @@ pub struct RdmaRailExchange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdmaRingHandshake {
     pub rails: Vec<RdmaRailExchange>,
+    #[serde(default)]
+    pub rdma_fp8: bool,
 }
 
 /// Per-`(region_id, slot)` TX/RX byte-range mapping passed to [`RdmaProxy`].
@@ -117,7 +119,8 @@ pub struct RdmaRingLayout {
     pub flags: [RdmaSlotFlags; RDMA_MAX_SLOTS],
     pub regions: [[Option<RdmaSlotRegion>; RDMA_MAX_SLOTS]; RDMA_MAX_REGIONS],
     pub dual_rail_threshold: usize,
-    /// Optional CPU core to pin the proxy thread to (overridden by `LUNATIC_RDMA_PIN_CORE` / `LUNATIC_RDMA_NO_PIN=1`).
+    /// Optional CPU core to pin the proxy thread to when sysfs P-core detection is unavailable
+    /// (overridden by `LUNATIC_RDMA_PIN_CPU` / `LUNATIC_RDMA_PIN_CORE` / `LUNATIC_RDMA_NO_PIN=1`).
     pub pin_cpu: Option<usize>,
     /// Optional shared abort flag (e.g., shared with [`RdmaMailbox`] and TCP control plane).
     pub external_abort: Option<Arc<AtomicBool>>,
@@ -126,6 +129,7 @@ pub struct RdmaRingLayout {
 struct ProxyShared {
     stop: AtomicBool,
     aborted: AtomicBool,
+    wake_requested: AtomicBool,
     external_abort: Option<Arc<AtomicBool>>,
     n_slots: usize,
     rx_flag_hosts: [u64; RDMA_MAX_SLOTS],
@@ -208,6 +212,7 @@ impl RdmaProxy {
         let shared = Arc::new(ProxyShared {
             stop: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
+            wake_requested: AtomicBool::new(false),
             external_abort: layout.external_abort.clone(),
             n_slots: layout.n_slots,
             rx_flag_hosts,
@@ -228,6 +233,7 @@ impl RdmaProxy {
     /// Wakes the proxy thread immediately if it has entered idle backoff.
     #[inline]
     pub fn wake(&self) {
+        self.shared.wake_requested.store(true, Ordering::Release);
         if let Some(h) = &self.handle {
             h.thread().unpark();
         }
@@ -277,14 +283,56 @@ impl Drop for RdmaProxy {
     }
 }
 
-fn maybe_pin_thread(default_cpu: Option<usize>) {
+fn select_pcore_from_sysfs() -> Option<usize> {
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut best: Option<(u64, usize)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(cpu_id) = suffix.parse::<usize>() else {
+            continue;
+        };
+        let cpu_dir = entry.path();
+        if let Ok(online) = std::fs::read_to_string(cpu_dir.join("online")) {
+            if online.trim() != "1" {
+                continue;
+            }
+        }
+        let Ok(freq_str) = std::fs::read_to_string(cpu_dir.join("cpufreq/cpuinfo_max_freq")) else {
+            continue;
+        };
+        let Ok(freq) = freq_str.trim().parse::<u64>() else {
+            continue;
+        };
+        match best {
+            Some((best_freq, best_cpu))
+                if freq < best_freq || (freq == best_freq && cpu_id <= best_cpu) => {}
+            _ => best = Some((freq, cpu_id)),
+        }
+    }
+    best.map(|(_, cpu_id)| cpu_id)
+}
+
+fn pin_current_thread_to_pcore(fallback_cpu: Option<usize>) {
     if std::env::var("LUNATIC_RDMA_NO_PIN").ok().as_deref() == Some("1") {
         return;
     }
-    let cpu = std::env::var("LUNATIC_RDMA_PIN_CORE")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .or(default_cpu);
+    let cpu = if let Ok(raw) = std::env::var("LUNATIC_RDMA_PIN_CPU") {
+        let s = raw.trim();
+        if s == "-1" || s.eq_ignore_ascii_case("off") {
+            return;
+        }
+        s.parse::<usize>().ok()
+    } else if let Ok(raw) = std::env::var("LUNATIC_RDMA_PIN_CORE") {
+        raw.trim().parse::<usize>().ok()
+    } else {
+        select_pcore_from_sysfs().or(fallback_cpu)
+    };
     let Some(cpu_id) = cpu else {
         return;
     };
@@ -360,7 +408,7 @@ fn proxy_thread_main(
     layout: RdmaRingLayout,
     shared: Arc<ProxyShared>,
 ) {
-    maybe_pin_thread(layout.pin_cpu);
+    pin_current_thread_to_pcore(layout.pin_cpu);
 
     let n_rails = rails.len();
     let n_slots = layout.n_slots;
@@ -646,7 +694,10 @@ fn proxy_thread_main(
         }
 
         // 4. Idle backoff after 2 ms of inactivity (lock-free park_timeout, unparked by wake())
-        if active {
+        if active
+            || (shared.wake_requested.load(Ordering::Relaxed)
+                && shared.wake_requested.swap(false, Ordering::AcqRel))
+        {
             idle_spins = 0;
             idle_since = None;
         } else {
@@ -925,5 +976,11 @@ mod tests {
             assert_eq!(h0 % 64, 0, "len={len}: half0={h0} not 64B aligned");
             assert_eq!(h0 + h1, len, "len={len}: half0+half1 != len");
         }
+    }
+
+    #[test]
+    fn rdma_ring_handshake_defaults_rdma_fp8_false() {
+        let hs: RdmaRingHandshake = serde_json::from_str(r#"{"rails":[]}"#).unwrap();
+        assert!(!hs.rdma_fp8);
     }
 }

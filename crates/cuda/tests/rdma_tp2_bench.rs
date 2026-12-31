@@ -1317,3 +1317,194 @@ fn glimmer_tp_rdma() -> Result<()> {
     eprintln!("[test] glimmer_tp_rdma PASSED (abort unblocked in {abort_ms:.2} ms)");
     Ok(())
 }
+
+/// Verifies that setting `LUNATIC_RDMA_FP8=1` on Rank 0 alone synchronizes `rdma_fp8=true` to
+/// Rank 1 via `RdmaRingHandshake`, caches it on `TpRankEndpoints` (no env var required during
+/// `launch_allreduce_bf16`), and passes exact Rank0==Rank1 FP8 AllReduce parity across small BF16
+/// and large dual-rail FP8 payloads.
+#[test]
+fn rdma_fp8_handshake_sync_rank0_only_and_parity() -> Result<()> {
+    let Some((_lib, rails)) =
+        require_cuda_and_rdma("rdma_fp8_handshake_sync_rank0_only_and_parity")
+    else {
+        return Ok(());
+    };
+    eprintln!(
+        "[test] rdma_fp8_handshake_sync_rank0_only_and_parity over {} rail(s)",
+        rails.len()
+    );
+
+    struct EnvGuard(Option<String>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("LUNATIC_RDMA_FP8", v) },
+                None => unsafe { std::env::remove_var("LUNATIC_RDMA_FP8") },
+            }
+        }
+    }
+    let _guard = EnvGuard(std::env::var("LUNATIC_RDMA_FP8").ok());
+
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, Sm::from_cc(dev.compute_capability()?))?;
+
+    let max_elems = 512 * 1024; // 1 MiB BF16 capacity
+    let (go_r1_tx, go_r1_rx) = mpsc::channel::<()>();
+    let (tx01, rx01) = mpsc::channel::<RdmaRingHandshake>();
+    let (tx10, rx10) = mpsc::channel::<RdmaRingHandshake>();
+
+    // Enable LUNATIC_RDMA_FP8=1 ONLY while Rank 0 constructs its handshake, then clear it BEFORE
+    // Rank 1 enters `Tp2Comm::open_rdma`.
+    unsafe { std::env::set_var("LUNATIC_RDMA_FP8", "1") };
+
+    let ctx0 = ctx.clone();
+    let ctx1 = ctx.clone();
+    let (comm0, _mb0, comm1, _mb1) = std::thread::scope(|s| -> Result<_> {
+        let h1 = s.spawn(move || -> Result<_> {
+            go_r1_rx
+                .recv()
+                .map_err(|e| anyhow::anyhow!("rank1 wait go_r1: {e}"))?;
+            assert!(
+                std::env::var("LUNATIC_RDMA_FP8").is_err(),
+                "LUNATIC_RDMA_FP8 must be unset before Rank 1 opens RDMA"
+            );
+            Tp2Comm::open_rdma(&ctx1, 1, max_elems, 32, |hs1| {
+                assert!(
+                    !hs1.rdma_fp8,
+                    "Rank 1 local handshake should report rdma_fp8=false when env is unset"
+                );
+                tx10.send(hs1).map_err(|e| anyhow::anyhow!("send hs1: {e}"))?;
+                rx01.recv().map_err(|e| anyhow::anyhow!("recv hs0: {e}"))
+            })
+        });
+        let r0 = Tp2Comm::open_rdma(&ctx0, 0, max_elems, 32, |hs0| {
+            assert!(
+                hs0.rdma_fp8,
+                "Rank 0 local handshake should report rdma_fp8=true when LUNATIC_RDMA_FP8=1"
+            );
+            unsafe { std::env::remove_var("LUNATIC_RDMA_FP8") };
+            go_r1_tx
+                .send(())
+                .map_err(|e| anyhow::anyhow!("signal rank1: {e}"))?;
+            tx01.send(hs0).map_err(|e| anyhow::anyhow!("send hs0: {e}"))?;
+            rx10.recv().map_err(|e| anyhow::anyhow!("recv hs1: {e}"))
+        })?;
+        let r1 = h1.join().map_err(|_| anyhow::anyhow!("rank1 panicked"))??;
+        Ok((r0.0, r0.1, r1.0, r1.1))
+    })?;
+
+    assert!(
+        std::env::var("LUNATIC_RDMA_FP8").is_err(),
+        "LUNATIC_RDMA_FP8 must remain unset during AllReduce execution"
+    );
+    assert!(
+        comm0.endpoints[0].rdma_fp8,
+        "Rank 0 endpoint must cache rdma_fp8=true"
+    );
+    assert!(
+        comm1.endpoints[1].rdma_fp8,
+        "Rank 1 endpoint must inherit rdma_fp8=true from Rank 0 handshake"
+    );
+
+    let s0 = Stream::new(&ctx, 0)?;
+    let s1 = Stream::new(&ctx, 0)?;
+    let d_in0 = DeviceBuffer::alloc(&ctx, max_elems * 2)?;
+    let d_in1 = DeviceBuffer::alloc(&ctx, max_elems * 2)?;
+    let d_out0 = DeviceBuffer::alloc(&ctx, max_elems * 2)?;
+    let d_out1 = DeviceBuffer::alloc(&ctx, max_elems * 2)?;
+
+    let ep0 = &comm0.endpoints[0];
+    let ep1 = &comm1.endpoints[1];
+
+    // Small payload (< 16_384 elems) stays exact BF16; >= 16_384 elems uses synchronized FP8 E4M3.
+    let shapes: &[(usize, usize, bool, &str)] = &[
+        (1, 4096, false, "8KiB exact BF16"),
+        (16, 2048, true, "64KiB->34KiB FP8"),
+        (256, 2048, true, "1MiB->544KiB dual-rail FP8"),
+    ];
+
+    for (idx, &(rows, hidden, is_fp8, label)) in shapes.iter().enumerate() {
+        let total = rows * hidden;
+        let x0: Vec<f32> = (0..total)
+            .map(|i| (((i.wrapping_mul(17).wrapping_add(idx * 3 + 1)) % 251) as f32 - 125.0) * 0.02)
+            .collect();
+        let x1: Vec<f32> = (0..total)
+            .map(|i| (((i.wrapping_mul(31).wrapping_add(idx * 7 + 5)) % 241) as f32 - 120.0) * 0.02)
+            .collect();
+        d_in0.write(0, &to_bf16_bytes(&x0))?;
+        d_in1.write(0, &to_bf16_bytes(&x1))?;
+        d_out0.zero()?;
+        d_out1.zero()?;
+
+        comm0.wake_rdma();
+        comm1.wake_rdma();
+
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<()> {
+                ep1.launch_begin_step(&kernels, &s1)?;
+                ep1.launch_allreduce_bf16(
+                    &kernels,
+                    &s1,
+                    (idx as i32) & 3,
+                    d_in1.ptr(),
+                    0,
+                    0,
+                    d_out1.ptr(),
+                    0,
+                    0,
+                    0,
+                    rows,
+                    hidden,
+                    1e-6,
+                )?;
+                s1.synchronize()
+            });
+            ep0.launch_begin_step(&kernels, &s0)?;
+            ep0.launch_allreduce_bf16(
+                &kernels,
+                &s0,
+                (idx as i32) & 3,
+                d_in0.ptr(),
+                0,
+                0,
+                d_out0.ptr(),
+                0,
+                0,
+                0,
+                rows,
+                hidden,
+                1e-6,
+            )?;
+            s0.synchronize()?;
+            h1.join().unwrap()
+        })?;
+
+        let mut out0_b = vec![0u8; total * 2];
+        let mut out1_b = vec![0u8; total * 2];
+        d_out0.read(0, &mut out0_b)?;
+        d_out1.read(0, &mut out1_b)?;
+        assert_eq!(out0_b, out1_b, "{label}: rank0 != rank1");
+
+        let mut max_err = 0.0f32;
+        for i in 0..total {
+            let g0 = bf16::from_bits(u16::from_le_bytes([out0_b[i * 2], out0_b[i * 2 + 1]]));
+            let want = bf16::from_f32(bf16::from_f32(x0[i]).to_f32() + bf16::from_f32(x1[i]).to_f32());
+            if !is_fp8 {
+                assert_eq!(g0.to_bits(), want.to_bits(), "{label}: exact BF16 mismatch at {i}");
+            } else {
+                max_err = max_err.max((g0.to_f32() - want.to_f32()).abs());
+            }
+        }
+        if is_fp8 {
+            assert!(
+                max_err < 0.25,
+                "{label}: FP8 AllReduce max_err={max_err:.5} exceeded 0.25"
+            );
+            eprintln!("[test] synced RDMA FP8 {label}: EXACT RANK0==RANK1 PASS (max_err={max_err:.4})");
+        } else {
+            eprintln!("[test] synced RDMA FP8 {label}: EXACT PASS");
+        }
+    }
+    Ok(())
+}
