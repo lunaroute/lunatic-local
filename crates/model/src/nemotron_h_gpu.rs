@@ -11,8 +11,21 @@ use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::flint::{read_expert_scales, read_weight_scale_scalar};
 use crate::nemotron_h::{NemotronHConfig, NemotronHLayerKind};
 use crate::sample::{argmax, sample_penalized, PresencePenalty, Rng, SampleCfg};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+fn nh_kv_snapshot_ident(path: &Path) -> [u64; 3] {
+    let md = std::fs::metadata(path).ok();
+    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
+}
 use kernels::gemv_generic_pipe;
 use kernels::inkling::{
     ink_op_push, pipe_id_misc_m_tab_rows, pipe_ink_op_m, pipe_kq_contig_m, pipe_nvfp4_id_m_opt,
@@ -727,6 +740,8 @@ pub struct NemotronHGpu {
     // Persistent states (trunk Mamba-2 ring-bank + causal KV for attn + optional MTP attn)
     i_conv_state: usize,
     i_ssm_state: usize,
+    i_kv_cache: usize,
+    kv_slot_bytes: usize,
     conv_bank_bytes: usize,
     ssm_bank_bytes: usize,
     n_banks: usize,
@@ -777,6 +792,7 @@ pub struct NemotronHGpu {
     mtp_kv_prefill: Option<MtpKvPrefill>,
     last_mtp_accepted: usize,
     last_mtp_drafted: usize,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 fn upload_f32_or_panic_row(g: &Gguf, name: &str, bufs: &mut Vec<Buf>, gpu: &Gpu) -> Result<usize> {
@@ -2449,6 +2465,8 @@ impl NemotronHGpu {
             has_mtp,
             i_conv_state,
             i_ssm_state,
+            i_kv_cache,
+            kv_slot_bytes: 2 * nkv.max(1) * (hd / 2).max(1) * 4,
             conv_bank_bytes,
             ssm_bank_bytes,
             n_banks,
@@ -2488,10 +2506,278 @@ impl NemotronHGpu {
             mtp_kv_prefill,
             last_mtp_accepted: 0,
             last_mtp_drafted: 0,
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), nh_kv_snapshot_ident(&trunk_g.path))),
         };
         // A first prefill or step can read recycled Mamba banks before any prefix lookup.
         rt.reset_state(gpu)?;
         Ok(rt)
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, nh_kv_snapshot_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        const MAGIC: u32 = u32::from_le_bytes(*b"NHKS");
+        const VERSION: u32 = 1;
+        let mut w = Vec::with_capacity(8 * 12);
+        let mut put = |v: u64| w.extend_from_slice(&v.to_le_bytes());
+        put(MAGIC as u64 | ((VERSION as u64) << 32));
+        for v in ident.into_iter().chain([
+            self.ctx as u64,
+            self.cfg.n_attn_layers as u64,
+            self.cfg.n_mamba_layers as u64,
+            self.has_mtp as u64,
+            self.kv_slot_bytes as u64,
+            self.conv_bank_bytes as u64,
+            self.ssm_bank_bytes as u64,
+        ]) {
+            put(v);
+        }
+        w
+    }
+
+    /// Persist live Mamba-2 state, trunk + MTP attention KV, and populated Mamba prefix
+    /// checkpoints atomically to `<path>`.
+    pub fn save_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let kv_len = self.gpu_kv_tokens.len();
+        let hist_len = if self.tok_hist.len() <= kv_len
+            && self.gpu_kv_tokens[..self.tok_hist.len()] == self.tok_hist[..]
+        {
+            self.tok_hist.len()
+        } else {
+            0
+        };
+        let populated_slots: Vec<usize> = self
+            .prefix_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, ps)| {
+                ps.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN
+                    && ps.tokens.len() <= kv_len
+                    && self.gpu_kv_tokens[..ps.tokens.len()] == ps.tokens[..]
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if kv_len < prefix_cache::MIN_ANCHOR_LEN
+            || (hist_len < prefix_cache::MIN_ANCHOR_LEN && populated_slots.is_empty())
+        {
+            eprintln!("NemotronH: kv snapshot skipped: no reusable prefix state is populated");
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        let n_attn = self.cfg.n_attn_layers as u64;
+        let has_mamba = self.cfg.n_mamba_layers > 0;
+        let mtp_len = if self.has_mtp { self.mtp_kv_len.min(kv_len) } else { 0 };
+        let kv_stride = self.ctx as u64 * self.kv_slot_bytes as u64;
+        let kv_layer_bytes = kv_len as u64 * self.kv_slot_bytes as u64;
+        let mtp_layer_bytes = mtp_len as u64 * self.kv_slot_bytes as u64;
+        let conv_bytes = if has_mamba { self.conv_bank_bytes as u64 } else { 0 };
+        let ssm_bytes = if has_mamba { self.ssm_bank_bytes as u64 } else { 0 };
+        let stage_bytes = kv_layer_bytes.max(conv_bytes).max(ssm_bytes).max(16);
+        let stage = gpu.alloc_readback(stage_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        for v in [kv_len as u64, hist_len as u64, mtp_len as u64] {
+            out.write_all(&v.to_le_bytes())?;
+        }
+        out.write_all(bytemuck::cast_slice(&self.gpu_kv_tokens[..kv_len]))?;
+        out.write_all(bytemuck::cast_slice(&self.tok_hist[..hist_len]))?;
+
+        if has_mamba {
+            let s_conv = self.cur_bank as u64 * conv_bytes;
+            let s_ssm = self.cur_bank as u64 * ssm_bytes;
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_conv_state], s_conv, &stage, 0, conv_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..conv_bytes as usize])?;
+            out.write_all(&buf[..conv_bytes as usize])?;
+
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_ssm_state], s_ssm, &stage, 0, ssm_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..ssm_bytes as usize])?;
+            out.write_all(&buf[..ssm_bytes as usize])?;
+        }
+
+        for l in 0..n_attn {
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_cache], l * kv_stride, &stage, 0, kv_layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_bytes as usize])?;
+            out.write_all(&buf[..kv_layer_bytes as usize])?;
+        }
+        if self.has_mtp && mtp_len > 0 {
+            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_cache], n_attn * kv_stride, &stage, 0, mtp_layer_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..mtp_layer_bytes as usize])?;
+            out.write_all(&buf[..mtp_layer_bytes as usize])?;
+        }
+
+        out.write_all(&(populated_slots.len() as u64).to_le_bytes())?;
+        for &si in &populated_slots {
+            let ps = &self.prefix_slots[si];
+            out.write_all(&(ps.tokens.len() as u64).to_le_bytes())?;
+            out.write_all(bytemuck::cast_slice(&ps.tokens))?;
+            gpu.run_items(&[Item::Copy(&self.keep[ps.i_conv_copy], 0, &stage, 0, conv_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..conv_bytes as usize])?;
+            out.write_all(&buf[..conv_bytes as usize])?;
+
+            gpu.run_items(&[Item::Copy(&self.keep[ps.i_ssm_copy], 0, &stage, 0, ssm_bytes)], 1)?;
+            gpu.read_buf_at(&stage, 0, &mut buf[..ssm_bytes as usize])?;
+            out.write_all(&buf[..ssm_bytes as usize])?;
+        }
+        out.flush()?;
+        drop(out);
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)?;
+        drop(stage);
+        drop(buf);
+        gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "NemotronH: wrote kv snapshot {} ({kv_len} tokens, {} slots, mtp={mtp_len}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            populated_slots.len(),
+            size as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a Mamba-2 + KV + prefix-checkpoint snapshot saved by the previous process.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        let header = self.kv_snapshot_header(ident);
+        let res = (|| -> Result<(usize, usize, usize)> {
+            let mut pos = 0usize;
+            let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+                let s = bytes.get(*pos..pos.saturating_add(n)).context("truncated snapshot")?;
+                *pos += n;
+                Ok(s)
+            };
+            ensure!(
+                take(&mut pos, header.len())? == header.as_slice(),
+                "written for a different model, context, MTP or KV geometry"
+            );
+            let read_u64 = |pos: &mut usize| -> Result<u64> {
+                Ok(u64::from_le_bytes(take(pos, 8)?.try_into()?))
+            };
+            let kv_len = read_u64(&mut pos)? as usize;
+            let hist_len = read_u64(&mut pos)? as usize;
+            let mtp_len = read_u64(&mut pos)? as usize;
+            ensure!(
+                kv_len >= prefix_cache::MIN_ANCHOR_LEN
+                    && kv_len <= self.ctx as usize
+                    && hist_len <= kv_len
+                    && mtp_len <= kv_len
+                    && (self.has_mtp || mtp_len == 0),
+                "invalid bounds kv_len={kv_len} hist_len={hist_len} mtp_len={mtp_len} (ctx {})",
+                self.ctx
+            );
+            let gpu_kv_tokens: Vec<u32> = take(&mut pos, kv_len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let tok_hist: Vec<u32> = take(&mut pos, hist_len * 4)?
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let has_mamba = self.cfg.n_mamba_layers > 0;
+            let (conv_live, ssm_live) = if has_mamba {
+                (take(&mut pos, self.conv_bank_bytes)?, take(&mut pos, self.ssm_bank_bytes)?)
+            } else {
+                (&[][..], &[][..])
+            };
+            let n_attn = self.cfg.n_attn_layers as usize;
+            let kv_layer_bytes = kv_len * self.kv_slot_bytes;
+            let mut kv_slices = Vec::with_capacity(n_attn);
+            for _ in 0..n_attn {
+                kv_slices.push(take(&mut pos, kv_layer_bytes)?);
+            }
+            let mtp_slice = if self.has_mtp && mtp_len > 0 {
+                Some(take(&mut pos, mtp_len * self.kv_slot_bytes)?)
+            } else {
+                None
+            };
+            let n_saved = read_u64(&mut pos)? as usize;
+            ensure!(n_saved <= self.prefix_slots.len(), "{n_saved} slots");
+            let mut parsed: Vec<(Vec<u32>, &[u8], &[u8])> = Vec::with_capacity(n_saved);
+            for _ in 0..n_saved {
+                let s_len = read_u64(&mut pos)? as usize;
+                ensure!(
+                    s_len >= prefix_cache::MIN_ANCHOR_LEN && s_len <= kv_len,
+                    "slot len {s_len} > {kv_len}"
+                );
+                let tokens: Vec<u32> = take(&mut pos, s_len * 4)?
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let conv = take(&mut pos, self.conv_bank_bytes)?;
+                let ssm = take(&mut pos, self.ssm_bank_bytes)?;
+                parsed.push((tokens, conv, ssm));
+            }
+            ensure!(pos == bytes.len(), "{} trailing bytes", bytes.len() - pos);
+
+            if has_mamba {
+                gpu.write_buf_at(&self.keep[self.i_conv_state], 0, conv_live)?;
+                gpu.write_buf_at(&self.keep[self.i_ssm_state], 0, ssm_live)?;
+            }
+            let kv_stride = self.ctx as u64 * self.kv_slot_bytes as u64;
+            for (l, data) in kv_slices.iter().enumerate() {
+                gpu.write_buf_at(&self.keep[self.i_kv_cache], l as u64 * kv_stride, data)?;
+            }
+            if let Some(data) = mtp_slice {
+                gpu.write_buf_at(&self.keep[self.i_kv_cache], n_attn as u64 * kv_stride, data)?;
+            }
+            for ps in &mut self.prefix_slots {
+                ps.tokens.clear();
+            }
+            for (i, (tokens, conv, ssm)) in parsed.into_iter().enumerate() {
+                let i_cc = self.prefix_slots[i].i_conv_copy;
+                let i_sc = self.prefix_slots[i].i_ssm_copy;
+                gpu.write_buf(&self.keep[i_cc], conv)?;
+                gpu.write_buf(&self.keep[i_sc], ssm)?;
+                self.prefix_slots[i].tokens = tokens;
+            }
+            if let Some(ref mut ck) = self.batch_ckpt {
+                ck.tokens.clear();
+            }
+            self.gpu_kv_tokens = gpu_kv_tokens;
+            self.tok_hist = tok_hist;
+            self.mtp_kv_len = mtp_len;
+            self.cur_bank = 0;
+            self.last_prefix_hit = 0;
+            self.next_prefix_evict = if self.prefix_slots.is_empty() { 0 } else { n_saved % self.prefix_slots.len() };
+            Ok((kv_len, n_saved, mtp_len))
+        })();
+
+        match res {
+            Ok((kv_len, n_saved, mtp_len)) => {
+                eprintln!(
+                    "NemotronH: restored kv snapshot {} ({kv_len} tokens, {n_saved} slots, mtp={mtp_len}, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / (1u64 << 20) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("NemotronH: kv snapshot {} ignored: {e:#}", path.display());
+                Ok(false)
+            }
+        }
     }
 
     pub(crate) fn embed_token(&self, tok: u32, out: &mut [f32]) {

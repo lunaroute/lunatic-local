@@ -3011,7 +3011,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let nh = model::nemotron_h_gpu::NemotronHGpu::new(
+                let mut nh = model::nemotron_h_gpu::NemotronHGpu::new(
                     &g,
                     &cfg,
                     &sc,
@@ -3019,6 +3019,9 @@ impl Engine {
                     ctx,
                     ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
                 )?;
+                if let Err(e) = nh.restore_kv_snapshot(&gpu) {
+                    eprintln!("NemotronH: kv snapshot restore failed: {e:#}");
+                }
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -3145,7 +3148,10 @@ impl Engine {
                 {
                     let hcfg = model::Config::from_gguf(&g)?;
                     anyhow::ensure!(ctx <= hcfg.ctx_len, "Hy-MT3 context exceeds {} tokens", hcfg.ctx_len);
-                    let hy = model::hunyuan_gpu::HunyuanGpu::new(&g, &hcfg, &sc, &gpu, ctx)?;
+                    let mut hy = model::hunyuan_gpu::HunyuanGpu::new(&g, &hcfg, &sc, &gpu, ctx)?;
+                    if let Err(e) = hy.restore_kv_snapshot(&gpu) {
+                        eprintln!("Hy-MT3: kv snapshot restore failed: {e:#}");
+                    }
                     (ModelGraph::Hunyuan(Box::new(hy)), stops)
                 }
             } else if cfg!(target_os = "macos") && arch == "qwen35" {
@@ -3571,6 +3577,9 @@ impl Engine {
                 ModelGraph::GlimmerVk(gl, df2) => gl.save_kv_snapshot(gpu, df2.as_ref()),
                 ModelGraph::Dory2(d2) => d2.save_kv_snapshot(gpu),
                 ModelGraph::Flint(fl) => fl.save_kv_snapshot(gpu),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::Hunyuan(hy) => hy.save_kv_snapshot(gpu),
+                ModelGraph::NemotronH(nh, _) => nh.save_kv_snapshot(gpu),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
@@ -5440,6 +5449,59 @@ fn hunyuan_cuda_translation() -> Result<()> {
     };
     assert_eq!(upto_eos(&again), upto_eos(&cold));
     assert_eq!(hit_again, prefix.len());
+    Ok(())
+}
+
+/// Hy-MT3-1.8B Vulkan `--kv-snapshot` round-trip: save live KV after prefill, reload into a
+/// fresh `Engine`, verify `cached_tokens` and exact logit parity, and ignore corrupt headers.
+#[cfg(all(not(target_os = "macos"), feature = "vulkan"))]
+#[test]
+#[ignore = "set HY_MT3_GGUF to Tencent's Q4_K_M or Q8_0 checkpoint after running lunatic-local sidecar build"]
+fn hunyuan_vulkan_kv_snapshot_round_trip() -> Result<()> {
+    let path = std::env::var("HY_MT3_GGUF")?;
+    let tmp = tempfile::tempdir()?;
+    let snap = tmp.path().join("hy.kv");
+    let mut eng1 = Engine::open(Path::new(&path), 1024)?;
+    let prompt1 = eng1.render_for_model(None, &[("user".into(),
+        "将以下文本翻译成英语,注意只需要输出翻译后的结果,不要额外解释:\n\n今天天气真好。".into())]);
+    let p1 = eng1.tok.encode(&prompt1)?;
+    assert!(p1.len() >= 16);
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&p1[p1.len() - 4..]);
+
+    let in_mem = {
+        let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng1.backend else {
+            panic!("hunyuan-dense must load as ModelGraph::Hunyuan on Vulkan")
+        };
+        let g = g.as_ref().expect("gguf");
+        hy.set_kv_snapshot(Some(snap.clone()), Path::new(&path));
+        let _ = hy.eval_logits(gpu, g, &p1)?;
+        assert!(hy.save_kv_snapshot(gpu)?, "save_kv_snapshot returned false");
+        let (logits, hit) = hy.eval_logits(gpu, g, &p2)?;
+        assert_eq!(hit, p1.len());
+        logits
+    };
+    drop(eng1);
+
+    let mut eng2 = Engine::open(Path::new(&path), 1024)?;
+    {
+        let Backend::Vulkan { graph: ModelGraph::Hunyuan(hy), gpu, g, .. } = &mut eng2.backend else {
+            panic!("hunyuan-dense must load as ModelGraph::Hunyuan on Vulkan")
+        };
+        let g = g.as_ref().expect("gguf");
+        hy.set_kv_snapshot(Some(snap.clone()), Path::new(&path));
+        assert!(hy.restore_kv_snapshot(gpu)?, "restore_kv_snapshot returned false");
+        let (restored, hit) = hy.eval_logits(gpu, g, &p2)?;
+        assert_eq!(hit, p1.len());
+        let max_diff = in_mem.iter().zip(&restored).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "Hy-MT3 kv_snapshot max_diff={max_diff}");
+
+        let mut bad = std::fs::read(&snap)?;
+        bad[0] ^= 0xff;
+        std::fs::write(&snap, &bad)?;
+        hy.invalidate_cache();
+        assert!(!hy.restore_kv_snapshot(gpu)?, "corrupt snapshot should be ignored");
+    }
     Ok(())
 }
 
