@@ -4040,11 +4040,22 @@ impl Engine {
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(gl, _) => {
+                    ModelGraph::GlimmerVk(gl, df2) => {
                         let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
                         mm_cached = gl.reusable_prefix_len_mm(g.as_ref().expect("gguf"), &segs)?;
                         publish_cached_out(cached_out, mm_cached);
-                        gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
+                        // DFlash-2 for a fresh prompt (an image prompt shares only the ~48-token chat
+                        // template with history); a repeated image keeps its image-digest prefix
+                        // cache, which the drafter would have to re-prefill.
+                        let prompt_tokens: usize = segs
+                            .iter()
+                            .map(|s| match s {
+                                model::vision::InputSegment::Text(t) => t.len(),
+                                model::vision::InputSegment::Image(i) => i.n_tokens,
+                            })
+                            .sum();
+                        let draft = if mm_cached * 2 < prompt_tokens { df2.as_mut() } else { None };
+                        gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, draft, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
                     }
                     #[cfg(target_os = "macos")]
                     ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),

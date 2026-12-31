@@ -1750,14 +1750,17 @@ impl GlimmerGpu {
         Ok((logits, reuse))
     }
 
-    /// Streaming multimodal generation. DFlash-2 is skipped for image prompts (the drafter embeds by
-    /// token id); draft-free BurstEdit / prompt-lookup drafting still runs on the text.
+    /// Streaming multimodal generation. An optional DFlash-2 drafter runs on the generated text: the
+    /// image rows reach the target as embeddings, so its KV/taps come from the committed target taps
+    /// (`propose` only embeds generated anchor tokens by id). `serve` passes `None` whenever the
+    /// prompt has a reusable prefix, so a repeated image keeps its image-digest prefix cache.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_stream_mm<F>(
         &mut self,
         g: &Gguf,
         sc: &Sidecar,
         gpu: &Gpu,
+        df2: Option<&mut crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>,
         segs: &[crate::vision::InputSegment<'_>],
         max_new: usize,
         sample: Option<(&SampleCfg, u64)>,
@@ -1769,7 +1772,7 @@ impl GlimmerGpu {
         F: FnMut(u32) -> bool,
     {
         let (ids, embs) = self.mm_rows(g, segs)?;
-        self.generate_stream_embs(g, sc, gpu, None, &ids, max_new, sample, prediction_tokens, shadow_views, Some(&embs), on_tok)
+        self.generate_stream_embs(g, sc, gpu, df2, &ids, max_new, sample, prediction_tokens, shadow_views, Some(&embs), on_tok)
     }
 
     fn verify_block_logits(&mut self, g: &Gguf, gpu: &Gpu, tokens: &[u32], w: usize) -> Result<()> {
@@ -1874,7 +1877,12 @@ impl GlimmerGpu {
             } else {
                 self.set_pos(df_reuse as u32);
             }
-            df.observe_tokens(gpu, sc, &prompt[df_reuse..])?;
+            // Multimodal prompts carry image-digest ids (an FNV hash mod vocab, not real tokens);
+            // skip the prompt shortlist upload there so they do not consume dynamic shortlist slots
+            // (their KV/taps still reach the drafter through the committed target taps below).
+            if embs.is_none() {
+                df.observe_tokens(gpu, sc, &prompt[df_reuse..])?;
+            }
             let n_taps = df.cfg.target_layers.len();
             let h = self.cfg.n_embd as usize;
             let tap_row_bytes = (n_taps * h * 2) as u64;

@@ -157,6 +157,11 @@ the 1.8 GiB drafter + LM-head shortlist at `~79 GB/s`.
   `nr = 2`) and stays `2` for the 16-token verify (`230` vs `313 ms` at `nr = 1`). The draft/tap
   `commit` (K/V projections only, ~7 ms) and the 1.8 GiB drafter + 65,536-row LM-head shortlist are
   the remaining non-trunk cost.
+- **Image prompts:** the drafter also runs for fresh image prompts (`serve` passes it when the
+  prompt is not mostly cached; see the vision section): 96-token answer on the NYT page decodes
+  at **19.4 tok/s** vs 7.0 plain, same text, and the repeated image keeps its `449/450`
+  image-digest prefix cache. In `generate_stream_embs` the prompt shortlist upload is skipped
+  when image embeddings are present (digest ids are not real tokens).
 - **Greedy parity vs `--no-draft`:** 4/5 prompts byte-identical text. The 5th (the code prompt)
   matches the first 470 characters and then flips one near-tie in its final sentence
   (`… returning the new head …` vs `… or extra storage.`, so EOS lands 9 tokens later) — the same
@@ -182,8 +187,9 @@ the 1.8 GiB drafter + LM-head shortlist at `~79 GB/s`.
   the drafter.
 - **Test:** `GLIMMER_GGUF=$PWD/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
   cargo test --release --locked --features vulkan -p model --test glimmer_gpu_dflash -- --ignored --test-threads=1`
-  asserts the counting prompt matches plain greedy token-for-token for 32 tokens and that seeded
-  `T = 0.6` with the drafter is deterministic. The synthetic
+  asserts the counting prompt matches plain greedy token-for-token for 32 tokens, seeded
+  `T = 0.6` with the drafter is deterministic, and a synthetic image prompt (`EncodedImage` rows
+  built from real token embeddings) matches plain greedy for 24 tokens. The synthetic
   `cargo test --release --locked --features vulkan -p model --test glimmer_gpu` covers
   `verify_tree8/16_greedy` + `compact_tree_kv` against sequential decode on these kernels.
 
@@ -237,13 +243,19 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   (`glimmer_vision_vk_bench_real_dims`): 224×224 `27`, 448×448 `111`, 784×560 `246`, 1120×840
   `503` ms (was `23 / 187 / 512 / 1512`). Warm image request first token was `1.46 s` (was `3.56 s`)
   with `cached_tokens 444/445` before the embedding cache.
-- Vision requests bypass the DFlash-2 drafter: `serve` dispatches image prompts through
-  `GlimmerGpu::generate_stream_mm`, which passes no drafter, so `--draft` has no effect on image
-  requests (same answers, same `cached_tokens` 441/442 `prefix-hit` on repeat, cold first token
-  and repeat timings identical with and without the drafter). Image-digest prefix reuse therefore
-  keeps working with the drafter attached.
+- **DFlash-2 on image prompts:** `serve` passes the drafter to `generate_stream_mm` when the
+  prompt is fresh (it shares only the ~48-token chat template with history: `mm_cached * 2 <
+  prompt tokens`) and skips it when a prefix is reusable, so a repeated image keeps its
+  image-digest prefix cache (`cached_tokens` 449/450 on repeat, plain path, ~0.4 s first token).
+  On a fresh image prompt (640×488 NYT page, 450 prompt tokens, a 96-token transcription answer,
+  `temperature: 0`): decode **7.0 → 19.4 tok/s**, total **18.37 → 9.68 s**, answer byte-identical
+  (rounds accept 1–8 tokens, ~4.3/round, propose ~31 ms + verify ~170–190 ms). The image rows
+  reach the drafter through the committed target taps; their digest ids are not uploaded to the
+  draft shortlist. A follow-up question about the same image (shared prefix 0 with a text-first
+  prompt) is also drafted. Ignored parity test:
+  `glimmer_vk_dflash2_matches_plain_greedy_on_image_prompt`.
 - Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain, or
-  **11–33 tok/s with the default DFlash-2 drafter** (see the next section). Repeated *text*
+  **13–39 tok/s with the default DFlash-2 drafter** (see the next section). Repeated *text*
   prompts still re-prefill when the drafter is attached (`anchor-gap`) unless the request is the
   exact continuation of the cached conversation turn.
 - Trunk quants on Intel Arc: `Q8_0`, `IQ4_XS`, **`Q4_K` and `Q5_K`** prefill via the XMX int8

@@ -8,12 +8,44 @@
 
 use anyhow::Result;
 use gguf::Gguf;
+use model::flint::dequant_gguf_row;
 use model::glimmer_gpu::GlimmerGpu;
 use model::glimmer_vk::GlimmerConfig;
 use model::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Qwen4DFlash2Gpu};
 use model::sample::SampleCfg;
+use model::vision::{EncodedImage, InputSegment};
 use sidecar::Sidecar;
 use vk::Gpu;
+
+/// Shared setup: real checkpoint GGUF, sidecar, config and the sibling/`GLIMMER_DRAFT` drafter.
+#[allow(clippy::type_complexity)]
+fn open_checkpoint() -> Result<Option<(Gpu, Gguf, Sidecar, GlimmerConfig, std::path::PathBuf)>> {
+    let Ok(gpu) = Gpu::new() else { return Ok(None) };
+    let model_path: std::path::PathBuf = std::env::var_os("GLIMMER_GGUF").expect("GLIMMER_GGUF").into();
+    let g = Gguf::open(&model_path)?;
+    let sc_path = model_path.with_extension("qsc");
+    let sc = match Sidecar::open(&sc_path) {
+        Ok(s) if !s.needs_rebuild(&g) => s,
+        _ => {
+            sidecar::build(&g, &sc_path, 4096)?;
+            Sidecar::open(&sc_path)?
+        }
+    };
+    let cfg = GlimmerConfig::from_gguf(&g)?;
+    let draft_env = std::env::var_os("GLIMMER_DRAFT").map(std::path::PathBuf::from);
+    let draft_path = discover_qwen4_dflash2(&model_path, draft_env.as_deref())
+        .expect("no DFlash-2 drafter: set GLIMMER_DRAFT or place a sibling dflash-*.gguf");
+    Ok(Some((gpu, g, sc, cfg, draft_path)))
+}
+
+fn vocab_token(g: &Gguf, s: &str) -> u32 {
+    g.vocab
+        .tokens
+        .iter()
+        .position(|t| t == s)
+        .or_else(|| g.vocab.tokens.iter().position(|t| t.trim_start_matches('Ġ') == s))
+        .unwrap_or_else(|| panic!("missing vocab token {s:?}")) as u32
+}
 
 #[test]
 #[ignore = "needs GLIMMER_GGUF and a DFlash-2 drafter (GLIMMER_DRAFT or sibling dflash-*.gguf)"]
@@ -78,5 +110,47 @@ fn glimmer_vk_dflash2_matches_plain_greedy() -> Result<()> {
     run(&mut df, &mut out_b)?;
     assert_eq!(out_a, out_b, "seeded T = 0.6 DFlash-2 must be deterministic");
     assert_eq!(out_a.len(), 24);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs GLIMMER_GGUF and a DFlash-2 drafter (GLIMMER_DRAFT or sibling dflash-*.gguf)"]
+fn glimmer_vk_dflash2_matches_plain_greedy_on_image_prompt() -> Result<()> {
+    let Some((gpu, g, sc, cfg, draft_path)) = open_checkpoint()? else { return Ok(()) };
+    let h = cfg.n_embd as usize;
+    // Image rows built from real token embeddings keep the logits confident (random rows sit at
+    // near-ties where the M = 8/16 verify can flip against the M = 1 loop).
+    let toks: Vec<u32> = ["Count", "from", "1", "to", "100", ":", "1", ",", "2", ",", "3", ","]
+        .into_iter()
+        .map(|s| vocab_token(&g, s))
+        .collect();
+    let head = &toks[..2];
+    let img_rows = &toks[2..];
+    let mut embds = Vec::with_capacity(img_rows.len() * h);
+    let mut row = vec![0.0f32; h];
+    for &tk in img_rows {
+        dequant_gguf_row(&g, "token_embd.weight", tk as usize, &mut row)?;
+        embds.extend_from_slice(&row);
+    }
+    let img = EncodedImage {
+        embds,
+        nx: 2,
+        ny: img_rows.len() / 2,
+        n_tokens: img_rows.len(),
+        is_mrope: false,
+        encode_ms: 0.0,
+    };
+    let segs = [InputSegment::Text(head), InputSegment::Image(&img)];
+
+    let mut plain = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+    let plain_out = plain.generate_stream_mm(&g, &sc, &gpu, None, &segs, 24, None, None, &[], |_| true)?;
+    assert_eq!(plain_out.len(), 24);
+    drop(plain);
+
+    let mut df = Qwen4DFlash2Gpu::open(&draft_path, &g, &sc, &gpu, 64)?;
+    let mut drafted = GlimmerGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+    let draft_out = drafted.generate_stream_mm(&g, &sc, &gpu, Some(&mut df), &segs, 24, None, None, &[], |_| true)?;
+    assert_eq!(draft_out.len(), 24);
+    assert_eq!(draft_out, plain_out, "DFlash-2 greedy must match plain greedy on an image prompt");
     Ok(())
 }
