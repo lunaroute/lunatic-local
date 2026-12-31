@@ -26,12 +26,12 @@ model = { path = "../model", default-features = false }
 quant = { path = "../quant" }
 sidecar = { path = "../sidecar" }
 tokenizer = { path = "../tokenizer" }
+image.workspace = true
 cudarc = { workspace = true, optional = true }
 
 [build-dependencies]
 sha2.workspace = true
 
 [dev-dependencies]
-image.workspace = true
 tempfile.workspace = true
 tokenizer = { path = "../tokenizer" }

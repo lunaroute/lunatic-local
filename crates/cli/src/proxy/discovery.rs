@@ -51,6 +51,7 @@ pub(super) struct BankedStatus {
     pub(super) failed: u64,
     pub(super) decode_tokens: u64,
     pub(super) decode_wall_ms: u64,
+    pub(super) emitted_tokens: u64,
 }
 
 impl BankedStatus {
@@ -64,6 +65,7 @@ impl BankedStatus {
         if let Some(met) = cs.get("metrics") {
             self.decode_tokens += met["decode_tokens"].as_u64().unwrap_or(0);
             self.decode_wall_ms += met["decode_wall_ms"].as_u64().unwrap_or(0);
+            self.emitted_tokens += met["emitted_tokens"].as_u64().unwrap_or(0);
         }
     }
 }
@@ -247,6 +249,7 @@ pub(super) fn status(
         "metrics": {
             "decode_tokens": totals.decode_tokens,
             "decode_wall_ms": totals.decode_wall_ms,
+            "emitted_tokens": totals.emitted_tokens,
         },
         "models": models,
     })

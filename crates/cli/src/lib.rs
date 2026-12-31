@@ -87,6 +87,7 @@ impl ServiceStatus {
             "metrics": {
                 "decode_tokens": 0u64,
                 "decode_wall_ms": 0u64,
+                "emitted_tokens": 0u64,
             },
         })
     }

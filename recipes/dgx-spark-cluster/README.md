@@ -241,6 +241,7 @@ Validate before launching:
 | **`Flint-v1.1-NVFP4`** (GGUF + `Flint-DFlash2`) | `TP=2` `--peer sparky2` | `pp2048`: **`6,907 tok/s`** | **`163–165 tok/s`** | `Flint-DFlash2` JSON: **`240.0 tok/s`** | `Flint-DFlash2` `128/128 × 3` exact |
 | **`Muse-Glimmer-1.5-30B-NVFP4`** (HF + `DFlash-2`) | `TP=2` `--peer sparky2` (MTU 9000) | `PP2048`: **`4,445.5 tok/s`**<br>68-tok TTFT: **`55.3 ms`** (vs `87.3 ms`, **`1.58×`**) | `tg128`: **`28.77 tok/s`** (vs `14.77`, **`1.95×`**) | `DFlash-2` Tree-32 `tg128`: **`97.3 tok/s`** (vs `54.7`, **`1.78×`**)<br>`DFlash-2` Tree-32 `tg512`: **`146.0 tok/s`** (vs `82.1`, **`1.78×`**; `143.9` E2E) | `16/16` & `32/32` verify exact (`63/64` at `M=64`) |
 | **`NemoChonk-Nano-95B-A7B-Preview`** (Consolidated MXFP4+MXFP8, `fp8_ds_mla` KV) | `TP=2` `--peer sparky2` (MTU 9000, `33.8–34.8 GiB`/Spark) | `PP4096` (`chunk=2048`): **`2,621.5 tok/s`** (`1.34×`)<br>`PP4096` (`chunk=4096`): **`2,671–2,821 tok/s`** (`1.37–1.44×`) | `tg128`: **`65.5 tok/s`** (vs `38.2`, **`1.71×`**) | Depth-3 MTP `tg128`: **`75.6 tok/s`** (vs `48.8`, **`1.55×`**; `draft=1.69 ms`, `verify=18.07 ms`) | 3/3 run-to-run SHA-256 deterministic; `34.4 GiB`/Spark @ `135K` ctx |
+| **`GLM-5.3-Flash-NVFP4`** (HF NVFP4+BF16, 321B / 18B active, `DFlash-2` + lazy 24L Vision) | `TP=2` `--peer sparky2` (`~88.8 GiB`/Spark BF16 dense, or `~72 GiB`/Spark opt-in `--quant q8_0` / `LUNATIC_GLM5_DENSE_Q8=1`, loads in **`61 s`**, `--chunk 1024`, `--ctx 131072`) | `pp1024`: **`677.2 tok/s`** (`1.51 s`, `q8_0`)<br>cold `4K` agentic: **`544.0 tok/s`** (`7.53 s`)<br>warm `4K / 8K` T2 (+128): **`613.7 / 629.9 ms`** (`98.5%` cached) | `tg128` (LRU): **`17.31`** BF16 / **`22.69 tok/s`** `q8_0` | `DFlash-2` (CUDA-graphed adaptive `m ∈ 2..=8`, `T ≥ 0`): BF16 **`32.34 tok/s`** LRU; **`--quant q8_0`**: **`46.9–56.2 tok/s`** code (`104.2 ms/rnd`), **`25.8 tok/s`** prose (`84.8 ms/rnd`), **`44.2 / 48.1 tok/s`** sampled `T=0.6 / 1.0`, **`44.6–48.8 tok/s`** `4K / 8K` agentic | `8K` NIAH **PASS** (`11.27 s`); lazy 24L CUDA ViT (`6.3 s` cold, **`2.0 s` cached**, `0 MiB` idle); streaming & buffered tool calls, `/v1/responses`, `/v1/messages`, `/v1/systemone` (`0.9999`), `/v1/decisions` + clean `SIGTERM` reap |
 
 #### `NemoChonk-Nano-95B-A7B-Preview` Long-Context Agentic Sweep (`--ctx 135168 --chunk 2048 --n-gen 128`, `34.43 GiB` VRAM / Spark)
 
@@ -261,7 +262,7 @@ Three plausible optimizations were implemented and A/B-measured live on `sparky1
 
 ### 5.3 Model Family Coverage & Verification Honesty
 
-All 9 `TP=2`-capable CUDA LLM families are wired into the `--peer` RDMA cluster control plane:
+All 10 `TP=2`-capable CUDA LLM families are wired into the `--peer` RDMA cluster control plane:
 
 | Architecture / Family | `--peer` `TP=2` Status | Verification Basis |
 |---|---|---|
@@ -271,6 +272,7 @@ All 9 `TP=2`-capable CUDA LLM families are wired into the `--peer` RDMA cluster 
 | `flint` (GGUF + `Flint-DFlash2`) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoint (`Flint-v1.1-NVFP4` + `Flint-DFlash2`) |
 | `muse-glimmer` (HF `NVFP4` & GGUF) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoint (`Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2`) |
 | `nemochonk` (Consolidated & GGUF) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real checkpoint (`NemoChonk-Nano-95B-A7B-Preview`, 4K–128K agentic sweep) |
+| `glm5_next` (`GLM-5.3-Flash-NVFP4` HF dir, text-only v1) | Supported | Live 2-Spark (`sparky1` + `sparky2`) real 321B checkpoint (`~88.8 GiB`/Spark, `8K` NIAH PASS, HTTP chat/SystemOne/decisions) |
 | `inkling2_loop` (GGUF & HF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(2-node real checkpoint unmeasured)* |
 | `nemotron_h` / `nemotron_h_moe` (GGUF) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(2-node real checkpoint unmeasured)* |
 | `neutrino2` (`FV51` dir + EAGLE3) | Supported | Verified via dual-rail loopback RDMA `TP=2` synthetic/toy parity tests *(2-node real checkpoint unmeasured)* |

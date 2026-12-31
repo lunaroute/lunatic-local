@@ -506,6 +506,32 @@ fn main() -> Result<()> {
                     );
                     return Ok(());
                 }
+                if model::glm5_config::Glm5Config::is_glm5_dir(model) {
+                    let cfg = model::glm5_config::Glm5Config::from_dir(model)?;
+                    let ctx = flag("--ctx", 32_768) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    let tp = flag("--tp", 2).max(1) as usize;
+                    anyhow::ensure!(slots == 1, "GLM-5.3-Flash supports only --slots 1 (got --slots {slots})");
+                    anyhow::ensure!(matches!(tp, 1 | 2), "GLM-5.3-Flash supports --tp 1 or 2 (got --tp {tp})");
+                    let (w_bytes, kv_bytes) = cfg.estimate_memory_bytes(ctx, tp);
+                    let w_gib = w_bytes as f64 / (1u64 << 30) as f64;
+                    let kv_gib = kv_bytes as f64 / (1u64 << 30) as f64;
+                    let scratch_gib = 2.0f64;
+                    println!(
+                        "GLM-5.3-Flash ({}, {} layers: {} KDA + {} DSA, {} routed experts, TP={})",
+                        if cfg.is_nvfp4 { "NVFP4" } else { "BF16" },
+                        cfg.num_hidden_layers,
+                        cfg.num_kda_layers(),
+                        cfg.num_dsa_layers(),
+                        cfg.n_routed_experts,
+                        tp
+                    );
+                    println!(
+                        "  ctx={ctx}  weights/rank={w_gib:.2} GiB  kv+state/rank={kv_gib:.2} GiB  scratch≈{scratch_gib:.2} GiB  total/rank≈{:.2} GiB",
+                        w_gib + kv_gib + scratch_gib
+                    );
+                    return Ok(());
+                }
                 if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
                     let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
@@ -1273,6 +1299,9 @@ fn main() -> Result<()> {
                 unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
                 unsafe { std::env::set_var("LUNATIC_PPLX_QUANT", &q) };
                 unsafe { std::env::set_var("LUNATIC_NEMOTRON_DECISION_QUANT", &q) };
+                if q.eq_ignore_ascii_case("q8") || q.eq_ignore_ascii_case("q8_0") {
+                    unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
+                }
             }
             if let Some(mp) = flag_opt("--max-pixels") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.

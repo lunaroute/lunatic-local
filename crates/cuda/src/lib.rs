@@ -5,6 +5,7 @@ include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
 pub mod host;
+pub use model::glm5_config;
 pub use model::nemochonk_config;
 pub mod qwen4_config;
 #[cfg(feature = "cuda")]
@@ -36,6 +37,12 @@ pub mod glimmer_dflash2;
 pub mod glimmer_hf;
 #[cfg(feature = "cuda")]
 pub mod glimmer_q4k;
+#[cfg(feature = "cuda")]
+pub mod glm5_runner;
+#[cfg(feature = "cuda")]
+pub mod glm5_vision;
+#[cfg(feature = "cuda")]
+pub mod glm5_weights;
 #[cfg(feature = "cuda")]
 pub mod hunyuan;
 #[cfg(feature = "cuda")]
@@ -118,6 +125,8 @@ pub use flint::{FlintCuda, FlintCudaConfig};
 pub use glimmer::GlimmerCuda;
 #[cfg(feature = "cuda")]
 pub use glimmer_q4k::{GlimmerCudaConfig, GlimmerQ4kCuda};
+#[cfg(feature = "cuda")]
+pub use glm5_runner::Glm5Engine;
 #[cfg(feature = "cuda")]
 pub use hunyuan::{HunyuanCuda, HyCudaConfig};
 #[cfg(feature = "cuda")]

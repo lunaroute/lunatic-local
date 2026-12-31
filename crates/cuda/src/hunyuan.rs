@@ -406,6 +406,8 @@ pub struct HunyuanCuda {
     m1_warmed: [bool; 4],
     last_head_row0: usize,
     vram_baseline_free: usize,
+    model_path: std::path::PathBuf,
+    kv_snapshot: Option<(std::path::PathBuf, [u64; 3])>,
 }
 
 impl HunyuanCuda {
@@ -485,6 +487,8 @@ impl HunyuanCuda {
             m1_warmed: [false, false, false, false],
             last_head_row0: 0,
             vram_baseline_free: free_before,
+            model_path: g.path.clone(),
+            kv_snapshot: crate::kv_snapshot::env_path(&g.path),
         })
     }
 
@@ -523,6 +527,136 @@ impl HunyuanCuda {
 
     pub fn slot_ctx_cap(&self) -> usize {
         self.ctx_cap
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.tok_hist
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<std::path::PathBuf>) -> Result<()> {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(&self.model_path)));
+        Ok(())
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        let kv_head_u32 = if self.kv_q8 { 34usize } else { self.cfg.head_dim as usize / 2 };
+        let kv_tok_bytes = 2 * self.cfg.n_kv as usize * kv_head_u32 * 4;
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::Hunyuan,
+            ident,
+            ctx_cap: self.ctx_cap,
+            kv_q8: self.kv_q8,
+            n_layers: self.cfg.n_layer as usize,
+            kv_tok_bytes,
+            mtp: false,
+        }
+    }
+
+    /// `serve --kv-snapshot`: dump per-layer KV `[0..len)` and `tok_hist` atomically.
+    pub fn save_kv_snapshot(&self) -> Result<bool> {
+        let Some((ref path, ident)) = self.kv_snapshot else {
+            return Ok(false);
+        };
+        let len = self.tok_hist.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.ctx.bind()?;
+        self.stream.synchronize()?;
+
+        let kv_head_u32 = if self.kv_q8 { 34usize } else { self.cfg.head_dim as usize / 2 };
+        let kv_tok_bytes = 2 * self.cfg.n_kv as usize * kv_head_u32 * 4;
+        let row_bytes = len * kv_tok_bytes;
+        let layer_stride = self.ctx_cap * kv_tok_bytes;
+        let n_layer = self.cfg.n_layer as usize;
+
+        let mut w = crate::kv_snapshot::Writer::new(&self.kv_snapshot_header(ident));
+        w.usize(len);
+        w.tokens(&self.tok_hist);
+        if row_bytes > 0 {
+            let mut buf = vec![0u8; row_bytes];
+            for l in 0..n_layer {
+                let src = self.d_kv.ptr() + (l * layer_stride) as u64;
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, row_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+        }
+        let raw = w.finish();
+        crate::kv_snapshot::write_atomic(path, &raw)?;
+        eprintln!(
+            "Hunyuan: saved kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            raw.len() as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(true)
+    }
+
+    /// `serve --kv-snapshot`: restore a matching snapshot at startup; mismatches start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Hunyuan: kv snapshot {} unreadable: {e}", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match self.apply_kv_snapshot(&bytes, ident) {
+            Ok(len) => {
+                eprintln!(
+                    "Hunyuan: restored kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Hunyuan: kv snapshot {} ignored: {e}", path.display());
+                let _ = self.reset();
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], ident: [u64; 3]) -> Result<usize> {
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        self.kv_snapshot_header(ident).check(r.header())?;
+
+        let len = r.usize()?;
+        ensure!(len > 0 && len <= self.ctx_cap, "invalid snapshot length {len}");
+        let tok_hist = r.tokens(len)?;
+
+        let kv_head_u32 = if self.kv_q8 { 34usize } else { self.cfg.head_dim as usize / 2 };
+        let kv_tok_bytes = 2 * self.cfg.n_kv as usize * kv_head_u32 * 4;
+        let row_bytes = len * kv_tok_bytes;
+        let layer_stride = self.ctx_cap * kv_tok_bytes;
+        let n_layer = self.cfg.n_layer as usize;
+
+        self.ctx.bind()?;
+        for l in 0..n_layer {
+            let dst = self.d_kv.ptr() + (l * layer_stride) as u64;
+            let s = r.bytes(row_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(dst, s.as_ptr(), row_bytes, &self.stream)?;
+            }
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+
+        self.tok_hist = tok_hist;
+        self.live_prompt = None;
+        self.last_prefix_hit = 0;
+        Ok(len)
     }
 
     pub fn pos(&self) -> usize {

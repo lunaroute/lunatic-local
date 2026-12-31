@@ -1277,13 +1277,17 @@ LF_DEV void qsc_write_out_elem(void* out, int64_t idx, int col, float val, int m
     }
 }
 
-// Inkling SiTU (`act_kind == 0`) or standard SwiGLU (`act_kind == 1`).
+// Inkling SiTU (`act_kind == 0`), standard SwiGLU (`act_kind == 1`), or GLM-5 clamped SwiGLU (`act_kind == 2`).
 LF_DEV float qsc_moe_act(float gate, float up, int act_kind, float gate_cap, float up_cap) {
     if (act_kind == 0) {
         float g = (gate_cap > 0.f) ? (gate_cap * tanhf(gate / gate_cap)) : gate;
         float act = g * lf_sigmoid(gate);
         float lin = (up_cap > 0.f) ? (up_cap * tanhf(up / up_cap)) : up;
         return act * lin;
+    } else if (act_kind == 2) {
+        float g = (gate_cap > 0.f && gate > gate_cap) ? gate_cap : gate;
+        float u = (up_cap > 0.f) ? fminf(fmaxf(up, -up_cap), up_cap) : up;
+        return lf_silu(g) * u;
     } else {
         return lf_silu(gate) * up;
     }

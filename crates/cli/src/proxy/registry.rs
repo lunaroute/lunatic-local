@@ -611,6 +611,16 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
             );
             return Ok(Facts::SpeakerEmbedding(info));
         }
+        if model::glm5_config::Glm5Config::is_glm5_dir(path) {
+            let cfg = model::glm5_config::Glm5Config::from_dir(path)
+                .with_context(|| format!("{field}: read GLM-5.3-Flash config.json"))?;
+            return Ok(Facts::Text(TextFacts {
+                dialect: serve::ModelDialect::Qwen,
+                is_qwen4: false,
+                supports_tools: true,
+                trained_ctx: cfg.max_position_embeddings.min(u32::MAX as usize) as u32,
+            }));
+        }
         if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(path) {
             let raw = std::fs::read_to_string(path.join("params.json"))
                 .with_context(|| format!("{field}: read NemoChonk params.json"))?;

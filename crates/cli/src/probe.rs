@@ -309,7 +309,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         continue;
                     }
                 }
-                if model.arch == "nemochonk" && opts.slots != 1 {
+                if matches!(model.arch, "nemochonk" | "glm5_next") && opts.slots != 1 {
                     continue;
                 }
                 // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`, and `--slots 1..8` greedy on
@@ -2756,6 +2756,25 @@ mod tests {
             .find(|e| e.model.id == "nemochonk-nano-95b-a7b" && e.quant.name == "UD-IQ3_XXS")
             .expect("expected GGUF NemoChonk entry on 64 GiB Mac");
         assert!(nc_gguf.status.runnable());
+    }
+
+    #[test]
+    fn dgx_spark_2node_fits_glm5_nvfp4() {
+        let host2 = mock_cuda_pair("NVIDIA GB10", 121.0, (12, 1), "nvidia-dgx-spark", 2);
+        let entries2 = evaluate_fit(&host2, &ProbeOptions { ctx: 32_768, ..Default::default() });
+        let g2 = entries2
+            .iter()
+            .find(|e| e.model.id == "glm-5.3-flash" && e.quant.name == "NVFP4")
+            .expect("expected GLM-5.3-Flash NVFP4 on 2x DGX Spark");
+        assert_eq!(g2.tp, 2);
+        assert!(g2.status.runnable(), "2x DGX Spark should fit GLM-5.3-Flash NVFP4: {:?}", g2.status);
+
+        let host1 = mock_cuda_pair("NVIDIA GB10", 121.0, (12, 1), "nvidia-dgx-spark", 1);
+        let entries1 = evaluate_fit(&host1, &ProbeOptions { ctx: 32_768, show_all: true, ..Default::default() });
+        let g1 = entries1
+            .iter()
+            .find(|e| e.model.id == "glm-5.3-flash" && e.quant.name == "NVFP4");
+        assert!(g1.is_none_or(|e| !e.status.runnable()), "1x DGX Spark must not fit GLM-5.3-Flash NVFP4");
     }
 
     #[test]

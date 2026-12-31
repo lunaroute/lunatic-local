@@ -28,6 +28,7 @@ pub mod dspark_gpu;
 pub mod flint;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub mod glimmer;
+pub mod glm5_config;
 pub mod glimmer_vk;
 #[cfg(feature = "vulkan")]
 pub mod flint_gpu;

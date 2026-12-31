@@ -3662,13 +3662,13 @@ impl QscLinear {
 
 pub(crate) struct QscMoeScratch {
     pub router: DeviceBuffer,
-    ids: DeviceBuffer,
-    weights: DeviceBuffer,
-    offsets: DeviceBuffer,
-    dst2src: DeviceBuffer,
-    mid_q8: DeviceBuffer,
-    mid_ds: DeviceBuffer,
-    partials: DeviceBuffer,
+    pub(crate) ids: DeviceBuffer,
+    pub(crate) weights: DeviceBuffer,
+    pub(crate) offsets: DeviceBuffer,
+    pub(crate) dst2src: DeviceBuffer,
+    pub(crate) mid_q8: DeviceBuffer,
+    pub(crate) mid_ds: DeviceBuffer,
+    pub(crate) partials: DeviceBuffer,
 }
 
 impl QscMoeScratch {
@@ -4672,6 +4672,7 @@ impl QscMoeExperts {
                     Canonical::Q2K if has_imma32 && (meta.hidden & 255) == 0 => "qsc_moe_w13_q2k_imma32",
                     Canonical::Q3K if has_imma32 && (meta.hidden & 255) == 0 => "qsc_moe_w13_q3k_imma32",
                     Canonical::Q6K if has_imma32 && (meta.hidden & 255) == 0 => "qsc_moe_w13_q6k_imma32",
+                    Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.hidden & 63) == 0 && total_pairs <= meta.n_experts * 16 => "qsc_moe_w13_nvfp4_sm120_m32",
                     Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_sm120",
                     Canonical::Nvfp4 if use_hmma && (meta.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
@@ -4697,25 +4698,33 @@ impl QscMoeExperts {
                 Canonical::Q2K if has_imma32 && (meta.inter & 255) == 0 => "qsc_moe_w2_q2k_imma32",
                 Canonical::Q3K if has_imma32 && (meta.inter & 255) == 0 => "qsc_moe_w2_q3k_imma32",
                 Canonical::Q6K if has_imma32 && (meta.inter & 255) == 0 => "qsc_moe_w2_q6k_imma32",
+                Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.inter & 63) == 0 && total_pairs <= meta.n_experts * 16 => "qsc_moe_w2_nvfp4_sm120_m32",
                 Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.inter & 63) == 0 => "qsc_moe_w2_nvfp4_sm120",
                 Canonical::Nvfp4 if use_hmma && (meta.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",
             };
+            let use_sm120_k13 = k13.starts_with("qsc_moe_w13_nvfp4_sm120");
+            let use_sm120_k2 = k2.starts_with("qsc_moe_w2_nvfp4_sm120");
+            let grid_b_eff = if k13.ends_with("_m32") || k2.ends_with("_m32") {
+                total_pairs.clamp(32, meta.n_experts.max(256)) as u32
+            } else {
+                grid_batches
+            };
             // Swapped `[n_tiles, grid_batches, 1]` for `_imma32` and `_sm120` keeps all N-tiles of each expert co-resident in L2!
-            let g13 = if k13.ends_with("_imma32") || k13.ends_with("_sm120") {
-                [n13_tiles, grid_batches, 1]
+            let g13 = if k13.ends_with("_imma32") || use_sm120_k13 {
+                [n13_tiles, grid_b_eff, 1]
             } else {
                 [grid_batches, n13_tiles, 1]
             };
-            let g2 = if k2.ends_with("_imma32") || k2.ends_with("_sm120") {
-                [n2_tiles, grid_batches, 1]
+            let g2 = if k2.ends_with("_imma32") || use_sm120_k2 {
+                [n2_tiles, grid_b_eff, 1]
             } else {
                 [grid_batches, n2_tiles, 1]
             };
-            let b13 = if k13.ends_with("_sm120") { 256u32 } else { 128u32 };
-            let b2 = if k2.ends_with("_sm120") { 256u32 } else { 128u32 };
-            if k13 == "qsc_moe_w13_nvfp4_sm120" {
+            let b13 = if k13 == "qsc_moe_w13_nvfp4_sm120" { 256u32 } else { 128u32 };
+            let b2 = if k2 == "qsc_moe_w2_nvfp4_sm120" { 256u32 } else { 128u32 };
+            if use_sm120_k13 {
                 let m_pad8 = (tokens + 7) & !7;
                 let fp4_bytes = (m_pad8 * (meta.hidden / 2) + 255) & !255;
                 let n_b64_q = meta.hidden / 64;
@@ -4746,7 +4755,7 @@ impl QscMoeExperts {
             unsafe {
                 kernels.launch(k13, &LaunchConfig::new(g13, [b13, 1, 1], stream), &mut ma)?;
             }
-            if k2 == "qsc_moe_w2_nvfp4_sm120" {
+            if use_sm120_k2 {
                 let n_sub16 = (meta.inter / 16) as u32;
                 let q_threads = n_sub16.next_multiple_of(32).clamp(32, 128);
                 unsafe {

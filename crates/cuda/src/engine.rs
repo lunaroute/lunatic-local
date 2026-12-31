@@ -6219,7 +6219,7 @@ impl CudaEngine {
     }
 
     /// `serve --kv-snapshot`: dump the live conversation on supported `TP = 1` engines
-    /// (`Qwen4Tp1`, `Qwen35Tp1`, `Glimmer`, `GlimmerTp1`, `FlintTp1`, `Dory2`); others return `false`.
+    /// (`Qwen4Tp1`, `Qwen35Tp1`, `Glimmer`, `GlimmerTp1`, `FlintTp1`, `InklingTp1`); others return `false`.
     pub fn save_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.save_kv_snapshot(),
@@ -6227,6 +6227,7 @@ impl CudaEngine {
             Self::Glimmer(r) => r.save_kv_snapshot(),
             Self::GlimmerTp1(r) => r.save_kv_snapshot(),
             Self::FlintTp1(r) => r.save_kv_snapshot(),
+            Self::InklingTp1(r) => r.save_kv_snapshot(),
             other => {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if crate::kv_snapshot::env_path(Path::new("")).is_some()
@@ -6246,6 +6247,7 @@ impl CudaEngine {
             Self::Glimmer(r) => r.restore_kv_snapshot(),
             Self::GlimmerTp1(r) => r.restore_kv_snapshot(),
             Self::FlintTp1(r) => r.restore_kv_snapshot(),
+            Self::InklingTp1(r) => r.restore_kv_snapshot(),
             _ => Ok(false),
         }
     }
@@ -6257,6 +6259,7 @@ impl CudaEngine {
             Self::Glimmer(r) => r.tok_hist(),
             Self::GlimmerTp1(r) => r.tok_hist(),
             Self::FlintTp1(r) => r.tok_hist(),
+            Self::InklingTp1(r) => r.tok_hist(),
             _ => &[],
         }
     }
@@ -10486,6 +10489,7 @@ fn dispatch_cluster_worker(
         ClusterEngineKind::Flint => run_flint_worker(hs, &mut conn, device),
         ClusterEngineKind::Inkling => run_inkling_worker(hs, &mut conn, device),
         ClusterEngineKind::NemoChonk => crate::nemochonk_tp::run_nemochonk_worker(hs, &mut conn, device),
+        ClusterEngineKind::Glm5 => crate::glm5_runner::run_glm5_worker(hs, &mut conn, device),
         ClusterEngineKind::GlimmerQ4k => crate::glimmer_q4k::run_glimmer_q4k_worker(hs, conn, device),
         ClusterEngineKind::GlimmerGeneral => crate::glimmer::run_glimmer_general_worker(hs, conn, device),
         ClusterEngineKind::NemotronH => crate::nemotron_h_runner::run_nemotron_h_worker(hs, conn, device),

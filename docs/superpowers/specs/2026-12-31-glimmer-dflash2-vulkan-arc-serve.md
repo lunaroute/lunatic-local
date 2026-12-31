@@ -109,22 +109,69 @@ Other findings:
   it (`is_duplicate 0.999493`, `owner billing 0.991042`, `can_merge 0.998771`). `--draft <path>`
   and `--no-draft` work as on text.
 
+## Wider-token-tile prefill GEMM (`gemm_kq_xmx` 128-token tile)
+
+Follow-up to the grid swap: the 64-row × 64-token `gemm_kq_xmx` tile still reads each weight row
+once per 64-token tile (even from L2), so every output re-pays the weight/param global loads.
+
+- **Change:** compile the same shader a second time with `-DXMX_T128=1`
+  (`gemm_kq_xmx_t128.spv`; `NTS = 4` token subgroups, `TB = 32 * NTS = 128` tokens, `WG = 256` =
+  4 row × 4 token SIMD16 subgroups; each subgroup still covers 16 rows × 32 tokens with the same
+  32 f32 accumulators, and the weight-loader threads stay `t < 128`). Shared grows from ~11.6 KiB
+  to 17 KiB (`sh_a[2*TB*8]`, `sh_sa[2*TB]`, `sh_asum2[2*TB*2]`). No new push constants or spec
+  constants; `pipe_gemm_kq_xmx_t128` returns `None` unless `coop_mat_i8_xmx` and a format the
+  variant supports. Glimmer prefill (`prefill` and `run_prefill_segmented`) picks the t128 pipe
+  above 64 tokens (`m > 64`, tile 128 in the grid), t64 below (`LUNATIC_GLIMMER_PF_T128=0` opts
+  out).
+- **Kernel A/B (`gemm_kq_xmx_q4k_t128_bench`, bit-identical output asserted, paired rounds):**
+  `19968×6656×256` 5.19 → 3.84 ms (1.35×), `19968×6656×1024` 20.75 → 16.15 ms (1.29×),
+  `4096×6656×256` 1.77 → 1.71 ms (1.04×), `6656×19968×256` 4.74 → 4.50 ms (1.05×), `×512` 1.00×,
+  `×768` 1.03×, `4096×6656×96` 0.96× (tie; weight reads halved but both tiles 75 % full).
+  Run-to-run spread on this GPU is ±10–35 % within a shape, so the end-to-end test is the
+  authority.
+- **End to end (651-token fresh prompt, `serve --ctx 4096 --no-draft`, `max_tokens: 1`,
+  A–B–A–B with two server restarts per setting):** t64 `3,608–3,881 ms` vs t128
+  `2,636–2,789 ms` → **1.36–1.39×**, greedy first token identical; a 312-token prompt with 32
+  greedy tokens produced byte-identical text with t128 on and off.
+- **Parity:** `glimmer_gpu` toy suite 5/5 (Q8_0 + IQ4_XS prefill/decode verify, KV snapshot,
+  segmented `eval_logits_batch`, tree verify) and the two ignored real-checkpoint DFlash-2 tests
+  (`glimmer_vk_dflash2_matches_plain_greedy`, `…_on_image_prompt`) pass with t128 prefill active.
+
 ## Remaining headroom
 
-Verify is at ~95 GB/s ≈ 93 % of the 102 GB/s streaming ceiling for one 15.7 GiB weight pass;
-propose is at ~79 GB/s over 1.8 GiB drafter + shortlist (~7 ms above its floor); the tap commit
-(K/V via `qwen4_mm`, ~7 ms, ~3.5 %) and the propose tail are the only parts left in the round.
-Prefill on Arc (a follow-up to the DFlash work): the prefill GEMMs re-read each weight row once
-per 64-token grid-y tile, so a 256-token chunk streamed the trunk 4×. Dispatching them
-token-tile-major (`PcGemm.pad = 1`, grid `(token tiles, row tiles)`) keeps one 64-row weight tile
-in L2 across its token tiles: `gemm_kq_xmx` Q4_K kernel A/B 1.34× (`4096×6656×256`), 1.16–1.18×
-(`19968×6656×256`, `6656×19968×256`), 1.04× (`×512`), bit-identical; fresh 801-token prompt
-4.29–4.68 s vs 5.82–7.52 s row-major (1.35–1.5×; `LUNATIC_GLIMMER_PF_SWAP=0` opts out). Remaining
+Verify is at ~93 GB/s ≈ 91 % of the 102 GB/s streaming ceiling for one 15.7 GiB weight pass;
+propose is at ~75 GB/s over the 1.8 GiB drafter + 368 MB shortlist head, and the tap commit
+(K/V via `qwen4_mm`, ~6–8 ms) is the only other GPU tail.
+
+**Round-tail sweep (2026-12-31, `main` `d13bfb7b`).** Per-round medians on a 512-token code prompt
+(113 rounds, 4.5 tok/round): propose 33.7 ms (GPU submit 32.7), verify 169.8, commit 8.1, tap copy
+0.2, compact 0.0, shortlist observe 0 (mean 1.9, spikes to 25 ms when a token is missing from the
+shortlist); the round is ~215 ms. **Kept:** the 98,304-row `Q4_K` shortlist LM head (368 MB) now
+takes the coalesced dp4a `gemv_kq` path on Xe too (`coop_mat_i8_xmx`, `nr = 2` at the 16-token
+batch; previously RDNA-only, Xe fell through to F16 `qwen4_mm`): propose GPU `32.7 → 31.0 ms`
+(A–B–A–B, two prompts), rounds and tokens identical (265 rounds, 3.86 tok/round) so acceptance is
+unchanged. **Rejected** (same prompt): BF16 `conv_proj`/`selector_hidden` via `Q4_OP_GEMV_BF16` on
+Xe (propose +1.4 ms), `NR = 4` for the Q4_K GEMV (propose +3.5 ms), commit fc/KV through the
+coalesced dp4a path (commit `8.1 → 2.1 ms` but activation int8 quantization drops acceptance
+`3.86 → 3.66 tok/round` → +14 rounds ≈ +2.9 s > 1.1 s saved), BF16 `conv_proj` `BM = 32` (within
+noise; a skip-probe puts all ten BF16 conv_proj GEMMs at only ~3.9 ms of propose), and the drafter
+Q4_K on the verify dp4a `gemm_kq` tile at M = 16 (69.6 ms, wrong `HAS_ASUM` scale layout).
+Prefill on Arc now runs the 64-row × 128-token XMX tile with the token-tile-major grid. Remaining
 prefill levers measured: `qwen4_mm` Q4_K F16 128×256 is 1.21–1.81× faster than `gemm_kq_xmx` on
 the wide-N `q`/`ff_gate` shapes but ~1.0× on `o`/`ff_down`; the `gemm_kq_xmx` epilogue already
-writes coalesced (no change). Note this laptop's `xe` GPU `power_profile` is `power_saving`
-(2500 MHz boost for ~5 s, then 900 MHz), so absolute prefill timings swing up to ~3× between runs
-— all comparisons above are paired/alternating.
+writes coalesced (no change). **Rejected: a 256-token tile** (`-DXMX_T256=1`, WG 512 = 4 row × 8
+token subgroups, ~28 KiB shared) was built and benched against t64/t128: t256 ≈ t128 within the
+±10–15 % paired spread (`19968×6656×256` 1.23–1.42× vs t64 against t128's 1.30–1.32×,
+`19968×6656×512` 1.04–1.22× vs 1.05–1.15×, `6144×2048×512` 1.08–1.30× vs 1.11–1.26×) and clearly
+worse at small or 256-multiple chunks (`4096×6656×96` 0.71–0.73×, `4096×6656×256` 0.84–1.15×,
+`4096×6656×768` 0.96–0.99×, `19968×6656×1024` 1.04× vs t128 1.06–1.21×): the 512-thread workgroup
+costs occupancy and one token tile loses the token-tile-major L2 reuse. The variant was removed
+(output was bit-identical to t64/t128 in both runs). `hunyuan_gpu.rs`
+(`HY_PF_CHUNK = 512`, row-major `pad = 0`) and `inkling_gpu.rs` also use `pipe_gemm_kq` on Xe and
+could take the same t128 pipe. Note this laptop's `xe` GPU `power_profile` reads `power_saving`
+(`powerprofilesctl` is `performance`, but the driver node is root-only: 2500 MHz boost for ~5 s,
+then 900 MHz), so absolute prefill timings swing up to ~3× between runs — all comparisons above
+are paired/alternating.
 
 ## Verification
 

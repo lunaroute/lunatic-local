@@ -280,6 +280,8 @@ const NEMO_GGUF_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
+const GLM5_NVFP4_HW: &[&str] = &["nvidia-dgx-spark", "nvidia-blackwell"];
+
 // NemoChonk consolidated HF checkpoint: Apple Silicon Metal, Blackwell / DGX Spark / N1X and
 // Ampere via CUDA TP=2/4 (single-GPU sm_86 cannot hold the ~52 GiB MXFP4+MXFP8 weights).
 const NEMO_CONSOLIDATED_HW: &[&str] = &[
@@ -1481,6 +1483,28 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "glm-5.3-flash",
+        name: "GLM-5.3-Flash",
+        kind: ModelKind::Llm,
+        arch: "glm5_next",
+        params: "321B MoE (18B active)",
+        kv_bytes_per_tok: 11_904.0,
+        state_bytes_per_slot: 149_528_576.0,
+        fixed_gib: 2.0,
+        replicated_weight_frac: 0.015,
+        supports_vision: false,
+        supports_tp: true,
+        features: "45L hybrid (34 KDA + 11 NoPE MLA/DSA kpool=4), 4-stream mHC, 288 routed NVFP4 experts, 1M ctx; text-only v1 runs CUDA TP=2 on 2x DGX Spark (--peer) or 2x Blackwell",
+        quants: &[QuantEntry {
+            name: "NVFP4",
+            weights_gib: 175.5,
+            recommended: true,
+            min_tp: 2,
+            hardware_ids: GLM5_NVFP4_HW,
+            notes: "nvidia/GLM-5.3-Flash-NVFP4 text-only (skips 24L vision & 13.5 GiB BF16 L45 MTP); ~88.5 GiB/Spark at TP=2 over dual-rail RoCEv2 RDMA",
+        }],
+    },
+    ModelSpec {
         id: "nemochonk-nano-95b-a7b",
         name: "NemoChonk-Nano-95B-A7B",
         kind: ModelKind::Llm,
@@ -2558,6 +2582,7 @@ mod tests {
             "qwen35moe",
             "qwen4exp",
             "nemochonk",
+            "glm5_next",
             "muse-glimmer",
             "nemotron_h_moe",
             "flint",

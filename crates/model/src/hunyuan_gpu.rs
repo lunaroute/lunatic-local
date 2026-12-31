@@ -272,12 +272,33 @@ impl HyDenseW {
         if self.canon == Canonical::Q8 { self.k / 32 } else { self.k / 256 }
     }
 
+    /// `Q8_0` prefill weights take the Intel XMX `gemm_kq_xmx` FORMAT 0 path (bit-identical to
+    /// dp4a `gemm_q8`, 2.5-3.3x on kernel A/B); other backends keep `gemm_q8`.
+    fn use_xmx_gemm(&self, gpu: &Gpu) -> bool {
+        self.canon == Canonical::Q8
+            && gpu.coop_mat_i8_xmx
+            && std::env::var("LUNATIC_HY_Q8_XMX").map(|v| v != "0").unwrap_or(true)
+    }
+
     fn pipe_int8_gemm(&self, gpu: &Gpu, keep: &[Buf], q8: &Buf, sa: &Buf, out: &Buf) -> Result<Pipe> {
-        if self.canon == Canonical::Q8 {
+        if self.canon == Canonical::Q8 && !self.use_xmx_gemm(gpu) {
             pipe_gemm_q8(gpu, &keep[self.ci], &keep[self.pi], q8, sa, out)
         } else {
             pipe_gemm_kq(gpu, self.canon, &keep[self.ci], &keep[self.pi], q8, sa, out)
         }
+    }
+
+    /// 128-token Intel XMX tile of the prefill GEMM.
+    fn pipe_int8_gemm_t128(&self, gpu: &Gpu, keep: &[Buf], q8: &Buf, sa: &Buf, out: &Buf) -> Result<Option<Pipe>> {
+        if self.canon == Canonical::Q8 && !self.use_xmx_gemm(gpu) {
+            return Ok(None);
+        }
+        kernels::inkling::pipe_gemm_kq_xmx_t128(gpu, self.canon, &keep[self.ci], &keep[self.pi], q8, sa, out)
+    }
+
+    /// `PcGemm.n_blocks` for the prefill pipe: `gemm_q8` uses `k / 32`, `gemm_kq_xmx` `k / 256`.
+    fn prefill_n_blocks(&self, gpu: &Gpu) -> u32 {
+        if self.use_xmx_gemm(gpu) { self.k / 256 } else { self.int8_n_blocks() }
     }
 }
 
@@ -299,9 +320,9 @@ enum HyPfStep {
     MmF16 { pi: usize, pi_b16: usize, m: u32, k: u32, bm: u32, bn: u32, bar: bool },
     /// INT8 WMMA (`gemm_q8_wmma` / `gemm_kq_wmma`, `BN=64 x BM=64`, `s8xs8->s32`) for prefill,
     /// plus weight/buf metadata to compile zero-SLM `M = B` `gemv_{q8,kq}` pipes for `B = 1..16` decode.
-    MmI8 { pi: usize, canon: Canonical, ci: usize, wpi: usize, q8_b: usize, sa_b: usize, out_b: usize, rows: u32, n_blocks: u32, bar: bool },
+    MmI8 { pi: usize, pi128: usize, canon: Canonical, xmx_q8: bool, ci: usize, wpi: usize, q8_b: usize, sa_b: usize, out_b: usize, rows: u32, n_blocks: u32, bar: bool },
     /// `w_o`: `pi_f16` after `flint_attn_wmma` `OP 2` (F16 `i_med0`), `pi_i8` after `hunyuan_attn` `OUT_MODE=0` (Q8 `i_pf_q8`).
-    WoDual { pi_f16: usize, bm: u32, bn: u32, pi_i8: usize, canon: Canonical, ci: usize, wpi: usize, q8_b: usize, sa_b: usize, out_b: usize, rows: u32, k: u32, n_blocks: u32, bar: bool },
+    WoDual { pi_f16: usize, bm: u32, bn: u32, pi_i8: usize, pi128: usize, canon: Canonical, xmx_q8: bool, ci: usize, wpi: usize, q8_b: usize, sa_b: usize, out_b: usize, rows: u32, k: u32, n_blocks: u32, bar: bool },
     QkRope { pi_std: usize, pi_reloc: usize, layer: u32, bar: bool },
     Attn { pi_fa: usize, pi_packed: usize, pi_b_p0: usize, pi_b_p1: usize, layer: u32, bar: bool },
     Op { pi: usize, push: Vec<u8>, gx: u32, gy_is_n: bool, bar: bool },
@@ -323,6 +344,9 @@ struct HyPrefill {
     eps: f32,
     rope_base: f32,
     attn_bq: u32,
+    /// Intel XMX prefill levers: 128-token tile above 64 tokens and the token-tile-major grid.
+    pf_t128: bool,
+    pf_swap: bool,
     cached_n: Option<usize>,
     cached_cmd: Option<RecordedCmd>,
     batch_cmds: HashMap<(usize, u32), RecordedCmd>,
@@ -381,6 +405,8 @@ impl HyPrefill {
 
         let d = &keep[i_dummy];
         let mut steps = Vec::with_capacity(layers.len() * 11 + 2);
+        let pf_t128 = std::env::var("LUNATIC_HY_PF_T128").map(|v| v != "0").unwrap_or(true);
+        let pf_swap = std::env::var("LUNATIC_HY_PF_SWAP").map(|v| v != "0").unwrap_or(true);
 
         let make_f16_mm = |pipes: &mut Vec<Pipe>, w: &HyDenseW, x_buf: &Buf, y_buf: &Buf, bm: u32, bn: u32| -> Result<(usize, usize)> {
             let fmt = w.mm_fmt();
@@ -418,7 +444,11 @@ impl HyPrefill {
             for (il, lyr) in layers.iter().enumerate() {
                 for (w, out_i, bar) in [(&lyr.w_q, i_pf_q, true), (&lyr.w_k, i_pf_k, false), (&lyr.w_v, i_pf_v, false)] {
                     let pi = push_pipe(&mut pipes, w.pipe_int8_gemm(gpu, keep, &bufs[i_pf_q8], &bufs[i_pf_sa], &bufs[out_i])?);
-                    steps.push(HyPfStep::MmI8 { pi, canon: w.canon, ci: w.ci, wpi: w.pi, q8_b: i_pf_q8, sa_b: i_pf_sa, out_b: out_i, rows: w.rows, n_blocks: w.int8_n_blocks(), bar });
+                    let pi128 = match w.pipe_int8_gemm_t128(gpu, keep, &bufs[i_pf_q8], &bufs[i_pf_sa], &bufs[out_i])? {
+                        Some(p) => push_pipe(&mut pipes, p),
+                        None => pi,
+                    };
+                    steps.push(HyPfStep::MmI8 { pi, pi128, canon: w.canon, xmx_q8: w.use_xmx_gemm(gpu), ci: w.ci, wpi: w.pi, q8_b: i_pf_q8, sa_b: i_pf_sa, out_b: out_i, rows: w.rows, n_blocks: w.prefill_n_blocks(gpu), bar });
                 }
 
                 let pi_std = push_pipe(
@@ -452,12 +482,18 @@ impl HyPrefill {
 
                 let (pi_f16, _) = make_f16_mm(&mut pipes, &lyr.w_o, &bufs[i_med0], &bufs[i_pf_sub], 128, 128)?;
                 let pi_i8 = push_pipe(&mut pipes, lyr.w_o.pipe_int8_gemm(gpu, keep, &bufs[i_pf_q8], &bufs[i_pf_sa], &bufs[i_pf_sub])?);
+                let pi128 = match lyr.w_o.pipe_int8_gemm_t128(gpu, keep, &bufs[i_pf_q8], &bufs[i_pf_sa], &bufs[i_pf_sub])? {
+                    Some(p) => push_pipe(&mut pipes, p),
+                    None => pi_i8,
+                };
                 steps.push(HyPfStep::WoDual {
                     pi_f16,
                     bm: 128,
                     bn: 128,
                     pi_i8,
+                    pi128,
                     canon: lyr.w_o.canon,
+                    xmx_q8: lyr.w_o.use_xmx_gemm(gpu),
                     ci: lyr.w_o.ci,
                     wpi: lyr.w_o.pi,
                     q8_b: i_pf_q8,
@@ -465,7 +501,7 @@ impl HyPrefill {
                     out_b: i_pf_sub,
                     rows: lyr.w_o.rows,
                     k: lyr.w_o.k,
-                    n_blocks: lyr.w_o.int8_n_blocks(),
+                    n_blocks: lyr.w_o.prefill_n_blocks(gpu),
                     bar: true,
                 });
 
@@ -483,7 +519,11 @@ impl HyPrefill {
 
                 for (w, out_i, bar) in [(&lyr.w_gate, i_big0, true), (&lyr.w_up, i_big1, false)] {
                     let pi = push_pipe(&mut pipes, w.pipe_int8_gemm(gpu, keep, &bufs[i_pf_q8], &bufs[i_pf_sa], &bufs[out_i])?);
-                    steps.push(HyPfStep::MmI8 { pi, canon: w.canon, ci: w.ci, wpi: w.pi, q8_b: i_pf_q8, sa_b: i_pf_sa, out_b: out_i, rows: w.rows, n_blocks: w.int8_n_blocks(), bar });
+                    let pi128 = match w.pipe_int8_gemm_t128(gpu, keep, &bufs[i_pf_q8], &bufs[i_pf_sa], &bufs[out_i])? {
+                        Some(p) => push_pipe(&mut pipes, p),
+                        None => pi,
+                    };
+                    steps.push(HyPfStep::MmI8 { pi, pi128, canon: w.canon, xmx_q8: w.use_xmx_gemm(gpu), ci: w.ci, wpi: w.pi, q8_b: i_pf_q8, sa_b: i_pf_sa, out_b: out_i, rows: w.rows, n_blocks: w.prefill_n_blocks(gpu), bar });
                 }
 
                 let p_sw = push_pipe(
@@ -499,7 +539,11 @@ impl HyPrefill {
                 });
 
                 let pi_dn = push_pipe(&mut pipes, lyr.w_down.pipe_int8_gemm(gpu, keep, &bufs[i_pf_mid_q8], &bufs[i_pf_mid_sa], &bufs[i_pf_sub])?);
-                steps.push(HyPfStep::MmI8 { pi: pi_dn, canon: lyr.w_down.canon, ci: lyr.w_down.ci, wpi: lyr.w_down.pi, q8_b: i_pf_mid_q8, sa_b: i_pf_mid_sa, out_b: i_pf_sub, rows: lyr.w_down.rows, n_blocks: lyr.w_down.int8_n_blocks(), bar: true });
+                let pi_dn128 = match lyr.w_down.pipe_int8_gemm_t128(gpu, keep, &bufs[i_pf_mid_q8], &bufs[i_pf_mid_sa], &bufs[i_pf_sub])? {
+                    Some(p) => push_pipe(&mut pipes, p),
+                    None => pi_dn,
+                };
+                steps.push(HyPfStep::MmI8 { pi: pi_dn, pi128: pi_dn128, canon: lyr.w_down.canon, xmx_q8: lyr.w_down.use_xmx_gemm(gpu), ci: lyr.w_down.ci, wpi: lyr.w_down.pi, q8_b: i_pf_mid_q8, sa_b: i_pf_mid_sa, out_b: i_pf_sub, rows: lyr.w_down.rows, n_blocks: lyr.w_down.prefill_n_blocks(gpu), bar: true });
 
                 let next_norm = if il + 1 < layers.len() { &keep[layers[il + 1].i_attn_norm] } else { &keep[i_out_norm] };
                 let p_r2 = push_pipe(
@@ -638,6 +682,8 @@ impl HyPrefill {
             eps,
             rope_base: cfg.rope_base,
             attn_bq,
+            pf_t128,
+            pf_swap,
             cached_n: None,
             cached_cmd: None,
             batch_cmds: HashMap::new(),
@@ -656,10 +702,18 @@ impl HyPrefill {
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     meta.push((*pi, m.div_ceil(*bm), n32.div_ceil(*bn), 1, *bar));
                 }
-                HyPfStep::MmI8 { pi, rows, n_blocks, bar, .. } => {
-                    let pc = PcGemm { n_rows: *rows, n_blocks: *n_blocks, n_tok: n32, pad: 0 };
+                HyPfStep::MmI8 { pi, pi128, canon, xmx_q8, rows, n_blocks, bar, .. } => {
+                    // Token-tile-major grid (K-quant pipes + XMX Q8 only; dp4a `gemm_q8` ignores
+                    // `pad`) keeps a 64-row weight tile in L2 across its token tiles; the
+                    // 128-token XMX tile above 64 tokens halves the weight loads per output.
+                    let use128 = self.pf_t128 && n32 > 64 && pi128 != pi;
+                    let swap = self.pf_swap && n32 > 64 && (*canon != Canonical::Q8 || *xmx_q8);
+                    let nt = n32.div_ceil(if use128 { 128 } else { 64 });
+                    let nr = rows.div_ceil(64);
+                    let (gx, gy) = if swap { (nt, nr) } else { (nr, nt) };
+                    let pc = PcGemm { n_rows: *rows, n_blocks: *n_blocks, n_tok: n32, pad: u32::from(swap) };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, rows.div_ceil(64), n32.div_ceil(64), 1, *bar));
+                    meta.push((if use128 { *pi128 } else { *pi }, gx, gy, 1, *bar));
                 }
                 HyPfStep::WoDual { pi_f16, bm, bn, rows, k, bar, .. } => {
                     // `flint_attn_wmma` `OP 2` outputs packed F16 in `i_med0`.
@@ -746,11 +800,16 @@ impl HyPrefill {
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     meta.push((*pi, m.div_ceil(*bm), n32.div_ceil(*bn), 1, *bar));
                 }
-                HyPfStep::MmI8 { pi, rows, n_blocks, bar, .. }
-                | HyPfStep::WoDual { pi_i8: pi, rows, n_blocks, bar, .. } => {
-                    let pc = PcGemm { n_rows: *rows, n_blocks: *n_blocks, n_tok: n32, pad: 0 };
+                HyPfStep::MmI8 { pi, pi128, canon, xmx_q8, rows, n_blocks, bar, .. }
+                | HyPfStep::WoDual { pi_i8: pi, pi128, canon, xmx_q8, rows, n_blocks, bar, .. } => {
+                    let use128 = self.pf_t128 && n32 > 64 && pi128 != pi;
+                    let swap = self.pf_swap && n32 > 64 && (*canon != Canonical::Q8 || *xmx_q8);
+                    let nt = n32.div_ceil(if use128 { 128 } else { 64 });
+                    let nr = rows.div_ceil(64);
+                    let (gx, gy) = if swap { (nt, nr) } else { (nr, nt) };
+                    let pc = PcGemm { n_rows: *rows, n_blocks: *n_blocks, n_tok: n32, pad: u32::from(swap) };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, rows.div_ceil(64), n32.div_ceil(64), 1, *bar));
+                    meta.push((if use128 { *pi128 } else { *pi }, gx, gy, 1, *bar));
                 }
                 HyPfStep::QkRope { pi_reloc, layer, bar, .. } => {
                     pushes.push(hy_attn_push(*layer, self.ctx, self.n_head, self.n_kv, 1, shared, self.eps, self.rope_base));
@@ -791,9 +850,11 @@ impl HyPrefill {
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
                         meta.push((pi_b16, m.div_ceil(64), b32.div_ceil(16), 1, bar));
                     }
-                    HyPfStep::MmI8 { pi, canon, ci, wpi, q8_b, sa_b, out_b, rows, n_blocks, bar }
-                    | HyPfStep::WoDual { pi_i8: pi, canon, ci, wpi, q8_b, sa_b, out_b, rows, n_blocks, bar, .. } => {
+                    HyPfStep::MmI8 { pi, canon, xmx_q8, ci, wpi, q8_b, sa_b, out_b, rows, n_blocks, bar, .. }
+                    | HyPfStep::WoDual { pi_i8: pi, canon, xmx_q8, ci, wpi, q8_b, sa_b, out_b, rows, n_blocks, bar, .. } => {
                         if canon == Canonical::Q8 {
+                            // Prefill stored `k / 256` when the weight runs XMX; the Q8 GEMVs want `k / 32`.
+                            let n_blocks = if xmx_q8 { n_blocks * 8 } else { n_blocks };
                             let one_row = rows <= 512 && n_blocks >= 64 && b32 <= 16;
                             let p = push_pipe(&mut self.pipes, pipe_q8_m_opt(gpu, b32, one_row, &keep[ci], &keep[wpi], &self.bufs[q8_b], &self.bufs[sa_b], &self.bufs[out_b])?);
                             let pc = PcQ8 { n_rows: rows, n_blocks, mode: 0 };

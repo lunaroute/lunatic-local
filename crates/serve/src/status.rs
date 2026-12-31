@@ -12,6 +12,10 @@ use std::time::Instant;
 /// after the first, and the wall-clock span between the first and the last token sent. The first
 /// token's time (prefill) is excluded, as in the `lunatic: done` log line, and so are queued
 /// requests that never wrote a token and replies of one token or less.
+///
+/// `emitted_tokens` increments immediately on every token sent to a client (including in-flight
+/// requests), so live dashboards can compute instantaneous aggregate throughput without waiting
+/// for long turns to finish.
 #[derive(Default)]
 pub struct StatusCounters {
     submitted: AtomicU64,
@@ -20,6 +24,7 @@ pub struct StatusCounters {
     failed: AtomicU64,
     decode_tokens: AtomicU64,
     decode_nanos: AtomicU64,
+    emitted_tokens: AtomicU64,
 }
 
 /// A point-in-time copy of [`StatusCounters`], as `/status` reports it.
@@ -31,6 +36,7 @@ pub struct StatusSnapshot {
     pub failed: u64,
     pub decode_tokens: u64,
     pub decode_wall_ms: u64,
+    pub emitted_tokens: u64,
 }
 
 impl StatusCounters {
@@ -43,6 +49,7 @@ impl StatusCounters {
             failed: self.failed.load(Ordering::Relaxed),
             decode_tokens: self.decode_tokens.load(Ordering::Relaxed),
             decode_wall_ms: (nanos + 500_000) / 1_000_000,
+            emitted_tokens: self.emitted_tokens.load(Ordering::Relaxed),
         }
     }
 }
@@ -93,6 +100,7 @@ impl JobSender {
     /// Send one token to the client, counting it and its timestamp when it is written.
     pub fn send(&self, tok: u32) -> Result<(), ()> {
         self.inner.tx.send(tok).map_err(|_| ())?;
+        self.inner.status.emitted_tokens.fetch_add(1, Ordering::Relaxed);
         let now = self.inner.base.elapsed().as_nanos() as u64;
         if self.inner.tokens.fetch_add(1, Ordering::Relaxed) == 0 {
             self.inner.first_ns.store(now, Ordering::Relaxed);
@@ -225,5 +233,23 @@ mod tests {
         drop(tx);
         let s = status.snapshot();
         assert_eq!((s.completed, s.cancelled, s.failed), (0, 0, 1));
+    }
+
+    #[test]
+    fn emitted_tokens_increments_live_while_in_flight_and_ignores_failed_send() {
+        let (status, tx, rx, _, _) = setup();
+        assert_eq!(status.snapshot().emitted_tokens, 0);
+        assert_eq!(tx.send(10), Ok(()));
+        assert_eq!(tx.send(20), Ok(()));
+        let mid = status.snapshot();
+        assert_eq!(mid.emitted_tokens, 2, "must update live before request drops");
+        assert_eq!(mid.decode_tokens, 0, "decode_tokens stays drop-time for decode_rate accuracy");
+        drop(rx);
+        assert!(tx.send(30).is_err());
+        assert_eq!(status.snapshot().emitted_tokens, 2, "failed send must not count");
+        drop(tx);
+        let done = status.snapshot();
+        assert_eq!(done.emitted_tokens, 2);
+        assert_eq!(done.decode_tokens, 1);
     }
 }

@@ -73,6 +73,11 @@ name = "perf_nemochonk"
 path = "src/bin/perf_nemochonk.rs"
 
 [[bin]]
+name = "perf_glm5"
+path = "src/bin/perf_glm5.rs"
+required-features = ["cuda"]
+
+[[bin]]
 name = "perf_tts"
 path = "src/bin/perf_tts.rs"
 required-features = ["lunatic-tts", "lunatic-asr"]

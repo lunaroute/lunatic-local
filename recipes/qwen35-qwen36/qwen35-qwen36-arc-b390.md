@@ -322,6 +322,14 @@ Measured on the 31 GiB laptop (`--ctx 4096`, warm, greedy; `--no-draft` unless n
 So MoE NVFP4 is ~2.2× the decode speed and ~8 % the prefill of the `UD-IQ4_XS` MoE baseline on the
 Arc; answers are coherent ("the capital of France … Paris", "the fox").
 
+**RAM-headroom fallback for the `.scale`-free file (re-verified 2026-12-31 on `main` `2cc028fb`):**
+the resident plan needs `non-pool 19,890 MiB` against the planner's safe budget, which shrinks with
+free RAM (`safe budget 18,525 MiB` with ~21 GiB available). The planner then selects
+`vulkan (qwen35moe+moe-stream)` and builds a `19.4 GB` `.moe.qsc` bundle and `.moe.prof` beside the
+GGUF on first load: 654-token prompt TTFT `715 / 819 / 905 ms` (~720–915 tok/s prefill) and
+`29–34 tok/s` over 32 reasoning tokens (`gen=32`, `finish=length`). Close other apps to get the
+resident `1,063 / 76.9` numbers above.
+
 **The `.scale`-companion NVFP4 GGUF (`knoopx/Qwen3.6-35B-A3B-NVFP4-GGUF`, 20.95 GiB file, 280 NVFP4
 tensors each with a `.scale`, 120 of them per-expert F32 `[256]`) does not fit resident on a 23 GiB
 heap** (`--moe-stream off`: *"MoE needs 23506489088 bytes, 20518640026 available"*), so it runs via

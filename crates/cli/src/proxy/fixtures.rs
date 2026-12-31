@@ -542,6 +542,7 @@ fn handle(mut stream: TcpStream, id: &str, dir: &Path, model: &Value) {
                 "metrics": {
                     "decode_tokens": 42,
                     "decode_wall_ms": 100,
+                    "emitted_tokens": 45,
                 },
             });
             respond(&mut stream, 200, "OK", &body.to_string());

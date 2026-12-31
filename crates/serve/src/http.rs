@@ -586,6 +586,7 @@ pub fn reasoning_effort_levels_for(dialect: ModelDialect, is_qwen4: bool, decisi
         ModelDialect::Hunyuan | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => &[],
         // `none` turns thinking off; `low`/`medium` set the template's `medium_effort` flag.
         ModelDialect::Dory2 => &["none", "low", "medium", "high"],
+        ModelDialect::Glm5 => &["none", "low", "medium", "high", "max"],
     }
 }
 
@@ -914,6 +915,7 @@ fn status_json(model: &str, started_ms: u128, s: crate::status::StatusSnapshot) 
         "metrics": {
             "decode_tokens": s.decode_tokens,
             "decode_wall_ms": s.decode_wall_ms,
+            "emitted_tokens": s.emitted_tokens,
         },
     })
 }
@@ -1545,6 +1547,12 @@ impl ChatPhase {
         // (Qwen3.5/3.6/3.8 and Qwen4) may enter the streaming tool parser.
         let (id_tc_o, id_tc_c) = match tok.qwen_tool_call_ids() {
             Some((open, close)) => (Some(open), Some(close)),
+            None if tok.special_id("[gMASK]").is_some() => {
+                match (tok.special_id("<tool_call>"), tok.special_id("</tool_call>")) {
+                    (Some(open), Some(close)) => (Some(open), Some(close)),
+                    _ => (None, None),
+                }
+            }
             None => (None, None),
         };
         Self {
@@ -1693,6 +1701,7 @@ pub(crate) fn dialect_supports_tools(
                     | ModelDialect::Mistral
                     | ModelDialect::Dory2
                     | ModelDialect::Glimmer
+                    | ModelDialect::Glm5
             )
             || (dialect == ModelDialect::Qwen
                 && tok.is_qwen35()
@@ -2185,6 +2194,66 @@ pub fn prepare_prompt(
         ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
+        ModelDialect::Glm5 => {
+            let tools_slice = raw_body
+                .and_then(|v| v.get("tools"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice());
+            let mut msgs: Vec<crate::glm5_chat::Glm5Message> = Vec::with_capacity(req.messages.len() + 1);
+            if let Some(sys) = req.system.as_deref() {
+                msgs.push(crate::glm5_chat::Glm5Message {
+                    role: "system".into(),
+                    content: sys.into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+            if images.is_empty() {
+                if let Some(raw_msgs) = raw_body.and_then(|v| v.get("messages")).and_then(|v| v.as_array()) {
+                    for m in raw_msgs {
+                        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let mut tcs = Vec::new();
+                        if let Some(arr) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in arr {
+                                if let Some(f) = tc.get("function") {
+                                    let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let args = f.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}").to_string();
+                                    if !name.is_empty() {
+                                        tcs.push(crate::glm5_chat::Glm5ToolCall { name, arguments_json: args });
+                                    }
+                                }
+                            }
+                        }
+                        msgs.push(crate::glm5_chat::Glm5Message {
+                            role,
+                            content,
+                            reasoning: m.get("reasoning_content").and_then(|v| v.as_str()).map(str::to_string),
+                            tool_calls: tcs,
+                        });
+                    }
+                } else {
+                    for (role, content) in &req.messages {
+                        msgs.push(crate::glm5_chat::Glm5Message {
+                            role: role.clone(),
+                            content: content.clone(),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                        });
+                    }
+                }
+            } else {
+                for (role, content) in &req.messages {
+                    msgs.push(crate::glm5_chat::Glm5Message {
+                        role: role.clone(),
+                        content: content.clone(),
+                        reasoning: None,
+                        tool_calls: Vec::new(),
+                    });
+                }
+            }
+            crate::glm5_chat::render_chat_prompt(&msgs, tools_slice, effort, true)
+        }
     };
     let (ids, mm) = if images.is_empty() {
         let ids = tok
@@ -2203,7 +2272,7 @@ pub fn prepare_prompt(
     // offset into them is valid.
     let base_text: String = {
         let sys_block = |sys: &str| match dialect {
-            ModelDialect::Flint => format!("<|system|>{sys}"),
+            ModelDialect::Flint | ModelDialect::Glm5 => format!("<|system|>{sys}"),
             _ => format!("<|im_start|>system\n{sys}<|im_end|>\n"),
         };
         match req.system.as_deref() {
@@ -2254,7 +2323,7 @@ pub fn prepare_prompt(
         }),
     };
     let mut stops = vec![tok.eos()];
-    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan | ModelDialect::Glm5) {
         let skip_eom = glimmer_recipient_open.then(|| tok.special_id("<|eom|>")).flatten();
         for &st in extra_stops {
             if Some(st) != skip_eom {
@@ -2619,7 +2688,7 @@ fn enqueue_prepared(
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
-        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Dory2),
+        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Dory2 | ModelDialect::Glm5),
         qwen4_thinking_open: prepared.qwen4_thinking_open,
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
@@ -3006,10 +3075,47 @@ async fn drive_openai_chat_stream_core(
     use crate::glimmer_chat::{GlimmerEvent, GlimmerSpecialIds};
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
+    let is_glm5 = tok.special_id("[gMASK]").is_some();
+    let glm5_filter = std::sync::Mutex::new(is_glm5.then(crate::glm5_chat::Glm5ToolStreamFilter::default));
+    let glm5_tc_count = std::sync::atomic::AtomicUsize::new(0);
+    let mut wrapped_emit = |delta: OpenAiDelta| -> bool {
+        if let OpenAiDelta::Content(ref s) = delta {
+            if is_glm5 {
+                let events = {
+                    let mut guard = glm5_filter.lock().unwrap();
+                    guard.as_mut().unwrap().push(s)
+                };
+                for ev in events {
+                    match ev {
+                        crate::glm5_chat::Glm5StreamOut::Text(t) => {
+                            if !emit(OpenAiDelta::Content(t)) {
+                                return false;
+                            }
+                        }
+                        crate::glm5_chat::Glm5StreamOut::ToolCall(tc) => {
+                            let idx = glm5_tc_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            if !emit(OpenAiDelta::ToolCall {
+                                index: idx,
+                                name: tc.name,
+                                arguments: tc.arguments_json,
+                            }) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        emit(delta)
+    };
+    let emit = &mut wrapped_emit;
     // Dory 2.0's tokenizer is Tekken too, but it speaks the Qwen-style tool protocol.
     let is_mistral = tok.is_tekken() && !tok.is_dory2();
     let parse_tool_call: fn(&str) -> Option<(String, serde_json::Map<String, Value>)> = if tok.is_dory2() {
         crate::dory2_chat::parse_dory2_tool_call
+    } else if tok.special_id("[gMASK]").is_some() {
+        crate::glm5_chat::parse_glm5_tool_call_inner
     } else {
         crate::qwen4_chat::parse_tool_call_markup
     };
@@ -3793,6 +3899,21 @@ async fn drive_openai_chat_stream_core(
             }
         }
     }
+    if is_glm5 {
+        let tail_events = {
+            let mut guard = glm5_filter.lock().unwrap();
+            guard.as_mut().map_or_else(Vec::new, |f| f.finish())
+        };
+        for ev in tail_events {
+            if let crate::glm5_chat::Glm5StreamOut::Text(t) = ev {
+                let _ = emit(OpenAiDelta::Content(t));
+            }
+        }
+        if let Some(sx) = sx_opt {
+            let _ = sx.flush().await;
+        }
+        tc_count += glm5_tc_count.load(std::sync::atomic::Ordering::Acquire);
+    }
     // `matched` outranks `tc_count`, which outranks the budget: a matched client stop is the
     // turn's own end, and `tool_calls` describes a turn that produced calls — the surfaces that
     // carry a truncation signal independent of the content shape (/v1/responses
@@ -4102,7 +4223,23 @@ async fn collect_chat_text(
         },
     )
     .await;
-    let tool_calls = assembler.finish();
+    let mut tool_calls = assembler.finish();
+    if tool_calls.is_empty()
+        && job.tok.special_id("[gMASK]").is_some()
+        && text.contains("<tool_call>")
+    {
+        let (vis, parsed) = crate::glm5_chat::parse_tool_calls(&text);
+        if !parsed.is_empty() {
+            text = vis;
+            for (idx, tc) in parsed.into_iter().enumerate() {
+                let args: Value = serde_json::from_str(&tc.arguments_json).unwrap_or_else(|_| json!({}));
+                tool_calls.push((idx, tc.name, args));
+            }
+            if matched.is_none() {
+                finish = "tool_calls";
+            }
+        }
+    }
     if tool_calls.is_empty() && finish == "tool_calls" {
         finish = if matched.is_some() {
             "stop"
@@ -8525,13 +8662,14 @@ pub(crate) mod tests {
             failed: 0,
             decode_tokens: 511,
             decode_wall_ms: 7300,
+            emitted_tokens: 540,
         };
         let v = status_json("m", 1_797_350_000_123, s);
         assert_eq!(v["status"], "ok");
         assert_eq!(v["model"], "m");
         assert_eq!(v["started_ms"], 1_797_350_000_123u64);
         assert_eq!(v["requests"], json!({"submitted": 3, "completed": 2, "cancelled": 1, "failed": 0}));
-        assert_eq!(v["metrics"], json!({"decode_tokens": 511, "decode_wall_ms": 7300}));
+        assert_eq!(v["metrics"], json!({"decode_tokens": 511, "decode_wall_ms": 7300, "emitted_tokens": 540}));
     }
 
 }
