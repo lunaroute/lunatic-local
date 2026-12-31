@@ -94,6 +94,12 @@ fn main() {
     for op in [1, 2, 3, 4, 5, 10, 11, 14] {
         dory_variants.push((format!("op{op}"), vec![format!("-DOP={op}")]));
     }
+    for op in [1, 3] {
+        dory_variants.push((
+            format!("op{op}_snaphist"),
+            vec![format!("-DOP={op}"), "-DSNAP_HIST=1".to_string()],
+        ));
+    }
     for wf in [0, 1, 2] {
         for nr in [1, 2] {
             dory_variants.push((format!("op12_w{wf}_nr{nr}"), vec![format!("-DOP=12"), format!("-DWFMT={wf}"), format!("-DGEMV_NR={nr}")]));

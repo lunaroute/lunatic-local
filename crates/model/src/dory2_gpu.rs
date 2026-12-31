@@ -212,8 +212,7 @@ impl Dory2Kernels {
         self.bind(gpu, GdpOp::Conv, &[gproj, conv_w, tail, out])
     }
 
-    /// OP 1 with per-token tail history snapshots (Metal verification only).
-    #[cfg(target_os = "macos")]
+    /// OP 1 with per-token tail history snapshots for speculative verification.
     pub(crate) fn conv_snap(
         &self,
         gpu: &Gpu,
@@ -223,9 +222,9 @@ impl Dory2Kernels {
         out: &Buf,
         tail_hist: &Buf,
     ) -> Result<Dory2Op> {
-        let pipe = dory2_native_pipe(
+        let pipe = dory2_pipe(
             gpu,
-            &format!("#define OP 1\n#define SNAP_HIST 1\n{MSL}"),
+            "#define OP 1\n#define SNAP_HIST 1\n",
             &[gproj, conv_w, tail, out, tail_hist],
             std::mem::size_of::<GdpFrame>() as u32,
             256,
@@ -258,8 +257,7 @@ impl Dory2Kernels {
         self.bind(gpu, GdpOp::Recur, &[conv, decay, beta, state, o])
     }
 
-    /// OP 3 with per-token state history snapshots (Metal verification only).
-    #[cfg(target_os = "macos")]
+    /// OP 3 with per-token state history snapshots for speculative verification.
     pub(crate) fn recur_snap(
         &self,
         gpu: &Gpu,
@@ -270,9 +268,9 @@ impl Dory2Kernels {
         o: &Buf,
         state_hist: &Buf,
     ) -> Result<Dory2Op> {
-        let pipe = dory2_native_pipe(
+        let pipe = dory2_pipe(
             gpu,
-            &format!("#define OP 3\n#define SNAP_HIST 1\n{MSL}"),
+            "#define OP 3\n#define SNAP_HIST 1\n",
             &[conv, decay, beta, state, o, state_hist],
             std::mem::size_of::<GdpFrame>() as u32,
             64,
@@ -330,7 +328,6 @@ impl GdpStateBufs {
 
 /// Number of per-token GDP history snapshots stored during a verification batch
 /// (`MAX_VERIFY - 1`; the last token's state stays in the live buffer).
-#[cfg(target_os = "macos")]
 const SPEC_HIST_SLOTS: usize = MAX_VERIFY - 1;
 
 fn gdp_state_pair_bytes(cfg: &Dory2Config) -> (u64, u64) {
@@ -339,13 +336,11 @@ fn gdp_state_pair_bytes(cfg: &Dory2Config) -> (u64, u64) {
     (state_bytes, tail_bytes)
 }
 
-#[cfg(target_os = "macos")]
 fn spec_hist_bytes(cfg: &Dory2Config, max_loops: usize) -> u64 {
     let (sb, tb) = gdp_state_pair_bytes(cfg);
     (cfg.gdp_instances(max_loops) as u64) * (SPEC_HIST_SLOTS as u64) * (sb + tb)
 }
 
-#[cfg(target_os = "macos")]
 fn loop_spec_scratch_bytes(cfg: &Dory2Config, max_loops: usize) -> u64 {
     let (sb, tb) = gdp_state_pair_bytes(cfg);
     let per_visit = (SPEC_HIST_SLOTS as u64) * (sb + tb);
@@ -353,8 +348,7 @@ fn loop_spec_scratch_bytes(cfg: &Dory2Config, max_loops: usize) -> u64 {
     total_visits * per_visit
 }
 
-/// Per-token DeltaProduct rollback buffers for one visit on Metal verification.
-#[cfg(target_os = "macos")]
+/// Per-token DeltaProduct rollback buffers for one visit during speculative verification.
 struct GdpHistBufs {
     state_hist: Buf,
     tail_hist: Buf,
@@ -362,7 +356,6 @@ struct GdpHistBufs {
     tail_bytes: u64,
 }
 
-#[cfg(target_os = "macos")]
 impl GdpHistBufs {
     fn new(gpu: &Gpu, cfg: &Dory2Config) -> Result<Self> {
         let (state_bytes, tail_bytes) = gdp_state_pair_bytes(cfg);
@@ -1170,19 +1163,15 @@ pub struct Dory2Gpu {
     decode_no_head_cmd: Option<RecordedCmd>,
     /// Lazy snapshot buffers for multi-token speculative batch rollback (`BurstEdit` fallback).
     spec_snap: Vec<GdpStateBufs>,
-    /// Lazy per-token GDP history snapshots and bound `SNAP_HIST` pipelines on Metal.
-    #[cfg(target_os = "macos")]
+    /// Lazy per-token GDP history snapshots and bound `SNAP_HIST` pipelines.
     spec_hist: Vec<GdpHistBufs>,
-    #[cfg(target_os = "macos")]
     visit_gdp_snap: Vec<Option<VisitGdp>>,
-    /// Optional 1-loop Q4_1 self-speculative drafter on Metal.
-    #[cfg(target_os = "macos")]
+    /// Optional 1-loop Q4_1 self-speculative drafter.
     loop_draft: Option<LoopDrafter>,
     spec_gov: SpecGovernor,
     kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
-#[cfg(target_os = "macos")]
 struct LoopDrafter {
     engine: Box<Dory2Gpu>,
     snaps: Vec<Vec<GdpStateBufs>>,
@@ -1193,10 +1182,8 @@ struct LoopDrafter {
     pause_steps: usize,
 }
 
-#[cfg(target_os = "macos")]
 type DraftItem = (u32, Option<(Vec<u32>, Vec<f32>)>);
 
-#[cfg(target_os = "macos")]
 impl LoopDrafter {
     fn new(engine: Box<Dory2Gpu>) -> Self {
         let n_vocab = engine.cfg.n_vocab;
@@ -1748,11 +1735,8 @@ impl Dory2Gpu {
             decode_cmd: None,
             decode_no_head_cmd: None,
             spec_snap: Vec::new(),
-            #[cfg(target_os = "macos")]
             spec_hist: Vec::new(),
-            #[cfg(target_os = "macos")]
             visit_gdp_snap: Vec::new(),
-            #[cfg(target_os = "macos")]
             loop_draft: None,
             spec_gov: SpecGovernor::new(),
             kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
@@ -1764,7 +1748,6 @@ impl Dory2Gpu {
         e.decode_cmd = Some(e.record_decode(gpu, true)?);
         e.decode_no_head_cmd = Some(e.record_decode(gpu, false)?);
         e.reset_state(gpu)?;
-        #[cfg(target_os = "macos")]
         {
             let auto_loop_spec = allow_loop_spec
                 && std::env::var("LUNATIC_DORY_NO_LOOP_SPEC").ok().as_deref() != Some("1")
@@ -2135,14 +2118,7 @@ impl Dory2Gpu {
     }
 
     pub fn has_loop_drafter(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.loop_draft.is_some()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        self.loop_draft.is_some()
     }
 
     pub fn loops(&self) -> usize {
@@ -2201,7 +2177,6 @@ impl Dory2Gpu {
             (Ok(cmd), Ok(no_head)) => {
                 self.decode_cmd = Some(cmd);
                 self.decode_no_head_cmd = Some(no_head);
-                #[cfg(target_os = "macos")]
                 self.visit_gdp_snap.clear();
             }
             (Err(err), _) | (_, Err(err)) => {
@@ -2225,7 +2200,6 @@ impl Dory2Gpu {
             items.extend(st.zero_items());
         }
         gpu.run_items(&items, 1)?;
-        #[cfg(target_os = "macos")]
         if let Some(ld) = self.loop_draft.as_mut() {
             ld.engine.reset_state(gpu)?;
         }
@@ -2363,9 +2337,7 @@ impl Dory2Gpu {
             return Ok((emitted, start));
         }
 
-        #[cfg(target_os = "macos")]
         let mut loop_draft = self.loop_draft.take();
-        #[cfg(target_os = "macos")]
         let loop_spec_allowed = if let Some(ld) = loop_draft.as_mut() {
             ld.reset_controller();
             let gen_budget = (max_new - emitted).min(self.opts.ctx.saturating_sub(self.history.len()));
@@ -2376,14 +2348,12 @@ impl Dory2Gpu {
         } else {
             false
         };
-        #[cfg(target_os = "macos")]
         let use_snap_hist = loop_spec_on
             || dory2_memory_bytes_quant(&self.cfg, self.opts.ctx, self.opts.max_loops, self.quant)
                 .saturating_add(spec_hist_bytes(&self.cfg, self.opts.max_loops))
                 .saturating_add(512u64 << 20)
                 <= gpu.device_local_heap_bytes();
 
-        #[cfg(target_os = "macos")]
         let mut burst_cooldown = 0usize;
 
         let loop_res = (|| -> Result<()> {
@@ -2393,10 +2363,7 @@ impl Dory2Gpu {
 
                 // When loop-spec is active on non-prediction requests, let BurstEdit preempt
                 // only for strong verbatim matches (>= 5 tokens) instead of short coincidences.
-                #[cfg(target_os = "macos")]
                 let min_burst_len = if loop_spec_allowed && prediction_tokens.is_none() { 5 } else { 1 };
-                #[cfg(not(target_os = "macos"))]
-                let min_burst_len = 1;
                 let burst_prop = if burst_on && room >= 1 {
                     drafter
                         .propose(cur_tok, room)
@@ -2405,7 +2372,6 @@ impl Dory2Gpu {
                     None
                 };
 
-                #[cfg(target_os = "macos")]
                 let loop_drafts = if burst_prop.is_none() && loop_spec_allowed && room >= 1 {
                     if burst_cooldown > 0 {
                         burst_cooldown -= 1;
@@ -2428,10 +2394,7 @@ impl Dory2Gpu {
                     None
                 };
 
-                #[cfg(target_os = "macos")]
                 let has_spec = burst_prop.is_some() || loop_drafts.as_ref().is_some_and(|d| !d.is_empty());
-                #[cfg(not(target_os = "macos"))]
-                let has_spec = burst_prop.is_some();
 
                 if !has_spec {
                     let t0 = std::time::Instant::now();
@@ -2449,28 +2412,21 @@ impl Dory2Gpu {
                     continue;
                 }
 
-                #[cfg(target_os = "macos")]
                 let used_loop_spec = burst_prop.is_none();
-                #[cfg(not(target_os = "macos"))]
-                let used_loop_spec = false;
 
                 let mut batch = Vec::with_capacity(MAX_VERIFY);
                 batch.push(cur_tok);
                 if let Some(ref prop) = burst_prop {
                     batch.extend_from_slice(&prop.tokens);
-                } else {
-                    #[cfg(target_os = "macos")]
-                    if let Some(ref ld_toks) = loop_drafts {
-                        for &(dt, _) in ld_toks {
-                            batch.push(dt);
-                        }
+                } else if let Some(ref ld_toks) = loop_drafts {
+                    for &(dt, _) in ld_toks {
+                        batch.push(dt);
                     }
                 }
                 let actual_k = batch.len() - 1;
 
                 self.drop_anchors_beyond(pos0);
                 let t0 = std::time::Instant::now();
-                #[cfg(target_os = "macos")]
                 let all_logits = if use_snap_hist {
                     match self.run_verify_raw_snap(gpu, &batch) {
                         Ok(l) => l,
@@ -2489,17 +2445,6 @@ impl Dory2Gpu {
                         }
                     }
                 };
-                #[cfg(not(target_os = "macos"))]
-                let all_logits = {
-                    self.snapshot_spec_state(gpu)?;
-                    match self.run_verify_raw(gpu, &batch) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            self.history.clear();
-                            return Err(e);
-                        }
-                    }
-                };
 
                 let mut accepted = 0usize;
                 let mut corr_tok = 0u32;
@@ -2509,15 +2454,10 @@ impl Dory2Gpu {
                     let row = &all_logits[i * v..(i + 1) * v];
                     let (ok, repl) = match (sample, rng.as_mut()) {
                         (Some((cfg, _)), Some(r)) if cfg.temp > 0.0 => {
-                            #[cfg(target_os = "macos")]
                             if used_loop_spec {
                                 let q = loop_drafts.as_ref().unwrap()[i].1.as_ref().unwrap();
                                 verify_draft_token_f32(row, dtok, &q.0, &q.1, cfg, r)
                             } else {
-                                accept_or_resample_f32(row, dtok, cfg, r)
-                            }
-                            #[cfg(not(target_os = "macos"))]
-                            {
                                 accept_or_resample_f32(row, dtok, cfg, r)
                             }
                         }
@@ -2534,24 +2474,16 @@ impl Dory2Gpu {
                     emitted += 1;
                     if !sink(dtok) || STOP_IDS.contains(&dtok) || emitted >= max_new || (pos0 + i + 1) >= self.opts.ctx {
                         // `dtok` (`batch[i + 1]`) is the final emitted token; keep `batch[..=i]` in the lane.
-                        #[cfg(target_os = "macos")]
-                        {
-                            if use_snap_hist {
-                                self.restore_spec_hist(gpu, i, &batch[..=i])?;
-                            } else {
-                                self.restore_spec_state(gpu)?;
-                                self.feed(gpu, &batch[..=i], &[], false)?;
-                            }
-                            if used_loop_spec {
-                                if let Some(ld) = loop_draft.as_mut() {
-                                    ld.rollback_to_prefix(gpu, &self.history, i, actual_k)?;
-                                }
-                            }
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
+                        if use_snap_hist {
+                            self.restore_spec_hist(gpu, i, &batch[..=i])?;
+                        } else {
                             self.restore_spec_state(gpu)?;
                             self.feed(gpu, &batch[..=i], &[], false)?;
+                        }
+                        if used_loop_spec {
+                            if let Some(ld) = loop_draft.as_mut() {
+                                ld.rollback_to_prefix(gpu, &self.history, i, actual_k)?;
+                            }
                         }
                         stopped_in_burst = true;
                         break;
@@ -2564,7 +2496,6 @@ impl Dory2Gpu {
                 let step_ms = t0.elapsed().as_secs_f64() * 1e3;
                 if burst_prop.is_some() {
                     self.spec_gov.record_spec_step(step_ms, 1 + accepted);
-                    #[cfg(target_os = "macos")]
                     if accepted >= 4 {
                         burst_cooldown = 1;
                     }
@@ -2572,7 +2503,6 @@ impl Dory2Gpu {
 
                 if accepted == actual_k {
                     self.history.extend_from_slice(&batch);
-                    #[cfg(target_os = "macos")]
                     if used_loop_spec {
                         if let Some(ld) = loop_draft.as_mut() {
                             ld.record_round(actual_k, actual_k);
@@ -2593,25 +2523,17 @@ impl Dory2Gpu {
                     }
                     cur_tok = bonus_tok;
                 } else {
-                    #[cfg(target_os = "macos")]
-                    {
-                        if use_snap_hist {
-                            self.restore_spec_hist(gpu, accepted, &batch[..=accepted])?;
-                        } else {
-                            self.restore_spec_state(gpu)?;
-                            self.feed(gpu, &batch[..=accepted], &[], false)?;
-                        }
-                        if used_loop_spec {
-                            if let Some(ld) = loop_draft.as_mut() {
-                                ld.rollback_to_prefix(gpu, &self.history, accepted, actual_k)?;
-                                ld.record_round(accepted, actual_k);
-                            }
-                        }
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
+                    if use_snap_hist {
+                        self.restore_spec_hist(gpu, accepted, &batch[..=accepted])?;
+                    } else {
                         self.restore_spec_state(gpu)?;
                         self.feed(gpu, &batch[..=accepted], &[], false)?;
+                    }
+                    if used_loop_spec {
+                        if let Some(ld) = loop_draft.as_mut() {
+                            ld.rollback_to_prefix(gpu, &self.history, accepted, actual_k)?;
+                            ld.record_round(accepted, actual_k);
+                        }
                     }
                     if let Some(ref prop) = burst_prop {
                         drafter.record_outcome(prop, accepted, corr_tok);
@@ -2627,10 +2549,7 @@ impl Dory2Gpu {
             Ok(())
         })();
 
-        #[cfg(target_os = "macos")]
-        {
-            self.loop_draft = loop_draft;
-        }
+        self.loop_draft = loop_draft;
         loop_res?;
         Ok((emitted, start))
     }
@@ -2660,8 +2579,7 @@ impl Dory2Gpu {
         Ok(())
     }
 
-    /// Lazily allocate per-token GDP history snapshots and bind `SNAP_HIST` pipelines on Metal.
-    #[cfg(target_os = "macos")]
+    /// Lazily allocate per-token GDP history snapshots and bind `SNAP_HIST` pipelines.
     fn ensure_spec_hist(&mut self, gpu: &Gpu) -> Result<()> {
         let visits = self.cfg.gdp_instances(self.loops);
         while self.spec_hist.len() < visits {
@@ -2689,7 +2607,6 @@ impl Dory2Gpu {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn restore_spec_hist(&mut self, gpu: &Gpu, slot: usize, add_tokens: &[u32]) -> Result<()> {
         ensure!(slot < SPEC_HIST_SLOTS, "GDP history slot {slot} out of range 0..{SPEC_HIST_SLOTS}");
         let visits = self.cfg.gdp_instances(self.loops);
@@ -2705,9 +2622,8 @@ impl Dory2Gpu {
         Ok(())
     }
 
-    /// Run a `2..=MAX_VERIFY` verification batch on Metal while saving per-token GDP snapshots
+    /// Run a `2..=MAX_VERIFY` verification batch while saving per-token GDP snapshots
     /// into `self.spec_hist[0..ids.len()-1]`, without modifying `self.history`.
-    #[cfg(target_os = "macos")]
     fn run_verify_raw_snap(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
         self.ensure_spec_hist(gpu)?;
         let n = ids.len();
@@ -2736,7 +2652,7 @@ impl Dory2Gpu {
     }
 
     /// Run a `2..=MAX_VERIFY` verification batch without modifying `self.history`, returning all `m * n_vocab` logits.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[allow(dead_code)]
     fn run_verify_raw(&self, gpu: &Gpu, ids: &[u32]) -> Result<Vec<f32>> {
         let n = ids.len();
         ensure!((2..=MAX_VERIFY).contains(&n) && n <= self.cap, "verify batch {n} outside 2..={}", self.cap.min(MAX_VERIFY));
@@ -3058,7 +2974,6 @@ impl Dory2Gpu {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn step_no_logits(&mut self, gpu: &Gpu, tok: u32) -> Result<()> {
         self.check_ids(&[tok])?;
         self.drop_anchors_beyond(self.history.len());
@@ -3376,15 +3291,9 @@ impl Dory2Gpu {
             }
             MixerG::Gdp(w) => {
                 self.mat(cmds, &w.proj, n, 0, 0);
-                #[cfg(target_os = "macos")]
                 let vg = if record_hist {
                     self.visit_gdp_snap.get(visit.slot).and_then(Option::as_ref)
                 } else {
-                    self.visit_gdp.get(visit.slot).and_then(Option::as_ref)
-                };
-                #[cfg(not(target_os = "macos"))]
-                let vg = {
-                    let _ = record_hist;
                     self.visit_gdp.get(visit.slot).and_then(Option::as_ref)
                 };
                 let vg = vg.with_context(|| {
@@ -3686,7 +3595,6 @@ mod kernel_tests {
     /// Verify that `SNAP_HIST` slots `0..7` from a single 8-token `OP 1` + `OP 3` dispatch are
     /// bit-identical to running prefixes of length `1..8`, on both toy (`dk=8, dv=4`) and real
     /// (`dk=64, dv=32, hv=96`) DeltaProduct shapes.
-    #[cfg(target_os = "macos")]
     #[test]
     fn gdp_snap_hist_matches_prefix_bit_for_bit() {
         let Some(gpu) = maybe_gpu() else {

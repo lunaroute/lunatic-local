@@ -53,7 +53,7 @@ Dory runs 1 to 4 loops per request. The model card recommends 2 as the default, 
 | `LUNATIC_DORY_W8A8` | `1` forces `int8_t × int8_t -> int32_t` `W8A8` prefill under `--quant q8_0` (`0` disables; default: enabled automatically on `Apple10+` M5 Neural Accelerators). |
 | `LUNATIC_ENABLE_NAX` | `0` disables Metal 4 `MPP` / M5 NAX `matmul2d` and selects the Metal 3 `simdgroup_float8x8` prefill path (for A/B benchmarking on M5). |
 | `LUNATIC_NO_BURST` | `1` disables zero-VRAM `ShadowBurstDrafter` + `M <= 8` `BurstEdit` verification. |
-| `LUNATIC_DORY_NO_LOOP_SPEC` | `1` disables the automatic 1-loop `q4_1` self-speculative drafter on Apple Silicon Metal (`--no-draft` also disables it). |
+| `LUNATIC_DORY_NO_LOOP_SPEC` | `1` disables the automatic 1-loop `q4_1` self-speculative drafter on Metal and Linux Vulkan (`--no-draft` also disables it). |
 | `num_loops` in a request | Loop count for that request: an integer from 1 to `LUNATIC_DORY_MAX_LOOPS`. Accepted on `/v1/completions`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. `vllm_xargs.num_loops` is accepted as an alias. |
 
 A request without `num_loops` runs at the server default. A value outside the range, or one that is not an integer, gets HTTP 400. Changing the loop count between requests discards the cached prompt state, so the next request reprocesses its whole prompt. `/v1/decisions` and `/v1/systemone` always run at the server default. The engine has one KV lane, so a request that does not extend the cached conversation — a decision, or a chat at a different `num_loops` — drops the cached prompt state; the next chat turn reprocesses its whole prompt. A harness that interleaves decisions between turns therefore gets no prefix reuse on this model.
@@ -126,9 +126,18 @@ These are measured figures, not estimates.
 
 With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
 
-### Self-speculative loop drafting on Apple Silicon (`bf16`, `q4_1` 1-loop drafter)
+### Self-speculative loop drafting (`bf16`, `q4_1` 1-loop drafter — Apple Silicon Metal & Linux Vulkan)
 
-When running `bf16` on Apple Silicon Metal with `max_loops >= 2` and at least `2 GiB` of GPU heap headroom beyond the target, the 1-loop `q4_1` drafter, and per-token DeltaProduct rollback buffers (roughly `>= 24 GB` Macs at `--ctx 4096`; auto-disabled on `16 GB` Macs), `lunatic-local` automatically pairs the `bf16` target with a 1-loop `q4_1` drafter and per-token DeltaProduct (`SNAP_HIST`) rollback. Sampled decoding uses exact rejection sampling (`verify_draft_token_f32`) against the batched target logits, requests with non-zero `presence_penalty` fall back to `generate_stream` alongside `BurstEdit`, and `BurstEdit` keeps priority for explicit `"prediction"` requests and verbatim matches (`>= 5` tokens). Pass `--no-draft` or set `LUNATIC_DORY_NO_LOOP_SPEC=1` to disable it.
+When running `bf16` on Apple Silicon Metal or Linux Vulkan (`dory2.comp` `SNAP_HIST` variants for `OP 1` & `OP 3`) with `max_loops >= 2` and at least `2 GiB` of GPU heap headroom beyond the target, the 1-loop `q4_1` drafter, and per-token DeltaProduct rollback buffers (roughly `>= 24 GB` Macs or Vulkan GPUs/APUs at `--ctx 4096`; auto-disabled on `16 GB` devices), `lunatic-local` automatically pairs the `bf16` target with a 1-loop `q4_1` drafter and per-token DeltaProduct (`SNAP_HIST`) rollback. Sampled decoding uses exact rejection sampling (`verify_draft_token_f32`) against the batched target logits, requests with non-zero `presence_penalty` fall back to `generate_stream` alongside `BurstEdit`, and `BurstEdit` keeps priority for explicit `"prediction"` requests and verbatim matches (`>= 5` tokens). Pass `--no-draft` or set `LUNATIC_DORY_NO_LOOP_SPEC=1` to disable it.
+
+Paired HTTP `/v1/chat/completions` measurements on **AMD Radeon 890M** (RDNA 3.5 Vulkan, `--ctx 4096`, `128` max tokens, `reasoning_effort: "none"`, 4 prompts across code / math / prose / JSON for greedy and code / prose for sampled `T=1.0, top_p=0.95`, default `BurstEdit + LoopSpec` vs `--no-draft`):
+
+| Mode | `--no-draft` (mean / median) | Loop-spec (mean / median) | Speedup (mean / median) | Greedy match |
+| :--- | ---: | ---: | ---: | ---: |
+| `num_loops=4`, `T=0` | `7.00` / `6.57 tok/s` | **`12.29` / `12.63 tok/s`** | **`1.76×` / `1.92×`** | `4/4` |
+| `num_loops=4`, `T=1.0, top_p=0.95` | `6.23 tok/s` | **`10.82 tok/s`** | **`1.74×`** | n/a |
+| `num_loops=2`, `T=0` | `11.64` / `10.18 tok/s` | **`13.76` / `14.57 tok/s`** | **`1.18×` / `1.43×`** | `4/4` |
+| `num_loops=2`, `T=1.0, top_p=0.95` | `9.89 tok/s` | **`14.75 tok/s`** | **`1.49×`** | n/a |
 
 Paired HTTP `/v1/chat/completions` measurements on Apple M4 Max (`128 GB`, `--ctx 4096`, `256` max tokens, default `BurstEdit + LoopSpec` vs `--no-draft` `BurstEdit`-only, 10 prompts across HumanEval think/no-think, GSM8K think, EN/ES prose, and tool-call JSON):
 

@@ -994,7 +994,6 @@ fn speculative_burst_edit_matches_plain_decode_on_hit_and_partial_reject() {
     assert_eq!(e_part.reusable_prefix_len(&follow), ids.len() + want.len() - 1);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn loop_spec_greedy_parity_across_loops_and_followup_turn() {
     use model::dory2::Dory2Quant;
@@ -1034,7 +1033,6 @@ fn loop_spec_greedy_parity_across_loops_and_followup_turn() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn loop_spec_early_stops_loop_switch_and_sampling() {
     use model::dory2::Dory2Quant;
