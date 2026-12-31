@@ -2628,6 +2628,15 @@ impl NeutrinoCuda {
             .unwrap_or_else(|| "Neutrino-2 RDMA proxy aborted".to_string());
         anyhow::Error::new(ClusterPeerLost(msg))
     }
+    fn cluster_mailbox_send_err(cl: &NeuClusterMaster, e: anyhow::Error) -> anyhow::Error {
+        cl.mailbox.abort();
+        cl.comm.abort_rdma();
+        let msg = cl
+            .comm
+            .rdma_last_error()
+            .unwrap_or_else(|| format!("Neutrino-2 RDMA mailbox send failed: {e:#}"));
+        anyhow::Error::new(ClusterPeerLost(msg))
+    }
     fn cluster_send_inner(
         master: &Mutex<ClusterMaster>,
         comm: &Arc<NeutrinoRdmaComm>,
@@ -2666,6 +2675,9 @@ impl NeutrinoCuda {
         comm: &Arc<NeutrinoRdmaComm>,
         r0: Result<T>,
     ) -> Result<T> {
+        if comm.is_rdma_aborted() {
+            return Err(Self::cluster_rdma_lost(comm));
+        }
         let ack = Self::cluster_recv_inner(master, comm);
         if comm.is_rdma_aborted() {
             return Err(Self::cluster_rdma_lost(comm));
@@ -3269,13 +3281,9 @@ impl NeutrinoCuda {
                 tok: id,
                 pos: self.pos as u32,
             });
-            cl.mailbox.send_bytes(seq, &msg).map_err(|e| {
-                if cl.comm.is_rdma_aborted() {
-                    Self::cluster_rdma_lost(&cl.comm)
-                } else {
-                    e
-                }
-            })?;
+            cl.mailbox
+                .send_bytes(seq, &msg)
+                .map_err(|e| Self::cluster_mailbox_send_err(cl, e))?;
         }
         self.forward_local(id)
     }
@@ -3388,15 +3396,31 @@ impl NeutrinoCuda {
         };
         if enter_loop {
             let cl = self.cluster.as_mut().unwrap();
+            if cl.comm.is_rdma_aborted() || cl.mailbox.is_aborted() {
+                cl.mailbox.abort();
+                cl.comm.abort_rdma();
+                let err = match loop_res {
+                    Err(e) if crate::cluster::is_cluster_peer_lost(&e) => e,
+                    _ => Self::cluster_rdma_lost(&cl.comm),
+                };
+                self.processed.clear();
+                self.base = None;
+                self.checkpoints.clear();
+                return Err(err);
+            }
             let seq = cl.next_mb_seq();
             let done_msg = encode_neu_mb(&NeuMailboxMsg::Done {
                 final_pos: self.pos as u32,
             });
-            if !cl.comm.is_rdma_aborted() {
-                let _ = cl.mailbox.send_bytes(seq, &done_msg);
+            if let Err(e) = cl.mailbox.send_bytes(seq, &done_msg) {
+                let err = Self::cluster_mailbox_send_err(cl, e);
+                self.processed.clear();
+                self.base = None;
+                self.checkpoints.clear();
+                return Err(err);
             }
             let ack = Self::cluster_recv_inner(&cl.master, &cl.comm);
-            let aborted = cl.comm.is_rdma_aborted();
+            let aborted = cl.comm.is_rdma_aborted() || cl.mailbox.is_aborted();
             if aborted {
                 self.processed.clear();
                 self.base = None;
@@ -3529,13 +3553,9 @@ impl NeutrinoCuda {
                     pos: self.pos as u32,
                     ids,
                 });
-                cl.mailbox.send_bytes(seq, &msg).map_err(|e| {
-                    if cl.comm.is_rdma_aborted() {
-                        Self::cluster_rdma_lost(&cl.comm)
-                    } else {
-                        e
-                    }
-                })?;
+                cl.mailbox
+                    .send_bytes(seq, &msg)
+                    .map_err(|e| Self::cluster_mailbox_send_err(cl, e))?;
             }
             self.verify_local(choice, &cur_ids)?;
             self.sync_read("candidates", 0, &mut scores[..WINNERS * width])?;
@@ -3567,13 +3587,9 @@ impl NeutrinoCuda {
                     }
                     let seq = cl.next_mb_seq();
                     let msg = encode_neu_mb(&NeuMailboxMsg::Restore { used: used as u32 });
-                    cl.mailbox.send_bytes(seq, &msg).map_err(|e| {
-                        if cl.comm.is_rdma_aborted() {
-                            Self::cluster_rdma_lost(&cl.comm)
-                        } else {
-                            e
-                        }
-                    })?;
+                    cl.mailbox
+                        .send_bytes(seq, &msg)
+                        .map_err(|e| Self::cluster_mailbox_send_err(cl, e))?;
                 }
                 self.restore_local(used)?;
             }

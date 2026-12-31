@@ -1740,11 +1740,11 @@ impl Engine {
                     || cuda::qwen35_hf::is_qwen35_hf_dir(model)
                     || cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model)
                     || cuda::glimmer_hf::is_glimmer_hf_dir(model)
-                    || cuda::config::Inkling2Config::load(model).is_ok());
+                    || cuda::config::Inkling2Config::load(model).is_ok()
+                    || model.join("neutrino-2-mac.weights").is_file());
             if !is_supported_cluster_gguf && !is_supported_cluster_dir {
-                // Task 8 hooks Neutrino-2 here.
                 anyhow::bail!(
-                    "--peer {spec:?} cluster TP=2 engine open is not yet wired for {} (Task 8)",
+                    "--peer {spec:?} cluster TP=2 is not supported for {}",
                     model.display()
                 );
             }

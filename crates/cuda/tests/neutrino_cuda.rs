@@ -1788,14 +1788,35 @@ fn synthetic_neutrino_rdma_tp2_parity_and_abort() -> Result<()> {
         let (l_ok, _) = tp2.eval_logits(&prompt)?;
         assert_eq!(argmax(&l_ok), argmax(&l1_eval));
 
-        // Sever the TCP link abruptly and verify PeerWatch poisons RDMA and fails fast.
-        kill.store(true, Ordering::Release);
-        std::thread::sleep(Duration::from_millis(80));
+        // Sever the TCP link abruptly INSIDE generate() (while DecodeLoop is active) and verify
+        // PeerWatch poisons RDMA/mailbox and DecodeLoop teardown exits promptly without deadlocking.
         let t0 = Instant::now();
+        let mut seen = 0usize;
+        let err_gen = tp2
+            .generate(&prompt, 8, None, &mut |_| {
+                seen += 1;
+                if seen == 1 {
+                    kill.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                true
+            })
+            .expect_err("generate must fail after mid-DecodeLoop peer TCP sever");
+        let dt_gen = t0.elapsed();
+        assert!(
+            cuda::cluster::is_cluster_peer_lost(&err_gen),
+            "expected ClusterPeerLost from generate, got: {err_gen:#}"
+        );
+        assert!(
+            dt_gen < Duration::from_secs(2),
+            "mid-DecodeLoop peer-loss failure took too long: {dt_gen:?}"
+        );
+
+        let t1 = Instant::now();
         let err = tp2
             .step_logits(5)
             .expect_err("step_logits must fail after peer TCP sever");
-        let dt = t0.elapsed();
+        let dt = t1.elapsed();
         assert!(
             cuda::cluster::is_cluster_peer_lost(&err),
             "expected ClusterPeerLost, got: {err:#}"
@@ -1806,7 +1827,8 @@ fn synthetic_neutrino_rdma_tp2_parity_and_abort() -> Result<()> {
         let _ = bridge_handle.join();
         let _ = worker_handle.join();
         eprintln!(
-            "Neutrino-2 synthetic RDMA TP=2 peer-loss abort PASS (detected in {:.1} ms)",
+            "Neutrino-2 synthetic RDMA TP=2 peer-loss abort PASS (mid-DecodeLoop in {:.1} ms, step in {:.1} ms)",
+            dt_gen.as_secs_f64() * 1e3,
             dt.as_secs_f64() * 1e3
         );
     }
