@@ -3131,6 +3131,9 @@ impl Engine {
                         Err(err) => return Err(err),
                     };
                     glimmer.enable_auto_history_banks(&gpu);
+                    if let Err(e) = glimmer.restore_kv_snapshot(&gpu) {
+                        eprintln!("Glimmer: kv snapshot restore failed: {e:#}");
+                    }
                     let mp = if no_mmproj {
                         None
                     } else {
@@ -3517,7 +3520,10 @@ impl Engine {
                     .iter().filter_map(|s| tok.special_id(s)).collect();
                 #[cfg(target_os = "macos")]
                 {
-                    let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
+                    let mut qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
+                    if let Err(e) = qm.restore_kv_snapshot(&gpu) {
+                        eprintln!("Hy-MT3: kv snapshot restore failed: {e:#}");
+                    }
                     (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -3538,7 +3544,10 @@ impl Engine {
                     None
                 };
                 let eff_df = draft_path.or(auto_df.as_deref());
-                let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, eff_df, enable_spec)?;
+                let mut qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, eff_df, enable_spec)?;
+                if let Err(e) = qm.restore_kv_snapshot(&gpu) {
+                    eprintln!("Qwen35Metal: kv snapshot restore failed: {e:#}");
+                }
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -3952,6 +3961,9 @@ impl Engine {
                 ModelGraph::Inkling(ig, ds) => ig.save_kv_snapshot(gpu, ds.is_some()),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(gl, df2) => gl.save_kv_snapshot(gpu, df2.as_ref()),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Glimmer(gl) => gl.save_kv_snapshot(gpu),
+                ModelGraph::Qwen35Metal(qm) => qm.save_kv_snapshot(gpu),
                 ModelGraph::Dory2(d2) => d2.save_kv_snapshot(gpu),
                 ModelGraph::Flint(fl) => fl.save_kv_snapshot(gpu),
                 #[cfg(not(target_os = "macos"))]
