@@ -1469,6 +1469,8 @@ pub struct InklingCuda {
     pub(crate) nvfp4_persist_ctas: u32,
     pub(crate) mxfp8_persist_ctas: u32,
     pub(crate) tp_ep: Option<crate::tp::TpRankEndpoints>,
+    model_path: std::path::PathBuf,
+    kv_snapshot: Option<(std::path::PathBuf, [u64; 3])>,
 }
 
 impl InklingCuda {
@@ -1636,7 +1638,7 @@ impl InklingCuda {
         };
 
         let has_mtp = mtp.is_some();
-        Self::finish_open(
+        let mut runner = Self::finish_open(
             dev,
             sm,
             ctx,
@@ -1659,7 +1661,9 @@ impl InklingCuda {
             None,
             None,
             InkPrefixOverrides::default(),
-        )
+        )?;
+        runner.init_kv_snapshot(ckpt_dir);
+        Ok(runner)
     }
 
     /// Open an `inkling2_loop` GGUF + `.qsc` sidecar (+ optional `dspark-*.gguf` drafter) on CUDA (`sm_86` / `sm_120a`).
@@ -1748,7 +1752,7 @@ impl InklingCuda {
         };
         let mtp = dspark.map(InklingDraft::dspark);
         let has_mtp = mtp.is_some();
-        Self::finish_open(
+        let mut runner = Self::finish_open(
             dev,
             sm,
             ctx,
@@ -1771,7 +1775,9 @@ impl InklingCuda {
             None,
             None,
             InkPrefixOverrides::default(),
-        )
+        )?;
+        runner.init_kv_snapshot(&g.path);
+        Ok(runner)
     }
 
     /// Build per-rank CUDA contexts, streams, events and kernel handles for an Inkling TP group.
@@ -2693,6 +2699,8 @@ impl InklingCuda {
             nvfp4_persist_ctas,
             mxfp8_persist_ctas,
             tp_ep,
+            model_path: std::path::PathBuf::new(),
+            kv_snapshot: None,
         };
         if run_warmup && runner.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             runner.warmup_and_capture_graphs()?;
@@ -3456,6 +3464,235 @@ impl InklingCuda {
     }
 
     /// Tokens restored from the GPU prefix cache by the most recent `prefill` call (0 on a miss).
+    fn init_kv_snapshot(&mut self, path: &Path) {
+        self.model_path = path.to_path_buf();
+        self.kv_snapshot = crate::kv_snapshot::env_path(path);
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        self.prefix_cache.index.live_kv_tokens()
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<std::path::PathBuf>) -> Result<()> {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(&self.model_path)));
+        Ok(())
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        let t = &self.cfg.text;
+        let kv_tok_bytes = t.num_key_value_heads * t.head_dim * 2;
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::Inkling,
+            ident,
+            ctx_cap: self.slot.ctx_cap,
+            kv_q8: self.opts.kv_fp8,
+            n_layers: t.num_hidden_layers,
+            kv_tok_bytes,
+            mtp: self.mtp.is_some(),
+        }
+    }
+
+    /// `serve --kv-snapshot`: dump the live `TP = 1` SWA/conv state + Global KV (and optional MTP/dspark state) atomically.
+    pub fn save_kv_snapshot(&self) -> Result<bool> {
+        if self.tp_ep.is_some() {
+            return Ok(false);
+        }
+        let Some((ref path, ident)) = self.kv_snapshot else {
+            return Ok(false);
+        };
+        let live = self.prefix_cache.index.live_kv_tokens();
+        let best_anchor = self
+            .prefix_cache
+            .index
+            .anchors()
+            .iter()
+            .enumerate()
+            .filter(|&(si, a)| {
+                !a.tokens.is_empty()
+                    && a.tokens.len() <= live.len()
+                    && live[..a.tokens.len()] == a.tokens[..]
+                    && self.prefix_cache.anchor_slots.get(si).and_then(|s| s.as_ref()).is_some()
+            })
+            .max_by_key(|(_, a)| (a.tokens.len(), a.last_used_tick));
+
+        let (tok_hist, aux_ok, state_bytes_owned, state_slot_idx): (Vec<u32>, bool, Option<crate::runtime::HostMappedBuffer>, Option<usize>) =
+            if let Some((si, a)) = best_anchor {
+                (a.tokens.clone(), a.has_aux && self.mtp.is_some(), None, Some(si))
+            } else {
+                let len = self.slot.pos.min(live.len());
+                if len == 0 || len != self.slot.pos {
+                    return Ok(false);
+                }
+                let aux_ok = self.mtp.is_some() && self.slot.mtp_len == len;
+                let anchor_bytes = self.prefix_cache.anchor_bytes;
+                let tmp = crate::runtime::HostMappedBuffer::alloc_zeroed(&self.ctx, anchor_bytes.max(16))?;
+                self.copy_prefix_state(&tmp, aux_ok, false, len)?;
+                self.stream.synchronize()?;
+                (live[..len].to_vec(), aux_ok, Some(tmp), None)
+            };
+
+        let len = tok_hist.len();
+        let anchor_bytes = self.prefix_cache.anchor_bytes;
+        let t0 = std::time::Instant::now();
+        self.ctx.bind()?;
+        self.stream.synchronize()?;
+
+        let mut w = crate::kv_snapshot::Writer::new(&self.kv_snapshot_header(ident));
+        w.usize(anchor_bytes);
+        w.usize(len);
+        w.bool(aux_ok);
+        w.tokens(&tok_hist);
+        if let Some(si) = state_slot_idx {
+            let buf = self.prefix_cache.anchor_slots[si].as_ref().unwrap();
+            w.bytes(&buf.host_slice()[..anchor_bytes]);
+        } else {
+            let buf = state_bytes_owned.as_ref().unwrap();
+            w.bytes(&buf.host_slice()[..anchor_bytes]);
+        }
+
+        for &(k_ptr, v_ptr, rb) in &self.prefix_cache.target_global_kvs {
+            let bytes = len * rb;
+            if bytes > 0 {
+                let mut buf = vec![0u8; bytes];
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), k_ptr, bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), v_ptr, bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+        }
+        if aux_ok {
+            for &(k_ptr, v_ptr, rb) in &self.prefix_cache.mtp_global_kvs {
+                let bytes = len * rb;
+                if bytes > 0 {
+                    let mut buf = vec![0u8; bytes];
+                    unsafe {
+                        crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), k_ptr, bytes, &self.stream)?;
+                    }
+                    self.stream.synchronize()?;
+                    w.bytes(&buf);
+                    unsafe {
+                        crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), v_ptr, bytes, &self.stream)?;
+                    }
+                    self.stream.synchronize()?;
+                    w.bytes(&buf);
+                }
+            }
+        }
+
+        let raw = w.finish();
+        crate::kv_snapshot::write_atomic(path, &raw)?;
+        eprintln!(
+            "Inkling: saved kv snapshot {} ({len} tokens, aux={aux_ok}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            raw.len() as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(true)
+    }
+
+    /// `serve --kv-snapshot`: restore a matching snapshot at startup; mismatches start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        if self.tp_ep.is_some() {
+            return Ok(false);
+        }
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Inkling: kv snapshot {} unreadable: {e}", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match self.apply_kv_snapshot(&bytes, ident) {
+            Ok((len, aux_ok)) => {
+                eprintln!(
+                    "Inkling: restored kv snapshot {} ({len} tokens, aux={aux_ok}, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Inkling: kv snapshot {} ignored: {e}", path.display());
+                let _ = self.reset();
+                self.clear_prefix_cache();
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], ident: [u64; 3]) -> Result<(usize, bool)> {
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        self.kv_snapshot_header(ident).check(r.header())?;
+
+        let anchor_bytes = r.usize()?;
+        anyhow::ensure!(
+            anchor_bytes == self.prefix_cache.anchor_bytes,
+            "written for a different anchor layout ({anchor_bytes} != {})",
+            self.prefix_cache.anchor_bytes
+        );
+        let len = r.usize()?;
+        let aux_ok = r.bool()?;
+        anyhow::ensure!(len > 0 && len <= self.slot.ctx_cap, "invalid snapshot length {len}");
+        anyhow::ensure!(!aux_ok || self.mtp.is_some(), "snapshot requires MTP/dspark drafter");
+        let tok_hist = r.tokens(len)?;
+        let state_slice = r.bytes(anchor_bytes)?;
+
+        let mut tmp = crate::runtime::HostMappedBuffer::alloc_zeroed(&self.ctx, anchor_bytes.max(16))?;
+        tmp.host_slice_mut()[..anchor_bytes].copy_from_slice(state_slice);
+
+        self.ctx.bind()?;
+        self.copy_prefix_state(&tmp, aux_ok, true, len)?;
+        for &(k_ptr, v_ptr, rb) in &self.prefix_cache.target_global_kvs {
+            let b = len * rb;
+            if b > 0 {
+                let ks = r.bytes(b)?;
+                let vs = r.bytes(b)?;
+                unsafe {
+                    crate::runtime::copy_htod_raw_async(k_ptr, ks.as_ptr(), b, &self.stream)?;
+                    crate::runtime::copy_htod_raw_async(v_ptr, vs.as_ptr(), b, &self.stream)?;
+                }
+            }
+        }
+        if aux_ok {
+            for &(k_ptr, v_ptr, rb) in &self.prefix_cache.mtp_global_kvs {
+                let b = len * rb;
+                if b > 0 {
+                    let ks = r.bytes(b)?;
+                    let vs = r.bytes(b)?;
+                    unsafe {
+                        crate::runtime::copy_htod_raw_async(k_ptr, ks.as_ptr(), b, &self.stream)?;
+                        crate::runtime::copy_htod_raw_async(v_ptr, vs.as_ptr(), b, &self.stream)?;
+                    }
+                }
+            }
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+
+        self.slot.pos = len;
+        self.slot.mtp_len = if aux_ok { len } else { 0 };
+        self.prefix_cache.index.record_live_written(0, &tok_hist, aux_ok);
+        self.prefix_cache.last_hit = 0;
+        let _ = self.save_inkling_anchor(&tok_hist, aux_ok, prefix_cache::AnchorKind::GenEnd, true);
+        // Leave `slot.pos == 0` so the next `generate_stream` / `eval_logits` enters `plan_restore`
+        // and reuses the restored live Global KV + host anchor cleanly.
+        self.slot.pos = 0;
+        self.slot.mtp_len = 0;
+        Ok((len, aux_ok))
+    }
+
     pub fn last_prefix_hit(&self) -> usize {
         self.prefix_cache.last_hit
     }

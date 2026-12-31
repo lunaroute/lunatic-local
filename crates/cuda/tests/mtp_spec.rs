@@ -555,3 +555,50 @@ fn multi_slot_ragged_prefill_and_batched_decode_match_single_slot_oracle() -> Re
     Ok(())
 }
 
+#[test]
+fn inkling_cuda_kv_snapshot_round_trip() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let snap = dir.path().join("inkling.kv");
+
+    let turn1: Vec<u32> = (0..40u32).map(|i| 1 + (i * 7) % 200).collect();
+    let suffix: Vec<u32> = vec![5, 11, 17, 23];
+
+    let mut r1 = InklingCuda::open(dir.path(), 256, 32, true)?;
+    r1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let (_t1, _) = r1.generate_stream(&turn1, 8, None, &mut |_| true)?;
+    let saved_hist = r1.tok_hist().to_vec();
+    assert!(r1.save_kv_snapshot()?);
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&suffix);
+    r1.reset()?;
+    let (ref_out, _) = r1.generate_stream(&turn2, 8, None, &mut |_| true)?;
+
+    let mut r2 = InklingCuda::open(dir.path(), 256, 32, true)?;
+    r2.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(r2.restore_kv_snapshot()?);
+    assert_eq!(r2.tok_hist(), saved_hist.as_slice());
+
+    let (got_out, _) = r2.generate_stream(&turn2, 8, None, &mut |_| true)?;
+    assert_eq!(r2.last_prefix_hit(), saved_hist.len());
+    assert_eq!(got_out, ref_out, "InklingCuda restored Turn-2 output must be bit-exact");
+
+    // Mismatched ctx -> ignored cleanly.
+    let mut r_bad = InklingCuda::open(dir.path(), 512, 32, true)?;
+    r_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!r_bad.restore_kv_snapshot()?);
+    assert!(r_bad.tok_hist().is_empty());
+
+    // Truncated/corrupt -> ignored cleanly.
+    std::fs::write(&snap, b"QKC1short")?;
+    assert!(!r2.restore_kv_snapshot()?);
+    assert!(r2.tok_hist().is_empty());
+
+    eprintln!("InklingCuda KV snapshot round-trip (hit={}, 8/8 bit-exact) PASSED!", saved_hist.len());
+    Ok(())
+}
+
