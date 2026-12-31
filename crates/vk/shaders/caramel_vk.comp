@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
 // Caramel-2 Vulkan compute kernels (FP32 activations + BF16 weights widened in-kernel, FP32
 // accumulation), a direct port of the Metal engine's op table (`crates/model/src/caramel.metal`).
 // One shader module for every op: `OP` (specialization constant 0) selects the op, constant 1 is
@@ -7,12 +8,14 @@
 //   1..3: B1/B2/B3 — typeless `uint[]` views of the op's weights / f32 tables / u32 aux buffers
 //         (f32 values via `uintBitsToFloat`, BF16 weights as `uint16` pairs in `B1`).
 // Ops (ids match `COps` in `crates/model/src/caramel_vk/mod.rs`):
-//   0 Linear (F32 x . BF16 W^T, m=1 8-row GEMV or 64x32 tiled GEMM), 1 RMSNorm (F32 out),
-//   2 RoPE (rotate-half, q/k), 3 KV write, 4 causal attention over the KV cache (one head per
-//   workgroup, 128 threads), 5 SwiGLU, 6 Add, 7 SiLU, 8 FSQ, 9 flow update, 10 SeqBuild,
-//   11 Concat2, 12 Embed, 13 BuildRows, 14 Concat2Rows, 15 CopyStrided,
-//   16 VocSnake, 17 VocDwConv (k=7 dilated), 18 VocPwConv (1x1), 19 VocConvT (k=2*stride),
-//   20 VocOutConv (k=7 + tanh).
+//   0 Linear (F32 x . BF16 W^T: m=1 8-row GEMV + 16-lane subgroup shuffle reduce, else a 32x32
+//     double-buffered BK=32 tile, 128 threads, vec4 weight / vec2 token shared reads; on Intel XMX
+//     `compile_op` swaps this op for `caramel_xmx.comp`), 1 RMSNorm (F32 out), 2 RoPE (rotate-half,
+//     q/k), 3 KV write, 4 causal attention over the KV cache (32-thread workgroup per row x 2 heads,
+//     16 threads per head, subgroup-xor dot, single-pass online softmax), 5 SwiGLU, 6 Add, 7 SiLU,
+//   8 FSQ, 9 flow update, 10 SeqBuild, 11 Concat2, 12 Embed, 13 BuildRows, 14 Concat2Rows,
+//   15 CopyStrided. Vocoder ops 16..20 live in `caramel_voc.comp` (no shared memory).
+// Linear bindings: W4 = the BF16 weight buffer as a vec4 view, X4 = the arena as a vec4 view.
 layout(local_size_x_id = 1) in;
 layout(constant_id = 0) const uint OP = 0u;
 layout(constant_id = 1) const uint WG = 256u;
@@ -40,22 +43,77 @@ layout(push_constant) uniform PC {
     float f1;
 } p;
 
-shared vec4 shw4[16u * 9u]; // [kk][row group of 4] (32 output rows), stride 9 avoids bank conflicts
-shared vec2 shx2[16u * 17u]; // [kk][token pair] (32 tokens)
+// Linear shared tiles: [stage][kk][...]; BK = 32, 32 output rows x 8 tokens (4 token pairs),
+// weights striped by 4-row groups (stride 9), activation token pairs (stride 5).
+shared vec4 shw4[2u * 32u * 9u];
+shared vec2 shx2[2u * 32u * 17u];
 shared float shred[512u];
 shared float shatt[128u];
 
 const float NEG_INF = -3.4028235e38;
+const uint BK = 32u;
 
 float bfw(uint i) {
     uint w = B1[i >> 1u];
     return uintBitsToFloat(((i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u)) << 16u);
 }
+float bf16f(uint bits) { return uintBitsToFloat(bits << 16u); }
 float ld1(uint i) { return uintBitsToFloat(B1[i]); }
 float ld2(uint i) { return uintBitsToFloat(B2[i]); }
 void st1(uint i, float v) { B1[i] = floatBitsToUint(v); }
 void st2(uint i, float v) { B2[i] = floatBitsToUint(v); }
 float silu_f(float x) { return x / (1.0 + exp(-x)); }
+
+// One BK = 32 block of a 32-row x 32-token tile into shared `stage` (128-thread workgroup).
+// Weights: thread t owns one (4-row group, 2-column pair) = 2 bf16 per row: 4 uint loads,
+// 2 aligned vec4 shared stores. Activations: thread t owns one (token pair, 4-column quad):
+// 2 vec4 loads, 4 aligned vec2 shared stores.
+void car_tile_load(uint stage, uint k0, uint K, uint N, uint M, uint r_base, uint n_base, uint xs, uint xoff) {
+    uint t = gl_LocalInvocationIndex;
+    uint wg = t >> 4u;        // 0..7 row group
+    uint wc = t & 15u;        // 0..15 -> kk = wc*2, gk = k0 + wc*2
+    uint gk = k0 + wc * 2u;
+    vec4 w0 = vec4(0.0), w1 = vec4(0.0);
+    if (gk + 2u <= K) {
+        uint wi = gk >> 1u;
+        uint r = r_base + wg * 4u;
+        uint kh = K >> 1u;
+        uint a0 = (r + 0u < N) ? B1[(r + 0u) * kh + wi] : 0u;
+        uint a1 = (r + 1u < N) ? B1[(r + 1u) * kh + wi] : 0u;
+        uint a2 = (r + 2u < N) ? B1[(r + 2u) * kh + wi] : 0u;
+        uint a3 = (r + 3u < N) ? B1[(r + 3u) * kh + wi] : 0u;
+        w0 = vec4(bf16f(a0 & 0xFFFFu), bf16f(a1 & 0xFFFFu), bf16f(a2 & 0xFFFFu), bf16f(a3 & 0xFFFFu));
+        w1 = vec4(bf16f(a0 >> 16u), bf16f(a1 >> 16u), bf16f(a2 >> 16u), bf16f(a3 >> 16u));
+    } else if (gk < K) {
+        uint r = r_base + wg * 4u;
+        for (uint q = 0u; q < 4u; ++q) {
+            if (r + q < N) w0[q] = bfw((r + q) * K + gk);
+        }
+    }
+    shw4[stage * 288u + (wc * 2u) * 9u + wg] = w0;
+    shw4[stage * 288u + (wc * 2u + 1u) * 9u + wg] = w1;
+    // activations: pair = t >> 3 (0..15), col = t & 7 (0..7) -> gk = k0 + col*4
+    uint pair = t >> 3u;
+    uint col = t & 7u;
+    uint tok0 = n_base + pair * 2u;
+    uint xk = k0 + col * 4u;
+    vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+    if (tok0 < M) {
+        if (xk + 4u <= K) {
+            x0 = X4[(xoff + tok0 * xs + xk) >> 2u];
+            if (tok0 + 1u < M) x1 = X4[(xoff + (tok0 + 1u) * xs + xk) >> 2u];
+        } else {
+            for (uint j = 0u; j < 4u; ++j) {
+                if (xk + j < K) {
+                    x0[j] = A[xoff + tok0 * xs + xk + j];
+                    if (tok0 + 1u < M) x1[j] = A[xoff + (tok0 + 1u) * xs + xk + j];
+                }
+            }
+        }
+    }
+    uint xb = stage * 544u + pair;
+    for (uint j = 0u; j < 4u; ++j) shx2[xb + (col * 4u + j) * 17u] = vec2(x0[j], x1[j]);
+}
 
 void main() {
     uint t = gl_LocalInvocationIndex;
@@ -65,76 +123,64 @@ void main() {
         bool has_bias = (p.n3 & 1u) != 0u;
         bool accum = (p.n3 & 2u) != 0u;
         if (M == 1u) {
-            // 8 output rows per 128-thread workgroup, 16 threads per row.
+            // 8 output rows per 128-thread workgroup, 16 threads per row; each step reads one
+            // vec4 of BF16 pairs (8 weights) from W4 and two vec4 of activations from X4; the
+            // 16-lane row dot is a subgroup xor reduction.
             uint lr = t >> 4u;
             uint lane = t & 15u;
             uint r0 = gl_WorkGroupID.x * 8u + lr;
-            uint k4 = K & ~3u;
+            uint k8 = K & ~7u;
             float acc = 0.0;
             if (r0 < N) {
-                for (uint c = lane * 4u; c < k4; c += 64u) {
-                    uint wi = r0 * K + c;
-                    acc += bfw(wi) * A[p.o0 + c] + bfw(wi + 1u) * A[p.o0 + c + 1u]
-                         + bfw(wi + 2u) * A[p.o0 + c + 2u] + bfw(wi + 3u) * A[p.o0 + c + 3u];
+                uint wrow = r0 * (K >> 1u);
+                for (uint c = lane * 8u; c < k8; c += 128u) {
+                    uvec4 wv = floatBitsToUint(W4[(wrow + (c >> 1u)) >> 2u]);
+                    uint xw = (p.o0 + c) >> 2u;
+                    vec4 xa = X4[xw];
+                    vec4 xb = X4[xw + 1u];
+                    acc += bf16f(wv.x & 0xFFFFu) * xa.x + bf16f(wv.x >> 16u) * xa.y
+                         + bf16f(wv.y & 0xFFFFu) * xa.z + bf16f(wv.y >> 16u) * xa.w
+                         + bf16f(wv.z & 0xFFFFu) * xb.x + bf16f(wv.z >> 16u) * xb.y
+                         + bf16f(wv.w & 0xFFFFu) * xb.z + bf16f(wv.w >> 16u) * xb.w;
                 }
-                for (uint c = k4 + lane; c < K; c += 16u) {
+                for (uint c = k8 + lane; c < K; c += 16u) {
                     acc += bfw(r0 * K + c) * A[p.o0 + c];
                 }
             }
-            shred[lr * 16u + lane] = acc;
-            barrier();
+            acc += subgroupShuffleXor(acc, 1u);
+            acc += subgroupShuffleXor(acc, 2u);
+            acc += subgroupShuffleXor(acc, 4u);
+            acc += subgroupShuffleXor(acc, 8u);
             if (lane == 0u && r0 < N) {
-                float s = 0.0;
-                for (uint j = 0u; j < 16u; ++j) s += shred[lr * 16u + j];
-                float v = s + (has_bias ? A[p.o2 + r0] : 0.0);
+                float v = acc + (has_bias ? A[p.o2 + r0] : 0.0);
                 uint oi = p.o1 + r0;
                 A[oi] = accum ? A[oi] + v : v;
             }
-            barrier();
             return;
         }
-        // Tiled GEMM (WG 128): 32 output rows x 32 tokens, BK = 16, vec4 weight / vec2 token
-        // shared reads: 4 rows x 2 tokens = 8 accumulators per thread.
+        // Tiled GEMM (WG 128): 32 output rows x 32 tokens, BK = 32 double-buffered, vec4 weight /
+        // vec2 token shared reads, 4 rows x 2 tokens = 8 accumulators per thread; one barrier per
+        // 32-k block (loads for block i + 1 are issued before block i's FMAs).
         uint r_base = gl_WorkGroupID.x * 32u;
         uint n_base = gl_WorkGroupID.y * 32u;
         uint rg = t >> 4u;  // 0..7 -> rows rg*4 .. +3
         uint tg = t & 15u;  // 0..15 -> tokens tg*2, tg*2+1
         vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
-        for (uint k0 = 0u; k0 < K; k0 += 16u) {
-            // Weights: 32 rows x 16 k -> 8 threads per row, 2 k each.
-            uint wr = t >> 3u;       // 0..15 -> two rows wr and wr+16
-            uint wk = (t & 7u) * 2u; // 0,2,...,14
-            uint wrow0 = r_base + wr;
-            uint wrow1 = r_base + wr + 16u;
-            for (uint j = 0u; j < 2u; ++j) {
-                uint kk = wk + j;
-                uint gk = k0 + kk;
-                float v0 = (gk < K && wrow0 < N) ? bfw(wrow0 * K + gk) : 0.0;
-                float v1 = (gk < K && wrow1 < N) ? bfw(wrow1 * K + gk) : 0.0;
-                shw4[kk * 9u + (wr >> 2u)][wr & 3u] = v0;
-                shw4[kk * 9u + ((wr + 16u) >> 2u)][(wr + 16u) & 3u] = v1;
-            }
-            // Activations: 32 tokens x 16 k.
-            uint xrow0 = n_base + wr;
-            uint xrow1 = n_base + wr + 16u;
-            for (uint j = 0u; j < 2u; ++j) {
-                uint kk = wk + j;
-                uint gk = k0 + kk;
-                float v0 = (gk < K && xrow0 < M) ? A[p.o0 + xrow0 * p.n4 + gk] : 0.0;
-                float v1 = (gk < K && xrow1 < M) ? A[p.o0 + xrow1 * p.n4 + gk] : 0.0;
-                shx2[kk * 17u + (wr >> 1u)][wr & 1u] = v0;
-                shx2[kk * 17u + ((wr + 16u) >> 1u)][(wr + 16u) & 1u] = v1;
-            }
+        uint nblk = (K + BK - 1u) / BK;
+        car_tile_load(0u, 0u, K, N, M, r_base, n_base, p.n4, p.o0);
+        for (uint i = 0u; i < nblk; ++i) {
             barrier();
-            for (uint kk = 0u; kk < 16u; ++kk) {
-                vec4 w = shw4[kk * 9u + rg];
-                vec2 x = shx2[kk * 17u + tg];
+            if (i + 1u < nblk) car_tile_load((i + 1u) & 1u, (i + 1u) * BK, K, N, M, r_base, n_base, p.n4, p.o0);
+            uint bw = (i & 1u) * 288u + rg;
+            uint bx = (i & 1u) * 544u + tg;
+            for (uint kk = 0u; kk < BK; ++kk) {
+                vec4 w = shw4[bw + kk * 9u];
+                vec2 x = shx2[bx + kk * 17u];
                 a0 += w.x * x;
                 a1 += w.y * x;
                 a2 += w.z * x;
                 a3 += w.w * x;
             }
-            barrier();
         }
         float accv[8];
         accv[0] = a0.x; accv[1] = a0.y;
@@ -204,64 +250,62 @@ void main() {
         return;
     }
     if (OP == 4u) {
-        // ---- Causal attention over the cache: one workgroup (128 threads) per (row, head) ----
+        // ---- Causal attention over the cache: one 32-thread workgroup per (row, 2 heads) ----
+        // 16 threads per head (sub = t & 15) each own 8 of the 128 head dims; the dot product is a
+        // 16-lane subgroup xor reduction (no shared memory, no barriers) and softmax runs online in
+        // a single pass. Bindings: W4 = K cache (vec4 view), X4 = V cache (vec4 view), A = arena.
         uint g = gl_WorkGroupID.x;
-        uint m = g / 16u;
-        uint h = g % 16u;
-        uint kh = h / 8u;
+        uint m = g >> 3u;
+        uint h = (g & 7u) * 2u + (t >> 4u);
+        uint sub = t & 15u;
+        uint kh = h >> 3u;
         uint n2 = max(p.n2, 1u);
         uint blk = (m / n2) * p.n1;
-        uint qbase = p.o0 + m * 2048u + h * 128u;
         uint kc = p.o1 + blk;
         uint vc = p.o3 + blk;
         uint n = B3[p.o4 + m] + 1u;
         float scale = 0.08838834764831845;
-        if (t >= 128u) return;
+        uint qb = p.o0 + m * 2048u + h * 128u + sub * 8u;
+        vec4 q0 = vec4(A[qb], A[qb + 1u], A[qb + 2u], A[qb + 3u]);
+        vec4 q1 = vec4(A[qb + 4u], A[qb + 5u], A[qb + 6u], A[qb + 7u]);
+        uint kb0 = (kc + kh * 128u + sub * 8u) >> 2u;
+        uint vb0 = (vc + kh * 128u + sub * 8u) >> 2u;
         float mx = NEG_INF;
-        for (uint j0 = 0u; j0 < n; j0 += 128u) {
-            uint j = j0 + t;
-            float sc = NEG_INF;
-            if (j < n) {
-                uint kb = kc + j * 256u + kh * 128u;
-                float d = 0.0;
-                for (uint i = 0u; i < 128u; ++i) d += A[qbase + i] * ld1(kb + i);
-                sc = d * scale;
+        float l = 0.0;
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint j = 0u; j < n; ++j) {
+            uint k4 = kb0 + j * 64u;
+            vec4 k0 = W4[k4];
+            vec4 k1 = W4[k4 + 1u];
+            float d = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w
+                    + q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w;
+            d += subgroupShuffleXor(d, 1u);
+            d += subgroupShuffleXor(d, 2u);
+            d += subgroupShuffleXor(d, 4u);
+            d += subgroupShuffleXor(d, 8u);
+            float s = d * scale;
+            float e;
+            if (s > mx) {
+                float sc = exp(mx - s);
+                l *= sc;
+                a0 *= sc;
+                a1 *= sc;
+                mx = s;
+                e = 1.0;
+            } else {
+                e = exp(s - mx);
             }
-            shatt[t] = sc;
-            barrier();
-            for (uint s = 64u; s > 0u; s >>= 1u) {
-                if (t < s) shatt[t] = max(shatt[t], shatt[t + s]);
-                barrier();
-            }
-            mx = max(mx, shatt[0]);
-            barrier();
+            l += e;
+            uint v4 = vb0 + j * 64u;
+            a0 += e * X4[v4];
+            a1 += e * X4[v4 + 1u];
         }
-        float acc = 0.0;
-        float total = 0.0;
-        for (uint j0 = 0u; j0 < n; j0 += 128u) {
-            uint j = j0 + t;
-            float e = 0.0;
-            if (j < n) {
-                uint kb = kc + j * 256u + kh * 128u;
-                float d = 0.0;
-                for (uint i = 0u; i < 128u; ++i) d += A[qbase + i] * ld1(kb + i);
-                e = exp(d * scale - mx);
-            }
-            shred[t] = e;
-            shatt[t] = e;
-            barrier();
-            for (uint s = 64u; s > 0u; s >>= 1u) {
-                if (t < s) shatt[t] += shatt[t + s];
-                barrier();
-            }
-            total += shatt[0];
-            for (uint jj = 0u; jj < 128u; ++jj) {
-                uint jg = j0 + jj;
-                if (jg < n) acc += shred[jj] * ld2(vc + jg * 256u + kh * 128u + t);
-            }
-            barrier();
-        }
-        A[p.o2 + m * 2048u + h * 128u + t] = acc / total;
+        float inv = 1.0 / l;
+        uint ob = p.o2 + m * 2048u + h * 128u + sub * 8u;
+        vec4 o0 = a0 * inv;
+        vec4 o1 = a1 * inv;
+        A[ob + 0u] = o0.x; A[ob + 1u] = o0.y; A[ob + 2u] = o0.z; A[ob + 3u] = o0.w;
+        A[ob + 4u] = o1.x; A[ob + 5u] = o1.y; A[ob + 6u] = o1.z; A[ob + 7u] = o1.w;
         return;
     }
     if (OP == 5u) {
@@ -401,103 +445,5 @@ void main() {
             A[p.o0 + (b * p.o2 + sel_dst) * p.n1 + i] = A[p.o1 + (b * p.o3 + sel_src) * p.n1 + i];
         }
         return;
-    }
-    if (OP == 16u) {
-        // ---- Vocoder Snake: x + sin(a*x)^2 / a, optional sr_scale (bit 0) ----
-        uint i = gl_GlobalInvocationID.x;
-        if (i < p.n0) {
-            uint c = i % p.n1;
-            float v = A[p.o0 + i];
-            if ((p.n3 & 1u) != 0u) v = v * ld1(p.o3 + c) + ld1(p.o4 + c);
-            float a = ld1(p.o2 + c);
-            float s = sin(a * v);
-            A[p.o1 + i] = v + (s * s) / (a + 1e-9);
-        }
-        return;
-    }
-    if (OP == 17u) {
-        // ---- Vocoder causal depthwise conv k=7, dilation n2, history [pad, C] at A[o2] ----
-        uint i = gl_GlobalInvocationID.x;
-        uint L = p.n0;
-        uint C = p.n1;
-        if (i < L * C) {
-            uint tt = i / C;
-            uint c = i % C;
-            uint dil = p.n2;
-            uint pad = p.n3;
-            float acc = ld1(p.o4 + c);
-            for (uint j = 0u; j < 7u; ++j) {
-                uint back = (6u - j) * dil;
-                float xv = (tt >= back) ? A[p.o0 + (tt - back) * C + c]
-                                        : A[p.o2 + (pad + tt - back) * C + c];
-                acc += ld1(p.o3 + c * 7u + j) * xv;
-            }
-            A[p.o1 + i] = acc;
-        }
-        return;
-    }
-    if (OP == 18u) {
-        // ---- Vocoder 1x1 conv: out[M][N] = x[M][K] . W[N][K]^T + bias (bit 1: accumulate) ----
-        uint K = p.n0, N = p.n1, M = p.n2;
-        uint r_base = gl_WorkGroupID.x * 32u;
-        uint n_base = gl_WorkGroupID.y * 64u;
-        uint r = r_base + (t & 31u);
-        uint m_grp = t >> 5u;
-        if (r_base >= N || n_base >= M || r >= N) return;
-        float b = ((p.n3 & 1u) != 0u) ? ld1(p.o3 + r) : 0.0;
-        uint k4 = K >> 2u;
-        uint w4 = (p.o2 + r * K) >> 2u;
-        for (uint dm = 0u; dm < 8u; ++dm) {
-            uint tok = n_base + m_grp * 8u + dm;
-            if (tok >= M) break;
-            uint x4 = (p.o0 + tok * K) >> 2u;
-            vec4 acc = vec4(0.0);
-            for (uint k = 0u; k < k4; ++k) acc += W4[w4 + k] * X4[x4 + k];
-            float v = acc.x + acc.y + acc.z + acc.w + b;
-            uint oi = p.o1 + tok * N + r;
-            A[oi] = ((p.n3 & 2u) != 0u) ? A[oi] + v : v;
-        }
-        return;
-    }
-    if (OP == 19u) {
-        // ---- Vocoder transposed conv (K = 2*stride): phase n4, x_pad[L+1, K] at A[o0] ----
-        uint K = p.n0, N = p.n1, M = p.n2, stride = p.n3, phase = p.n4;
-        uint r_base = gl_WorkGroupID.x * 32u;
-        uint n_base = gl_WorkGroupID.y * 64u;
-        uint r = r_base + (t & 31u);
-        uint m_grp = t >> 5u;
-        if (r_base >= N || n_base >= M || r >= N) return;
-        uint k4 = K >> 2u;
-        uint w_row = (2u * stride) * K;
-        uint wc = (p.o2 + r * w_row + phase * K) >> 2u;
-        uint wp = wc + stride * k4;
-        float b = ld1(p.o3 + r);
-        for (uint dm = 0u; dm < 8u; ++dm) {
-            uint l = n_base + m_grp * 8u + dm;
-            if (l >= M) break;
-            uint xp = (p.o0 + l * K) >> 2u;
-            uint xc = (p.o0 + (l + 1u) * K) >> 2u;
-            vec4 acc = vec4(0.0);
-            for (uint k = 0u; k < k4; ++k) acc += W4[wc + k] * X4[xc + k] + W4[wp + k] * X4[xp + k];
-            float v = acc.x + acc.y + acc.z + acc.w + b;
-            A[p.o1 + (l * stride + phase) * N + r] = v;
-        }
-        return;
-    }
-    if (OP == 20u) {
-        // ---- Vocoder final conv (k=7 over 32 channels, history at A[o2]) + tanh ----
-        uint t1 = gl_GlobalInvocationID.x;
-        if (t1 < p.n0) {
-            vec4 acc = vec4(0.0);
-            for (uint j = 0u; j < 7u; ++j) {
-                uint back = 6u - j;
-                uint xb = (t1 >= back) ? (p.o0 + (t1 - back) * 32u)
-                                       : (p.o2 + (6u + t1 - back) * 32u);
-                uint wb = p.o3 + j * 32u;
-                for (uint k = 0u; k < 8u; ++k) acc += W4[(wb >> 2u) + k] * X4[(xb >> 2u) + k];
-            }
-            A[p.o1 + t1] = tanh(acc.x + acc.y + acc.z + acc.w + ld1(p.o4));
-        }
-        return;
-    }
+}
 }

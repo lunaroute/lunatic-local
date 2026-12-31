@@ -3,3 +3,7 @@
 //! specialization constants (0 and 1). Fixed 4-buffer bindings (arena + 3 typeless views).
 
 pub const CARAMEL_VK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caramel_vk.spv"));
+/// Vocoder ops (16..20) live in their own module with no shared memory (occupancy).
+pub const CARAMEL_VOC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caramel_voc.spv"));
+/// Linear on Intel XMX (8x16x16 F16 cooperative matrices, SIMD16 subgroups).
+pub const CARAMEL_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caramel_xmx.spv"));

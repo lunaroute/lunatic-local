@@ -1,11 +1,10 @@
 # Caramel-2 (`naklecha/caramel-2`) on Linux Vulkan (AMD RDNA / Intel Arc)
 
 The default Linux build (`--features vulkan` / `gpu`) runs the 1.1B 48 kHz flow-matching TTS model
-through the Vulkan engine `model::caramel_vk` (`crates/model/src/caramel_vk/` + one GLSL module
-`crates/vk/shaders/caramel_vk.comp`, `kernels::caramel_vk`). Same CLI / HTTP surface as the Metal
-and CUDA engines (`lunatic-local speak`, `serve`, `/v1/audio/speech`, `--stdin-jsonl`), no
-sidecar, no extra dependencies; `--cpu` still selects the pure-Rust FP32 oracle, and `--quant`
-other than `bf16`/`f16` is refused (weights are used as stored).
+through the Vulkan engine `model::caramel_vk` (`crates/model/src/caramel_vk/`). Same CLI / HTTP
+surface as the Metal and CUDA engines (`lunatic-local speak`, `serve`, `/v1/audio/speech`,
+`--stdin-jsonl`), no sidecar, no extra dependencies; `--cpu` still selects the pure-Rust FP32
+oracle, and `--quant` other than `bf16`/`f16` is refused (weights are used as stored).
 
 ```bash
 hf download naklecha/caramel-2 config.json tokenizer.json model.safetensors vocoder.safetensors \
@@ -19,77 +18,96 @@ curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/js
   -d '{"input":"Streaming test.","voice":"caramel-2-male","response_format":"pcm","stream":true}' --output stream.pcm
 ```
 
-## Engine
+`LUNATIC_CARAMEL_XMX=0` keeps the FP32 SIMD `Linear` kernel on Intel GPUs (A/B; `1.51×` slower
+end to end on Arc B390).
 
-- One SPIR-V module with `OP` (specialization constant 0) and the workgroup size (constant 1)
-  selecting 21 ops (`COps` ids): **0** Linear (`out = x . W^T + bias`, F32 activations × BF16
-  weights widened in-kernel, FP32 accumulation; `M = 1` 8-row-per-workgroup GEMV and an `M > 1`
-  32-row × 32-token tile with vec4 weight / vec2 token shared-memory reads), **1** RMSNorm,
-  **2** RoPE (rotate-half, q/k), **3** KV write, **4** causal attention (one 128-thread workgroup
-  per row × head, tiled softmax over the cache), **5** SwiGLU, **6** Add, **7** SiLU, **8** FSQ
+## Kernels
+
+Three SPIR-V modules (`crates/kernels/src/caramel_vk.rs`):
+
+- `caramel_vk.comp` — core ops 0..15, one module with `OP` (spec constant 0) and the workgroup
+  size (constant 1): **0** Linear, **1** RMSNorm, **2** RoPE (rotate-half, q/k), **3** KV write,
+  **4** causal attention (32-thread workgroup per row × 2 heads, 16 threads per head each owning
+  8 of the 128 dims, 16-lane `subgroupShuffleXor` dot product, single-pass online softmax, no
+  shared memory), **5** SwiGLU, **6** Add, **7** SiLU, **8** FSQ
   (`bf16(round(tanh(x)·s)/s)` half away from zero), **9** flow update, **10** SeqBuild,
-  **11** Concat2, **12** Embed, **13** BuildRows, **14** Concat2Rows, **15** CopyStrided,
-  **16** VocSnake, **17** VocDwConv (k = 7 dilated), **18** VocPwConv, **19** VocConvT
-  (k = 2·stride), **20** VocOutConv (k = 7 + tanh). Vocoder convs load weights and activations as
-  `vec4`.
-- 6 fixed bindings: 0 = FP32 activation arena, 1..3 = typeless `uint` views (BF16 weights, f32
-  tables, u32 aux), 4 = `vec4` weight view, 5 = `vec4` arena view (unused slots padded with the
-  arena). The Metal engine (`crates/model/src/caramel_gpu/`) is the reference structure; the
-  Vulkan port keeps the F32-only op set (no packed-half / MPP paths, `f16_act = false`). The 2.20
-  GB `model.safetensors` is uploaded once and every tensor is a 64-byte-aligned `subview` (all
-  415 safetensors offsets are 64-byte aligned; sizes multiples of 4). `CaramelVk` keeps `gpu` as
-  its last field so buffers / pipes / recorded commands drop before `Gpu::drop`.
-- `TtsEngine::load_caramel` picks Metal on macOS, CUDA when built with `--features cuda`, else
-  Vulkan on `gpu` Linux builds, else the CPU oracle.
+  **11** Concat2, **12** Embed, **13** BuildRows, **14** Concat2Rows, **15** CopyStrided.
+- `caramel_voc.comp` — vocoder ops 16..20 (**16** VocSnake, **17** VocDwConv k = 7 dilated,
+  **18** VocPwConv, **19** VocConvT k = 2·stride, **20** VocOutConv k = 7 + tanh) with vec4 loads and
+  **no shared memory**, split out of the core module so the Linear tile's ~20 KB shared footprint
+  does not cut its occupancy (vocoder 282 → 200 ms for 4.16 s of audio on Arc B390).
+- `caramel_xmx.comp` — `Linear` on Intel XMX (`gpu.coopmat.f16_m == 8`, required subgroup size 16,
+  `GL_KHR_cooperative_matrix`): 32 output rows × 32 tokens, BK = 32 double-buffered, WG = 128
+  (8 SIMD16 subgroups: 4 row × 2 token), one `8×16×16` F16 fragment per subgroup, BF16 weights
+  widened to F16 in shared, F32 activations rounded to F16 in shared, FP32 accumulate, epilogue
+  straight from the accumulator registers. `M ≤ 4` uses an exact FP32 gemv instead (8 rows per WG,
+  16 lanes per row, 16-lane shuffle reduce) — the FSQ `round()` boundary right after the m = 1
+  backbone decode is sensitive to F16 noise (same reason the Metal engine keeps `m ≤ 4` FP32).
+  Requires `K % 32 == 0` (every Caramel projection is a multiple of 64).
+
+Bindings for every op: 0 = FP32 activation arena, 1..3 = typeless `uint` views (BF16 weights / f32
+tables / u32 aux), 4 = weights or K cache as a `vec4` view, 5 = arena or V cache as a `vec4`
+view. The 2.20 GB `model.safetensors` is uploaded once with every tensor a 64-byte-aligned
+`subview`; `CaramelVk` keeps `gpu` as its last field so buffers / pipes / recorded commands drop
+before `Gpu::drop`. `TtsEngine::load_caramel` picks Metal on macOS, CUDA with `--features cuda`,
+Vulkan on Linux `gpu` builds, else the CPU oracle.
 
 ## Measured — Intel Arc B390 (Core Ultra X7 358H, ANV, 23.16 GiB heap)
 
 `lunatic-local speak models/caramel-2 "Hey there, this is Caramel speaking on the Intel Arc." --voice caramel-2-female --tone happy`
-(default 8-thread CPU; `LUNATIC_TTS_TIMING=1` prints the `timing:` line):
+(default 8-thread CPU; `LUNATIC_TTS_TIMING=1` prints the `timing:` line). "Before" = PR #357
+(F32 SIMD Linear, single shader module, old attention); "XMX" = current.
 
-| Config | Audio | Engine time | RTF (RTFx) | prep / LM / flow / vocoder |
-|---|---:|---:|---:|---|
-| `steps=7, best_of=1` | 4.16 s (104 frames) | **3.46 s** | **0.83 (1.20×)** | 63 / 659 / 2,248 / 282 ms |
-| `steps=16, best_of=1` | 3.68 s (92 frames) | 5.79 s | 1.57 (0.64×) | 60 / 568 / 4,766 / 250 ms |
-| `steps=16, best_of=4` | 3.84 s (96 frames) | 14.10 s | 3.67 (0.27×) | 61 / 1,251 / 11,408 / 1,121 ms |
+| Config | Audio | Before | XMX | RTF (RTFx) | prep / LM / flow / vocoder (XMX) |
+|---|---:|---:|---:|---:|---|
+| `steps=7, best_of=1` | 4.16 s (104 frames) | 3.46 s | **1.84–1.91 s** | **0.44–0.46 (2.2–2.3×)** | 30–36 / 484–496 / 959–1,023 / 199–206 ms |
+| `steps=16, best_of=1` | 3.52 s (88 frames) | 5.79 s | **2.83 s** | 0.80 (1.24×) | 40 / 409 / 2,055 / 171 ms |
+| `steps=16, best_of=4` | 3.84 s (96 frames) | 14.10 s | **7.53 s** | 1.96 (0.51×) | 37 / 667 / 5,745 / 812 ms |
 
-- CPU FP32 oracle on the same host: 2.56 s audio in 18.2 s (RTF 7.1, 0.14× RT) → Vulkan **5.3×**
-  faster at `steps=7, best_of=1` and 4.1× at `steps=16`.
-- `steps=7, best_of=1`: 104 frames of audio with `stop=eos`; exact Cohere Transcribe round-trip.
+- **CPU FP32 oracle** on the same host: 2.56 s audio in 18.2 s (RTF 7.1) → Vulkan is **~9.7×** faster
+  at `steps=7, best_of=1`.
+- **A/B levers** (`steps=7, best_of=1`, 4.16 s audio): F32 SIMD engine `2.78 s` → vectorized
+  Linear + module split + new attention `2.74 s` → **XMX `1.84 s`** (`1.51×`). Warm flow step
+  (recorded per-patch command, boosted clocks): 11.3 ms (PR #357) → ~2.3 ms.
+- **Kernel bench** (`caramel2_vk_kernels::linear_bench`, 100 iters, cached weights, m=22):
+  `k=1024 n=4096` 0.197 → **0.159 ms**, `k=1024 n=2048` 0.139 → **0.076**, `k=4096 n=1024`
+  0.418 → **0.234**, `k=2048 n=1024` 0.131 → **0.115**; m=88 `1024×4096` 0.809 → **0.353** (2.3×).
+- **Flow-step profile** (b=1, warm, before XMX): Linear 10.45 ms (92 %: down 3.8, gate/up 3.55,
+  o 1.75, q 1.17, k/v 0.37), Attn 1.14 → 0.245 ms, Norm 0.18, RoPE 0.09, SwiGLU 0.10, SeqBuild
+  0.06, FlowUpdate 0.07. AR step 22.3 ms: encoder m=5 10.7 ms, backbone/residual m=1 11.6 ms (at
+  the ~100 GB/s DRAM ceiling), Attn 1.2–1.5 ms.
 - `serve models/caramel-2`: `/v1/audio/speech` WAV 200 and streamed PCM 200, `X-Sample-Rate 48000`;
   the HTTP WAV transcribes correctly.
-- Kernel bench (`caramel2_vk_kernels::linear_bench`): 460–970 GF/s on wide output rows
-  (`m = 22..88`), ~210 GF/s on the parallelism-limited `m=22 k=4096 n=1024` down projection,
-  112 GF/s on `M = 1` `k=2048 n=2048` (≈ 112 GB/s, near the iGPU's DRAM ceiling).
 
 ## Parity & tests
 
 ```bash
 cargo test --release --locked --features vulkan -p model --test caramel2_vk_kernels -- --nocapture
 CARAMEL_DIR=$PWD/models/caramel-2 cargo test --release --locked --features vulkan -p model --test caramel2_vk -- --ignored --nocapture --test-threads=1
+CARAMEL_DIR=$PWD/models/caramel-2 cargo test --release --locked --features vulkan -p lunatic-tts --test caramel2 -- --include-ignored
 ```
 
-- `caramel2_vk_kernels` (7 tests): Linear (F32, bias, `m = 1, 4, 8, 11, 22, 44, 88`), RMSNorm, RoPE
-  + KV write + attention (single-row and grouped sequences), SwiGLU/Add/SiLU/FSQ, flow update,
-  SeqBuild, Concat2, Embed — all vs plain CPU loops (`rel-rms <= 1e-6`, except the FSQ bf16
-  rounding which is exact, and the f32 vs bf16-path tolerance of 1e-3 for `linear`).
-- `caramel2_vk` (8 tests, real checkpoint, MLX fixtures in `crates/model/tests/fixtures/caramel2`):
-  prefill `lm_h` / `res_h` rel-rms `6.7e-3` / `5.5e-3` (MLX BF16 reference), first generated
-  patches `9.2e-7` / `1.4e-5` vs the CPU oracle with the same injected noise, batched-vs-single
-  take0 `<= 5e-6` with the same stop patch, flow velocity `<= 9.3e-7`, deterministic across
-  calls, vocoder **116.9 dB SNR** vs the MLX fixture (`>= 40 dB` gate) with stream == buffered
-  (`max |diff| 0.0`), streaming matches `generate_unmastered` and emits incrementally (chunk_frames
-  4 and 8), consumer-close / cancel stop early.
+- `caramel2_vk_kernels` (7 tests): Linear (bias, accumulate, `m = 1, 4, 8, 11, 22, 44, 88`),
+  RMSNorm, RoPE + KV write + attention (single-row, 5-row, grouped 44-row × 4 sequences), elementwise
+  ops, flow update / SeqBuild / Embed / Concat2 — all vs plain CPU loops. Linear rel-rms is `~2e-7`
+  on the FP32 path (`M ≤ 4` / `LUNATIC_CARAMEL_XMX=0`) and **`~2.1e-4`** on the XMX F16 path
+  (`M > 4`); attention `2.6e-7`.
+- `caramel2_vk` (8 tests, real checkpoint, MLX fixtures): prefill `lm_h` / `res_h` rel-rms
+  `6.71e-3` / `5.55e-3` (MLX BF16 reference, unchanged from PR #357); first generated patch
+  `1.73e-4` vs the CPU oracle, second `4.44e-3` (< 2e-2; F16 flow noise can flip an FSQ `round()`
+  code later — the same property as the Metal F16 path, whole utterances are checked by ASR
+  round trip); batched-vs-single `<= 6.1e-3`; flow velocity `< 1e-2`; deterministic across calls;
+  vocoder **116.9 dB SNR** vs the MLX fixture with stream == buffered (`max |diff| 0.0`), streaming
+  matches `generate_unmastered` and emits incrementally (chunk_frames 4 and 8), consumer-close /
+  cancel stop early; exact Cohere Transcribe round trip of the `speak` output.
 
 ## Limits & follow-ups
 
-- The flow decoder (12 estimator layers × 2 branches × 11 tokens per patch × steps) dominates
-  runtime (65 % at `steps=7`, 82 % at `steps=16`). The naive F32 tiled GEMM is 2× slower than
-  Apple M4 Metal at `steps=7` (RTF 0.83 vs 0.39); an XMX F16 cooperative-matrix GEMM
-  (`qwen4_mm` F16) or a smaller-token-tile / split-K variant for `N = 1024, K = 4096` is the
-  obvious next lever. The `M = 1` LM GEMV is already at ~112 GB/s (the iDRAM ceiling).
-- Weights are uploaded once into VRAM (2.20 GB) — no zero-copy mmap on Vulkan; a 23 GiB heap
-  holds the model plus the arena comfortably.
-- AMD RDNA Vulkan runs the same shaders (no subgroup / cooperative-matrix dependency) but is not
-  measured in this recipe; Apple Silicon keeps the native Metal engine (`caramel-2-apple-silicon.md`),
-  NVIDIA CUDA keeps `CaramelCuda` (`caramel-2-cuda.md`).
+- The flow decoder (12 estimator layers × 2 branches × 11 tokens per patch × steps) and the per-patch
+  patch-encoder + backbone remain the runtime: the XMX GEMM runs at ~75 % of the iGPU's DRAM ceiling
+  (`416 MB` of flow weights per step); the m = 1 backbone GEMV is already at ~100 GB/s. Further gains
+  would need fewer weight reads (quantization is refused) or fused QKV/gate-up dispatches.
+- AMD RDNA Vulkan runs the same FP32 SIMD shaders (no coopmat dependency) but is not measured here;
+  Apple Silicon keeps the native Metal engine (`caramel-2-apple-silicon.md`), NVIDIA CUDA keeps
+  `CaramelCuda` (`caramel-2-cuda.md`).
+- Weights are uploaded once into VRAM (2.20 GB) — no zero-copy mmap on Vulkan.

@@ -1,0 +1,138 @@
+#version 460
+// Caramel-2 Vulkan vocoder kernels (ops 16..20 of `COps`: VocSnake, VocDwConv, VocPwConv,
+// VocConvT, VocOutConv), split out of `caramel_vk.comp` so they do not pay its Linear
+// shared-memory footprint (occupancy). Same fixed 6-buffer bindings and push constants; no shared
+// memory. `OP` (specialization constant 0) and `WG` (constant 1).
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint OP = 16u;
+layout(constant_id = 1) const uint WG = 256u;
+
+layout(binding = 0) buffer A0 { float A[]; };
+layout(binding = 1) buffer A1 { uint B1[]; };
+layout(binding = 2) buffer A2 { uint B2[]; };
+layout(binding = 3) buffer A3 { uint B3[]; };
+layout(binding = 4) buffer A4 { vec4 W4[]; }; // vec4 view of the f32 weight buffer
+layout(binding = 5) buffer A5 { vec4 X4[]; }; // vec4 view of the f32 arena
+
+layout(push_constant) uniform PC {
+    uint n0;
+    uint n1;
+    uint n2;
+    uint n3;
+    uint n4;
+    uint n5;
+    uint o0;
+    uint o1;
+    uint o2;
+    uint o3;
+    uint o4;
+    float f0;
+    float f1;
+} p;
+
+float ld1(uint i) { return uintBitsToFloat(B1[i]); }
+float ld2(uint i) { return uintBitsToFloat(B2[i]); }
+void st1(uint i, float v) { B1[i] = floatBitsToUint(v); }
+void st2(uint i, float v) { B2[i] = floatBitsToUint(v); }
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    if (OP == 16u) {
+        // ---- Vocoder Snake: x + sin(a*x)^2 / a, optional sr_scale (bit 0) ----
+        uint i = gl_GlobalInvocationID.x;
+        if (i < p.n0) {
+            uint c = i % p.n1;
+            float v = A[p.o0 + i];
+            if ((p.n3 & 1u) != 0u) v = v * ld1(p.o3 + c) + ld1(p.o4 + c);
+            float a = ld1(p.o2 + c);
+            float s = sin(a * v);
+            A[p.o1 + i] = v + (s * s) / (a + 1e-9);
+        }
+        return;
+    }
+    if (OP == 17u) {
+        // ---- Vocoder causal depthwise conv k=7, dilation n2, history [pad, C] at A[o2] ----
+        uint i = gl_GlobalInvocationID.x;
+        uint L = p.n0;
+        uint C = p.n1;
+        if (i < L * C) {
+            uint tt = i / C;
+            uint c = i % C;
+            uint dil = p.n2;
+            uint pad = p.n3;
+            float acc = ld1(p.o4 + c);
+            for (uint j = 0u; j < 7u; ++j) {
+                uint back = (6u - j) * dil;
+                float xv = (tt >= back) ? A[p.o0 + (tt - back) * C + c]
+                                        : A[p.o2 + (pad + tt - back) * C + c];
+                acc += ld1(p.o3 + c * 7u + j) * xv;
+            }
+            A[p.o1 + i] = acc;
+        }
+        return;
+    }
+    if (OP == 18u) {
+        // ---- Vocoder 1x1 conv: out[M][N] = x[M][K] . W[N][K]^T + bias (bit 1: accumulate) ----
+        uint K = p.n0, N = p.n1, M = p.n2;
+        uint r_base = gl_WorkGroupID.x * 32u;
+        uint n_base = gl_WorkGroupID.y * 64u;
+        uint r = r_base + (t & 31u);
+        uint m_grp = t >> 5u;
+        if (r_base >= N || n_base >= M || r >= N) return;
+        float b = ((p.n3 & 1u) != 0u) ? ld1(p.o3 + r) : 0.0;
+        uint k4 = K >> 2u;
+        uint w4 = (p.o2 + r * K) >> 2u;
+        for (uint dm = 0u; dm < 8u; ++dm) {
+            uint tok = n_base + m_grp * 8u + dm;
+            if (tok >= M) break;
+            uint x4 = (p.o0 + tok * K) >> 2u;
+            vec4 acc = vec4(0.0);
+            for (uint k = 0u; k < k4; ++k) acc += W4[w4 + k] * X4[x4 + k];
+            float v = acc.x + acc.y + acc.z + acc.w + b;
+            uint oi = p.o1 + tok * N + r;
+            A[oi] = ((p.n3 & 2u) != 0u) ? A[oi] + v : v;
+        }
+        return;
+    }
+    if (OP == 19u) {
+        // ---- Vocoder transposed conv (K = 2*stride): phase n4, x_pad[L+1, K] at A[o0] ----
+        uint K = p.n0, N = p.n1, M = p.n2, stride = p.n3, phase = p.n4;
+        uint r_base = gl_WorkGroupID.x * 32u;
+        uint n_base = gl_WorkGroupID.y * 64u;
+        uint r = r_base + (t & 31u);
+        uint m_grp = t >> 5u;
+        if (r_base >= N || n_base >= M || r >= N) return;
+        uint k4 = K >> 2u;
+        uint w_row = (2u * stride) * K;
+        uint wc = (p.o2 + r * w_row + phase * K) >> 2u;
+        uint wp = wc + stride * k4;
+        float b = ld1(p.o3 + r);
+        for (uint dm = 0u; dm < 8u; ++dm) {
+            uint l = n_base + m_grp * 8u + dm;
+            if (l >= M) break;
+            uint xp = (p.o0 + l * K) >> 2u;
+            uint xc = (p.o0 + (l + 1u) * K) >> 2u;
+            vec4 acc = vec4(0.0);
+            for (uint k = 0u; k < k4; ++k) acc += W4[wc + k] * X4[xc + k] + W4[wp + k] * X4[xp + k];
+            float v = acc.x + acc.y + acc.z + acc.w + b;
+            A[p.o1 + (l * stride + phase) * N + r] = v;
+        }
+        return;
+    }
+    if (OP == 20u) {
+        // ---- Vocoder final conv (k=7 over 32 channels, history at A[o2]) + tanh ----
+        uint t1 = gl_GlobalInvocationID.x;
+        if (t1 < p.n0) {
+            vec4 acc = vec4(0.0);
+            for (uint j = 0u; j < 7u; ++j) {
+                uint back = 6u - j;
+                uint xb = (t1 >= back) ? (p.o0 + (t1 - back) * 32u)
+                                       : (p.o2 + (6u + t1 - back) * 32u);
+                uint wb = p.o3 + j * 32u;
+                for (uint k = 0u; k < 8u; ++k) acc += W4[(wb >> 2u) + k] * X4[(xb >> 2u) + k];
+            }
+            A[p.o1 + t1] = tanh(acc.x + acc.y + acc.z + acc.w + ld1(p.o4));
+        }
+        return;
+    }
+}

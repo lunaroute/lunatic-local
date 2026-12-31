@@ -82,7 +82,7 @@ fn cpu_linear(x: &[f32], w: &[u8], bias: Option<&[f32]>, m: usize, k: usize, n: 
     out
 }
 
-/// Threadgroups for the linear op: 8 output rows per group when M == 1, else 64.
+/// Threadgroups for the linear op: 2 output rows per group when M == 1, else 32.
 fn linear_groups(m: usize, n: usize) -> u32 {
     (n as u32).div_ceil(if m == 1 { 8 } else { 32 })
 }
@@ -103,14 +103,14 @@ fn linear_matches_cpu_for_m_1_4_11_22_88() -> Result<()> {
         ar.put(&gpu, bo, &bias)?;
         let wb = upload_bytes(&gpu, &w)?;
         for with_bias in [false, true] {
-            let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a], "")?;
+            let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a, &ar.a, &wb, &ar.a], "")?;
             let mut p = CaramelParams::new(k, n, m, with_bias as usize);
             p.o0 = xo as u32;
             p.o1 = oo as u32;
             p.o2 = bo as u32;
             p.n4 = k as u32;
             p.n5 = n as u32;
-            let (gx, gy) = linear_grid(m, k, n);
+            let (gx, gy) = linear_grid_xmx(m, k, n, linear_uses_xmx(&gpu));
     gpu.run_items(&[dispatch2(&pipe, &p, gx, gy, true)], 1)?;
             let got = ar.get(&gpu, oo, m * n)?;
             let want = cpu_linear(&x, &w, with_bias.then_some(&bias), m, k, n);
@@ -186,11 +186,11 @@ fn rope_write_and_attn_match_cpu() -> Result<()> {
         write_u32_at(&gpu, &ar.u, uo, &slots)?;
         let rope = compile_op(&gpu, COps::Rope, &[&ar.a, &cb, &sb, &ar.u], "")?;
         let write = compile_op(&gpu, COps::KvWrite, &[&ar.a, &kcb, &vcb, &ar.u], "")?;
-        let attn = compile_op(&gpu, COps::Attn, &[&ar.a, &kcb, &vcb, &ar.u], "")?;
+        let attn = compile_op(&gpu, COps::Attn, &[&ar.a, &kcb, &vcb, &ar.u, &kcb, &vcb], "")?;
         let pr = CaramelParams::new(m, 0, 0, 0).offsets(qo, ko, uo, 0, 0);
         let pw = CaramelParams::new(0, 0, 0, 0).offsets(ko, vo, kco, vco, uo);
         let pa = CaramelParams::new(m, 0, 0, 0).offsets(qo, kco, oo, vco, uo);
-        gpu.run_items(&[dispatch(&rope, &pr, (m * 18) as u32), dispatch(&write, &pw, m as u32), dispatch(&attn, &pa, (m * 16) as u32)], 1)?;
+        gpu.run_items(&[dispatch(&rope, &pr, (m * 18) as u32), dispatch(&write, &pw, m as u32), dispatch(&attn, &pa, (m * 8) as u32)], 1)?;
         let got = ar.get(&gpu, oo, m * 2048)?;
         let kslot = read_f32_at(&gpu, &kcb, first_slot * 256, m * 256)?;
         let vslot = read_f32_at(&gpu, &vcb, first_slot * 256, m * 256)?;
@@ -390,18 +390,18 @@ fn flow_update_seq_build_and_embed_match_cpu() -> Result<()> {
 fn linear_bench() -> Result<()> {
     let Some(gpu) = gpu_or_skip() else { return Ok(()) };
     let mut rng = Rng(7);
-    for (m, k, n) in [(22usize, 1024usize, 4096usize), (22, 4096, 1024), (88, 1024, 4096), (88, 1024, 2048), (88, 1024, 256), (88, 4096, 1024), (1, 2048, 2048), (1, 2048, 256), (15, 2048, 2048), (15, 2048, 8192)] {
+    for (m, k, n) in [(22usize, 1024usize, 4096usize), (22, 1024, 2048), (22, 4096, 1024), (22, 1024, 256), (22, 2048, 1024), (88, 1024, 4096), (88, 1024, 2048), (88, 1024, 256), (88, 4096, 1024), (1, 2048, 2048), (1, 2048, 3072), (1, 3072, 2048), (1, 2048, 256), (1, 2048, 512), (1, 1024, 4096), (15, 2048, 2048), (15, 2048, 8192), (22, 1024, 32), (22, 32, 1024), (1, 1024, 8)] {
         let x: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();
         let w = rng.bf16_bytes(n * k);
         let ar = Arena::new(&gpu)?;
         ar.put(&gpu, 0, &x)?;
         let wb = upload_bytes(&gpu, &w)?;
-        let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a], "")?;
-        let (gx, gy) = linear_grid(m, k, n);
+        let pipe = compile_op(&gpu, COps::Linear, &[&ar.a, &wb, &ar.a, &ar.a, &wb, &ar.a], "")?;
+        let (gx, gy) = linear_grid_xmx(m, k, n, linear_uses_xmx(&gpu));
         let mut p = CaramelParams::new(k, n, m, 0).offsets(0, m * k, 0, 0, 0);
         p.n4 = k as u32;
         p.n5 = n as u32;
-        let ms_f32 = gpu.run_items(&[dispatch2(&pipe, &p, gx, gy, true)], 20)? * 1e3;
+        let ms_f32 = gpu.run_items(&[dispatch2(&pipe, &p, gx, gy, true)], 100)? * 1e3;
         let got = ar.get(&gpu, m * k, m * n)?;
         let want = cpu_linear(&x, &w, None, m, k, n);
         assert!(rel_rms(&got, &want) < 1e-3, "linear f32 m={m} k={k} n={n}");
@@ -420,17 +420,17 @@ fn attention_groups_rows_into_sequences() -> Result<()> {
     let ar = Arena::new(&gpu)?;
     let (rows, per_seq) = (44usize, 11usize);
     let qo = 0usize;
-    let (kvo, vo, oo) = (1 << 18, 1 << 19, 1 << 20);
+    let oo = 1 << 20;
     let q: Vec<f32> = (0..rows * 2048).map(|_| rng.normal()).collect();
     let keys: Vec<f32> = (0..rows * 256).map(|_| rng.normal()).collect();
     ar.put(&gpu, qo, &q)?;
-    ar.put(&gpu, kvo, &keys)?;
-    ar.put(&gpu, vo, &keys)?;
+    // Separate K / V cache buffers, as the engine binds them (also as the vec4 views).
+    let (kcb, vcb) = (upload_f32(&gpu, &keys)?, upload_f32(&gpu, &keys)?);
     let max_aux = 64usize;
     write_u32_at(&gpu, &ar.u, max_aux, &vec![10u32; rows])?;
-    let attn = compile_op(&gpu, COps::Attn, &[&ar.a, &ar.a, &ar.a, &ar.u], "")?;
-    let p = CaramelParams::new(rows, per_seq * 256, per_seq, 0).offsets(qo, kvo, oo, vo, max_aux);
-    gpu.run_items(&[dispatch(&attn, &p, (rows * 16) as u32)], 1)?;
+    let attn = compile_op(&gpu, COps::Attn, &[&ar.a, &kcb, &vcb, &ar.u, &kcb, &vcb], "")?;
+    let p = CaramelParams::new(rows, per_seq * 256, per_seq, 0).offsets(qo, 0, oo, 0, max_aux);
+    gpu.run_items(&[dispatch(&attn, &p, (rows * 8) as u32)], 1)?;
     let got = ar.get(&gpu, oo, rows * 2048)?;
     let mut want = vec![0.0; rows * 2048];
     for m in 0..rows {

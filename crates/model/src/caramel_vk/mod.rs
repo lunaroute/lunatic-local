@@ -1,7 +1,9 @@
-//! Native Linux Vulkan engine for Caramel-2 (`crates/vk/shaders/caramel_vk.comp`): FP32
-//! activations and arena, BF16 weights widened in-kernel, FP32 accumulation. A port of the Metal
-//! engine (`crates/model/src/caramel_gpu/`) with the F32-only op set and one SPIR-V module
-//! (`kernels::caramel_vk::CARAMEL_VK_SPV`, `OP` + workgroup size as specialization constants).
+//! Native Linux Vulkan engine for Caramel-2: FP32 activations and arena, BF16 weights widened
+//! in-kernel, FP32 accumulation. A port of the Metal engine (`crates/model/src/caramel_gpu/`).
+//! Kernels (`kernels::caramel_vk`): `caramel_vk.comp` (core ops, `OP` + workgroup size as
+//! specialization constants), `caramel_voc.comp` (vocoder ops 16..20, no shared memory),
+//! `caramel_xmx.comp` (Linear on Intel XMX `8x16x16` F16 cooperative matrices; exact FP32 GEMV for
+//! M <= 4, FP32-accumulating F16 tile for M > 4).
 
 use crate::caramel::{config::CaramelConfig, tables};
 use anyhow::{Context, Result};
@@ -80,7 +82,8 @@ impl COps {
     /// Workgroup size each op is compiled and dispatched with (`WG` specialization constant 1).
     pub fn local(self) -> u32 {
         match self {
-            COps::Linear | COps::Rope | COps::Attn => 128,
+            COps::Linear | COps::Rope => 128,
+            COps::Attn => 32,
             _ => 256,
         }
     }
@@ -96,14 +99,40 @@ pub fn compile_op(gpu: &Gpu, op: COps, bufs: &[&Buf], _defines: &str) -> Result<
         b.push(bufs[0]);
     }
     let local = op.local();
+    if op == COps::Linear && linear_uses_xmx(gpu) {
+        // Intel Xe2/Xe3 XMX: 8x16x16 F16 cooperative matrices on 16-lane subgroups.
+        return gpu
+            .new_pipe_sg(
+                kernels::caramel_vk::CARAMEL_XMX_SPV,
+                &b[..6],
+                std::mem::size_of::<CaramelParams>() as u32,
+                128,
+                &[],
+                16u32,
+            )
+            .with_context(|| "compile caramel XMX linear op".to_string());
+    }
+    let spv = match op {
+        COps::VocSnake | COps::VocDwConv | COps::VocPwConv | COps::VocConvT | COps::VocOutConv => kernels::caramel_vk::CARAMEL_VOC_SPV,
+        _ => kernels::caramel_vk::CARAMEL_VK_SPV,
+    };
     gpu.new_pipe(
-        kernels::caramel_vk::CARAMEL_VK_SPV,
+        spv,
         &b[..6],
         std::mem::size_of::<CaramelParams>() as u32,
         local,
         &[(0, op as u32), (1, local)],
     )
     .with_context(|| format!("compile caramel op {op:?}"))
+}
+
+/// True when `compile_op` routes `Linear` to the XMX cooperative-matrix kernel (`8x16x16` F16
+/// tiles on 16-lane subgroups; exact FP32 GEMV for `M <= 4`, 32x32 tile above). `LUNATIC_CARAMEL_XMX=0`
+/// keeps the FP32 SIMD kernel everywhere.
+pub fn linear_uses_xmx(gpu: &Gpu) -> bool {
+    gpu.coopmat.supported
+        && gpu.coopmat.f16_m == 8
+        && std::env::var("LUNATIC_CARAMEL_XMX").map(|v| v != "0").unwrap_or(true)
 }
 
 pub fn alloc_f32(gpu: &Gpu, len: usize) -> Result<Buf> {
@@ -158,9 +187,9 @@ pub fn upload_rope(gpu: &Gpu, cache_len: usize, cfg: &CaramelConfig) -> Result<(
     Ok((upload_f32(gpu, &cos)?, upload_f32(gpu, &sin)?))
 }
 
-/// 2D grid `(gx, gy)` for a `Linear` dispatch (default `BM = 64`):
-/// `m == 1`: `(ceil(n/8), 1)` (2 output rows per simdgroup, 8 rows per 128-thread tg);
-/// `m > 1`:  `(ceil(n/64), ceil(m/32))`.
+/// 2D grid `(gx, gy)` for the FP32 SIMD `Linear` op (128-thread workgroups):
+/// `m == 1`: `(ceil(n/8), 1)` (8 output rows per workgroup, 16 threads per row);
+/// `m > 1`:  `(ceil(n/32), ceil(m/32))` (32 output rows x 32 tokens per workgroup).
 pub fn linear_grid(m: usize, _k: usize, n: usize) -> (u32, u32) {
     if m == 1 {
         ((n as u32).div_ceil(8), 1)
@@ -169,11 +198,13 @@ pub fn linear_grid(m: usize, _k: usize, n: usize) -> (u32, u32) {
     }
 }
 
-pub fn linear_grid_bm(m: usize, n: usize, bm: u32) -> (u32, u32) {
-    if m == 1 {
+/// Grid for `Linear` when `xmx` is selected: the XMX kernel runs the exact FP32 small-M GEMV
+/// path for `M <= 4` (`ceil(n/8)` workgroups) and the 32x32 cooperative-matrix tile above it.
+pub fn linear_grid_xmx(m: usize, _k: usize, n: usize, xmx: bool) -> (u32, u32) {
+    if xmx && m <= 4 {
         ((n as u32).div_ceil(8), 1)
     } else {
-        ((n as u32).div_ceil(bm), (m as u32).div_ceil(32))
+        linear_grid(m, _k, n)
     }
 }
 

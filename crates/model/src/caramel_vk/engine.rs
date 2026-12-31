@@ -104,8 +104,8 @@ impl Layout {
         let (b, cap, r) = (MAX_TAKES, 4096usize, MAX_ROWS);
         let mut o = 0usize;
         let mut a = |n: usize| {
-            let s = o;
-            o += n + (n & 1);
+            let s = (o + 3) & !3;
+            o = s + n + (n & 1);
             s
         };
         let mut l = Self {
@@ -188,11 +188,12 @@ fn bias_off(lay: &Layout, i: usize) -> usize {
 }
 
 /// `out[M][N] = x[M][K] . W^T (+ bias)`; bit 1 accumulates into `out`, bit 2 reads packed bfloat `x`.
-fn lin(k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool) -> (CaramelParams, (u32, u32)) {
-    lin_ex(k, n, m, x, xs, out, os, bias, accum, false)
+/// `xmx` selects the 32x32 cooperative-matrix tile grid (also used for M == 1).
+fn lin(xmx: bool, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool) -> (CaramelParams, (u32, u32)) {
+    lin_ex(xmx, k, n, m, x, xs, out, os, bias, accum, false)
 }
 
-fn lin_ex(k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool, x_bf16: bool) -> (CaramelParams, (u32, u32)) {
+fn lin_ex(xmx: bool, k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usize, bias: Option<usize>, accum: bool, x_bf16: bool) -> (CaramelParams, (u32, u32)) {
     let flags = (bias.is_some() as usize) | ((accum as usize) << 1) | ((x_bf16 as usize) << 2);
     let mut p = CaramelParams::new(k, n, m, flags);
     p.n4 = xs as u32;
@@ -200,7 +201,7 @@ fn lin_ex(k: usize, n: usize, m: usize, x: usize, xs: usize, out: usize, os: usi
     p.o0 = x as u32;
     p.o1 = out as u32;
     p.o2 = bias.unwrap_or(0) as u32;
-    (p, linear_grid(m, k, n))
+    (p, linear_grid_xmx(m, k, n, xmx))
 }
 
 fn norm(hidden: usize, m: usize, eps: f32, at: usize) -> (CaramelParams, u32) {
@@ -292,6 +293,8 @@ pub struct CaramelVk {
     cache_len: usize,
     /// Weight subviews (kept alive for the pipelines that bind them).
     weight_bufs: Vec<Buf>,
+    /// Linear runs on the Intel XMX cooperative-matrix kernel (32x32 tile grid for every M).
+    xmx: bool,
     gpu: Gpu,
 }
 
@@ -313,6 +316,7 @@ impl CaramelVk {
         // weight is a subview of that buffer.
         let (path, _, _) = weights.file_range("base_lm.embed_tokens.weight")?;
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let xmx = linear_uses_xmx(&gpu);
         let parent = gpu.alloc(bytes.len() as u64)?;
         gpu.write_buf(&parent, &bytes)?;
         drop(bytes);
@@ -328,7 +332,7 @@ impl CaramelVk {
         let linear = |name: &str| -> Result<Pipe> {
             let i = w(name)?;
             let b = wb(i);
-            compile_op(&gpu, COps::Linear, &[&act, &b[i], &act], "")
+            compile_op(&gpu, COps::Linear, &[&act, &b[i], &act, &act, &b[i], &act], "")
         };
         let normp = |name: &str| -> Result<Pipe> {
             let i = w(name)?;
@@ -348,14 +352,14 @@ impl CaramelVk {
             let b = wb(iq);
             Ok(Layer {
                 ln1,
-                q: compile_op(&gpu, COps::Linear, &[&act, &b[iq], &act], "")?,
-                k: compile_op(&gpu, COps::Linear, &[&act, &b[ik], &act], "")?,
-                v: compile_op(&gpu, COps::Linear, &[&act, &b[iv], &act], "")?,
-                o: compile_op(&gpu, COps::Linear, &[&act, &b[io], &act], "")?,
+                q: compile_op(&gpu, COps::Linear, &[&act, &b[iq], &act, &act, &b[iq], &act], "")?,
+                k: compile_op(&gpu, COps::Linear, &[&act, &b[ik], &act, &act, &b[ik], &act], "")?,
+                v: compile_op(&gpu, COps::Linear, &[&act, &b[iv], &act, &act, &b[iv], &act], "")?,
+                o: compile_op(&gpu, COps::Linear, &[&act, &b[io], &act, &act, &b[io], &act], "")?,
                 ln2,
-                gate: compile_op(&gpu, COps::Linear, &[&act, &b[ig], &act], "")?,
-                up: compile_op(&gpu, COps::Linear, &[&act, &b[iu], &act], "")?,
-                down: compile_op(&gpu, COps::Linear, &[&act, &b[id], &act], "")?,
+                gate: compile_op(&gpu, COps::Linear, &[&act, &b[ig], &act, &act, &b[ig], &act], "")?,
+                up: compile_op(&gpu, COps::Linear, &[&act, &b[iu], &act, &act, &b[iu], &act], "")?,
+                down: compile_op(&gpu, COps::Linear, &[&act, &b[id], &act, &act, &b[id], &act], "")?,
             })
         };
         let stack = |prefix: &str, n: usize| -> Result<Vec<Layer>> {
@@ -426,6 +430,7 @@ impl CaramelVk {
             rec_flow_all: None,
             patches_cap: 1,
             weight_bufs: bufs.into_inner(),
+            xmx,
         })
     }
 }
@@ -434,6 +439,7 @@ impl CaramelVk {
 #[allow(clippy::too_many_arguments)]
 fn block<'a>(
     items: &mut Vec<Cmd<'a>>,
+    xmx: bool,
     t: &'a Layer,
     copy_pipe: &'a Pipe,
     swiglu: &'a Pipe,
@@ -456,11 +462,11 @@ fn block<'a>(
     let _ = copy_pipe;
     let (p, g) = norm_out(hidden, m, eps, x, h, false);
     cmd(items, &t.ln1, p, g);
-    let (p, g) = lin_ex(hidden, Q_DIM, m, h, hidden, q_off, Q_DIM, None, false, false);
+    let (p, g) = lin_ex(xmx, hidden, Q_DIM, m, h, hidden, q_off, Q_DIM, None, false, false);
     cmd2(items, &t.q, p, g, true);
-    let (p, g) = lin_ex(hidden, 256, m, h, hidden, k_off, 256, None, false, false);
+    let (p, g) = lin_ex(xmx, hidden, 256, m, h, hidden, k_off, 256, None, false, false);
     cmd2(items, &t.k, p, g, false);
-    let (p, g) = lin_ex(hidden, 256, m, h, hidden, v_off, 256, None, false, false);
+    let (p, g) = lin_ex(xmx, hidden, 256, m, h, hidden, v_off, 256, None, false, false);
     cmd2(items, &t.v, p, g, false);
     if let Some((pipe, pos_aux)) = rope {
         let p = CaramelParams::new(m, 0, 0, 0).offsets(q_off, k_off, pos_aux, 0, 0);
@@ -473,18 +479,18 @@ fn block<'a>(
     }
     let (pipe, cache_off, v_cache_off, stride, rows_per_seq, max_aux) = attn;
     let p = CaramelParams::new(m, stride, rows_per_seq, 0).offsets(q_off, cache_off, attn_out, v_cache_off, max_aux);
-    cmd(items, pipe, p, (m * 16) as u32);
-    let (p, g) = lin_ex(Q_DIM, hidden, m, attn_out, Q_DIM, x, hidden, None, true, false);
+    cmd(items, pipe, p, (m * 8) as u32);
+    let (p, g) = lin_ex(xmx, Q_DIM, hidden, m, attn_out, Q_DIM, x, hidden, None, true, false);
     cmd2(items, &t.o, p, g, true);
     let (p, g) = norm_out(hidden, m, eps, x, h, false);
     cmd(items, &t.ln2, p, g);
-    let (p, g) = lin_ex(hidden, inter, m, h, hidden, gate_up, inter, None, false, false);
+    let (p, g) = lin_ex(xmx, hidden, inter, m, h, hidden, gate_up, inter, None, false, false);
     cmd2(items, &t.gate, p, g, true);
-    let (p, g) = lin_ex(hidden, inter, m, h, hidden, gate_up + m * inter, inter, None, false, false);
+    let (p, g) = lin_ex(xmx, hidden, inter, m, h, hidden, gate_up + m * inter, inter, None, false, false);
     cmd2(items, &t.up, p, g, false);
     let (p, g) = swiglu_ex(m, inter, gate_up, gate_up, false);
     cmd(items, swiglu, p, g);
-    let (p, g) = lin_ex(inter, hidden, m, gate_up, inter, x, hidden, None, true, false);
+    let (p, g) = lin_ex(xmx, inter, hidden, m, gate_up, inter, x, hidden, None, true, false);
     cmd2(items, &t.down, p, g, true);
 }
 
@@ -508,7 +514,7 @@ impl CaramelVk {
             let n = MAX_TAKES * layers * cache_len * 256;
             let (kc, vc) = (alloc_f32(&self.gpu, n)?, alloc_f32(&self.gpu, n)?);
             let kvwrite = compile_op(&self.gpu, COps::KvWrite, &[&self.act, &kc, &vc, &self.aux], "")?;
-            let attn = compile_op(&self.gpu, COps::Attn, &[&self.act, &kc, &vc, &self.aux], "")?;
+            let attn = compile_op(&self.gpu, COps::Attn, &[&self.act, &kc, &vc, &self.aux, &kc, &vc], "")?;
             self.kv = Some((kc, vc));
             self.cache = Some((kvwrite, attn));
             self.cache_len = cache_len;
@@ -564,7 +570,7 @@ impl CaramelVk {
         cmd(&mut items, &self.embed, p, l as u32);
         let per = c * 256;
         for (li, t) in self.base.iter().enumerate() {
-            block(&mut items, t, &self.copy, &self.swiglu_p, eps, hidden, inter, l, lay.text, lay.text_qkv, lay.text_attn, lay.text_gu,
+            block(&mut items, self.xmx, t, &self.copy, &self.swiglu_p, eps, hidden, inter, l, lay.text, lay.text_qkv, lay.text_attn, lay.text_gu,
                   Some((&self.rope_lm, AUX_TEXTPOS)), Some((kvw, li * per, li * per, AUX_TEXTSLOT, 0)), (attn, li * per, li * per, 0, 1, AUX_TEXTPOS));
         }
         let (p, gg) = norm(hidden, l, eps, lay.text);
@@ -577,10 +583,10 @@ impl CaramelVk {
             let p = CaramelParams::new(l, 2048, 0, 0).offsets(lay.text, lay.zeros, lay.text_fusion, 0, 0);
             cmd(&mut items, &self.concat2rows, p, (l * 2 * 8) as u32);
         }
-        let (p, gg) = lin(4096, 2048, l, lay.text_fusion, 4096, lay.text_res, 2048, self.bias(3), false);
+        let (p, gg) = lin(self.xmx, 4096, 2048, l, lay.text_fusion, 4096, lay.text_res, 2048, self.bias(3), false);
         cmd2(&mut items, &self.fusion, p, gg, true);
         for (li, t) in self.res.iter().enumerate() {
-            block(&mut items, t, &self.copy, &self.swiglu_p, eps, hidden, inter, l, lay.text_res, lay.text_qkv, lay.text_attn, lay.text_gu,
+            block(&mut items, self.xmx, t, &self.copy, &self.swiglu_p, eps, hidden, inter, l, lay.text_res, lay.text_qkv, lay.text_attn, lay.text_gu,
                   None, Some((kvw, (nb + li) * per, (nb + li) * per, AUX_TEXTSLOT, 0)), (attn, (nb + li) * per, (nb + li) * per, 0, 1, AUX_TEXTPOS));
         }
         let (p, gg) = norm(hidden, l, eps, lay.text_res);
@@ -633,15 +639,15 @@ impl CaramelVk {
         write_u32_at(&self.gpu, &self.aux, AUX_ENCKV, &(0..rows_e as u32).collect::<Vec<_>>())?;
         // Prep: mu and cond for the next patch.
         let mut prep: Vec<Cmd<'_>> = Vec::new();
-        let (p, g) = lin(2048, 1024, b, lay.lm_h, 2048, lay.mu, 2048, self.bias(0), false);
+        let (p, g) = lin(self.xmx, 2048, 1024, b, lay.lm_h, 2048, lay.mu, 2048, self.bias(0), false);
         cmd2(&mut prep, &self.lm_to_dit, p, g, true);
-        let (p, g) = lin(2048, 1024, b, lay.res_h, 2048, lay.mu + 1024, 2048, self.bias(1), false);
+        let (p, g) = lin(self.xmx, 2048, 1024, b, lay.res_h, 2048, lay.mu + 1024, 2048, self.bias(1), false);
         cmd2(&mut prep, &self.res_to_dit, p, g, false);
-        let (p, g) = lin(64, 1024, 4 * b, lay.x, 64, lay.cond, 1024, self.bias(8), false);
+        let (p, g) = lin(self.xmx, 64, 1024, 4 * b, lay.x, 64, lay.cond, 1024, self.bias(8), false);
         cmd2(&mut prep, &self.est_cond, p, g, false);
         // One flow step.
         let mut flow: Vec<Cmd<'_>> = Vec::new();
-        let (p, g) = lin(64, 1024, 4 * b, lay.x, 64, lay.xp, 1024, self.bias(7), false);
+        let (p, g) = lin(self.xmx, 64, 1024, 4 * b, lay.x, 64, lay.xp, 1024, self.bias(7), false);
         cmd2(&mut flow, &self.est_in, p, g, true);
         // Sequence rows: 2 branches x 11 tokens per take (rows_f already counts both branches x tokens).
         let p = CaramelParams::new(b, 1024, 0, AUX_STEP).offsets(lay.seq, lay.mu, lay.temb, lay.cond, lay.xp);
@@ -651,13 +657,13 @@ impl CaramelVk {
         let flow_v = flow_k + m * 256;
         for t in &self.flow {
             // Read K/V directly from qkv (no redundant identity kvwrite_local copy or barrier).
-            block(&mut flow, t, &self.copy, &self.swiglu_p, eps_s, hs, inter_s, m, lay.seq, lay.text_qkv, lay.text_attn, lay.text_gu,
+            block(&mut flow, self.xmx, t, &self.copy, &self.swiglu_p, eps_s, hs, inter_s, m, lay.seq, lay.text_qkv, lay.text_attn, lay.text_gu,
                   Some((&self.rope_local, AUX_FLOWPOS)), None,
                   (&self.attn_local, flow_k, flow_v, 11 * 256, 11, AUX_FLOWMAX));
         }
         let (p, g) = norm(hs, m, eps_s, lay.seq);
         cmd(&mut flow, &self.norm_flow, p, g);
-        let (p, g) = lin(hs, 64, m, lay.seq, hs, lay.vel, 64, self.bias(9), false);
+        let (p, g) = lin(self.xmx, hs, 64, m, lay.seq, hs, lay.vel, 64, self.bias(9), false);
         cmd2(&mut flow, &self.est_out, p, g, true);
         let p = CaramelParams::new(b, 11 * 64, 0, AUX_STEP).offsets(lay.x, lay.vel, 0, 0, 0);
         let p = {
@@ -669,48 +675,48 @@ impl CaramelVk {
         cmd(&mut flow, &self.flow_update, p, b as u32);
         // One autoregressive step.
         let mut ar: Vec<Cmd<'_>> = Vec::new();
-        let (p, g) = lin(2048, 2048, b, lay.lm_h, 2048, lay.stop_h, 2048, self.bias(4), false);
+        let (p, g) = lin(self.xmx, 2048, 2048, b, lay.lm_h, 2048, lay.stop_h, 2048, self.bias(4), false);
         cmd2(&mut ar, &self.stop_proj, p, g, true);
         let (p, g) = elem_count(b * 2048, lay.stop_h);
         cmd(&mut ar, &self.silu, p, g);
-        let (p, g) = lin(2048, 2, b, lay.stop_h, 2048, lay.stop_logits, 2, None, false);
+        let (p, g) = lin(self.xmx, 2048, 2, b, lay.stop_h, 2048, lay.stop_logits, 2, None, false);
         cmd2(&mut ar, &self.stop_head, p, g, true);
         // Patch encoder.
-        let (p, g) = lin(64, 1024, 4 * b, lay.x, 64, lay.feat, 1024, self.bias(10), false);
+        let (p, g) = lin(self.xmx, 64, 1024, 4 * b, lay.x, 64, lay.feat, 1024, self.bias(10), false);
         cmd2(&mut ar, &self.fe_in, p, g, false);
         let p = CaramelParams::new(1, 5, b, 1024).offsets(lay.enc_in, 0, lay.special, lay.feat, 0);
         cmd(&mut ar, &self.build_rows, p, (b * 5) as u32);
         let enc_k = lay.text_qkv + rows_e * 2048;
         let enc_v = enc_k + rows_e * 256;
         for t in &self.enc {
-            block(&mut ar, t, &self.copy, &self.swiglu_p, eps_s, hs, inter_s, rows_e, lay.enc_in, lay.text_qkv, lay.text_attn, lay.text_gu,
+            block(&mut ar, self.xmx, t, &self.copy, &self.swiglu_p, eps_s, hs, inter_s, rows_e, lay.enc_in, lay.text_qkv, lay.text_attn, lay.text_gu,
                   Some((&self.rope_local, AUX_ENCPOS)), None,
                   (&self.attn_local, enc_k, enc_v, 5 * 256, 5, AUX_ENCMAX));
         }
         let (p, g) = norm(hs, rows_e, eps_s, lay.enc_in);
         cmd(&mut ar, &self.norm_enc, p, g);
-        let (p, g) = lin(hs, 2048, b, lay.enc_in, 5 * hs, lay.emb, 2048, self.bias(2), false);
+        let (p, g) = lin(self.xmx, hs, 2048, b, lay.enc_in, 5 * hs, lay.emb, 2048, self.bias(2), false);
         cmd2(&mut ar, &self.enc_to_lm, p, g, true);
         let p = CaramelParams::new(b, 2048, 0, u32::MAX as usize).offsets(lay.step_x, lay.emb, 1, 1, 0);
         cmd(&mut ar, &self.copy, p, (b * 2048 / 256) as u32);
         for (li, t) in self.base.iter().enumerate() {
-            block(&mut ar, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.step_x, lay.qkv, lay.attn_out, lay.gate_up,
+            block(&mut ar, self.xmx, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.step_x, lay.qkv, lay.attn_out, lay.gate_up,
                   Some((&self.rope_lm, AUX_LMPOS)), Some((kvw, li * per, li * per, AUX_LMSLOT, cache_stride)), (attn, li * per, li * per, cache_stride, 1, AUX_LMPOS));
         }
         let (p, g) = norm(hidden, b, eps_b, lay.step_x);
         cmd(&mut ar, &self.norm_base, p, g);
-        let (p, g) = lin(2048, 512, b, lay.step_x, 2048, lay.fsq_h, 512, self.bias(5), false);
+        let (p, g) = lin(self.xmx, 2048, 512, b, lay.step_x, 2048, lay.fsq_h, 512, self.bias(5), false);
         cmd2(&mut ar, &self.fsq_in, p, g, true);
         let (p, g) = elem_count(b * 512, lay.fsq_h);
         cmd(&mut ar, &self.fsq, p, g);
-        let (p, g) = lin(512, 2048, b, lay.fsq_h, 512, lay.lm_h, 2048, self.bias(6), false);
+        let (p, g) = lin(self.xmx, 512, 2048, b, lay.fsq_h, 512, lay.lm_h, 2048, self.bias(6), false);
         cmd2(&mut ar, &self.fsq_out, p, g, true);
         let p = CaramelParams::new(b, 2048, 0, 0).offsets(lay.lm_h, lay.emb, lay.fusion_in, 0, 0);
         cmd(&mut ar, &self.concat2rows, p, (b * 2 * 8) as u32);
-        let (p, g) = lin(4096, 2048, b, lay.fusion_in, 4096, lay.res_x, 2048, self.bias(3), false);
+        let (p, g) = lin(self.xmx, 4096, 2048, b, lay.fusion_in, 4096, lay.res_x, 2048, self.bias(3), false);
         cmd2(&mut ar, &self.fusion, p, g, true);
         for (li, t) in self.res.iter().enumerate() {
-            block(&mut ar, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.res_x, lay.qkv, lay.attn_out, lay.gate_up,
+            block(&mut ar, self.xmx, t, &self.copy, &self.swiglu_p, eps_b, hidden, inter_b, b, lay.res_x, lay.qkv, lay.attn_out, lay.gate_up,
                   None, Some((kvw, (nb + li) * per, (nb + li) * per, AUX_LMSLOT, cache_stride)), (attn, (nb + li) * per, (nb + li) * per, cache_stride, 1, AUX_LMPOS));
         }
         let (p, g) = norm(hidden, b, eps_b, lay.res_x);
@@ -1065,7 +1071,7 @@ impl CaramelVk {
     pub fn debug_seq_rows(&mut self, b: usize, step: usize) -> Result<Vec<f32>> {
         write_u32_at(&self.gpu, &self.aux, AUX_STEP, &[step as u32])?;
         let rows_f = 2 * b * 11;
-        let (p, (gx, gy)) = lin(64, 1024, 4 * b, self.lay.x, 64, self.lay.xp, 1024, self.bias(7), false);
+        let (p, (gx, gy)) = lin(self.xmx, 64, 1024, 4 * b, self.lay.x, 64, self.lay.xp, 1024, self.bias(7), false);
         self.gpu.run_items(&[dispatch2(&self.est_in, &p, gx, gy, true)], 1)?;
         let p = CaramelParams::new(b, 1024, 0, AUX_STEP).offsets(self.lay.seq, self.lay.mu, self.lay.temb, self.lay.cond, self.lay.xp);
         self.gpu.run_items(&[dispatch(&self.seq_build, &p, rows_f as u32)], 1)?;
