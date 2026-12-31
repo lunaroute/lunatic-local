@@ -3130,12 +3130,27 @@ impl Qwen4Gpu {
         let gdn_f16 = !matches!(std::env::var("QWEN4_GDN_F32").ok().as_deref(), Some("1" | "true"));
         let replay_ssm = m_cap > 1
             && !matches!(std::env::var("QWEN4_NO_REPLAY_SSM").ok().as_deref(), Some("1" | "true"));
-        // Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan): `N` user slots plus the
-        // single-sequence scratch at region/state slot 0 (per-slot prefill runs into region 0 and
-        // copies across; the c=1 path keeps region 0). History banks are off in this mode.
-        // Linux Vulkan only: the macOS `.metal` shader copies do not implement the multislot frame.
-        // One batched pass decodes at most `M = 8` rows, so `--slots N` serves `min(N, 8)` concurrent slots.
-        let n_conc_slots = if slots > 1 && !cfg!(target_os = "macos") { slots.min(8) } else { 0 };
+        // On macOS M5+, prefer `lanes` for `--slots 2..=4` when it fits (supports sampled + DFlash-2);
+        // otherwise fall back to `n_conc_slots` (`--slots 2..=8` greedy concurrent decode, M1-M5+).
+        #[cfg(target_os = "macos")]
+        let lanes = {
+            let ok = lanes > 1
+                && slots <= lanes::MAX_LANES
+                && replay_ssm
+                && gdn_f16
+                && (8..=lanes::PASS_ROWS).contains(&m_cap)
+                && !is_moe_streaming
+                && mtp_w.is_none()
+                && q6kp_lo2_u32.is_none()
+                && lanes::fits(gpu, cfg, &blocks, [&w_out_hc_down, &w_out_hc_up, &w_output], qctx);
+            if ok { lanes.min(lanes::MAX_LANES) } else { 0 }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let lanes = 0usize;
+        // Concurrent decode slots (`--slots N`, N > 1, Vulkan & macOS Metal when `lanes == 0`):
+        // `N` user slots (capped at 8) plus the single-sequence scratch at region/state slot 0.
+        // History banks are off in this mode.
+        let n_conc_slots = if slots > 1 && lanes == 0 { slots.min(8) } else { 0 };
         let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
         let base_state_slots = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
         let n_slots_state = base_state_slots.max(conc_regions);
@@ -3164,18 +3179,6 @@ impl Qwen4Gpu {
         let i_idx_raw = alloc_bytes(&mut keep, gpu, conc_regions as u64 * (n_qsa_total * 4096 * idx_hd * 2) as u64)?;
         let i_idx_pool = alloc_bytes(&mut keep, gpu, conc_regions as u64 * (n_qsa_total * max_pool * idx_hd * 2) as u64)?;
         // Rows of the pass's scratch: more where one pass serves several conversations.
-        #[cfg(target_os = "macos")]
-        let lanes = {
-            let ok = lanes > 1
-                && replay_ssm
-                && gdn_f16
-                && (8..=lanes::PASS_ROWS).contains(&m_cap)
-                && !is_moe_streaming
-                && mtp_w.is_none()
-                && q6kp_lo2_u32.is_none()
-                && lanes::fits(gpu, cfg, &blocks, [&w_out_hc_down, &w_out_hc_up, &w_output], qctx);
-            if ok { lanes.min(lanes::MAX_LANES) } else { 0 }
-        };
         #[cfg(target_os = "macos")]
         let (row_cap, qctx) = if lanes > 0 {
             (lanes::PASS_ROWS, QuantCtx { nax_rows: lanes::PASS_ROWS as u32, ..qctx })
@@ -3383,6 +3386,7 @@ impl Qwen4Gpu {
             rope_base: cfg.rope_base,
             eps,
             exact: qctx.exact,
+            multislot: n_conc_slots > 0,
         };
         // The live conversation's state and the pass's row buffers from row 0.
         let live_state = |res_hc: usize, frame: usize| StateBufs {

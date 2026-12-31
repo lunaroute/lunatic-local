@@ -70,15 +70,18 @@ pub(super) struct StateShape {
     pub eps: f32,
     /// `qctx.exact`: no kernel that rounds otherwise than M=1.
     pub exact: bool,
+    /// True when `n_conc_slots > 0`: stateful ops must use the multislot kernels, not read-only NAX verify.
+    pub multislot: bool,
 }
 
 impl StateShape {
     fn nax(&self, gpu: &Gpu, m: u32) -> bool {
-        (2..=16).contains(&m) && !self.exact && kernels::qwen4::verify_nax_ok(gpu)
+        !self.multislot && (2..=16).contains(&m) && !self.exact && kernels::qwen4::verify_nax_ok(gpu)
     }
 
     pub(super) fn fuse_conv_qk(&self, gpu: &Gpu, m: u32) -> bool {
-        !self.exact
+        !self.multislot
+            && !self.exact
             && (1..=16).contains(&m)
             && self.d_state == 128
             && self.conv_hist == 3

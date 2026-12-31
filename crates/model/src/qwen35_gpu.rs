@@ -1183,7 +1183,7 @@ impl ExpsW {
             n_blocks: nb,
             act_stride_u32: if apply_rw != 0 || m > 1 { self.k / 4 } else { 0 },
             sa_stride: if apply_rw != 0 || m > 1 { self.k / 32 } else { 0 },
-            apply_rw,
+            apply_rw: if cfg!(target_os = "macos") && k_exp != 8 { apply_rw | (k_exp << 24) } else { apply_rw },
         };
         Ok((
             push_pipe(pipes, p),
@@ -1856,14 +1856,13 @@ impl Qwen35Gpu {
         }
         let mut has_mtp = load_mtp && (inline_mtp || mtp_donor.is_some());
         let replay_ssm = cfg!(target_os = "macos");
-        // Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan; the macOS `.metal` shaders have
-        // no multislot frame): `N` user slots (capped at 8, one `M = B` pass) plus the single-sequence
-        // scratch at region/state slot 0.
+        // Concurrent decode slots (`--slots N`, N > 1, Vulkan & macOS Metal): `N` user slots
+        // (capped at 8, one `M = B` pass) plus the single-sequence scratch at region/state slot 0.
         let slots_env = std::env::var("LUNATIC_SLOTS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1);
-        let n_conc_slots = if slots_env > 1 && !cfg!(target_os = "macos") { slots_env.min(8) } else { 0 };
+        let n_conc_slots = if slots_env > 1 { slots_env.min(8) } else { 0 };
         let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
         let m_cap = if replay_ssm || n_conc_slots > 0 {
             batch_m.max(8)
