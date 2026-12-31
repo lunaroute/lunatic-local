@@ -308,30 +308,55 @@ fn batched_head_slabs_b17_greedy() -> Result<()> {
 }
 
 #[test]
-fn sampled_prefill_slot_matches_single_slot_sampled_prefill() -> Result<()> {
+fn sampled_prefill_slot_matches_independent_logits_and_serves_duplicates() -> Result<()> {
     if !have_gpu() {
+        anyhow::ensure!(std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() != Some("1"), "no CUDA GPU");
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
-    let tmp = tempfile::tempdir()?;
-    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
-    let g = gguf::Gguf::open(&shard1)?;
-    let sc_path = shard1.with_extension("qsc");
-    sidecar::build(&g, &sc_path, 4096)?;
-    let sc = sidecar::Sidecar::open(&sc_path)?;
-    let a = prompt(24, 1);
-    let mut single = open(&g, &sc, &shard2, 1024, 1)?;
-    let greedy_first = single.prefill(&a, false)?;
-    let (_, wl) = single.step_logits(0, 0).map(|(t, l)| (t, l)).unwrap_or((0, Vec::new()));
-    let _ = (greedy_first, wl);
-    let mut batch = open(&g, &sc, &shard2, 1024, 2)?;
-    let got = batch.prefill_slot_sampled(0, &a, &cfg(0.6), 11)?;
-    let greedy = batch.prefill_slot(1, &a)?;
-    let _ = greedy;
-    // Seeded sampling is reproducible: the same seed into the reset slot gives the same token.
-    batch.reset_seq_slot(1)?;
-    let again = batch.prefill_slot_sampled(1, &a, &cfg(0.6), 11)?;
-    assert_eq!(got, again, "same seed must draw the same token");
+    for head in [None, Some(quant::Canonical::Q6K), Some(quant::Canonical::Q8)] {
+        let tmp = tempfile::tempdir()?;
+        let (shard1, shard2) = common::build_toy_qwen4_with_head(tmp.path(), false, head)?;
+        let g = gguf::Gguf::open(&shard1)?;
+        let sc_path = shard1.with_extension("qsc");
+        sidecar::build(&g, &sc_path, 4096)?;
+        let sc = sidecar::Sidecar::open(&sc_path)?;
+        let mut batch = open(&g, &sc, &shard2, 1024, 4)?;
+        assert_eq!(batch.screened_lm_head(), head, "unexpected LM head fallback");
+
+        let a = prompt(37, 1); // Five rows in the final chunk.
+        // The wider synthetic heads have larger weights. Keep multiple tokens in the draw.
+        let sample = cfg(if head.is_some() { 32.0 } else { 0.6 });
+        let got = batch.prefill_ragged_slots(&[
+            (0, &a, Some((sample, 11))),
+            (1, &a, None),
+            (2, &a, Some((sample, 23))),
+        ])?;
+        let actual = batch.read_rows_logits(1)?;
+        // Independent greedy prefill and full projection, with the same per-row seed convention.
+        let logits = batch.prefill_slot_local_logits(3, &a)?;
+        assert!(logits.iter().all(|x| x.is_finite()), "{head:?}: invalid reference logits");
+        assert!(actual[0] == logits, "{head:?}: sampled prefill logits differ from full projection");
+        assert_eq!(got[0], batch.sample_rows_f32_doc_hidden(&logits, &sample, 11)?);
+        assert_eq!(got[2], batch.sample_rows_f32_doc_hidden(&logits, &sample, 23)?);
+        batch.reset_seq_slot(3)?;
+        assert_eq!(got[1], batch.prefill_slot(3, &a)?);
+
+        // Feed the same token to the sampled lead, both clones and the independent slot.
+        let next = batch.step_batched_slots(&[0, 1, 2, 3], &[got[0]; 4], &[a.len(); 4], &[Some((sample, 42)); 4])?;
+        let rows = batch.read_rows_logits(4)?;
+        for i in 0..3 {
+            assert_eq!(next[i], next[3], "{head:?}: decode token in slot {i}");
+            assert!(rows[i] == rows[3], "{head:?}: decode logits in slot {i}");
+        }
+
+        // An explicit zero-temperature lead still uses greedy screening. Its duplicate
+        // must be sampled from full logits, with the same result as the original lead.
+        batch.reset_seq_slot(0)?;
+        batch.reset_seq_slot(1)?;
+        let again = batch.prefill_ragged_slots(&[(0, &a, Some((cfg(0.0), 0))), (1, &a, Some((sample, 11)))])?;
+        assert_eq!(again, [got[1], got[0]], "{head:?}: greedy lead with sampled duplicate");
+    }
     Ok(())
 }
 

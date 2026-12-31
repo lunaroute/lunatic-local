@@ -210,11 +210,23 @@ pub fn build_toy_qwen4(dir: &Path) -> Result<(std::path::PathBuf, std::path::Pat
 }
 
 pub fn build_toy_qwen4_parameterized(dir: &Path, tp4_shapes: bool) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-    let n_embd = 64usize;
+    build_toy_qwen4_with_head(dir, tp4_shapes, None)
+}
+
+/// Widen only the screened fixtures to the production Q6KP/Q8P loader thresholds.
+pub fn build_toy_qwen4_with_head(
+    dir: &Path,
+    tp4_shapes: bool,
+    screened_head: Option<Canonical>,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let (n_embd, vocab) = if screened_head.is_some() {
+        (256usize, 16384usize)
+    } else {
+        (64, if tp4_shapes { 128 } else { 96 })
+    };
     let hc = 4usize;
-    let hc_dim = hc * n_embd; // 256
+    let hc_dim = hc * n_embd;
     let lr = 32usize;
-    let vocab = if tp4_shapes { 128usize } else { 96usize };
     let n_trunk = 3usize;
     let block_count = 4usize; // 3 trunk + 1 MTP
     let nk = if tp4_shapes { 4usize } else { 2usize };
@@ -327,7 +339,18 @@ pub fn build_toy_qwen4_parameterized(dir: &Path, tp4_shapes: bool) -> Result<(st
     add_f32!("output_hc_norm.weight".into(), vec![hc_dim as u64], 0.2, 1.0);
     add_q8!("output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64], 0.08);
     add_q8!("output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64], 0.08);
-    add_q8!("output.weight".into(), vec![n_embd as u64, vocab as u64], if tp4_shapes { 0.45 } else { 0.15 });
+    let output_dims = vec![n_embd as u64, vocab as u64];
+    if let Some(c) = screened_head {
+        seed += 1;
+        tensors.push(TensorDef {
+            name: "output.weight".into(),
+            dims: output_dims,
+            ty: ggml_type_id(c),
+            bytes: realistic_quant_blocks(c, n_embd * vocab / c.block_elems() as usize, seed),
+        });
+    } else {
+        add_q8!("output.weight".into(), output_dims, if tp4_shapes { 0.45 } else { 0.15 });
+    }
 
     for il in 0..block_count {
         let p = |s: &str| format!("blk.{il}.{s}");
