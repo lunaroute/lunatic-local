@@ -1532,3 +1532,246 @@ fn glimmer_q4k_eval_logits_batch_real_bench() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glimmer_cuda_kv_snapshot_round_trip() -> Result<()> {
+    let dev = match Device::get(0) {
+        Ok(d) => d,
+        Err(_) => return Ok(()),
+    };
+    let dir = std::env::temp_dir().join(format!("lunatic_glimmer_kv_snap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let gguf_path = dir.join("toy_glimmer.gguf");
+    let qsc_path = dir.join("toy_glimmer.qsc");
+
+    let n_layer = 2usize;
+    let h = 256usize;
+    let n_ff = 512usize;
+    let n_head = 4usize;
+    let n_kv = 2usize;
+    let hd = 128usize;
+    let vocab = 256usize;
+    let mut kv = Vec::new();
+    let mut n_kv_cnt = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv_cnt += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "muse-glimmer"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Glimmer-Snap"));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.block_count", n_layer as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.embedding_length", h as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.head_count", n_head as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.head_count_kv", n_kv as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.rope.freq_base_swa", 500000.0));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.logit_scale", 0.25));
+    kv!(put_kv_f32(&mut kv, "muse-glimmer.final_logit_softcapping", 20.0));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.attention.sliding_window", 16));
+    kv!(put_kv_bool_arr(&mut kv, "muse-glimmer.attention.sliding_window_pattern", &[true, false]));
+    kv!(put_kv_u32(&mut kv, "muse-glimmer.context_length", 1024));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.bos_token_id", 1));
+    kv!(put_kv_u32(&mut kv, "tokenizer.ggml.eos_token_id", 2));
+
+    let mut tensors = Vec::new();
+    let push_t = |tensors: &mut Vec<TensorDef>, name: &str, dims: Vec<u64>, seed: u64, scale: f32| {
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        if dims.len() == 2 && (dims[0] as usize) % 256 == 0 {
+            let n_blocks = ne / 256;
+            let mut bytes = Vec::with_capacity(n_blocks * 144);
+            for blk in 0..n_blocks {
+                bytes.extend_from_slice(&q4k_block_bytes(seed.wrapping_mul(131).wrapping_add(blk as u64)));
+            }
+            tensors.push(TensorDef { name: name.into(), dims, ty: 12, bytes });
+        } else {
+            let vals = gen_f32(ne, seed, scale);
+            let mut bytes = Vec::with_capacity(ne * 4);
+            for v in vals { bytes.extend_from_slice(&v.to_le_bytes()); }
+            tensors.push(TensorDef { name: name.into(), dims, ty: 0, bytes });
+        }
+    };
+    let qd = (n_head * hd) as u64;
+    let kvd = (n_kv * hd) as u64;
+    push_t(&mut tensors, "token_embd.weight", vec![h as u64, vocab as u64], 11, 0.5);
+    push_t(&mut tensors, "output.weight", vec![h as u64, vocab as u64], 12, 0.1);
+    push_t(&mut tensors, "output_norm.weight", vec![h as u64], 13, 1.0);
+    for l in 0..n_layer {
+        let s = 100 + l as u64 * 40;
+        push_t(&mut tensors, &format!("blk.{l}.attn_q.weight"), vec![h as u64, qd], s + 1, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_k.weight"), vec![h as u64, kvd], s + 2, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_v.weight"), vec![h as u64, kvd], s + 3, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_gate.weight"), vec![h as u64, qd], s + 4, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_output.weight"), vec![qd, h as u64], s + 5, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_gate.weight"), vec![h as u64, n_ff as u64], s + 6, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_up.weight"), vec![h as u64, n_ff as u64], s + 7, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_down.weight"), vec![n_ff as u64, h as u64], s + 8, 0.05);
+        push_t(&mut tensors, &format!("blk.{l}.attn_norm.weight"), vec![h as u64], s + 9, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.post_attention_norm.weight"), vec![h as u64], s + 10, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.ffn_norm.weight"), vec![h as u64], s + 11, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.post_ffw_norm.weight"), vec![h as u64], s + 12, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.attn_q_norm.weight"), vec![hd as u64], s + 13, 1.0);
+        push_t(&mut tensors, &format!("blk.{l}.attn_k_norm.weight"), vec![hd as u64], s + 14, 1.0);
+    }
+    write_gguf(&gguf_path, &kv, n_kv_cnt, &tensors)?;
+    let g = Arc::new(Gguf::open(&gguf_path)?);
+    sidecar::build(&g, &qsc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&qsc_path)?;
+
+    let turn1: Vec<u32> = (0..24u32).map(|i| 1 + (i * 7) % 240).collect();
+    let turn2_suffix: Vec<u32> = (0..6u32).map(|i| 10 + (i * 11) % 230).collect();
+
+    // ---- 1. GlimmerQ4kCuda ----
+    {
+        let snap_path = dir.join("q4k.kv");
+        let mut r1 = GlimmerQ4kCuda::open(dev.clone(), g.clone(), &sc, 256, 32, None)?;
+        r1.set_kv_snapshot_path(Some(snap_path.clone()))?;
+        let mut t1_out = Vec::new();
+        r1.generate_stream(&turn1, 8, None, &mut |t| { t1_out.push(t); true })?;
+        let saved_hist = r1.tok_hist().to_vec();
+        assert!(r1.save_kv_snapshot()?);
+
+        let mut turn2_prompt = saved_hist.clone();
+        turn2_prompt.extend_from_slice(&turn2_suffix);
+        let mut ref_out = Vec::new();
+        let hit1 = r1.restore_prefix_or_reset(&turn2_prompt)?;
+        assert_eq!(hit1, saved_hist.len());
+        r1.generate_stream(&turn2_prompt[hit1..], 10, None, &mut |t| { ref_out.push(t); true })?;
+
+        let mut r2 = GlimmerQ4kCuda::open(dev.clone(), g.clone(), &sc, 256, 32, None)?;
+        r2.set_kv_snapshot_path(Some(snap_path.clone()))?;
+        assert!(r2.restore_kv_snapshot()?);
+        assert_eq!(r2.tok_hist(), saved_hist.as_slice());
+
+        let mut got_out = Vec::new();
+        let hit2 = r2.restore_prefix_or_reset(&turn2_prompt)?;
+        assert_eq!(hit2, saved_hist.len());
+        r2.generate_stream(&turn2_prompt[hit2..], 10, None, &mut |t| { got_out.push(t); true })?;
+        assert_eq!(r2.last_prefix_hit, saved_hist.len());
+        assert_eq!(got_out, ref_out, "GlimmerQ4kCuda restored Turn-2 output must be bit-exact");
+
+        // Mismatched ctx -> ignored cleanly.
+        let mut r_bad = GlimmerQ4kCuda::open(dev.clone(), g.clone(), &sc, 512, 32, None)?;
+        r_bad.set_kv_snapshot_path(Some(snap_path.clone()))?;
+        assert!(!r_bad.restore_kv_snapshot()?);
+        assert!(r_bad.tok_hist().is_empty());
+
+        // Truncated/corrupt -> ignored cleanly.
+        std::fs::write(&snap_path, b"QKC1short")?;
+        assert!(!r2.restore_kv_snapshot()?);
+        assert!(r2.tok_hist().is_empty());
+    }
+
+    // ---- 2. GlimmerCuda (general engine) ----
+    {
+        let snap_path = dir.join("gen.kv");
+        let mut r1 = cuda::GlimmerCuda::open_default(&g, &sc, 256, 32, false, None, 0, Some(0))?;
+        r1.set_kv_snapshot_path(Some(snap_path.clone()))?;
+        let mut t1_out = Vec::new();
+        r1.generate_stream(&turn1, 8, None, &mut |t| { t1_out.push(t); true })?;
+        let saved_hist = r1.tok_hist().to_vec();
+        assert!(r1.save_kv_snapshot()?);
+
+        let mut turn2_prompt = saved_hist.clone();
+        turn2_prompt.extend_from_slice(&turn2_suffix);
+        let mut ref_out = Vec::new();
+        r1.generate_stream(&turn2_prompt, 10, None, &mut |t| { ref_out.push(t); true })?;
+
+        let mut r2 = cuda::GlimmerCuda::open_default(&g, &sc, 256, 32, false, None, 0, Some(0))?;
+        r2.set_kv_snapshot_path(Some(snap_path.clone()))?;
+        assert!(r2.restore_kv_snapshot()?);
+        assert_eq!(r2.tok_hist(), saved_hist.as_slice());
+
+        let mut got_out = Vec::new();
+        r2.generate_stream(&turn2_prompt, 10, None, &mut |t| { got_out.push(t); true })?;
+        assert_eq!(r2.last_prefix_hit(), saved_hist.len());
+        assert_eq!(got_out, ref_out, "GlimmerCuda restored Turn-2 output must be bit-exact");
+
+        // Mismatched ctx -> ignored cleanly.
+        let mut r_bad = cuda::GlimmerCuda::open_default(&g, &sc, 512, 32, false, None, 0, Some(0))?;
+        r_bad.set_kv_snapshot_path(Some(snap_path.clone()))?;
+        assert!(!r_bad.restore_kv_snapshot()?);
+        assert!(r_bad.tok_hist().is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("GlimmerQ4kCuda & GlimmerCuda KV snapshot round-trip PASSED!");
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn glimmer_real_kv_snapshot_bench() -> Result<()> {
+    let model_path = std::env::var("GLIMMER_TEST_GGUF")
+        .unwrap_or_else(|_| "/home/eran/work/models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".into());
+    let draft_path = std::env::var("GLIMMER_TEST_DRAFT")
+        .unwrap_or_else(|_| "/home/eran/work/models/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".into());
+    let dev_idx: usize = std::env::var("GLIMMER_TEST_DEV").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let dev = Device::get(dev_idx)?;
+    let g = Arc::new(Gguf::open(Path::new(&model_path))?);
+    let sc_path = Path::new(&model_path).with_extension("qsc");
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let snap_path = std::path::PathBuf::from("/dev/shm/glimmer_bench_test.kv");
+    let _ = std::fs::remove_file(&snap_path);
+
+    let turn1: Vec<u32> = (0..2048u32).map(|i| 100 + (i * 37) % 30_000).collect();
+    let turn2_suffix: Vec<u32> = (0..16u32).map(|i| 500 + (i * 19) % 20_000).collect();
+
+    let mut r1 = GlimmerQ4kCuda::open(
+        dev.clone(),
+        g.clone(),
+        &sc,
+        8192,
+        512,
+        Some(Path::new(&draft_path)),
+    )?;
+    r1.set_kv_snapshot_path(Some(snap_path.clone()))?;
+    let mut t1_out = Vec::new();
+    let t_cold = std::time::Instant::now();
+    r1.generate_stream_dflash(&turn1, 32, &mut |t| { t1_out.push(t); true })?;
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
+    let saved_hist = r1.tok_hist().to_vec();
+    let t_save = std::time::Instant::now();
+    assert!(r1.save_kv_snapshot()?);
+    let save_ms = t_save.elapsed().as_secs_f64() * 1e3;
+    let file_mib = std::fs::metadata(&snap_path)?.len() as f64 / 1_048_576.0;
+
+    let mut turn2_prompt = saved_hist.clone();
+    turn2_prompt.extend_from_slice(&turn2_suffix);
+    let mut ref_out = Vec::new();
+    let hit1 = r1.restore_prefix_or_reset(&turn2_prompt)?;
+    assert_eq!(hit1, saved_hist.len());
+    r1.generate_stream_dflash(&turn2_prompt[hit1..], 32, &mut |t| { ref_out.push(t); true })?;
+    drop(r1);
+
+    let mut r2 = GlimmerQ4kCuda::open(
+        dev,
+        g.clone(),
+        &sc,
+        8192,
+        512,
+        Some(Path::new(&draft_path)),
+    )?;
+    r2.set_kv_snapshot_path(Some(snap_path.clone()))?;
+    let t_rest = std::time::Instant::now();
+    assert!(r2.restore_kv_snapshot()?);
+    let rest_ms = t_rest.elapsed().as_secs_f64() * 1e3;
+
+    let mut got_out = Vec::new();
+    let t_warm = std::time::Instant::now();
+    let hit2 = r2.restore_prefix_or_reset(&turn2_prompt)?;
+    assert_eq!(hit2, saved_hist.len());
+    r2.generate_stream_dflash(&turn2_prompt[hit2..], 32, &mut |t| { got_out.push(t); true })?;
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1e3;
+    let exact = got_out.iter().zip(&ref_out).filter(|(a, b)| a == b).count();
+    let _ = std::fs::remove_file(&snap_path);
+    eprintln!(
+        "REAL Glimmer 30B Q4_K + DFlash-2 KV snapshot (2048+32 tok, {file_mib:.1} MiB): save={save_ms:.1} ms, restore={rest_ms:.1} ms, cold_turn1={cold_ms:.1} ms, restored_turn2={warm_ms:.1} ms, hit={}/{}, exact={exact}/{}",
+        r2.last_prefix_hit,
+        saved_hist.len(),
+        ref_out.len()
+    );
+    assert_eq!(r2.last_prefix_hit, saved_hist.len());
+    assert_eq!(got_out, ref_out, "real 30B + DFlash-2 restored Turn-2 output must be bit-exact");
+    Ok(())
+}

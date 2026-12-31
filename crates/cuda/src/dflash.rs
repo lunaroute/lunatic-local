@@ -2118,6 +2118,69 @@ impl DFlashCuda {
     /// Uses device-to-device async copies (`~0.4 ms`) whenever `>= 512 MiB` headroom remains,
     /// avoiding ~250 ms pageable D2H stalls on unified memory (GB10) and discrete GPUs; falls
     /// back to host `Vec<u8>` on VRAM-tight cards.
+    /// Serialize `[0..min(pos, ring_cap))` of every DFlash layer's K/V ring to host bytes (`serve --kv-snapshot`).
+    pub fn export_kv_bytes(&self, stream: &Stream, pos: usize) -> Result<Vec<u8>> {
+        let row_bytes = self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        let total: usize = self
+            .layers
+            .iter()
+            .map(|lyr| pos.min(lyr.ring_cap) * row_bytes * 2)
+            .sum();
+        let mut out = vec![0u8; total];
+        let mut off = 0usize;
+        for lyr in &self.layers {
+            let bytes = pos.min(lyr.ring_cap) * row_bytes;
+            if bytes > 0 {
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(out[off..].as_mut_ptr(), lyr.k_ring.ptr(), bytes, stream)?;
+                    crate::runtime::copy_dtoh_raw_async(
+                        out[off + bytes..].as_mut_ptr(),
+                        lyr.v_ring.ptr(),
+                        bytes,
+                        stream,
+                    )?;
+                }
+                off += bytes * 2;
+            }
+        }
+        stream.synchronize()?;
+        Ok(out)
+    }
+
+    /// Restore serialized DFlash K/V ring bytes produced by [`Self::export_kv_bytes`].
+    pub fn import_kv_bytes(&mut self, stream: &Stream, pos: usize, data: &[u8]) -> Result<()> {
+        let row_bytes = self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        let expected: usize = self
+            .layers
+            .iter()
+            .map(|lyr| pos.min(lyr.ring_cap) * row_bytes * 2)
+            .sum();
+        ensure!(
+            data.len() == expected,
+            "DFlash KV snapshot size mismatch ({} vs expected {expected})",
+            data.len()
+        );
+        let mut off = 0usize;
+        for lyr in &self.layers {
+            let bytes = pos.min(lyr.ring_cap) * row_bytes;
+            if bytes > 0 {
+                unsafe {
+                    crate::runtime::copy_htod_raw_async(lyr.k_ring.ptr(), data[off..].as_ptr(), bytes, stream)?;
+                    crate::runtime::copy_htod_raw_async(
+                        lyr.v_ring.ptr(),
+                        data[off + bytes..].as_ptr(),
+                        bytes,
+                        stream,
+                    )?;
+                }
+                off += bytes * 2;
+            }
+        }
+        stream.synchronize()?;
+        self.committed_len = pos;
+        Ok(())
+    }
+
     pub fn snapshot_kv(&self, stream: &Stream, pos: usize) -> Result<DFlashKvSnapshot> {
         let row_bytes = self.cfg.n_head_kv * self.cfg.head_dim * 2;
         let total_bytes: usize = self

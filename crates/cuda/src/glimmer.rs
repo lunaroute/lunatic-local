@@ -1627,6 +1627,8 @@ pub struct GlimmerCuda {
     lm_head_argmax_fused: AtomicBool,
     vram_baseline_free: usize,
     uma_allocated_bytes: usize,
+    model_path: std::path::PathBuf,
+    kv_snapshot: Option<(std::path::PathBuf, [u64; 3])>,
     last_batch_tree: bool,
     last_batch_compacted: usize,
     mslot: Option<GlimmerMultiSlotPool>,
@@ -2405,6 +2407,8 @@ impl GlimmerCuda {
             lm_head_argmax_fused: AtomicBool::new(false),
             vram_baseline_free: free_before,
             uma_allocated_bytes,
+            model_path: g.path.clone(),
+            kv_snapshot: crate::kv_snapshot::env_path(&g.path),
             last_batch_tree: false,
             last_batch_compacted: 0,
             mslot,
@@ -2442,6 +2446,178 @@ impl GlimmerCuda {
         } else {
             v0
         }
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.tok_hist
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<std::path::PathBuf>) -> Result<()> {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(&self.model_path)));
+        Ok(())
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        let nkv = self.local().nkv(&self.cfg);
+        let glob_head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
+        let glob_tok_bytes = 2 * nkv * glob_head_u32 * 4;
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::Glimmer,
+            ident,
+            ctx_cap: self.ctx_cap,
+            kv_q8: self.glob_kv_q8,
+            n_layers: self.cfg.n_swa_layers() + self.cfg.n_global_layers(),
+            kv_tok_bytes: glob_tok_bytes,
+            mtp: false,
+        }
+    }
+
+    /// `serve --kv-snapshot`: dump the live `TP = 1` SWA + Global KV `[0..len)` atomically.
+    pub fn save_kv_snapshot(&self) -> Result<bool> {
+        if self.tp.is_some() {
+            return Ok(false);
+        }
+        let Some((ref path, ident)) = self.kv_snapshot else {
+            return Ok(false);
+        };
+        let len = self.tok_hist.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.ctx.bind()?;
+        self.stream.synchronize()?;
+
+        let nkv = self.local().nkv(&self.cfg);
+        let glob_head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
+        let glob_tok_bytes = 2 * nkv * glob_head_u32 * 4;
+        let glob_row_bytes = len * glob_tok_bytes;
+        let glob_layer_stride = self.ctx_cap * glob_tok_bytes;
+        let n_glob = self.cfg.n_global_layers();
+
+        let mut w = crate::kv_snapshot::Writer::new(&self.kv_snapshot_header(ident));
+        w.usize(self.swa_ring_len);
+        w.usize(len);
+        w.tokens(&self.tok_hist);
+        for &d in &self.tok_mm_digests {
+            w.u64(d);
+        }
+        if self.swa_kv_bytes > 0 {
+            let mut buf = vec![0u8; self.swa_kv_bytes];
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), self.d_kv_swa.ptr(), self.swa_kv_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            w.bytes(&buf);
+        }
+        if glob_row_bytes > 0 {
+            let mut buf = vec![0u8; glob_row_bytes];
+            for gl in 0..n_glob {
+                let src = self.d_kv_glob.ptr() + (gl * glob_layer_stride) as u64;
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, glob_row_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+        }
+        let raw = w.finish();
+        crate::kv_snapshot::write_atomic(path, &raw)?;
+        eprintln!(
+            "Glimmer: saved kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            raw.len() as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(true)
+    }
+
+    /// `serve --kv-snapshot`: restore a matching snapshot at startup; mismatches start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        if self.tp.is_some() {
+            return Ok(false);
+        }
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Glimmer: kv snapshot {} unreadable: {e}", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match self.apply_kv_snapshot(&bytes, ident) {
+            Ok(len) => {
+                eprintln!(
+                    "Glimmer: restored kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Glimmer: kv snapshot {} ignored: {e}", path.display());
+                let _ = self.reset();
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], ident: [u64; 3]) -> Result<usize> {
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        self.kv_snapshot_header(ident).check(r.header())?;
+
+        let swa_ring = r.usize()?;
+        ensure!(swa_ring == self.swa_ring_len, "written for a different SWA ring ({swa_ring} != {})", self.swa_ring_len);
+        let len = r.usize()?;
+        ensure!(len > 0 && len <= self.ctx_cap, "invalid snapshot length {len}");
+        let tok_hist = r.tokens(len)?;
+        let mut mm_digests = Vec::with_capacity(len);
+        for _ in 0..len {
+            mm_digests.push(r.u64()?);
+        }
+
+        let nkv = self.local().nkv(&self.cfg);
+        let glob_head_u32 = if self.glob_kv_q8 { 34usize } else { 64usize };
+        let glob_tok_bytes = 2 * nkv * glob_head_u32 * 4;
+        let glob_row_bytes = len * glob_tok_bytes;
+        let glob_layer_stride = self.ctx_cap * glob_tok_bytes;
+        let n_glob = self.cfg.n_global_layers();
+
+        self.ctx.bind()?;
+        if self.swa_kv_bytes > 0 {
+            let s = r.bytes(self.swa_kv_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(self.d_kv_swa.ptr(), s.as_ptr(), self.swa_kv_bytes, &self.stream)?;
+            }
+        }
+        for gl in 0..n_glob {
+            let dst = self.d_kv_glob.ptr() + (gl * glob_layer_stride) as u64;
+            let s = r.bytes(glob_row_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(dst, s.as_ptr(), glob_row_bytes, &self.stream)?;
+            }
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+
+        self.invalidate_mxfp8_shadow();
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.reset(&self.stream)?;
+            self.stream.synchronize()?;
+        }
+        self.stashed_chat_glob = None;
+        self.tok_hist = tok_hist.clone();
+        self.tok_mm_digests = mm_digests.clone();
+        self.gpu_kv_tokens = tok_hist;
+        self.gpu_kv_mm_digests = mm_digests;
+        self.last_prefix_hit = 0;
+        let _ = self.save_prefix_ckpt_with_policy(false, 1);
+        Ok(len)
     }
 
     pub fn pos(&self) -> usize {
