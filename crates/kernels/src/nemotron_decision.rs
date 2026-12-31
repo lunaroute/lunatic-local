@@ -11,6 +11,9 @@ pub const ND_OP_RES_ADD_RMSNORM_F16: u32 = 1;
 pub const ND_OP_ROPE_QK_F16: u32 = 2;
 pub const ND_OP_SWIGLU_F16: u32 = 3;
 pub const ND_OP_GATHER_NORM_F16: u32 = 4;
+pub const ND_OP_Q35_Q_NORM_MROPE_F16: u32 = 5;
+pub const ND_OP_Q35_KV_NORM_MROPE_F16: u32 = 6;
+pub const ND_OP_Q35_ATTN_GATE_F16: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -41,7 +44,15 @@ pub struct PcNdAttn {
 }
 
 pub fn attn_br() -> u32 {
-    if cfg!(target_os = "macos") { 32 } else { 16 }
+    attn_br_for_hd(128)
+}
+
+pub fn attn_br_for_hd(head_dim: u32) -> u32 {
+    if cfg!(target_os = "macos") {
+        if head_dim > 128 { 16 } else { 32 }
+    } else {
+        16
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -73,9 +84,13 @@ pub fn pipe_nd_attn(
     out_f16: &Buf,
     seg_table: &Buf,
 ) -> Result<Pipe> {
+    let br = attn_br_for_hd(head_dim);
+    let specs_mac = [(0, head_dim), (1, br)];
+    let specs_vk = [(0, head_dim)];
+    let specs: &[(u32, u32)] = if cfg!(target_os = "macos") { &specs_mac } else { &specs_vk };
     if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
-        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, &[(0, head_dim)], 32)
+        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs, 32)
     } else {
-        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, &[(0, head_dim)])
+        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs)
     }
 }

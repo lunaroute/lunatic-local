@@ -492,3 +492,228 @@ fn pplx_decider_cpu_separate_order_invariance_and_isolated_q1_equivalence() -> R
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn pplx_decider_nd_attn_hd256_matches_cpu() -> Result<()> {
+    use half::f16;
+    use kernels::nemotron_decision::{attn_br_for_hd, pipe_nd_attn, PcNdAttn};
+    use model::nemotron_decision::DecisionSegment;
+    use vk::{Gpu, Item};
+
+    let gpu = Gpu::new()?;
+    let n_tok = 41usize;
+    let n_head = 4usize;
+    let n_kv = 2usize;
+    let hd = 256usize;
+    let scale = (hd as f32).sqrt().recip();
+
+    let q_f32 = gen_f32_vec(n_tok * n_head * hd, 101, 0.0, 0.6);
+    let k_f32 = gen_f32_vec(n_tok * n_kv * hd, 202, 0.0, 0.6);
+    let v_f32 = gen_f32_vec(n_tok * n_kv * hd, 303, 0.0, 0.6);
+    let to_f16_u32 = |src: &[f32]| -> Vec<u32> {
+        src.chunks_exact(2)
+            .map(|c| {
+                let a = f16::from_f32(c[0]).to_bits() as u32;
+                let b = f16::from_f32(c[1]).to_bits() as u32;
+                a | (b << 16)
+            })
+            .collect()
+    };
+    let q_u32 = to_f16_u32(&q_f32);
+    let k_u32 = to_f16_u32(&k_f32);
+    let v_u32 = to_f16_u32(&v_f32);
+
+    let segs = vec![
+        DecisionSegment::new(0, 19, 0, 41, 0, 0),
+        DecisionSegment::new(19, 30, 0, 19, 19, 30),
+        DecisionSegment::new(30, 41, 0, 19, 30, 41),
+    ];
+
+    let b_q = gpu.alloc((q_u32.len() * 4) as u64)?;
+    let b_k = gpu.alloc((k_u32.len() * 4) as u64)?;
+    let b_v = gpu.alloc((v_u32.len() * 4) as u64)?;
+    let b_o = gpu.alloc((q_u32.len() * 4) as u64)?;
+    let b_s = gpu.alloc((segs.len() * 32) as u64)?;
+    gpu.write_buf(&b_q, bytemuck::cast_slice(&q_u32))?;
+    gpu.write_buf(&b_k, bytemuck::cast_slice(&k_u32))?;
+    gpu.write_buf(&b_v, bytemuck::cast_slice(&v_u32))?;
+    gpu.write_buf(&b_s, bytemuck::cast_slice(&segs))?;
+
+    let pipe = pipe_nd_attn(&gpu, hd as u32, &b_q, &b_k, &b_v, &b_o, &b_s)?;
+    let br = attn_br_for_hd(hd as u32);
+    let max_seg_q = segs.iter().map(|s| s.q_end - s.q_start).max().unwrap_or(1);
+    let pc = PcNdAttn {
+        n_head: n_head as u32,
+        n_kv: n_kv as u32,
+        n_segs: segs.len() as u32,
+        pad: 0,
+        scale,
+    };
+    let pc_bytes = bytemuck::bytes_of(&pc).to_vec();
+    gpu.run_items(&[Item::Dispatch3(&pipe, &pc_bytes, max_seg_q.div_ceil(br), n_head as u32, segs.len() as u32, true)], 1)?;
+
+    let mut out_raw = vec![0u8; q_u32.len() * 4];
+    gpu.read_buf(&b_o, &mut out_raw)?;
+    let out_u32: &[u32] = bytemuck::cast_slice(&out_raw);
+    let mut gpu_out = vec![0.0f32; n_tok * n_head * hd];
+    for (i, &w) in out_u32.iter().enumerate() {
+        gpu_out[i * 2] = f16::from_bits((w & 0xFFFF) as u16).to_f32();
+        gpu_out[i * 2 + 1] = f16::from_bits((w >> 16) as u16).to_f32();
+    }
+
+    let gqa = n_head / n_kv;
+    let mut max_err = 0.0f32;
+    for seg in &segs {
+        let spans = [(seg.k0_start as usize, seg.k0_end as usize), (seg.k1_start as usize, seg.k1_end as usize)];
+        for qi in seg.q_start as usize..seg.q_end as usize {
+            for hi in 0..n_head {
+                let kh = hi / gqa;
+                let qv = &q_f32[(qi * n_head + hi) * hd..(qi * n_head + hi + 1) * hd];
+                let mut mx = f64::NEG_INFINITY;
+                let mut scores = Vec::new();
+                for &(ks, ke) in &spans {
+                    for ki in ks..ke {
+                        let kv = &k_f32[(ki * n_kv + kh) * hd..(ki * n_kv + kh + 1) * hd];
+                        let d: f64 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a as f64 * b as f64).sum();
+                        let s = d * scale as f64;
+                        mx = mx.max(s);
+                        scores.push((ki, s));
+                    }
+                }
+                let mut denom = 0.0f64;
+                let mut acc = vec![0.0f64; hd];
+                for &(ki, s) in &scores {
+                    let p = (s - mx).exp();
+                    denom += p;
+                    let vv = &v_f32[(ki * n_kv + kh) * hd..(ki * n_kv + kh + 1) * hd];
+                    for j in 0..hd {
+                        acc[j] += p * vv[j] as f64;
+                    }
+                }
+                for j in 0..hd {
+                    let cpu_v = (acc[j] / denom) as f32;
+                    let g_v = gpu_out[(qi * n_head + hi) * hd + j];
+                    max_err = max_err.max((cpu_v - g_v).abs());
+                }
+            }
+        }
+    }
+    assert!(max_err < 5e-3, "HD=256 bidirectional attention max_err={max_err}");
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn pplx_decider_q35_mrope_and_gate_ops_match_cpu() -> Result<()> {
+    use half::f16;
+    use kernels::nemotron_decision::{
+        nd_op_push, pipe_nd_op, ND_OP_Q35_ATTN_GATE_F16, ND_OP_Q35_KV_NORM_MROPE_F16,
+        ND_OP_Q35_Q_NORM_MROPE_F16,
+    };
+    use model::pplx_decider::apply_partial_imrope_cpu;
+    use vk::{Gpu, Item};
+
+    let gpu = Gpu::new()?;
+    let n_tok = 5usize;
+    let n_head = 4usize;
+    let n_kv = 2usize;
+    let hd = 256usize;
+    let rope_dims = 64usize;
+    let sections = [11i32, 11, 10, 0];
+    let packed_sec = 11u32 | (11u32 << 8) | (10u32 << 16);
+    let eps = 1e-6f32;
+    let base = 10_000_000.0f32;
+
+    let q_full = gen_f32_vec(n_tok * n_head * 2 * hd, 11, 0.0, 1.0);
+    let k_in = gen_f32_vec(n_tok * n_kv * hd, 22, 0.0, 1.0);
+    let v_in = gen_f32_vec(n_tok * n_kv * hd, 33, 0.0, 1.0);
+    let q_norm = gen_f32_vec(hd, 44, 1.0, 0.3);
+    let k_norm = gen_f32_vec(hd, 55, 1.0, 0.3);
+    let mrope: Vec<u32> = vec![0, 0, 0, 1, 2, 3, 1, 4, 2, 5, 5, 5, 6, 6, 6];
+
+    let b_qf = gpu.alloc((q_full.len() * 4) as u64)?;
+    let b_ki = gpu.alloc((k_in.len() * 4) as u64)?;
+    let b_vi = gpu.alloc((v_in.len() * 4) as u64)?;
+    let b_qn = gpu.alloc((hd * 4) as u64)?;
+    let b_kn = gpu.alloc((hd * 4) as u64)?;
+    let b_mr = gpu.alloc((mrope.len() * 4) as u64)?;
+    let b_q16 = gpu.alloc((n_tok * n_head * hd * 2) as u64)?;
+    let b_g16 = gpu.alloc((n_tok * n_head * hd * 2) as u64)?;
+    let b_k16 = gpu.alloc((n_tok * n_kv * hd * 2) as u64)?;
+    let b_v16 = gpu.alloc((n_tok * n_kv * hd * 2) as u64)?;
+    let b_out16 = gpu.alloc((n_tok * n_head * hd * 2) as u64)?;
+    let b_dum = gpu.alloc(16)?;
+
+    gpu.write_buf(&b_qf, bytemuck::cast_slice(&q_full))?;
+    gpu.write_buf(&b_ki, bytemuck::cast_slice(&k_in))?;
+    gpu.write_buf(&b_vi, bytemuck::cast_slice(&v_in))?;
+    gpu.write_buf(&b_qn, bytemuck::cast_slice(&q_norm))?;
+    gpu.write_buf(&b_kn, bytemuck::cast_slice(&k_norm))?;
+    gpu.write_buf(&b_mr, bytemuck::cast_slice(&mrope))?;
+
+    let p_q = pipe_nd_op(&gpu, ND_OP_Q35_Q_NORM_MROPE_F16, &b_qf, &b_qn, &b_mr, &b_q16, &b_g16, &b_dum, &b_dum, &b_dum)?;
+    let p_kv = pipe_nd_op(&gpu, ND_OP_Q35_KV_NORM_MROPE_F16, &b_ki, &b_vi, &b_kn, &b_mr, &b_k16, &b_v16, &b_dum, &b_dum)?;
+    let p_gate = pipe_nd_op(&gpu, ND_OP_Q35_ATTN_GATE_F16, &b_q16, &b_g16, &b_out16, &b_dum, &b_dum, &b_dum, &b_dum, &b_dum)?;
+
+    let total_pairs = (n_tok * n_head * hd / 2) as u32;
+    let push_q = nd_op_push(ND_OP_Q35_Q_NORM_MROPE_F16, n_head as u32, hd as u32, rope_dims as u32, packed_sec, n_tok as u32, eps, base);
+    let push_kv = nd_op_push(ND_OP_Q35_KV_NORM_MROPE_F16, n_kv as u32, hd as u32, rope_dims as u32, packed_sec, n_tok as u32, eps, base);
+    let push_gate = nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0);
+    gpu.run_items(&[
+        Item::Dispatch3(&p_q, &push_q, n_head as u32, n_tok as u32, 1, true),
+        Item::Dispatch3(&p_kv, &push_kv, n_kv as u32, n_tok as u32, 1, true),
+        Item::Dispatch3(&p_gate, &push_gate, total_pairs.div_ceil(256), 1, 1, true),
+    ], 1)?;
+
+    let read_f16 = |b: &vk::Buf, n: usize| -> Result<Vec<f32>> {
+        let mut raw = vec![0u8; n * 2];
+        gpu.read_buf(b, &mut raw)?;
+        let u32s: &[u32] = bytemuck::cast_slice(&raw);
+        let mut out = vec![0.0f32; n];
+        for (i, &w) in u32s.iter().enumerate() {
+            out[i * 2] = f16::from_bits((w & 0xFFFF) as u16).to_f32();
+            out[i * 2 + 1] = f16::from_bits((w >> 16) as u16).to_f32();
+        }
+        Ok(out)
+    };
+    let g_q = read_f16(&b_q16, n_tok * n_head * hd)?;
+    let g_k = read_f16(&b_k16, n_tok * n_kv * hd)?;
+    let g_v = read_f16(&b_v16, n_tok * n_kv * hd)?;
+    let g_og = read_f16(&b_out16, n_tok * n_head * hd)?;
+
+    let mut max_err = 0.0f32;
+    for ti in 0..n_tok {
+        let pos = [mrope[ti * 3], mrope[ti * 3 + 1], mrope[ti * 3 + 2]];
+        for hi in 0..n_head {
+            let base_i = ti * n_head * 2 * hd + hi * 2 * hd;
+            let x = &q_full[base_i..base_i + hd];
+            let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+            let inv = ((ss / hd as f64) + eps as f64).sqrt().recip() as f32;
+            let mut q_ref: Vec<f32> = x.iter().zip(q_norm.iter()).map(|(&a, &w)| a * inv * w).collect();
+            apply_partial_imrope_cpu(&mut q_ref, pos, rope_dims, sections, base);
+            let gate_ref = &q_full[base_i + hd..base_i + 2 * hd];
+            for j in 0..hd {
+                let idx = (ti * n_head + hi) * hd + j;
+                max_err = max_err.max((q_ref[j] - g_q[idx]).abs());
+                let gated = q_ref[j] / (1.0 + (-gate_ref[j]).exp());
+                max_err = max_err.max((gated - g_og[idx]).abs());
+            }
+        }
+        for kh in 0..n_kv {
+            let base_i = (ti * n_kv + kh) * hd;
+            let x = &k_in[base_i..base_i + hd];
+            let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+            let inv = ((ss / hd as f64) + eps as f64).sqrt().recip() as f32;
+            let mut k_ref: Vec<f32> = x.iter().zip(k_norm.iter()).map(|(&a, &w)| a * inv * w).collect();
+            apply_partial_imrope_cpu(&mut k_ref, pos, rope_dims, sections, base);
+            for j in 0..hd {
+                let idx = base_i + j;
+                max_err = max_err.max((k_ref[j] - g_k[idx]).abs());
+                max_err = max_err.max((v_in[idx] - g_v[idx]).abs());
+            }
+        }
+    }
+    assert!(max_err < 5e-3, "Q35 M-RoPE / gate ops max_err={max_err}");
+    Ok(())
+}
