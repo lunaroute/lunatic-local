@@ -614,3 +614,60 @@ fn flint_cluster_rdma_tp2_matches_tp1_plain_dflash_burst_and_sampled() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn flint_cuda_kv_snapshot_round_trip() -> Result<()> {
+    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let gg_path = tmp.path().join("toy-flint-snap.gguf");
+    build_toy_flint(&gg_path)?;
+    let g = gguf::Gguf::open(&gg_path)?;
+    let sc_path = gg_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let snap = tmp.path().join("flint.kv");
+
+    let turn1: Vec<u32> = (0..18u32).map(|i| 1 + (i * 5) % 80).collect();
+    let suffix: Vec<u32> = vec![4, 9, 14, 19];
+
+    let mut r1 = cuda::FlintCuda::open_on_device(Device::get(0)?, &g, &sc, 128, 32)?;
+    r1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let _ = r1.generate_stream(&turn1, 6, None, &mut |_| true)?;
+    let saved_hist = r1.tok_hist().to_vec();
+    assert!(r1.save_kv_snapshot()?);
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&suffix);
+    let mut ref_out = Vec::new();
+    let hit1 = r1.restore_prefix_or_reset(&turn2)?;
+    assert_eq!(hit1, saved_hist.len());
+    let _ = r1.generate_stream(&turn2[hit1..], 8, None, &mut |t| { ref_out.push(t); true })?;
+
+    let mut r2 = cuda::FlintCuda::open_on_device(Device::get(0)?, &g, &sc, 128, 32)?;
+    r2.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(r2.restore_kv_snapshot()?);
+    assert_eq!(r2.tok_hist(), saved_hist.as_slice());
+
+    let mut got_out = Vec::new();
+    let hit2 = r2.restore_prefix_or_reset(&turn2)?;
+    assert_eq!(hit2, saved_hist.len());
+    let _ = r2.generate_stream(&turn2[hit2..], 8, None, &mut |t| { got_out.push(t); true })?;
+    assert_eq!(r2.last_prefix_hit, saved_hist.len());
+    assert_eq!(got_out, ref_out, "FlintCuda restored Turn-2 output must be bit-exact");
+
+    // Mismatched ctx -> ignored cleanly.
+    let mut r_bad = cuda::FlintCuda::open_on_device(Device::get(0)?, &g, &sc, 256, 32)?;
+    r_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!r_bad.restore_kv_snapshot()?);
+    assert!(r_bad.tok_hist().is_empty());
+
+    // Truncated/corrupt -> ignored cleanly.
+    std::fs::write(&snap, b"QKC1short")?;
+    assert!(!r2.restore_kv_snapshot()?);
+    assert!(r2.tok_hist().is_empty());
+
+    eprintln!("FlintCuda KV snapshot round-trip (hit={}, 8/8 bit-exact) PASSED!", saved_hist.len());
+    Ok(())
+}

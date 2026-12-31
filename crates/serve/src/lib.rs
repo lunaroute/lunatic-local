@@ -175,6 +175,7 @@ impl CudaGraph {
             Self::Engine(r) => r.save_kv_snapshot(),
             Self::Qwen4Hf(r) => r.save_kv_snapshot(),
             Self::Glimmer(r) => r.save_kv_snapshot(),
+            Self::Dory2(r) => r.save_kv_snapshot(),
             other => {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if cuda::kv_snapshot::env_path(Path::new("")).is_some()
@@ -191,6 +192,7 @@ impl CudaGraph {
             Self::Engine(r) => r.restore_kv_snapshot(),
             Self::Qwen4Hf(r) => r.restore_kv_snapshot(),
             Self::Glimmer(r) => r.restore_kv_snapshot(),
+            Self::Dory2(r) => r.restore_kv_snapshot(),
             _ => Ok(false),
         }
     }

@@ -1045,6 +1045,8 @@ pub struct Dory2Cuda {
     sparse_sk: u32,
     /// FP4xFP4 `W4A4` prefill for repacked NVFP4 (`m >= 65`); default on for `sm_120a`/`sm_121a`, `LUNATIC_DORY_W4A4=0` opts out.
     allow_w4a4: bool,
+    model_path: std::path::PathBuf,
+    kv_snapshot: Option<(std::path::PathBuf, [u64; 3])>,
 }
 
 impl Dory2Cuda {
@@ -1213,6 +1215,8 @@ impl Dory2Cuda {
             attn_split_k,
             sparse_sk,
             allow_w4a4: matches!(sm, Sm::Sm120a | Sm::Sm121a) && std::env::var("LUNATIC_DORY_W4A4").ok().as_deref() != Some("0"),
+            model_path: g.path.clone(),
+            kv_snapshot: crate::kv_snapshot::env_path(&g.path),
         };
         e.zero_lane()?;
         Ok(e)
@@ -1299,6 +1303,174 @@ impl Dory2Cuda {
     fn clear_states(&mut self) -> Result<()> {
         self.history.clear();
         self.zero_lane()
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.history
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<std::path::PathBuf>) -> Result<()> {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(&self.model_path)));
+        Ok(())
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        let kv_tok_bytes = 2 * self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::Dory2,
+            ident,
+            ctx_cap: self.ctx_cap,
+            kv_q8: false,
+            n_layers: self.cfg.layers.len(),
+            kv_tok_bytes,
+            mtp: false,
+        }
+    }
+
+    /// `serve --kv-snapshot`: dump active loop KV `[0..len)` and live DeltaProduct state atomically.
+    pub fn save_kv_snapshot(&self) -> Result<bool> {
+        let Some((ref path, ident)) = self.kv_snapshot else {
+            return Ok(false);
+        };
+        let len = self.history.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.ctx.bind()?;
+        self.stream.synchronize()?;
+
+        let kv_tok_bytes = 2 * self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        let caches = self.cfg.attn_caches(self.loops);
+        let instances = self.cfg.gdp_instances(self.loops);
+        let row_bytes = len * kv_tok_bytes;
+        let cache_stride = self.ctx_cap * kv_tok_bytes;
+        let st_bytes = instances * self.sc.gdp_state_stride * 4;
+        let tl_bytes = instances * self.sc.gdp_tail_stride * 4;
+
+        let mut w = crate::kv_snapshot::Writer::new(&self.kv_snapshot_header(ident));
+        w.usize(self.loops);
+        w.usize(len);
+        w.tokens(&self.history);
+        if row_bytes > 0 {
+            let mut buf = vec![0u8; row_bytes];
+            for slot in 0..caches {
+                let src = self.sc.kv.ptr() + (slot * cache_stride) as u64;
+                unsafe {
+                    crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), src, row_bytes, &self.stream)?;
+                }
+                self.stream.synchronize()?;
+                w.bytes(&buf);
+            }
+        }
+        if st_bytes > 0 {
+            let mut buf = vec![0u8; st_bytes];
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), self.sc.gdp_state.ptr(), st_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            w.bytes(&buf);
+        }
+        if tl_bytes > 0 {
+            let mut buf = vec![0u8; tl_bytes];
+            unsafe {
+                crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), self.sc.gdp_tail.ptr(), tl_bytes, &self.stream)?;
+            }
+            self.stream.synchronize()?;
+            w.bytes(&buf);
+        }
+        let raw = w.finish();
+        crate::kv_snapshot::write_atomic(path, &raw)?;
+        eprintln!(
+            "Dory2: saved kv snapshot {} ({len} tokens, loops={}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            self.loops,
+            raw.len() as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(true)
+    }
+
+    /// `serve --kv-snapshot`: restore a matching snapshot at startup; mismatches start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Dory2: kv snapshot {} unreadable: {e}", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match self.apply_kv_snapshot(&bytes, ident) {
+            Ok((len, loops)) => {
+                eprintln!(
+                    "Dory2: restored kv snapshot {} ({len} tokens, loops={loops}, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Dory2: kv snapshot {} ignored: {e}", path.display());
+                let _ = self.reset_state();
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], ident: [u64; 3]) -> Result<(usize, usize)> {
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        self.kv_snapshot_header(ident).check(r.header())?;
+
+        let loops = r.usize()?;
+        ensure!(loops >= 1 && loops <= self.max_loops, "snapshot loops {loops} out of 1..={}", self.max_loops);
+        let len = r.usize()?;
+        ensure!(len > 0 && len <= self.ctx_cap, "invalid snapshot length {len}");
+        let history = r.tokens(len)?;
+
+        self.set_loops(loops)?;
+        let kv_tok_bytes = 2 * self.cfg.n_head_kv * self.cfg.head_dim * 2;
+        let caches = self.cfg.attn_caches(loops);
+        let instances = self.cfg.gdp_instances(loops);
+        let row_bytes = len * kv_tok_bytes;
+        let cache_stride = self.ctx_cap * kv_tok_bytes;
+        let st_bytes = instances * self.sc.gdp_state_stride * 4;
+        let tl_bytes = instances * self.sc.gdp_tail_stride * 4;
+
+        self.ctx.bind()?;
+        if row_bytes > 0 {
+            for slot in 0..caches {
+                let dst = self.sc.kv.ptr() + (slot * cache_stride) as u64;
+                let s = r.bytes(row_bytes)?;
+                unsafe {
+                    crate::runtime::copy_htod_raw_async(dst, s.as_ptr(), row_bytes, &self.stream)?;
+                }
+            }
+        }
+        if st_bytes > 0 {
+            let s = r.bytes(st_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(self.sc.gdp_state.ptr(), s.as_ptr(), st_bytes, &self.stream)?;
+            }
+        }
+        if tl_bytes > 0 {
+            let s = r.bytes(tl_bytes)?;
+            unsafe {
+                crate::runtime::copy_htod_raw_async(self.sc.gdp_tail.ptr(), s.as_ptr(), tl_bytes, &self.stream)?;
+            }
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+
+        self.history = history;
+        self.last_prefix_hit = 0;
+        let _ = self.take_anchor(false);
+        Ok((len, loops))
     }
 
     pub fn reset_state(&mut self) -> Result<()> {

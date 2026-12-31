@@ -20,6 +20,8 @@ pub enum Engine {
     Qwen35 = 2,
     GlimmerQ4k = 3,
     Glimmer = 4,
+    Flint = 5,
+    Dory2 = 6,
 }
 
 /// Everything a snapshot must agree on with the running engine; a mismatch is a cold start.
@@ -73,6 +75,8 @@ impl Header {
             2 => Engine::Qwen35,
             3 => Engine::GlimmerQ4k,
             4 => Engine::Glimmer,
+            5 => Engine::Flint,
+            6 => Engine::Dory2,
             e => bail!("unknown kv snapshot engine {e}"),
         };
         Ok(Self {

@@ -6219,13 +6219,14 @@ impl CudaEngine {
     }
 
     /// `serve --kv-snapshot`: dump the live conversation on supported `TP = 1` engines
-    /// (`Qwen4Tp1`, `Qwen35Tp1`, `Glimmer`, `GlimmerTp1`); every other engine returns `false`.
+    /// (`Qwen4Tp1`, `Qwen35Tp1`, `Glimmer`, `GlimmerTp1`, `FlintTp1`, `Dory2`); others return `false`.
     pub fn save_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.save_kv_snapshot(),
             Self::Qwen35Tp1 { runner, .. } => runner.save_kv_snapshot(),
             Self::Glimmer(r) => r.save_kv_snapshot(),
             Self::GlimmerTp1(r) => r.save_kv_snapshot(),
+            Self::FlintTp1(r) => r.save_kv_snapshot(),
             other => {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if crate::kv_snapshot::env_path(Path::new("")).is_some()
@@ -6244,6 +6245,7 @@ impl CudaEngine {
             Self::Qwen35Tp1 { runner, .. } => runner.restore_kv_snapshot(),
             Self::Glimmer(r) => r.restore_kv_snapshot(),
             Self::GlimmerTp1(r) => r.restore_kv_snapshot(),
+            Self::FlintTp1(r) => r.restore_kv_snapshot(),
             _ => Ok(false),
         }
     }
@@ -6254,6 +6256,7 @@ impl CudaEngine {
             Self::Qwen35Tp1 { runner, .. } => runner.tok_hist(),
             Self::Glimmer(r) => r.tok_hist(),
             Self::GlimmerTp1(r) => r.tok_hist(),
+            Self::FlintTp1(r) => r.tok_hist(),
             _ => &[],
         }
     }

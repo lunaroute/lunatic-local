@@ -1353,3 +1353,57 @@ fn dory2_cuda_eval_logits_batch_segmented_invariants() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn dory2_cuda_kv_snapshot_round_trip() -> Result<()> {
+    let Some(ord) = test_device_ord() else {
+        eprintln!("skip: no CUDA device");
+        return Ok(());
+    };
+    let t = toy();
+    let dev = Device::get(ord)?;
+    let o = opts(128, 2, 4, 32);
+    let snap = std::env::temp_dir().join(format!("lunatic_dory2_kv_snap_{}.kv", std::process::id()));
+    let _ = std::fs::remove_file(&snap);
+
+    let turn1: Vec<u32> = (0..18u32).map(|i| 1 + (i * 5) % 24).collect();
+    let suffix: Vec<u32> = vec![4, 9, 14, 19];
+
+    // Save at non-default loops = 3.
+    let mut r1 = Dory2Cuda::open_on_device(dev, &t.g, &t.sc, o.ctx, o.chunk, o)?;
+    r1.set_loops(3)?;
+    r1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let (_t1, _) = r1.generate_stream(&turn1, 6, None, &mut |_| true)?;
+    let saved_hist = r1.tok_hist().to_vec();
+    assert!(r1.save_kv_snapshot()?);
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&suffix);
+    let (ref_out, _) = r1.generate_stream(&turn2, 8, None, &mut |_| true)?;
+
+    // Fresh engine starting at default loops = 2 -> restore switches cleanly to loops = 3!
+    let mut r2 = Dory2Cuda::open_on_device(dev, &t.g, &t.sc, o.ctx, o.chunk, o)?;
+    r2.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(r2.restore_kv_snapshot()?);
+    assert_eq!(r2.loops(), 3, "restored Dory2 must adopt snapshot loop count");
+    assert_eq!(r2.tok_hist(), saved_hist.as_slice());
+
+    let (got_out, _) = r2.generate_stream(&turn2, 8, None, &mut |_| true)?;
+    assert_eq!(r2.last_prefix_hit(), saved_hist.len());
+    assert_eq!(got_out, ref_out, "Dory2Cuda restored Turn-2 output must be bit-exact");
+
+    // Mismatched ctx -> ignored cleanly.
+    let mut r_bad = Dory2Cuda::open_on_device(dev, &t.g, &t.sc, 256, o.chunk, opts(256, 2, 4, 32))?;
+    r_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!r_bad.restore_kv_snapshot()?);
+    assert!(r_bad.tok_hist().is_empty());
+
+    // Truncated/corrupt -> ignored cleanly.
+    std::fs::write(&snap, b"QKC1short")?;
+    assert!(!r2.restore_kv_snapshot()?);
+    assert!(r2.tok_hist().is_empty());
+
+    let _ = std::fs::remove_file(&snap);
+    eprintln!("Dory2Cuda KV snapshot round-trip (loops=3, hit={}, 8/8 bit-exact) PASSED!", saved_hist.len());
+    Ok(())
+}
