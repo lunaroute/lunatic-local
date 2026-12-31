@@ -91,7 +91,7 @@ pub const VI_OP_GEMM_REDUCE: u32 = 1;
 pub const VI_WG: u32 = 256;
 /// Frames per workgroup of `VI_OP_FBANK_DB` (`VI_NF` in `voice_id_fbank.comp`); the op's grid
 /// x is `ceil(T / VI_FBANK_NF)`.
-pub const VI_FBANK_NF: u32 = 4;
+pub const VI_FBANK_NF: u32 = 8;
 
 /// Push constants of the voice id shader: dims/flags (`a`), arena float offsets (`o`), two floats.
 #[repr(C)]

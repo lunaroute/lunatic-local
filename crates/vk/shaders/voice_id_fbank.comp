@@ -2,7 +2,8 @@
 // SpeechBrain ECAPA-TDNN Voice ID fbank frontend: ops 8 and 9 of the Voice ID op table
 // (`crates/kernels/src/voice_id.rs`; `voice_id_ops.comp` holds network ops 0..=7). Kept in its
 // own module so each shader's static threadgroup memory stays inside Apple Metal's 32 KiB limit
-// (the fbank tiles alone are `3 * VI_NF * 256 * 4` bytes).
+// (`sh_frm[8][512]` + `sh_pwr[8][256]` + `sh_r[256]` = 25.6 KiB; the dB tile was dropped and is
+// read back from the just-written global rows).
 // Every operand is a float-element offset into the one FP32 arena (binding 0); the push constants
 // carry the dims/flags (`a`), the eight offsets (`o`) and two floats (`f`).
 // Specialization constants: 0 = OP, 2 = local_size_x (always 256, `VI_WG`).
@@ -53,13 +54,14 @@ float wg_max(float v) {
 // (`power[k] = re^2 + im^2`), mel filterbank energies, `10 * log10(max(e, f0))`, per-frame dB
 // maximum. One thread per DFT bin walks all NF frames inside the `s` loop, so the cos/sin
 // tables (`n_bins * n_fft` floats each) are read once per NF frames instead of once per frame.
+// The cos/sin tables are stored transposed as `[n_fft][n_bins]` (see `vk.rs`), so at each `s`
+// the bin threads read consecutive floats (`coalesced`) instead of one row per thread.
 // a0 = pcm_len, a1 = hop, a2 = n_fft, a3 = n_bins, a4 = n_mels, a5 = T (frames), f0 = amin;
 // o0..o7 = pcm, window, cos, sin, mel_fb, db, frame_max, ranges (u32 lo/hi pairs bitcast).
 // grid = (ceil(T / NF), 1, 1).
-const uint VI_NF = 4u;
+const uint VI_NF = 8u;
 shared float sh_frm[VI_NF][512u];
 shared float sh_pwr[VI_NF][256u];
-shared float sh_dbf[VI_NF][256u];
 
 void op_fbank_db() {
     uint pcm_len = pc.a0, hop = pc.a1, n_fft = pc.a2, n_bins = pc.a3, n_mels = pc.a4, T = pc.a5;
@@ -74,11 +76,13 @@ void op_fbank_db() {
     }
     barrier();
     if (TID < n_bins) {
-        uint cob = pc.o2 + TID * n_fft, sob = pc.o3 + TID * n_fft;
+        uint cob = pc.o2 + TID, sob = pc.o3 + TID;
         float re[VI_NF], im[VI_NF];
         for (uint f = 0u; f < VI_NF; ++f) { re[f] = 0.0; im[f] = 0.0; }
         for (uint s = 0u; s < n_fft; ++s) {
-            float c = A.a[cob + s], sn = A.a[sob + s];
+            float c = A.a[cob], sn = A.a[sob];
+            cob += n_bins;
+            sob += n_bins;
             for (uint f = 0u; f < VI_NF; ++f) {
                 float x = sh_frm[f][s];
                 re[f] = fma(x, c, re[f]);
@@ -100,13 +104,15 @@ void op_fbank_db() {
                 db = 10.0 * log(max(e, pc.f0)) * 0.4342944819032518;
                 A.a[pc.o5 + t * n_mels + TID] = db;
             }
-            sh_dbf[f][TID] = db;
         }
     }
     barrier();
+    // `sh_dbf` is dropped to fit 8 frames/WG in shared (Metal's 32 KiB): the dB row was just
+    // written to L2-hot global memory above (the barrier orders it).
     if (TID < VI_NF && t0 + TID < T) {
         float mx = NEG_INF;
-        for (uint m = 0u; m < n_mels; ++m) mx = max(mx, sh_dbf[TID][m]);
+        uint row = pc.o5 + (t0 + TID) * n_mels;
+        for (uint m = 0u; m < n_mels; ++m) mx = max(mx, A.a[row + m]);
         A.a[pc.o6 + t0 + TID] = mx;
     }
 }

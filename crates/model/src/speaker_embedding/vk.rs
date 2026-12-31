@@ -364,8 +364,19 @@ impl EcapaVk {
             .flat_map(|&(lo, hi)| [f32::from_bits(lo as u32), f32::from_bits(hi as u32)])
             .collect();
         let window_off = arena.push(window)?;
-        let cos = arena.push(&to_f32(cos_tab))?;
-        let sin = arena.push(&to_f32(sin_tab))?;
+        // The fbank DFT reads one sample row across all bins at a time, so store the cos/sin
+        // tables transposed as `[n_fft][n_bins]` for bin-consecutive (coalesced) loads.
+        let transpose = |v: &[f32], bins: usize, nfft: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; bins * nfft];
+            for s in 0..nfft {
+                for k in 0..bins {
+                    out[s * bins + k] = v[k * nfft + s];
+                }
+            }
+            out
+        };
+        let cos = arena.push(&transpose(&to_f32(cos_tab), n_bins, n_fft))?;
+        let sin = arena.push(&transpose(&to_f32(sin_tab), n_bins, n_fft))?;
         let mel_fb = arena.push(mel_fb)?;
         let ranges = arena.push(&ranges_f)?;
 
