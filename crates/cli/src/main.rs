@@ -1243,6 +1243,23 @@ fn main() -> Result<()> {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
                 unsafe { std::env::set_var("LUNATIC_MAX_PIXELS", mp.to_string()) };
             }
+            let locate_dir = flag_str("--locate");
+            let no_locate = args.iter().any(|a| a == "--no-locate");
+            anyhow::ensure!(
+                !(locate_dir.is_some() && no_locate),
+                "cannot pass both --locate and --no-locate"
+            );
+            if no_locate {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_LOCATE_DIR", "off") };
+            } else if let Some(ref ld) = locate_dir {
+                anyhow::ensure!(
+                    model::pplx_locate::is_locate_adapter_dir(Path::new(ld)),
+                    "--locate path '{ld}' is not a valid pplx-decider-locate-span-v1 directory"
+                );
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_LOCATE_DIR", ld) };
+            }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");

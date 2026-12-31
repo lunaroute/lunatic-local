@@ -35,6 +35,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--kv-snapshot",
     "--quant",
     "--max-pixels",
+    "--locate",
     "--device",
     "--mode",
     "--max-tokens",
@@ -59,6 +60,7 @@ const SWITCH_FLAGS: &[&str] = &[
     "--no-host-kv",
     "--nvfp4-moe",
     "--no-mmproj",
+    "--no-locate",
     "--ple-gpu",
     "--ple-cpu",
     "--no-moe-profile",
@@ -71,7 +73,7 @@ const SWITCH_FLAGS: &[&str] = &[
 
 /// Options with relative paths resolved from the YAML directory. `--moe-profile` and `--kv-snapshot` are
 /// outputs the child creates at shutdown, so they need not exist beforehand.
-pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--moe-profile", "--kv-snapshot", "--vad-model"];
+pub(crate) const PATH_FLAGS: &[&str] = &["--draft", "--ple", "--mmproj", "--locate", "--moe-profile", "--kv-snapshot", "--vad-model"];
 
 /// `serve` treats these `--moe-profile` values as disabled instead of a path.
 pub(crate) fn moe_profile_disabled(value: &str) -> bool {

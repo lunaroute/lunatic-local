@@ -331,6 +331,196 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
     let p_s0 = r_s0["answers"]["urgent"]["noul"].as_f64().unwrap();
     assert!((p_b0 - p_s0).abs() < 1e-4, "batched vs solo drifted: {p_b0} vs {p_s0}");
 
+    // Without locate-span/, supports_locate is false and locate questions fail with 400
+    assert!(!shared.lock().unwrap().supports_locate());
+    let loc_req_body = serde_json::to_vec(&json!({
+        "state": "Customer reports 401 error after key rotation.",
+        "questions": { "err": { "type": "locate", "instructions": "Find the HTTP error code." } }
+    }))?;
+    let parsed_loc = serve::decisions::parse_systemone_request("application/json", false, &loc_req_body)
+        .map_err(|e| anyhow::anyhow!("parse_loc: {:?}", e.body))?;
+    let err = serve::decisions::evaluate_decisions(&shared, &parsed_loc.input, &parsed_loc.questions, true)
+        .err()
+        .expect("locate without adapter must fail");
+    assert_eq!(err.status.as_u16(), 400);
+
+    // Create sibling locate-span/ adapter inside the HF dir and reload engine -> auto-discovers Locate!
+    let loc_dir = dir.join("locate-span");
+    std::fs::create_dir_all(&loc_dir)?;
+    let e = 256usize;
+    let n_ff = 256usize;
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 256usize;
+    let cd = 512usize;
+    let vd = 256usize;
+    let nv = 2usize;
+    let rank = 8usize;
+    std::fs::write(
+        loc_dir.join("locate_config.json"),
+        serde_json::to_string_pretty(&json!({
+            "format": "pplx-decider-locate-span-v1",
+            "lora": { "alpha": 8.0, "layers": 0, "merged": false, "rank": rank },
+            "head": { "max_span": 16, "name": "span", "proposals": 16, "recipe": "v3", "width": 16 },
+            "marker": "<|locate|>",
+            "marker_id": 248077,
+            "thresholds": { "default": 0.1 }
+        }))?,
+    )?;
+    let write_st_f32 = |path: &Path, items: Vec<(String, Vec<usize>, Vec<f32>)>| -> Result<()> {
+        let mut hdr = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape, vals) in items {
+            let start = data.len();
+            data.extend_from_slice(bytemuck::cast_slice(&vals));
+            hdr.insert(name, json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, data.len()] }));
+        }
+        let hb = serde_json::to_vec(&serde_json::Value::Object(hdr))?;
+        let mut out = Vec::with_capacity(8 + hb.len() + data.len());
+        out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&data);
+        std::fs::write(path, out)?;
+        Ok(())
+    };
+    let mut a_items = vec![("language_model.embed_tokens.locate".to_string(), vec![e], gen_f32(e, 8001, 0.0, 0.2))];
+    for il in 0..4usize {
+        let s = 8100 + il as u64 * 50;
+        let mut push_l = |b: String, id: usize, od: usize, sd: u64| {
+            a_items.push((format!("language_model.{b}.lora_a"), vec![rank, id], gen_f32(rank * id, sd, 0.0, 0.05)));
+            a_items.push((format!("language_model.{b}.lora_b"), vec![od, rank], gen_f32(od * rank, sd + 1, 0.0, 0.05)));
+        };
+        if il < 3 {
+            push_l(format!("layers.{il}.linear_attn.in_proj_qkv"), e, cd, s + 1);
+            push_l(format!("layers.{il}.linear_attn.in_proj_z"), e, vd, s + 3);
+            push_l(format!("layers.{il}.linear_attn.in_proj_b"), e, nv, s + 5);
+            push_l(format!("layers.{il}.linear_attn.in_proj_a"), e, nv, s + 7);
+            push_l(format!("layers.{il}.linear_attn.out_proj"), vd, e, s + 9);
+        } else {
+            push_l(format!("layers.{il}.self_attn.q_proj"), e, 2 * nh * hd, s + 1);
+            push_l(format!("layers.{il}.self_attn.k_proj"), e, nkv * hd, s + 3);
+            push_l(format!("layers.{il}.self_attn.v_proj"), e, nkv * hd, s + 5);
+            push_l(format!("layers.{il}.self_attn.o_proj"), nh * hd, e, s + 7);
+        }
+        push_l(format!("layers.{il}.mlp.gate_proj"), e, n_ff, s + 11);
+        push_l(format!("layers.{il}.mlp.up_proj"), e, n_ff, s + 13);
+        push_l(format!("layers.{il}.mlp.down_proj"), n_ff, e, s + 15);
+    }
+    write_st_f32(&loc_dir.join("adapter.safetensors"), a_items)?;
+    let w = 16usize;
+    write_st_f32(
+        &loc_dir.join("head.safetensors"),
+        vec![
+            ("ts.weight".into(), vec![w, e], gen_f32(w * e, 901, 0.0, 0.2)),
+            ("ts.bias".into(), vec![w], vec![0.1; w]),
+            ("te.weight".into(), vec![w, e], gen_f32(w * e, 902, 0.0, 0.2)),
+            ("te.bias".into(), vec![w], vec![0.1; w]),
+            ("qs.weight".into(), vec![w, e], gen_f32(w * e, 903, 0.0, 0.2)),
+            ("qs.bias".into(), vec![w], vec![0.1; w]),
+            ("qe.weight".into(), vec![w, e], gen_f32(w * e, 904, 0.0, 0.2)),
+            ("qe.bias".into(), vec![w], vec![0.1; w]),
+            ("qp.weight".into(), vec![w, e], gen_f32(w * e, 905, 0.0, 0.2)),
+            ("qp.bias".into(), vec![w], vec![0.1; w]),
+            ("start_bias".into(), vec![], vec![0.5]),
+            ("end_bias".into(), vec![], vec![0.5]),
+            ("width_bias.weight".into(), vec![32, 1], vec![0.0; 32]),
+            ("thresholds.weight".into(), vec![3, e], vec![0.0; 3 * e]),
+            ("thresholds.bias".into(), vec![3], vec![0.0, 0.0, -2.0]),
+        ],
+    )?;
+
+    let eng2 = serve::Engine::open(&dir, 1024)?;
+    assert!(eng2.supports_locate());
+    let shared2 = Arc::new(Mutex::new(eng2));
+
+    // Mixed noul + locate request (with omitted instructions defaulting to key)
+    let state_txt = "Customer reports 401 error after key rotation.";
+    let mixed_body = serde_json::to_vec(&json!({
+        "state": state_txt,
+        "questions": {
+            "urgent": { "type": "noul", "instructions": "Is the customer blocked?" },
+            "error_code": { "type": "locate" },
+            "cause": { "type": "locate", "instructions": "Find the trigger event." }
+        }
+    }))?;
+    let parsed_mix = serve::decisions::parse_systemone_request("application/json", false, &mixed_body)
+        .map_err(|e| anyhow::anyhow!("parse_mix: {:?}", e.body))?;
+    let mix_m = serve::decisions::evaluate_decisions(&shared2, &parsed_mix.input, &parsed_mix.questions, true)
+        .map_err(|e| anyhow::anyhow!("eval_mix: {:?}", e.body))?;
+    let mix_resp = serve::decisions::format_systemone_response(&mix_m.model_name, &parsed_mix.questions, &mix_m.answers, mix_m.input_tokens, 0);
+    // Decision noul must stay exact (LoRA disabled for noul!)
+    let solo_noul_body = serde_json::to_vec(&json!({
+        "state": state_txt,
+        "questions": { "urgent": { "type": "noul", "instructions": "Is the customer blocked?" } }
+    }))?;
+    let parsed_solo = serve::decisions::parse_systemone_request("application/json", false, &solo_noul_body).unwrap();
+    let solo_m = serve::decisions::evaluate_decisions(&shared2, &parsed_solo.input, &parsed_solo.questions, true).unwrap();
+    let solo_resp = serve::decisions::format_systemone_response(&solo_m.model_name, &parsed_solo.questions, &solo_m.answers, solo_m.input_tokens, 0);
+    assert_eq!(mix_resp["answers"]["urgent"]["noul"], solo_resp["answers"]["urgent"]["noul"]);
+
+    // Verify Locate spans have exact char slices into state_txt
+    assert_eq!(mix_resp["answers"]["error_code"]["type"], "locate");
+    let spans = mix_resp["answers"]["error_code"]["spans"].as_array().expect("spans array");
+    assert!(!spans.is_empty(), "expected spans with low threshold");
+    let chars: Vec<char> = state_txt.chars().collect();
+    for sp in spans {
+        let s = sp["start"].as_u64().unwrap() as usize;
+        let e_idx = sp["end"].as_u64().unwrap() as usize;
+        let slice: String = chars[s..e_idx].iter().collect();
+        assert_eq!(slice, sp["text"].as_str().unwrap());
+    }
+
+    // Validation: non-string state & blank state -> 400
+    for bad_state in [json!({"a": 1}), json!("   ")] {
+        let bad = serde_json::to_vec(&json!({
+            "state": bad_state,
+            "questions": { "x": { "type": "locate", "instructions": "Find x." } }
+        }))?;
+        let p = serve::decisions::parse_systemone_request("application/json", false, &bad).unwrap();
+        let e = serve::decisions::evaluate_decisions(&shared2, &p.input, &p.questions, true)
+            .err()
+            .expect("invalid locate state must fail");
+        assert_eq!(e.status.as_u16(), 400);
+    }
+
+    // Oversized singleton -> HTTP 400; recursive splitting on tight --ctx (420) -> matches unsplit!
+    let eng_tiny = serve::Engine::open(&dir, 200)?;
+    let shared_tiny = Arc::new(Mutex::new(eng_tiny));
+    let four_loc_body = serde_json::to_vec(&json!({
+        "state": state_txt,
+        "questions": {
+            "q1": { "type": "locate", "instructions": "Find the customer HTTP status code in the report." },
+            "q2": { "type": "locate", "instructions": "Find the trigger event that caused the failure." },
+            "q3": { "type": "locate", "instructions": "Find the actor who reported the issue." },
+            "q4": { "type": "locate", "instructions": "Find the security credential mentioned." }
+        }
+    }))?;
+    let p4 = serve::decisions::parse_systemone_request("application/json", false, &four_loc_body).unwrap();
+    let e_tiny = serve::decisions::evaluate_decisions(&shared_tiny, &p4.input, &p4.questions, true)
+        .err()
+        .expect("oversized singleton locate must fail with 400");
+    assert_eq!(e_tiny.status.as_u16(), 400);
+
+    let eng_tight = serve::Engine::open(&dir, 420)?;
+    let shared_tight = Arc::new(Mutex::new(eng_tight));
+    let m4_full = serve::decisions::evaluate_decisions(&shared2, &p4.input, &p4.questions, true)
+        .map_err(|e| anyhow::anyhow!("m4_full: {:?}", e.body))?;
+    let m4_split = serve::decisions::evaluate_decisions(&shared_tight, &p4.input, &p4.questions, true)
+        .map_err(|e| anyhow::anyhow!("m4_split: {:?}", e.body))?;
+    assert!(m4_split.input_tokens > m4_full.input_tokens, "expected recursive split to run >1 group");
+    let r4_split = serve::decisions::format_systemone_response(&m4_split.model_name, &p4.questions, &m4_split.answers, m4_split.input_tokens, 0);
+    for k in ["q1", "q2", "q3", "q4"] {
+        assert_eq!(r4_split["answers"][k]["type"], "locate");
+        let sps = r4_split["answers"][k]["spans"].as_array().expect("spans");
+        assert!(!sps.is_empty(), "expected spans for {k} after recursive split");
+        for sp in sps {
+            let s = sp["start"].as_u64().unwrap() as usize;
+            let e_idx = sp["end"].as_u64().unwrap() as usize;
+            let slice: String = chars[s..e_idx].iter().collect();
+            assert_eq!(slice, sp["text"].as_str().unwrap());
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

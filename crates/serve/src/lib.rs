@@ -1077,7 +1077,30 @@ pub enum ModelGraph {
         marker_id: u32,
         separator_id: u32,
         escape_tokens: Vec<String>,
+        locate: Option<LocateSlot>,
     },
+}
+
+#[cfg(feature = "vulkan")]
+pub enum LocateSlot {
+    Lazy(std::path::PathBuf),
+    Loaded(Box<model::pplx_decider_gpu::LocateAdapterGpu>),
+}
+
+#[cfg(feature = "vulkan")]
+fn resolve_locate_slot(model_path: &Path) -> Result<Option<LocateSlot>> {
+    if let Ok(raw) = std::env::var("LUNATIC_LOCATE_DIR") {
+        let t = raw.trim();
+        if t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "none") {
+            return Ok(None);
+        }
+        let p = std::path::PathBuf::from(t);
+        if !model::pplx_locate::is_locate_adapter_dir(&p) {
+            bail!("--locate path '{}' is not a valid pplx-decider-locate-span-v1 directory", p.display());
+        }
+        return Ok(Some(LocateSlot::Lazy(p)));
+    }
+    Ok(model::pplx_locate::discover_locate_dir(model_path).map(LocateSlot::Lazy))
 }
 
 pub enum Backend {
@@ -1900,6 +1923,7 @@ impl Engine {
                 } else {
                     None
                 };
+                let locate = resolve_locate_slot(model)?;
                 let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                 let max_model_len = (ctx as usize).min(cfg.qwen35.ctx_len as usize) as u32;
                 return Ok(Self {
@@ -1910,6 +1934,7 @@ impl Engine {
                             marker_id,
                             separator_id,
                             escape_tokens,
+                            locate,
                         },
                         vision,
                         gpu,
@@ -3416,6 +3441,7 @@ impl Engine {
                 let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
                     resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
                 let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
+                let locate = resolve_locate_slot(model)?;
                 (
                     ModelGraph::PplxDecider {
                         engine: Box::new(pd_gpu),
@@ -3423,6 +3449,7 @@ impl Engine {
                         marker_id,
                         separator_id,
                         escape_tokens,
+                        locate,
                     },
                     Vec::new(),
                 )
@@ -4564,6 +4591,98 @@ impl Engine {
             return Ok((logits, batch.n_tokens(), engine.cfg.temperature));
         }
         bail!("eval_pplx_decision_batch called on non-PplxDecider engine")
+    }
+
+    /// True when the loaded engine has a `pplx-decider-locate-span-v1` adapter configured.
+    pub fn supports_locate(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::PplxDecider { locate, .. }, .. } = &self.backend {
+            return locate.is_some();
+        }
+        false
+    }
+
+    /// Run one Isolated Locate group (`prefix_ids` + `q_chunks`, where each chunk already omits the
+    /// trailing `<|locate|>` marker — we append 1 marker token per chunk and inject
+    /// `language_model.embed_tokens.locate`), returning raw inclusive token spans `(first, last, prob)`
+    /// per question plus `(total_tokens, threshold, proposals)`.
+    #[allow(unused_variables)]
+    pub fn eval_pplx_locate(
+        &mut self,
+        prefix_ids: &[u32],
+        doc_positions: &[u32],
+        q_chunks: &[Vec<u32>],
+    ) -> Result<(Vec<Vec<(usize, usize, f32)>>, usize)> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan {
+            gpu,
+            g,
+            graph: ModelGraph::PplxDecider { engine, locate, .. },
+            ..
+        } = &mut self.backend
+        {
+            let slot = locate.as_mut().ok_or_else(|| anyhow::anyhow!("no locate-span adapter configured"))?;
+            if let LocateSlot::Lazy(dir) = slot {
+                let t0 = std::time::Instant::now();
+                let loaded = model::pplx_decider_gpu::LocateAdapterGpu::load(dir, &engine.cfg, gpu)?;
+                eprintln!(
+                    "lunatic: loaded locate-span adapter from {} in {:.0} ms",
+                    dir.display(),
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                *slot = LocateSlot::Loaded(Box::new(loaded));
+            }
+            let adapter = match slot {
+                LocateSlot::Loaded(a) => a.as_mut(),
+                LocateSlot::Lazy(_) => unreachable!(),
+            };
+            let g_ref = g.as_ref().ok_or_else(|| anyhow::anyhow!("missing GGUF for PplxDecider"))?;
+            let e = engine.cfg.qwen35.n_embd as usize;
+            let ctx_len = prefix_ids.len();
+            let ctx_mrope: Vec<[u32; 3]> = (0..ctx_len as u32).map(|p| [p, p, p]).collect();
+            let suf_lens: Vec<usize> = q_chunks.iter().map(|c| c.len() + 1).collect();
+            let batch = model::pplx_decider::pack_pplx_batch(
+                model::pplx_decider::PplxDeciderMode::Isolated,
+                ctx_len,
+                &ctx_mrope,
+                &suf_lens,
+            );
+            let total_toks = batch.n_tokens();
+            if total_toks > engine.max_ctx {
+                bail!("locate input exceeds --ctx ({total_toks} > {})", engine.max_ctx);
+            }
+            let mut packed_ids = Vec::with_capacity(total_toks);
+            packed_ids.extend_from_slice(prefix_ids);
+            for chunk in q_chunks {
+                packed_ids.extend_from_slice(chunk);
+                packed_ids.push(0); // overwritten by adapter.marker_embed_f32 below
+            }
+            let mut embeds = engine.embed_tokens(g_ref, &packed_ids)?;
+            for &mpos in &batch.readout_positions {
+                let p = mpos as usize;
+                embeds[p * e..(p + 1) * e].copy_from_slice(&adapter.marker_embed_f32);
+            }
+            if doc_positions.is_empty() {
+                return Ok((vec![Vec::new(); q_chunks.len()], total_toks));
+            }
+            let mut gather_pos = Vec::with_capacity(doc_positions.len() + batch.readout_positions.len());
+            gather_pos.extend_from_slice(doc_positions);
+            gather_pos.extend_from_slice(&batch.readout_positions);
+
+            let hidden = engine.eval_locate_hidden(gpu, adapter, &embeds, &batch, &gather_pos)?;
+            let n_doc = doc_positions.len();
+            let n_lbl = batch.readout_positions.len();
+            let raw = adapter.head.predict(
+                &hidden[..n_doc * e],
+                n_doc,
+                &hidden[n_doc * e..],
+                n_lbl,
+                adapter.cfg.threshold,
+                adapter.cfg.proposals,
+            );
+            return Ok((raw, total_toks));
+        }
+        bail!("eval_pplx_locate called on non-PplxDecider engine")
     }
 
     pub fn nemotron_decision_meta(&self) -> Option<(&[String], Option<u32>, u32)> {

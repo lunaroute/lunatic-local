@@ -66,7 +66,7 @@ pub(super) struct DiarHost {
 
 enum Facts {
     Text(TextFacts),
-    Decision { trained_ctx: u32, supports_vision: bool },
+    Decision { trained_ctx: u32, supports_vision: bool, supports_locate: bool },
     Asr(lunatic_asr::ModelInfo),
     Tts(lunatic_tts::ModelInfo),
     SpeakerEmbedding(SpeakerModelInfo),
@@ -644,7 +644,11 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
             let has_mm = !no_mm
                 && (model.args.iter().any(|a| a == "--mmproj")
                     || cfg_val.as_ref().and_then(|v| v.get("vision_config")).is_some());
-            return Ok(Facts::Decision { trained_ctx, supports_vision: has_mm });
+            let no_loc = model.args.iter().any(|a| a == "--no-locate");
+            let has_loc = !no_loc
+                && (model.args.iter().any(|a| a == "--locate")
+                    || model::pplx_locate::discover_locate_dir(path).is_some());
+            return Ok(Facts::Decision { trained_ctx, supports_vision: has_mm, supports_locate: has_loc });
         }
         if let Some((kind, trained_ctx)) = inspect_hf_dir(path, &field)? {
             let (dialect, is_qwen4, supports_tools) = match kind {
@@ -675,6 +679,7 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
             Ok(Facts::Decision {
                 trained_ctx: meta.get_u32("mistral3.context_length").unwrap_or(131_072),
                 supports_vision: false,
+                supports_locate: false,
             })
         }
         "qwen35"
@@ -699,9 +704,14 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                             let s = n.to_string_lossy();
                             s.starts_with("mmproj") && s.ends_with(".gguf")
                         }));
+            let no_loc = model.args.iter().any(|a| a == "--no-locate");
+            let has_loc = !no_loc
+                && (model.args.iter().any(|a| a == "--locate")
+                    || model::pplx_locate::discover_locate_dir(path).is_some());
             Ok(Facts::Decision {
                 trained_ctx: meta.get_u32("qwen35.context_length").unwrap_or(262_144),
                 supports_vision: has_mm,
+                supports_locate: has_loc,
             })
         }
         "qwen4exp" | "qwen4" => {
@@ -917,6 +927,7 @@ fn build_cold(
                 dialect: text.dialect,
                 is_qwen4: text.is_qwen4,
                 supports_vision: false,
+                supports_locate: false,
                 supports_tools: text.supports_tools,
                 supports_presence_penalty: cfg!(feature = "vulkan") && !cfg!(feature = "cuda"),
                 decision_only: false,
@@ -925,7 +936,7 @@ fn build_cold(
             entry["status"] = json!({ "value": "unloaded" });
             entry
         }
-        Facts::Decision { trained_ctx, supports_vision } => {
+        Facts::Decision { trained_ctx, supports_vision, supports_locate } => {
             let (ctx, slots) = text_ctx(model);
             let mut entry = serve::http::format_model_entry(serve::http::ModelMetadata {
                 model_name: id,
@@ -936,6 +947,7 @@ fn build_cold(
                 dialect: serve::ModelDialect::NemotronDecision,
                 is_qwen4: false,
                 supports_vision: *supports_vision,
+                supports_locate: *supports_locate,
                 supports_tools: false,
                 supports_presence_penalty: false,
                 decision_only: true,

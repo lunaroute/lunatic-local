@@ -78,6 +78,9 @@ pub enum QuestionKind {
     Box {
         instructions: Option<String>,
     },
+    Locate {
+        instructions: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +110,9 @@ pub enum DecisionAnswer {
         left: f64,
         right: f64,
         confidence: Option<f64>,
+    },
+    Locate {
+        spans: Vec<model::pplx_locate::LocateSpan>,
     },
 }
 
@@ -1027,6 +1033,7 @@ fn parse_systemone_value(
                 }
                 QuestionKind::Box { instructions }
             }
+            "locate" => QuestionKind::Locate { instructions },
             other => {
                 return Err(DecisionErr::systemone_bad(
                     StatusCode::BAD_REQUEST,
@@ -1121,6 +1128,23 @@ pub fn format_systemone_response(
                 },
                 "confidence": confidence.map(round6),
             }),
+            (QuestionKind::Locate { .. }, DecisionAnswer::Locate { spans }) => {
+                let sarr: Vec<Value> = spans
+                    .iter()
+                    .map(|sp| {
+                        json!({
+                            "start": sp.start,
+                            "end": sp.end,
+                            "text": sp.text,
+                            "score": round6(sp.score as f64),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "type": "locate",
+                    "spans": sarr,
+                })
+            }
             _ => json!({"type": "error"}),
         };
         ans_map.insert(qname, val);
@@ -1298,6 +1322,7 @@ fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQue
                 s.push_str(inst);
             }
         }
+        QuestionKind::Locate { .. } => {}
     }
     let mut s = crate::escape_literal_sentinels(&s);
     s.push_str(format_assistant_anchor(dialect, is_qwen4));
@@ -1606,6 +1631,9 @@ pub fn format_pplx_decider_v4_texts(
             QuestionKind::Box { .. } => {
                 return Err("box questions are not supported by pplx-decider-v4".into());
             }
+            QuestionKind::Locate { .. } => {
+                return Err("locate questions must be routed through the locate adapter".into());
+            }
         };
 
         let mut q_str = format!("Question:\n{}\nOptions:", escape_pplx_v4_text(&instr, escape_tokens));
@@ -1720,6 +1748,9 @@ pub fn build_nemotron_decision_prompt_tokens(
             QuestionKind::Box { .. } => {
                 return Err("box questions require a vision-capable model".into());
             }
+            QuestionKind::Locate { .. } => {
+                return Err("locate questions require a pplx-decider-v4 model with locate-span adapter".into());
+            }
         };
 
         let mut opts_json = String::from("[");
@@ -1795,13 +1826,13 @@ fn build_decision_answer(q: &DecisionQuestion, probs: Vec<f64>) -> DecisionAnswe
                 probs,
             }
         }
-        QuestionKind::Box { .. } => unreachable!(),
+        QuestionKind::Box { .. } | QuestionKind::Locate { .. } => unreachable!(),
     }
 }
 
 /// Evaluate multiple independent `pplx-decider-v4` requests together in packed GPU forward passes
 /// (used by both JSON-array `/v1/systemone` batches and concurrent HTTP request coalescing).
-/// In `Isolated` mode, falls back per-request so each request keeps its exact isolated layout.
+/// In `Isolated` mode or when Locate questions are present, falls back per-request so each keeps its exact isolated layout.
 pub fn evaluate_pplx_decisions_batch(
     engine: &SharedEngine,
     items: &[(&DecisionInput, &[DecisionQuestion], bool)],
@@ -1809,7 +1840,13 @@ pub fn evaluate_pplx_decisions_batch(
     if items.is_empty() {
         return Vec::new();
     }
-    if items.len() == 1 || model::pplx_decider::PplxDeciderMode::from_env() == model::pplx_decider::PplxDeciderMode::Isolated {
+    let any_locate = items
+        .iter()
+        .any(|&(_, qs, _)| qs.iter().any(|q| matches!(q.kind, QuestionKind::Locate { .. })));
+    if items.len() == 1
+        || any_locate
+        || model::pplx_decider::PplxDeciderMode::from_env() == model::pplx_decider::PplxDeciderMode::Isolated
+    {
         return items
             .iter()
             .map(|&(inp, qs, is_s1)| evaluate_decisions(engine, inp, qs, is_s1))
@@ -2097,7 +2134,7 @@ pub fn evaluate_pplx_decisions_batch(
                                     probs,
                                 }
                             }
-                            QuestionKind::Box { .. } => unreachable!(),
+                            QuestionKind::Box { .. } | QuestionKind::Locate { .. } => unreachable!(),
                         };
                         prep.ordered[orig_idx] = Some(ans);
                     }
@@ -2149,6 +2186,7 @@ pub fn evaluate_decisions(
     };
 
     let has_box = questions.iter().any(|q| matches!(q.kind, QuestionKind::Box { .. }));
+    let has_locate = questions.iter().any(|q| matches!(q.kind, QuestionKind::Locate { .. }));
     let mut eng = match crate::ASIDE.lock(engine) {
         Ok(g) => g,
         Err(_) => {
@@ -2165,6 +2203,42 @@ pub fn evaluate_decisions(
     if let Err(e) = eng.set_request_loops(None) {
         return Err(mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
     }
+    if has_locate {
+        if !eng.supports_locate() {
+            return Err(mk_err(
+                StatusCode::BAD_REQUEST,
+                "locate questions are not supported by this model (no locate-span adapter configured)".into(),
+            ));
+        }
+        if !input.images.is_empty() {
+            return Err(mk_err(
+                StatusCode::BAD_REQUEST,
+                "locate questions do not support images".into(),
+            ));
+        }
+        match input.raw_state.as_ref() {
+            Some(Value::String(s)) if !s.trim().is_empty() => {}
+            _ => {
+                return Err(mk_err(
+                    StatusCode::BAD_REQUEST,
+                    "locate questions require a non-empty string state".into(),
+                ));
+            }
+        }
+        let n_loc = questions
+            .iter()
+            .filter(|q| matches!(q.kind, QuestionKind::Locate { .. }))
+            .count();
+        if n_loc > model::pplx_locate::LOCATE_MAX_QUESTIONS {
+            return Err(mk_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "locate supports at most {} questions per request (got {n_loc})",
+                    model::pplx_locate::LOCATE_MAX_QUESTIONS
+                ),
+            ));
+        }
+    }
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2179,8 +2253,20 @@ pub fn evaluate_decisions(
         let mut ordered: Vec<Option<DecisionAnswer>> = vec![None; questions.len()];
         let mut active_indices: Vec<usize> = Vec::with_capacity(questions.len());
         let mut active_questions: Vec<DecisionQuestion> = Vec::with_capacity(questions.len());
+        let mut locate_indices: Vec<usize> = Vec::new();
+        let mut locate_instructions: Vec<String> = Vec::new();
         for (i, q) in questions.iter().enumerate() {
-            if let Some(deg) = degenerate_answer(q) {
+            if let QuestionKind::Locate { instructions } = &q.kind {
+                let key = q.id.as_deref().unwrap_or("");
+                let inst = instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(key)
+                    .to_string();
+                locate_indices.push(i);
+                locate_instructions.push(inst);
+            } else if let Some(deg) = degenerate_answer(q) {
                 ordered[i] = Some(deg);
             } else {
                 active_indices.push(i);
@@ -2329,11 +2415,104 @@ pub fn evaluate_decisions(
                             probs,
                         }
                     }
-                    QuestionKind::Box { .. } => unreachable!(),
+                    QuestionKind::Box { .. } | QuestionKind::Locate { .. } => unreachable!(),
                 };
                 ordered[orig_idx] = Some(ans);
             }
         }
+
+        // Run Locate questions (if any) in a separate Isolated pass with LoRA enabled so base decisions stay bit-exact.
+        if !locate_indices.is_empty() {
+            let state_text = input
+                .raw_state
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let escaped_state = escape_pplx_v4_text(state_text, &escapes_owned);
+            let hdr = format!("<|im_start|>system\n{PPLX_V4_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n");
+            let body = format!("State:\n{escaped_state}");
+            let hdr_ids = eng
+                .tok
+                .encode(&hdr)
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tok: {e}")))?;
+            let body_ids = eng
+                .tok
+                .encode_no_special(&body)
+                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tok: {e}")))?;
+
+            let body_pieces: Vec<&[u8]> = body_ids
+                .iter()
+                .map(|&id| eng.tok.token_bytes_slice(id).unwrap_or(&[]))
+                .collect();
+            let body_offs = model::pplx_locate::map_token_char_offsets(&body, &body_pieces);
+            let begin_chars = "State:\n".chars().count();
+            let escaped_chars = escaped_state.chars().count();
+            let mut doc_positions: Vec<u32> = Vec::with_capacity(body_ids.len());
+            let mut doc_offsets: Vec<(usize, usize)> = Vec::with_capacity(body_ids.len());
+            for (i, &(a, b)) in body_offs.iter().enumerate() {
+                if b > begin_chars && a < b {
+                    doc_positions.push((hdr_ids.len() + i) as u32);
+                    doc_offsets.push((a.saturating_sub(begin_chars), (b - begin_chars).min(escaped_chars)));
+                }
+            }
+
+            let mut prefix_ids = hdr_ids;
+            prefix_ids.extend_from_slice(&body_ids);
+            prefix_ids.push(separator_id);
+
+            let mut q_chunks: Vec<Vec<u32>> = Vec::with_capacity(locate_instructions.len());
+            for inst in &locate_instructions {
+                let qt = format!(
+                    "Question:\n{}{}",
+                    model::pplx_locate::LOCATE_PROMPT_PREFIX,
+                    escape_pplx_v4_text(inst, &escapes_owned)
+                );
+                let ids = eng
+                    .tok
+                    .encode_no_special(&qt)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tok: {e}")))?;
+                q_chunks.push(ids);
+            }
+
+            fn plan_groups(
+                prefix_len: usize,
+                max_ctx: usize,
+                indices: &[usize],
+                chunks: &[Vec<u32>],
+                out: &mut Vec<(usize, usize)>,
+                start: usize,
+            ) -> Result<(), String> {
+                let total: usize = prefix_len + chunks.iter().map(|c| c.len() + 1).sum::<usize>();
+                if total <= max_ctx {
+                    out.push((start, start + indices.len()));
+                    return Ok(());
+                }
+                if indices.len() <= 1 {
+                    return Err(format!("locate input exceeds --ctx ({total} > {max_ctx})"));
+                }
+                let mid = indices.len() / 2;
+                plan_groups(prefix_len, max_ctx, &indices[..mid], &chunks[..mid], out, start)?;
+                plan_groups(prefix_len, max_ctx, &indices[mid..], &chunks[mid..], out, start + mid)?;
+                Ok(())
+            }
+            let max_ctx = eng.max_model_len as usize;
+            let mut groups = Vec::new();
+            plan_groups(prefix_ids.len(), max_ctx, &locate_indices, &q_chunks, &mut groups, 0)
+                .map_err(|m| mk_err(StatusCode::BAD_REQUEST, m))?;
+
+            for (gs, ge) in groups {
+                let (raw_spans, n_toks) = eng
+                    .eval_pplx_locate(&prefix_ids, &doc_positions, &q_chunks[gs..ge])
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("pplx locate eval: {e}")))?;
+                total_input_tokens += n_toks;
+                for (li, raw) in raw_spans.into_iter().enumerate() {
+                    let orig_idx = locate_indices[gs + li];
+                    let spans = model::pplx_locate::resolve_spans(state_text, &doc_offsets, &raw);
+                    ordered[orig_idx] = Some(DecisionAnswer::Locate { spans });
+                }
+            }
+        }
+
         let answers = ordered
             .into_iter()
             .enumerate()
@@ -2385,7 +2564,7 @@ pub fn evaluate_decisions(
                     QuestionKind::Boolean { .. } => temp_noul,
                     QuestionKind::Choice { .. } => temp_choice,
                     QuestionKind::Score { .. } => temp_score,
-                    QuestionKind::Box { .. } => unreachable!(),
+                    QuestionKind::Box { .. } | QuestionKind::Locate { .. } => unreachable!(),
                 };
                 let inv_t = if temp > 0.0 && temp.is_finite() { 1.0f64 / temp as f64 } else { 1.0 };
                 let scaled: Vec<f64> = all_logits[qi][..n_opts].iter().map(|&l| (l as f64) * inv_t).collect();
@@ -2413,7 +2592,7 @@ pub fn evaluate_decisions(
                             probs,
                         }
                     }
-                    QuestionKind::Box { .. } => unreachable!(),
+                    QuestionKind::Box { .. } | QuestionKind::Locate { .. } => unreachable!(),
                 };
                 ordered[orig_idx] = Some(ans);
             }
@@ -2826,6 +3005,9 @@ pub fn summarize_answers(questions: &[DecisionQuestion], answers: &[DecisionAnsw
             }
             (QuestionKind::Score { .. }, DecisionAnswer::Score { expected, confidence, .. }) => {
                 format!("{expected:.2} (conf={confidence:.3})")
+            }
+            (QuestionKind::Locate { .. }, DecisionAnswer::Locate { spans }) => {
+                format!("{} spans", spans.len())
             }
             _ => "n/a".into(),
         };
