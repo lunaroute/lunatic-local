@@ -136,8 +136,33 @@ fn main() -> Result<()> {
     }
 
     let model_dir: PathBuf = parse_arg(&args, "--model").context("--model <nemochonk_dir> required")?;
+    let peer_raw: Option<String> = parse_arg(&args, "--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let peer_spec = peer_raw
+        .as_deref()
+        .map(cuda::cluster::PeerSpec::parse)
+        .transpose()?;
+    if peer_spec.is_some()
+        && std::env::var("LUNATIC_PEER_BIN").ok().map_or(true, |v| v.trim().is_empty())
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let sib = exe.with_file_name("lunatic-local");
+            if sib.is_file() {
+                unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+            }
+        }
+    }
     let ctx: usize = parse_arg(&args, "--ctx").unwrap_or(32_768);
-    let tp_size: usize = parse_arg(&args, "--tp").unwrap_or(1).max(1);
+    let tp_size: usize = if peer_spec.is_some() {
+        let t = parse_arg::<usize>(&args, "--tp").unwrap_or(2);
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        parse_arg(&args, "--tp").unwrap_or(1).max(1)
+    };
     let chunk: usize = parse_arg(&args, "--chunk").unwrap_or(if tp_size > 1 { 2048 } else { 512 });
     let pp: Option<usize> = parse_arg(&args, "--pp");
     let n_gen: usize = parse_arg(&args, "--n-gen").unwrap_or(256);
@@ -179,7 +204,11 @@ fn main() -> Result<()> {
         .max(max_mc);
     let t_load = Instant::now();
     let opts = CudaOpts::fast(!no_draft);
-    let mut runner = NemoChonkEngine::open(&model_dir, eff_ctx, chunk, opts, tp_size, devices.as_deref())?;
+    let mut runner = if let Some(ref peer) = peer_spec {
+        NemoChonkEngine::open_cluster(&model_dir, None, eff_ctx, chunk, opts, peer)?
+    } else {
+        NemoChonkEngine::open(&model_dir, eff_ctx, chunk, opts, tp_size, devices.as_deref())?
+    };
     if let Some(nd) = n_draft.filter(|&d| d > 0) {
         runner.set_mtp_depth(Some(nd));
     }
@@ -577,14 +606,18 @@ fn main() -> Result<()> {
     if verify_parity && !no_draft && temp <= 0.0 {
         // Free the 54.5 GiB MTP runner before opening the 53 GiB plain M=1 verification runner on 96 GB GPUs!
         drop(runner);
-        let mut plain = NemoChonkEngine::open(
-            &model_dir,
-            eff_ctx,
-            chunk,
-            CudaOpts::fast(false),
-            tp_size,
-            devices.as_deref(),
-        )?;
+        let mut plain = if let Some(ref peer) = peer_spec {
+            NemoChonkEngine::open_cluster(&model_dir, None, eff_ctx, chunk, CudaOpts::fast(false), peer)?
+        } else {
+            NemoChonkEngine::open(
+                &model_dir,
+                eff_ctx,
+                chunk,
+                CudaOpts::fast(false),
+                tp_size,
+                devices.as_deref(),
+            )?
+        };
         let mut plain_toks = Vec::with_capacity(n_gen);
         plain.generate_stream(&prompt_ids, n_gen, None, &mut |t| {
             plain_toks.push(t);

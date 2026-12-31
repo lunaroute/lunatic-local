@@ -648,3 +648,120 @@ fn nemochonk_cuda_tp_sharded_dsa_topk_matches_tp1() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nemochonk_cluster_rdma_tp2_matches_tp1_hf_mtp_and_sampled() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] nemochonk_cluster_rdma_tp2: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::nemochonk_config::write_toy_nemochonk_checkpoint_tp(dir.path())?;
+    let prompt: Vec<u32> = vec![1, 5, 11, 17, 23, 29, 31, 37];
+    let mut exact_opts = CudaOpts::fast(false);
+    exact_opts.disable_fp8_weights();
+
+    let mut single = cuda::NemoChonkEngine::open(dir.path(), 128, 32, exact_opts, 1, Some("0"))?;
+    let l_single = single.eval_logits(&prompt)?;
+    single.reset()?;
+    let mut ref_toks = Vec::new();
+    single.generate_stream(&prompt, 12, None, &mut |t| {
+        ref_toks.push(t);
+        true
+    })?;
+    drop(single);
+
+    // 1. Plain exact logits + greedy + early cancel over RDMA cluster TP=2.
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = std::thread::spawn(move || cuda::engine::run_cluster_worker_with_listener(listener, true, 0));
+        let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+        let mut eng = cuda::NemoChonkEngine::open_cluster(dir.path(), None, 128, 32, exact_opts, &peer)?;
+
+        let l_tp = eng.eval_logits(&prompt)?;
+        let cos = {
+            let dot: f64 = l_single.iter().zip(&l_tp).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let n1: f64 = l_single.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+            let n2: f64 = l_tp.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (n1 * n2)
+        };
+        assert!(cos > 0.999, "NemoChonk cluster eval_logits cos={cos:.6}");
+
+        eng.clear_prefix_cache();
+        eng.reset()?;
+        let mut got = Vec::new();
+        eng.generate_stream(&prompt, 12, None, &mut |t| {
+            got.push(t);
+            true
+        })?;
+        assert_eq!(got, ref_toks, "NemoChonk cluster plain greedy mismatch");
+
+        // Early client cancel via TpTokenGate::Remote + follow-up turn
+        eng.clear_prefix_cache();
+        eng.reset()?;
+        let mut short = Vec::new();
+        eng.generate_stream(&prompt, 12, None, &mut |t| {
+            short.push(t);
+            short.len() < 4
+        })?;
+        assert_eq!(short, ref_toks[..4]);
+
+        eng.clear_prefix_cache();
+        eng.reset()?;
+        let mut after_cancel = Vec::new();
+        eng.generate_stream(&prompt, 6, None, &mut |t| {
+            after_cancel.push(t);
+            true
+        })?;
+        assert_eq!(after_cancel, ref_toks[..6]);
+
+        eng.shutdown_cluster();
+        drop(eng);
+        worker.join().expect("nemochonk plain worker join")?;
+    }
+
+    // 2. Depth-3 MTP + sampled replay over RDMA cluster TP=2.
+    {
+        let mut mtp_opts = CudaOpts::fast(true);
+        mtp_opts.disable_fp8_weights();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = std::thread::spawn(move || cuda::engine::run_cluster_worker_with_listener(listener, true, 0));
+        let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+        let mut eng = cuda::NemoChonkEngine::open_cluster(dir.path(), None, 128, 32, mtp_opts, &peer)?;
+        assert!(eng.has_draft());
+
+        let mut got_mtp = Vec::new();
+        eng.generate_stream(&prompt, 12, None, &mut |t| {
+            got_mtp.push(t);
+            true
+        })?;
+        assert_eq!(got_mtp, ref_toks, "NemoChonk cluster MTP greedy mismatch");
+
+        let scfg = CudaSampleCfg { temp: 0.7, top_k: 16, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        eng.clear_prefix_cache();
+        eng.reset()?;
+        let mut sa = Vec::new();
+        eng.generate_stream(&prompt, 10, Some((&scfg, 42)), &mut |t| {
+            sa.push(t);
+            true
+        })?;
+        eng.clear_prefix_cache();
+        eng.reset()?;
+        let mut sb = Vec::new();
+        eng.generate_stream(&prompt, 10, Some((&scfg, 42)), &mut |t| {
+            sb.push(t);
+            true
+        })?;
+        assert_eq!(sa, sb, "NemoChonk cluster sampled replay diverged");
+
+        eng.shutdown_cluster();
+        drop(eng);
+        worker.join().expect("nemochonk mtp worker join")?;
+    }
+    Ok(())
+}

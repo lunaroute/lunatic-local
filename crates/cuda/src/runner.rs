@@ -15,21 +15,44 @@ use anyhow::{bail, Result};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// Lock-free L3-cache speculative round mailbox (~30 ns/round) locking TP=2 Rank 0 and Rank 1
-/// to identical `(mode, w, draft_toks[..w])` so independent MTP drafts or calibration thresholds
-/// can never diverge verify width or accepted count and deadlock/corrupt `tp2_push_sum_bf16`.
-pub struct TpInklingDraftSync {
-    seq: AtomicU64,
-    aborted: AtomicBool,
-    slots: [[AtomicU32; 2 + MAX_SPEC_WIDTH]; 4],
-    verdict_seq: AtomicU64,
-    verdict_slots: [[AtomicU32; 1 + MAX_SPEC_WIDTH]; 4],
-    mismatches: AtomicU64,
+/// Lock-free L3-cache (`Local`, ~30 ns/round) or inline RoCEv2 RDMA (`Remote`, ~2.5 µs/round)
+/// speculative round mailbox locking TP=2 Rank 0 and Rank 1 to identical `(mode, w, draft_toks[..w])`
+/// and sampled verdicts so independent MTP drafts or calibration thresholds can never diverge verify
+/// width or accepted count and deadlock/corrupt `tp2_push_sum_bf16`.
+///
+/// On `Remote`, `publish_round` uses `RdmaMailbox` slot `0` and `publish_verdict` uses slot `1`,
+/// keeping slot `2` completely disjoint for [`crate::engine::TpTokenGate::Remote`].
+pub enum TpInklingDraftSync {
+    Local {
+        seq: AtomicU64,
+        aborted: AtomicBool,
+        slots: [[AtomicU32; 2 + MAX_SPEC_WIDTH]; 4],
+        verdict_seq: AtomicU64,
+        verdict_slots: [[AtomicU32; 1 + MAX_SPEC_WIDTH]; 4],
+        mismatches: AtomicU64,
+    },
+    Remote {
+        mailbox: std::sync::Arc<crate::rdma_proxy::RdmaMailbox>,
+        is_rank0: bool,
+        epoch: AtomicU64,
+        mismatches: AtomicU64,
+    },
+}
+
+const INKLING_SYNC_MAX_ROUND: u64 = 0x03FF_FFFE;
+const INKLING_SYNC_ABORT_ROUND: u64 = 0x03FF_FFFF;
+const INKLING_SYNC_ABORT_SENTINEL: u32 = u32::MAX;
+
+#[inline]
+fn inkling_wire_seq(epoch: u64, seq_key: u64, ch: u64) -> u64 {
+    debug_assert!(ch < 2);
+    let e = epoch.max(1);
+    (e << 28) | ((seq_key & 0x03FF_FFFF) << 2) | ch
 }
 
 impl TpInklingDraftSync {
     pub fn new() -> Self {
-        Self {
+        Self::Local {
             seq: AtomicU64::new(0),
             aborted: AtomicBool::new(false),
             slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
@@ -39,83 +62,254 @@ impl TpInklingDraftSync {
         }
     }
 
+    pub fn new_remote(
+        mailbox: std::sync::Arc<crate::rdma_proxy::RdmaMailbox>,
+        is_rank0: bool,
+        epoch: u64,
+    ) -> Self {
+        Self::Remote {
+            mailbox,
+            is_rank0,
+            epoch: AtomicU64::new(epoch.max(1)),
+            mismatches: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub fn reset(&self) {
+        match self {
+            Self::Local { seq, aborted, verdict_seq, .. } => {
+                seq.store(0, Ordering::Release);
+                verdict_seq.store(0, Ordering::Release);
+                aborted.store(false, Ordering::Release);
+            }
+            Self::Remote { epoch, .. } => {
+                epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     /// Rank 0 publishes the sampled round's verdict (`emitted` tokens) so Rank 1 never
     /// samples independently — eliminates cross-rank emitted-count divergence by construction.
     /// `round1 == 0` carries the initial anchor.
     #[inline]
     pub fn publish_verdict(&self, round1: u64, emitted: usize, toks: &[u32]) {
-        let s = &self.verdict_slots[(round1 as usize) & 3];
-        s[0].store(emitted as u32, Ordering::Relaxed);
-        for (i, &t) in toks.iter().enumerate().take(MAX_SPEC_WIDTH) {
-            s[1 + i].store(t, Ordering::Relaxed);
+        match self {
+            Self::Local { verdict_seq, verdict_slots, .. } => {
+                let s = &verdict_slots[(round1 as usize) & 3];
+                s[0].store(emitted as u32, Ordering::Relaxed);
+                for (i, &t) in toks.iter().enumerate().take(MAX_SPEC_WIDTH) {
+                    s[1 + i].store(t, Ordering::Relaxed);
+                }
+                verdict_seq.store(round1 + 1, Ordering::Release);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, .. } => {
+                if !*is_rank0 {
+                    return;
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let wire_r = round1.saturating_add(1).min(INKLING_SYNC_MAX_ROUND);
+                let mut buf = [0u8; 20 + MAX_SPEC_WIDTH * 4];
+                buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                buf[8..16].copy_from_slice(&round1.to_le_bytes());
+                buf[16..20].copy_from_slice(&(emitted.min(MAX_SPEC_WIDTH) as u32).to_le_bytes());
+                for (i, &t) in toks.iter().enumerate().take(MAX_SPEC_WIDTH) {
+                    let off = 20 + i * 4;
+                    buf[off..off + 4].copy_from_slice(&t.to_le_bytes());
+                }
+                let _ = mailbox.send_bytes(inkling_wire_seq(ep, wire_r, 1), &buf);
+            }
         }
-        self.verdict_seq.store(round1 + 1, Ordering::Release);
     }
 
     #[inline]
     pub fn wait_verdict(&self, round1: u64, out_toks: &mut [u32; MAX_SPEC_WIDTH]) -> Option<usize> {
-        loop {
-            if self.verdict_seq.load(Ordering::Acquire) > round1 {
-                break;
+        match self {
+            Self::Local { aborted, verdict_seq, verdict_slots, .. } => {
+                loop {
+                    if verdict_seq.load(Ordering::Acquire) > round1 {
+                        break;
+                    }
+                    if aborted.load(Ordering::Acquire) {
+                        if verdict_seq.load(Ordering::Acquire) > round1 {
+                            break;
+                        }
+                        return None;
+                    }
+                    std::hint::spin_loop();
+                }
+                let s = &verdict_slots[(round1 as usize) & 3];
+                let emitted = (s[0].load(Ordering::Relaxed) as usize).min(MAX_SPEC_WIDTH);
+                for i in 0..emitted {
+                    out_toks[i] = s[1 + i].load(Ordering::Relaxed);
+                }
+                Some(emitted)
             }
-            if self.aborted.load(Ordering::Acquire) {
-                return None;
+            Self::Remote { mailbox, epoch, .. } => {
+                let ep = epoch.load(Ordering::Acquire);
+                let wire_r = round1.saturating_add(1).min(INKLING_SYNC_MAX_ROUND);
+                let bytes = mailbox.recv_bytes(inkling_wire_seq(ep, wire_r, 1))?;
+                if bytes.len() < 20 + MAX_SPEC_WIDTH * 4 {
+                    return None;
+                }
+                let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if recv_ep != ep {
+                    return None;
+                }
+                let recv_r = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                if recv_r != round1 {
+                    return None;
+                }
+                let emitted_raw = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+                if emitted_raw == INKLING_SYNC_ABORT_SENTINEL {
+                    return None;
+                }
+                let emitted = (emitted_raw as usize).min(MAX_SPEC_WIDTH);
+                for i in 0..emitted {
+                    let off = 20 + i * 4;
+                    out_toks[i] = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+                }
+                Some(emitted)
             }
-            std::hint::spin_loop();
         }
-        let s = &self.verdict_slots[(round1 as usize) & 3];
-        let emitted = (s[0].load(Ordering::Relaxed) as usize).min(MAX_SPEC_WIDTH);
-        for i in 0..emitted {
-            out_toks[i] = s[1 + i].load(Ordering::Relaxed);
-        }
-        Some(emitted)
     }
 
     #[inline]
     pub fn publish_round(&self, round1: u64, mode: u32, w: usize, unpatched_len: usize, drafts: &[u32]) {
-        let s = &self.slots[(round1 as usize) & 3];
-        s[0].store((mode & 0xFF) | (((unpatched_len.min(MAX_SPEC_WIDTH)) as u32) << 8), Ordering::Relaxed);
-        s[1].store(w as u32, Ordering::Relaxed);
-        for (i, &t) in drafts.iter().enumerate().take(MAX_SPEC_WIDTH) {
-            s[2 + i].store(t, Ordering::Relaxed);
+        let word0 = (mode & 0xFF) | (((unpatched_len.min(MAX_SPEC_WIDTH)) as u32) << 8);
+        match self {
+            Self::Local { seq, slots, .. } => {
+                let s = &slots[(round1 as usize) & 3];
+                s[0].store(word0, Ordering::Relaxed);
+                s[1].store(w as u32, Ordering::Relaxed);
+                for (i, &t) in drafts.iter().enumerate().take(MAX_SPEC_WIDTH) {
+                    s[2 + i].store(t, Ordering::Relaxed);
+                }
+                seq.store(round1, Ordering::Release);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, .. } => {
+                if !*is_rank0 {
+                    return;
+                }
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round1.min(INKLING_SYNC_MAX_ROUND);
+                let mut buf = [0u8; 24 + MAX_SPEC_WIDTH * 4];
+                buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                buf[8..16].copy_from_slice(&r.to_le_bytes());
+                buf[16..20].copy_from_slice(&word0.to_le_bytes());
+                buf[20..24].copy_from_slice(&(w.min(MAX_SPEC_WIDTH) as u32).to_le_bytes());
+                for (i, &t) in drafts.iter().enumerate().take(MAX_SPEC_WIDTH) {
+                    let off = 24 + i * 4;
+                    buf[off..off + 4].copy_from_slice(&t.to_le_bytes());
+                }
+                let _ = mailbox.send_bytes(inkling_wire_seq(ep, r, 0), &buf);
+            }
         }
-        self.seq.store(round1, Ordering::Release);
     }
 
     #[inline]
     pub fn wait_round(&self, round1: u64, out_drafts: &mut [u32; MAX_SPEC_WIDTH]) -> Option<(u32, usize, usize)> {
-        loop {
-            if self.seq.load(Ordering::Acquire) >= round1 {
-                break;
+        match self {
+            Self::Local { seq, aborted, slots, .. } => {
+                loop {
+                    if seq.load(Ordering::Acquire) >= round1 {
+                        break;
+                    }
+                    if aborted.load(Ordering::Acquire) {
+                        if seq.load(Ordering::Acquire) >= round1 {
+                            break;
+                        }
+                        return None;
+                    }
+                    std::hint::spin_loop();
+                }
+                let s = &slots[(round1 as usize) & 3];
+                let word0 = s[0].load(Ordering::Relaxed);
+                let mode = word0 & 0xFF;
+                let unpatched_len = ((word0 >> 8) as usize).min(MAX_SPEC_WIDTH);
+                let w = (s[1].load(Ordering::Relaxed) as usize).min(MAX_SPEC_WIDTH);
+                for i in 0..w {
+                    out_drafts[i] = s[2 + i].load(Ordering::Relaxed);
+                }
+                Some((mode, w, unpatched_len))
             }
-            if self.aborted.load(Ordering::Acquire) {
-                return None;
+            Self::Remote { mailbox, epoch, .. } => {
+                let ep = epoch.load(Ordering::Acquire);
+                let r = round1.min(INKLING_SYNC_MAX_ROUND);
+                let bytes = mailbox.recv_bytes(inkling_wire_seq(ep, r, 0))?;
+                if bytes.len() < 24 + MAX_SPEC_WIDTH * 4 {
+                    return None;
+                }
+                let recv_ep = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if recv_ep != ep {
+                    return None;
+                }
+                let recv_r = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                if recv_r != r {
+                    return None;
+                }
+                let word0 = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+                if word0 == INKLING_SYNC_ABORT_SENTINEL {
+                    return None;
+                }
+                let mode = word0 & 0xFF;
+                let unpatched_len = ((word0 >> 8) as usize).min(MAX_SPEC_WIDTH);
+                let w = (u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize).min(MAX_SPEC_WIDTH);
+                for i in 0..w {
+                    let off = 24 + i * 4;
+                    out_drafts[i] = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+                }
+                Some((mode, w, unpatched_len))
             }
-            std::hint::spin_loop();
         }
-        let s = &self.slots[(round1 as usize) & 3];
-        let word0 = s[0].load(Ordering::Relaxed);
-        let mode = word0 & 0xFF;
-        let unpatched_len = ((word0 >> 8) as usize).min(MAX_SPEC_WIDTH);
-        let w = (s[1].load(Ordering::Relaxed) as usize).min(MAX_SPEC_WIDTH);
-        for i in 0..w {
-            out_drafts[i] = s[2 + i].load(Ordering::Relaxed);
-        }
-        Some((mode, w, unpatched_len))
     }
 
     #[inline]
     pub fn record_mismatch(&self) {
-        self.mismatches.fetch_add(1, Ordering::Relaxed);
+        match self {
+            Self::Local { mismatches, .. } | Self::Remote { mismatches, .. } => {
+                mismatches.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     #[inline]
     pub fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
+        match self {
+            Self::Local { aborted, .. } => {
+                aborted.store(true, Ordering::Release);
+            }
+            Self::Remote { mailbox, is_rank0, epoch, .. } => {
+                if *is_rank0 {
+                    let ep = epoch.load(Ordering::Acquire);
+                    let mut round_buf = [0u8; 24 + MAX_SPEC_WIDTH * 4];
+                    round_buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                    round_buf[8..16].copy_from_slice(&INKLING_SYNC_ABORT_ROUND.to_le_bytes());
+                    round_buf[16..20].copy_from_slice(&INKLING_SYNC_ABORT_SENTINEL.to_le_bytes());
+                    let _ = mailbox.send_bytes(inkling_wire_seq(ep, INKLING_SYNC_ABORT_ROUND, 0), &round_buf);
+
+                    let mut verdict_buf = [0u8; 20 + MAX_SPEC_WIDTH * 4];
+                    verdict_buf[0..8].copy_from_slice(&ep.to_le_bytes());
+                    verdict_buf[8..16].copy_from_slice(&INKLING_SYNC_ABORT_ROUND.to_le_bytes());
+                    verdict_buf[16..20].copy_from_slice(&INKLING_SYNC_ABORT_SENTINEL.to_le_bytes());
+                    let _ = mailbox.send_bytes(inkling_wire_seq(ep, INKLING_SYNC_ABORT_ROUND, 1), &verdict_buf);
+                } else {
+                    mailbox.abort();
+                }
+            }
+        }
     }
 
     pub fn mismatches(&self) -> u64 {
-        self.mismatches.load(Ordering::Relaxed)
+        match self {
+            Self::Local { mismatches, .. } | Self::Remote { mismatches, .. } => {
+                mismatches.load(Ordering::Relaxed)
+            }
+        }
     }
 }
 
@@ -1227,6 +1421,16 @@ struct InklingRankParts {
     kernels: Kernels,
 }
 
+/// Cluster-wide parameters planned by Rank 0 for 2-node RDMA `TP=2` Inkling-2-Mini.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InklingClusterPlan {
+    pub eff_chunk: usize,
+    pub max_rows: usize,
+    pub slot_stride_elems: usize,
+    pub syncs_per_step: i32,
+    pub per_rank_host_budget: usize,
+}
+
 pub struct InklingCuda {
     match_decode_gqa: bool,
     pub(crate) ctx: Context,
@@ -1981,6 +2185,273 @@ impl InklingCuda {
         Ok((r0, r1, comm))
     }
 
+    pub(crate) fn plan_cluster_tp2_params_hf(
+        ckpt_dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+    ) -> Result<InklingClusterPlan> {
+        if ctx_len < 16 {
+            bail!("ctx must be >= 16, got {ctx_len}");
+        }
+        let eff_chunk = chunk.clamp(16, 4096);
+        let full_cfg = Inkling2Config::load(ckpt_dir)?;
+        let _ = full_cfg.sharded_rank(2, 0)?;
+        let max_rows = eff_chunk
+            .max(full_cfg.mtp.as_ref().map_or(8, |m| m.block_size))
+            .max(MAX_SPEC_WIDTH);
+        let syncs_per_step = (2 * full_cfg.text.num_visits() + 16) as i32;
+        let slot_stride_elems =
+            (max_rows.max(16) * full_cfg.text.hidden_size.max(256)).next_multiple_of(128);
+        let per_rank_host_budget = crate::runtime::host_prefix_cache_budget_bytes_net(1, 0);
+        Ok(InklingClusterPlan {
+            eff_chunk,
+            max_rows,
+            slot_stride_elems,
+            syncs_per_step,
+            per_rank_host_budget,
+        })
+    }
+
+    pub(crate) fn plan_cluster_tp2_params_gguf(
+        g: &gguf::Gguf,
+        dspark_g: Option<&gguf::Gguf>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+    ) -> Result<InklingClusterPlan> {
+        if ctx_len < 16 {
+            bail!("ctx must be >= 16, got {ctx_len}");
+        }
+        let eff_chunk = chunk.clamp(16, 4096);
+        let eff_dspark = if opts.load_mtp { dspark_g } else { None };
+        let full_cfg = Inkling2Config::from_gguf(g, eff_dspark)?;
+        let _ = full_cfg.sharded_rank(2, 0)?;
+        let max_rows = eff_chunk
+            .max(full_cfg.mtp.as_ref().map_or(8, |m| m.block_size))
+            .max(MAX_SPEC_WIDTH);
+        let syncs_per_step = (2 * full_cfg.text.num_visits() + 16) as i32;
+        let slot_stride_elems =
+            (max_rows.max(16) * full_cfg.text.hidden_size.max(256)).next_multiple_of(128);
+        let per_rank_host_budget = crate::runtime::host_prefix_cache_budget_bytes_net(1, 0);
+        Ok(InklingClusterPlan {
+            eff_chunk,
+            max_rows,
+            slot_stride_elems,
+            syncs_per_step,
+            per_rank_host_budget,
+        })
+    }
+
+    /// Open a single `TP=2` rank (`rank = 0` or `1`) from an Inkling HF safetensors directory
+    /// bound to a caller-supplied `TpRankEndpoints` (used by 2-node RDMA cluster `TP=2`).
+    /// Does not run `warmup_and_capture_graphs` so Rank 0 and Rank 1 can warm up concurrently.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_single_tp_rank_hf(
+        ckpt_dir: &Path,
+        dev: Device,
+        ctx_len: usize,
+        eff_chunk: usize,
+        max_rows: usize,
+        opts: CudaOpts,
+        per_rank_host_budget: usize,
+        tp_ep: crate::tp::TpRankEndpoints,
+    ) -> Result<Self> {
+        let rank = tp_ep.rank;
+        anyhow::ensure!(rank < 2 && tp_ep.n_ranks == 2, "Inkling single TP rank requires rank 0/1 of 2");
+        let full_cfg = Inkling2Config::load(ckpt_dir)?;
+        let quant = Inkling2QuantConfig::load_optional(ckpt_dir, full_cfg.text.num_hidden_layers)?;
+        let st = Safetensors::open_dir(ckpt_dir)?;
+        let mut parts = Self::open_tp_rank_parts(&[dev])?;
+        let p = parts.remove(0);
+
+        let mut weights = InklingWeights::load_sharded(
+            &p.ctx,
+            &p.stream,
+            &p.kernels,
+            &st,
+            &full_cfg,
+            quant.as_ref(),
+            opts.fp8_dense_in,
+            opts.mxfp8_wo,
+            None,
+            rank,
+            2,
+        )?;
+        let loaded_mtp = if opts.fp8_unembed {
+            let old = std::mem::replace(
+                &mut weights.unembed_w,
+                LinearWeight::Bf16(DeviceBuffer::alloc(&p.ctx, 16)?),
+            );
+            let LinearWeight::Bf16(unembed_bf16) = old else { unreachable!() };
+            let unembed_fp8 = LinearWeight::quantize_ref_bf16(
+                &p.ctx,
+                &p.stream,
+                &p.kernels,
+                &unembed_bf16,
+                full_cfg.text.vocab_size,
+                full_cfg.text.hidden_size,
+            )?;
+            let loaded = if opts.load_mtp {
+                crate::mtp::MtpCuda::load_optional(
+                    ckpt_dir,
+                    &p.ctx,
+                    &p.stream,
+                    &p.kernels,
+                    &full_cfg,
+                    &unembed_bf16,
+                    &unembed_fp8,
+                    max_rows,
+                    opts.fp8_mtp,
+                )?
+            } else {
+                None
+            };
+            drop(unembed_bf16);
+            weights.unembed_w = unembed_fp8;
+            loaded
+        } else if opts.load_mtp {
+            let LinearWeight::Bf16(ref unembed_bf16) = weights.unembed_w else { unreachable!() };
+            crate::mtp::MtpCuda::load_optional(
+                ckpt_dir,
+                &p.ctx,
+                &p.stream,
+                &p.kernels,
+                &full_cfg,
+                unembed_bf16,
+                &weights.unembed_w,
+                max_rows,
+                opts.fp8_mtp,
+            )?
+        } else {
+            None
+        };
+        let has_mtp = loaded_mtp.is_some();
+        let local_cfg = full_cfg.sharded_rank(2, rank)?;
+        Self::finish_open(
+            p.dev,
+            p.sm,
+            p.ctx,
+            p.stream,
+            p.pf,
+            p.ef,
+            p.ej,
+            p.kernels,
+            local_cfg,
+            weights,
+            loaded_mtp.map(InklingDraft::dspark),
+            ctx_len,
+            eff_chunk,
+            max_rows,
+            opts,
+            1,
+            has_mtp,
+            Some(tp_ep),
+            false,
+            None,
+            Some(per_rank_host_budget),
+        )
+    }
+
+    /// Open a single `TP=2` rank (`rank = 0` or `1`) from an `inkling2_loop` GGUF + `.qsc` sidecar
+    /// bound to a caller-supplied `TpRankEndpoints` (used by 2-node RDMA cluster `TP=2`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_single_tp_rank_gguf(
+        g: &gguf::Gguf,
+        sc: &sidecar::Sidecar,
+        dspark_g: Option<&gguf::Gguf>,
+        dev: Device,
+        ctx_len: usize,
+        eff_chunk: usize,
+        max_rows: usize,
+        opts: CudaOpts,
+        per_rank_host_budget: usize,
+        tp_ep: crate::tp::TpRankEndpoints,
+    ) -> Result<Self> {
+        let rank = tp_ep.rank;
+        anyhow::ensure!(rank < 2 && tp_ep.n_ranks == 2, "Inkling single TP rank requires rank 0/1 of 2");
+        let eff_dspark = if opts.load_mtp { dspark_g } else { None };
+        let full_cfg = Inkling2Config::from_gguf(g, eff_dspark)?;
+        let mut parts = Self::open_tp_rank_parts(&[dev])?;
+        let p = parts.remove(0);
+
+        let mut weights = InklingWeights::load_gguf_qsc(
+            &p.ctx,
+            &p.stream,
+            &p.kernels,
+            g,
+            sc,
+            &full_cfg,
+            opts.fp8_dense_in,
+            opts.mxfp8_wo,
+            None,
+            rank,
+            2,
+        )?;
+        if opts.fp8_unembed {
+            let old = std::mem::replace(
+                &mut weights.unembed_w,
+                LinearWeight::Bf16(DeviceBuffer::alloc(&p.ctx, 16)?),
+            );
+            let LinearWeight::Bf16(unembed_bf16) = old else { unreachable!() };
+            weights.unembed_w = LinearWeight::quantize_from_bf16(
+                &p.ctx,
+                &p.stream,
+                &p.kernels,
+                unembed_bf16,
+                full_cfg.text.vocab_size,
+                full_cfg.text.hidden_size,
+            )?;
+        }
+        let loaded_mtp = if let Some(gd) = eff_dspark {
+            crate::mtp::MtpCuda::load_dspark_gguf(
+                g,
+                gd,
+                &p.ctx,
+                &p.stream,
+                &p.kernels,
+                &full_cfg,
+                &weights.unembed_w,
+                max_rows,
+                opts.fp8_mtp,
+            )?
+        } else {
+            None
+        };
+        let has_mtp = loaded_mtp.is_some();
+        let local_cfg = full_cfg.sharded_rank(2, rank)?;
+        Self::finish_open(
+            p.dev,
+            p.sm,
+            p.ctx,
+            p.stream,
+            p.pf,
+            p.ef,
+            p.ej,
+            p.kernels,
+            local_cfg,
+            weights,
+            loaded_mtp.map(InklingDraft::dspark),
+            ctx_len,
+            eff_chunk,
+            max_rows,
+            opts,
+            1,
+            has_mtp,
+            Some(tp_ep),
+            false,
+            None,
+            Some(per_rank_host_budget),
+        )
+    }
+
+    pub(crate) fn measured_round_ms(&self) -> [f32; MAX_SPEC_WIDTH] {
+        self.slot.measured_round_ms
+    }
+
+    pub(crate) fn set_measured_round_ms(&mut self, v: [f32; MAX_SPEC_WIDTH]) {
+        self.slot.measured_round_ms = v;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_open(
         dev: Device,
@@ -2194,7 +2665,7 @@ impl InklingCuda {
         Ok(runner)
     }
 
-    fn warmup_and_capture_graphs(&mut self) -> Result<()> {
+    pub(crate) fn warmup_and_capture_graphs(&mut self) -> Result<()> {
         self.ctx.bind()?;
         // 1. Pre-warm & capture `graph_decode_m1`
         let _ = self.step_m1(1, 0)?;
@@ -8402,6 +8873,96 @@ mod host_unit_tests {
         aborted_sync.abort();
         let mut vt = [0u32; MAX_SPEC_WIDTH];
         assert_eq!(aborted_sync.wait_verdict(0, &mut vt), None);
+    }
+
+    #[test]
+    fn tp_inkling_draft_sync_remote_round_trip_and_abort() -> Result<()> {
+        if !crate::runtime::has_cuda_gpu()
+            || crate::rdma::IbvLib::load().is_err()
+            || crate::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+        {
+            eprintln!("[skip] tp_inkling_draft_sync_remote_round_trip_and_abort: no CUDA/RoCEv2");
+            return Ok(());
+        }
+        let dev = Device::get(0)?;
+        let ctx = Context::primary(&dev)?;
+        let (tx01, rx01) = std::sync::mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let (tx10, rx10) = std::sync::mpsc::channel::<crate::rdma_proxy::RdmaRingHandshake>();
+        let ctx0 = ctx.clone();
+        let ctx1 = ctx.clone();
+        let (_c0, mb0, _c1, mb1) = std::thread::scope(|s| -> Result<_> {
+            let h1 = s.spawn(move || {
+                crate::tp::Tp2Comm::open_rdma(&ctx1, 1, 2048, 8, |hs1| {
+                    tx10.send(hs1).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    rx01.recv().map_err(|e| anyhow::anyhow!("{e}"))
+                })
+            });
+            let (c0, mb0) = crate::tp::Tp2Comm::open_rdma(&ctx0, 0, 2048, 8, |hs0| {
+                tx01.send(hs0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                rx10.recv().map_err(|e| anyhow::anyhow!("{e}"))
+            })?;
+            let (c1, mb1) = h1.join().expect("rank1 open_rdma")?;
+            Ok((c0, mb0, c1, mb1))
+        })?;
+
+        // Epoch 1: round-trip anchor verdict (round 0), spec round (round 1..=2), and verdicts (round 1..=2).
+        let sync0 = TpInklingDraftSync::new_remote(Arc::clone(&mb0), true, 1);
+        let sync1 = TpInklingDraftSync::new_remote(Arc::clone(&mb1), false, 1);
+        assert!(sync0.is_remote());
+        assert!(sync1.is_remote());
+
+        sync0.publish_verdict(0, 1, &[777]);
+        let mut vt = [0u32; MAX_SPEC_WIDTH];
+        assert_eq!(sync1.wait_verdict(0, &mut vt), Some(1));
+        assert_eq!(vt[0], 777);
+
+        let d1 = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        sync0.publish_round(1, 2, d1.len(), 6, &d1);
+        let mut out_d = [0u32; MAX_SPEC_WIDTH];
+        assert_eq!(sync1.wait_round(1, &mut out_d), Some((2, d1.len(), 6)));
+        assert_eq!(&out_d[..d1.len()], &d1);
+
+        let v1 = [11u32, 22, 33, 44];
+        sync0.publish_verdict(1, v1.len(), &v1);
+        assert_eq!(sync1.wait_verdict(1, &mut vt), Some(v1.len()));
+        assert_eq!(&vt[..v1.len()], &v1);
+
+        // Mode 1 (plain M=1) + mode 0 (skip) on round 2 & 3.
+        sync0.publish_round(2, 1, 0, 0, &[]);
+        assert_eq!(sync1.wait_round(2, &mut out_d), Some((1, 0, 0)));
+        sync0.publish_verdict(2, 1, &[99]);
+        assert_eq!(sync1.wait_verdict(2, &mut vt), Some(1));
+        assert_eq!(vt[0], 99);
+
+        // Epoch 2: Rank 0 abort unblocks Rank 1 wait_round AND wait_verdict cleanly, leaving mailbox reusable.
+        let sync0_e2 = TpInklingDraftSync::new_remote(Arc::clone(&mb0), true, 2);
+        let sync1_e2 = Arc::new(TpInklingDraftSync::new_remote(Arc::clone(&mb1), false, 2));
+        let s1_wait = Arc::clone(&sync1_e2);
+        let h_abort = std::thread::spawn(move || {
+            let mut d = [0u32; MAX_SPEC_WIDTH];
+            let r_res = s1_wait.wait_round(1, &mut d);
+            let v_res = s1_wait.wait_verdict(0, &mut d);
+            (r_res, v_res)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        sync0_e2.abort();
+        let (r_res, v_res) = h_abort.join().unwrap();
+        assert_eq!(r_res, None);
+        assert_eq!(v_res, None);
+
+        // Epoch 3: Mailbox still works after Rank 0 per-epoch abort!
+        let sync0_e3 = TpInklingDraftSync::new_remote(Arc::clone(&mb0), true, 3);
+        let sync1_e3 = TpInklingDraftSync::new_remote(Arc::clone(&mb1), false, 3);
+        sync0_e3.publish_round(1, 2, 3, 3, &[301, 302, 303]);
+        assert_eq!(sync1_e3.wait_round(1, &mut out_d), Some((2, 3, 3)));
+        assert_eq!(&out_d[..3], &[301, 302, 303]);
+
+        // Epoch 4: Rank 1 local abort poisons mailbox cleanly.
+        let sync1_e4 = TpInklingDraftSync::new_remote(Arc::clone(&mb1), false, 4);
+        sync1_e4.abort();
+        assert_eq!(sync1_e4.wait_round(1, &mut out_d), None);
+        assert_eq!(sync1_e4.wait_verdict(0, &mut vt), None);
+        Ok(())
     }
 
     #[test]

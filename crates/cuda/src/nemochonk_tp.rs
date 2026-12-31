@@ -252,7 +252,13 @@ impl NemoTpShard {
     }
 }
 
+use crate::cluster::{
+    ClusterAck, ClusterCmd, ClusterConn, ClusterEngineKind, ClusterHandshake, ClusterMaster,
+    ClusterPeerLost, PeerSpec, DEFAULT_SHUTDOWN_TIMEOUT,
+};
+use crate::engine::{resolve_cluster_path, ClusterPeerWatch, TpTokenGate};
 use crate::nemochonk_runner::NemoChonkCuda;
+use crate::rdma_proxy::RdmaMailbox;
 use crate::runner::{CudaOpts, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{Context as CudaContext, Device, Kernels, Sm};
 use crate::tp::{
@@ -260,67 +266,128 @@ use crate::tp::{
     TP2_DEFAULT_SYNCS_PER_STEP,
 };
 use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-/// Per-generate token verdict gate: rank 0 publishes whether to keep going after each emitted
-/// token; workers wait for the same verdict before issuing the next step so early stop/client
-/// disconnect never desyncs TP collectives.
-struct TpTokenGate {
-    verdicts: [AtomicU64; 16],
-    published: AtomicU64,
-    abort: AtomicBool,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NemoClusterOpts {
+    is_gguf: bool,
+    load_mtp: bool,
+    fp8_dense_in: bool,
+    mxfp8_wo: bool,
+    fp8_unembed: bool,
+    fp8_mtp: bool,
+    kv_fp8: bool,
+    fp8_prefill_attn_auto: bool,
+    adaptive_spec: bool,
+    replicate_shared: bool,
+    slot_stride_elems: usize,
+    syncs_per_step: i32,
 }
 
-impl TpTokenGate {
-    fn new() -> Self {
+impl NemoClusterOpts {
+    fn to_cuda_opts(&self) -> CudaOpts {
+        CudaOpts {
+            load_mtp: self.load_mtp,
+            qwen4_nvfp4_moe: false,
+            fp8_dense_in: self.fp8_dense_in,
+            mxfp8_wo: self.mxfp8_wo,
+            fp8_unembed: self.fp8_unembed,
+            fp8_mtp: self.fp8_mtp,
+            kv_fp8: self.kv_fp8,
+            fp8_prefill_attn_auto: self.fp8_prefill_attn_auto,
+            adaptive_spec: self.adaptive_spec,
+            host_kv_mode: crate::runtime::HostKvMode::ForceOff,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NemoWorkerReady {
+    dev_name: String,
+    has_draft: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct NemoWireSampleCfg {
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    presence_penalty: f32,
+}
+
+impl From<CudaSampleCfg> for NemoWireSampleCfg {
+    fn from(c: CudaSampleCfg) -> Self {
         Self {
-            verdicts: std::array::from_fn(|_| AtomicU64::new(0)),
-            published: AtomicU64::new(0),
-            abort: AtomicBool::new(false),
-        }
-    }
-
-    fn reset(&self) {
-        for v in &self.verdicts {
-            v.store(0, Ordering::Release);
-        }
-        self.published.store(0, Ordering::Release);
-        self.abort.store(false, Ordering::Release);
-    }
-
-    fn publish(&self, seq: u64, keep: bool) {
-        self.verdicts[(seq as usize) & 15].store((seq << 1) | u64::from(keep), Ordering::Release);
-        self.published.store(seq, Ordering::Release);
-    }
-
-    fn wait(&self, seq: u64) -> bool {
-        loop {
-            if self.abort.load(Ordering::Acquire) {
-                return false;
-            }
-            if self.published.load(Ordering::Acquire) >= seq {
-                let v = self.verdicts[(seq as usize) & 15].load(Ordering::Acquire);
-                if (v >> 1) == seq {
-                    return (v & 1) != 0;
-                }
-            }
-            std::hint::spin_loop();
+            temp: c.temp,
+            top_k: c.top_k,
+            top_p: c.top_p,
+            min_p: c.min_p,
+            presence_penalty: c.presence_penalty,
         }
     }
 }
 
-/// Multi-rank (`TP=2` / `TP=4`) lockstep coordinator for `NemoChonkCuda`.
+impl From<NemoWireSampleCfg> for CudaSampleCfg {
+    fn from(c: NemoWireSampleCfg) -> Self {
+        Self {
+            temp: c.temp,
+            top_k: c.top_k,
+            top_p: c.top_p,
+            min_p: c.min_p,
+            presence_penalty: c.presence_penalty,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum NemoWireCmd {
+    Reset,
+    ResetSeqSlot { slot: usize },
+    ClearPrefixCache,
+    SetMtpDepth { depth: Option<usize> },
+    PrimePrefix { prefix: Vec<u32> },
+    Generate {
+        prompt: Vec<u32>,
+        max_new: usize,
+        sample: Option<(NemoWireSampleCfg, u64)>,
+        prediction: Option<Vec<u32>>,
+        epoch: u64,
+    },
+    EvalLogits { ids: Vec<u32> },
+    SeedSynthetic { active_len: usize, seed_tok: u32 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum NemoWireAck {
+    Ok,
+    Prefix(usize),
+    Logits { offset: usize },
+    Prompt(Vec<u32>),
+}
+
+enum NemoRank1Link {
+    Local(Vec<TpWorker>),
+    Remote {
+        master: Mutex<ClusterMaster>,
+        mailbox: Arc<RdmaMailbox>,
+        next_epoch: AtomicU64,
+        peer_watch: Option<ClusterPeerWatch>,
+    },
+}
+
+/// Multi-rank (`TP=2` / `TP=4` local or 2-node RDMA `TP=2`) lockstep coordinator for `NemoChonkCuda`.
 pub struct NemoChonkTp {
     pub rank0: NemoChonkCuda,
     pub cfg: NemoChonkConfig,
     pub tp_size: usize,
-    workers: Vec<TpWorker>,
+    peer: NemoRank1Link,
     dev_names: Vec<String>,
-    _comm: InklingTpComm,
-    gate: Arc<TpTokenGate>,
+    comm: InklingTpComm,
 }
 
 struct TpWorker {
@@ -344,6 +411,8 @@ enum TpCmd {
         max_new: usize,
         sample: Option<(CudaSampleCfg, u64)>,
         prediction: Option<Vec<u32>>,
+        epoch: u64,
+        gate: Arc<TpTokenGate>,
     },
     EvalLogits(Vec<u32>),
     SeedSynthetic { active_len: usize, seed_tok: u32 },
@@ -477,14 +546,12 @@ impl NemoChonkTp {
             runners.push(runner);
         }
         let rank0 = runners.remove(0);
-        let gate = Arc::new(TpTokenGate::new());
         let mut workers = Vec::with_capacity(runners.len());
         for (i, mut runner) in runners.into_iter().enumerate() {
             let rank = i + 1;
             let (cmd_tx, cmd_rx) = mpsc::sync_channel::<TpCmd>(2);
             let (ack_tx, ack_rx) = mpsc::sync_channel::<TpAck>(2);
             let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-            let gate = gate.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("lunatic-nemochonk-tp{rank}"))
                 .spawn(move || {
@@ -502,7 +569,7 @@ impl NemoChonkTp {
                                 Ok(TpAck::Ok)
                             }
                             TpCmd::PrimePrefix(prefix) => runner.prime_prefix(&prefix).map(TpAck::Prefix),
-                            TpCmd::Generate { prompt, max_new, sample, prediction } => {
+                            TpCmd::Generate { prompt, max_new, sample, prediction, epoch: _, gate } => {
                                 let sample_ref = sample.as_ref().map(|(c, s)| (c, *s));
                                 let mut local_seq = 0u64;
                                 let mut sink = |_tok: u32| -> bool {
@@ -533,68 +600,366 @@ impl NemoChonkTp {
         }
         // Ensure rank0's primary context is current on the caller thread.
         rank0.bind_context()?;
-        Ok(Self { rank0, cfg, tp_size, workers, dev_names, _comm: comm, gate })
+        Ok(Self { rank0, cfg, tp_size, peer: NemoRank1Link::Local(workers), dev_names, comm })
+    }
+
+    /// Open a two-node RoCEv2 RDMA `TP=2` NemoChonk engine (consolidated HF directory or GGUF + `.qsc`
+    /// with optional external `mtp-*.gguf`), auto-spawning or connecting to Rank 1 on `peer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cluster(
+        path: &Path,
+        mtp: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let is_gguf = !path.is_dir();
+        if is_gguf {
+            ensure_gguf_qsc(path)?;
+            if let Some(mp) = mtp {
+                ensure_gguf_qsc(mp)?;
+            }
+        }
+        let cfg = if is_gguf {
+            let g = gguf::Gguf::open(path)
+                .with_context(|| format!("open NemoChonk GGUF {}", path.display()))?;
+            NemoChonkConfig::from_gguf(&g)?
+        } else {
+            NemoChonkConfig::from_dir(path)?
+        };
+        let devs = resolve_tp_devices(1, None)?;
+        let dev0 = devs[0];
+        let max_ctx = max_ctx.max(64).min(cfg.max_position_embeddings);
+        let chunk = chunk_size.max(16).min(max_ctx).max(4);
+        let syncs_per_step = (2 * cfg.blocks.len() as i32 + 16).max(TP2_DEFAULT_SYNCS_PER_STEP);
+        let max_hidden = cfg.dim + cfg.moe_latent_dim;
+        let slot_stride_elems = (chunk.max(16) * max_hidden.max(256)).next_multiple_of(128);
+        let replicate_shared =
+            std::env::var("LUNATIC_NEMO_TP_REPLICATE_SHARED").ok().as_deref() == Some("1");
+
+        let cluster_opts = NemoClusterOpts {
+            is_gguf,
+            load_mtp: opts.load_mtp,
+            fp8_dense_in: opts.fp8_dense_in,
+            mxfp8_wo: opts.mxfp8_wo,
+            fp8_unembed: opts.fp8_unembed,
+            fp8_mtp: opts.fp8_mtp,
+            kv_fp8: opts.kv_fp8,
+            fp8_prefill_attn_auto: opts.fp8_prefill_attn_auto,
+            adaptive_spec: opts.adaptive_spec,
+            replicate_shared,
+            slot_stride_elems,
+            syncs_per_step,
+        };
+        let abs_model = resolve_cluster_path(path)?;
+        let abs_mtp = mtp.map(resolve_cluster_path).transpose()?;
+        let hs = ClusterHandshake::new(
+            ClusterEngineKind::NemoChonk,
+            abs_model.to_string_lossy(),
+            abs_mtp.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            None,
+            max_ctx,
+            chunk,
+            if opts.load_mtp { 3 } else { 0 },
+            serde_json::to_string(&cluster_opts)?,
+        );
+        let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
+        let ctx0 = CudaContext::primary(&dev0)?;
+        let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let (comm2, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+            &ctx0,
+            0,
+            slot_stride_elems,
+            syncs_per_step,
+            peer_ip_hint,
+            |local_hs| master.exchange_rdma(local_hs),
+        )?;
+        let comm2 = Arc::new(comm2);
+        let ep0 = comm2.endpoints[0].clone();
+
+        let shard0 = NemoTpShard::new(&cfg, 0, 2)?.with_replicate_shared(replicate_shared);
+        let r0_res = if is_gguf {
+            NemoChonkCuda::open_rank_gguf(path, mtp, max_ctx, chunk, opts, dev0, shard0, Some(ep0))
+        } else {
+            NemoChonkCuda::open_rank(path, max_ctx, chunk, opts, dev0, shard0, Some(ep0))
+        };
+        let rank0 = match r0_res {
+            Ok(r) => r,
+            Err(e) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e).context("open NemoChonk cluster TP rank 0/2");
+            }
+        };
+
+        let ready: NemoWorkerReady = match master.conn_mut().recv_frame::<ClusterAck>() {
+            Ok((ClusterAck::Ok { payload_json }, _)) => {
+                serde_json::from_str(&payload_json).context("decode NemoChonk worker ready payload")?
+            }
+            Ok((ClusterAck::Err { message }, _)) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("cluster Rank 1 NemoChonk load failed: {message}");
+            }
+            Ok((other, _)) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("unexpected cluster Rank 1 ready reply: {other:?}");
+            }
+            Err(e) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e).context("wait for cluster Rank 1 NemoChonk load");
+            }
+        };
+        if rank0.has_draft() != ready.has_draft {
+            mailbox.abort();
+            comm2.abort_rdma();
+            master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            bail!(
+                "cluster NemoChonk MTP mismatch between nodes: rank0 has_draft={} vs rank1 has_draft={}",
+                rank0.has_draft(),
+                ready.has_draft
+            );
+        }
+
+        let dev_names = vec![rank0.device_name().to_string(), ready.dev_name];
+        let watch_stream = master.conn_mut().try_clone_stream()?;
+        let peer_watch = ClusterPeerWatch::start(
+            watch_stream,
+            Arc::clone(&comm2),
+            Arc::clone(&mailbox),
+            "nemochonk-rank0",
+        )?;
+        rank0.bind_context()?;
+        Ok(Self {
+            rank0,
+            cfg,
+            tp_size: 2,
+            peer: NemoRank1Link::Remote {
+                master: Mutex::new(master),
+                mailbox,
+                next_epoch: AtomicU64::new(1),
+                peer_watch: Some(peer_watch),
+            },
+            dev_names,
+            comm: InklingTpComm::Tp2(comm2),
+        })
     }
 
     pub fn device_summary(&self) -> String {
-        format!("TP={} ({})", self.tp_size, self.dev_names.join(" + "))
+        format!("TP={} ({}, {:?})", self.tp_size, self.dev_names.join(" + "), self.comm.mode())
     }
 
-    fn broadcast(&self, mut mk: impl FnMut() -> TpCmd) -> Result<()> {
-        for w in &self.workers {
-            w.cmd_tx.send(mk()).map_err(|_| anyhow::anyhow!("NemoChonk TP rank {} disconnected", w.rank))?;
+    #[inline]
+    fn is_rdma_aborted(&self) -> bool {
+        match &self.comm {
+            InklingTpComm::Tp2(c) => c.rdma_proxy().is_some_and(|p| p.is_aborted()),
+            InklingTpComm::Tp4(_) => false,
         }
-        Ok(())
+    }
+
+    fn rdma_lost_err(&self) -> anyhow::Error {
+        let detail = match &self.comm {
+            InklingTpComm::Tp2(c) => c.rdma_proxy().and_then(|p| p.last_error()),
+            InklingTpComm::Tp4(_) => None,
+        }
+        .unwrap_or_else(|| "RDMA proxy aborted".to_string());
+        anyhow::Error::new(ClusterPeerLost(detail))
+    }
+
+    fn abort_remote_transport(&self) {
+        if let NemoRank1Link::Remote { master, mailbox, .. } = &self.peer {
+            mailbox.abort();
+            if let InklingTpComm::Tp2(c) = &self.comm {
+                c.abort_rdma();
+            }
+            if let Ok(mut m) = master.lock() {
+                m.conn_mut().shutdown_both();
+            }
+        }
+    }
+
+    /// Gracefully shut down the remote cluster Rank 1 worker (no-op for local TP).
+    pub fn shutdown_cluster(&mut self) {
+        if let NemoRank1Link::Remote { master, mailbox, peer_watch, .. } = &mut self.peer {
+            if let Some(mut w) = peer_watch.take() {
+                w.stop_and_join();
+            }
+            if let Ok(mut m) = master.lock() {
+                m.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            }
+            mailbox.abort();
+            if let InklingTpComm::Tp2(c) = &self.comm {
+                c.abort_rdma();
+            }
+        }
+    }
+
+    fn next_gate(&self) -> (u64, Arc<TpTokenGate>) {
+        match &self.peer {
+            NemoRank1Link::Local(_) => (0, Arc::new(TpTokenGate::new())),
+            NemoRank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (ep, Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, ep)))
+            }
+        }
+    }
+
+    fn send_peers(&self, cmd: TpCmd) -> Result<()> {
+        match &self.peer {
+            NemoRank1Link::Local(workers) => {
+                let mut cmd = Some(cmd);
+                for (i, w) in workers.iter().enumerate() {
+                    let msg = if i + 1 == workers.len() {
+                        cmd.take().unwrap()
+                    } else {
+                        cmd.as_ref().unwrap().clone()
+                    };
+                    w.cmd_tx
+                        .send(msg)
+                        .map_err(|_| anyhow::anyhow!("NemoChonk TP rank {} disconnected", w.rank))?;
+                }
+                Ok(())
+            }
+            NemoRank1Link::Remote { master, .. } => {
+                let wire = match cmd {
+                    TpCmd::Reset => NemoWireCmd::Reset,
+                    TpCmd::ResetSeqSlot(slot) => NemoWireCmd::ResetSeqSlot { slot },
+                    TpCmd::ClearPrefixCache => NemoWireCmd::ClearPrefixCache,
+                    TpCmd::SetMtpDepth(depth) => NemoWireCmd::SetMtpDepth { depth },
+                    TpCmd::PrimePrefix(prefix) => NemoWireCmd::PrimePrefix { prefix },
+                    TpCmd::Generate { prompt, max_new, sample, prediction, epoch, gate: _ } => {
+                        NemoWireCmd::Generate {
+                            prompt,
+                            max_new,
+                            sample: sample.map(|(c, s)| (NemoWireSampleCfg::from(c), s)),
+                            prediction,
+                            epoch,
+                        }
+                    }
+                    TpCmd::EvalLogits(ids) => NemoWireCmd::EvalLogits { ids },
+                    TpCmd::SeedSynthetic { active_len, seed_tok } => {
+                        NemoWireCmd::SeedSynthetic { active_len, seed_tok }
+                    }
+                    TpCmd::Shutdown => return Ok(()),
+                };
+                let payload_json = serde_json::to_string(&wire)?;
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("NemoChonk cluster master lock poisoned"))?;
+                m.conn_mut().send_frame(
+                    &ClusterCmd::Rpc {
+                        op: "nemochonk".to_string(),
+                        payload_json,
+                    },
+                    &[],
+                )
+            }
+        }
     }
 
     fn wait_acks(&self) -> Result<Vec<TpAck>> {
-        let mut out = Vec::with_capacity(self.workers.len());
-        let mut first_err: Option<anyhow::Error> = None;
-        for w in &self.workers {
-            match w.ack_rx.recv() {
-                Ok(TpAck::Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("NemoChonk TP rank {} error: {e}", w.rank));
+        match &self.peer {
+            NemoRank1Link::Local(workers) => {
+                let mut out = Vec::with_capacity(workers.len());
+                let mut first_err: Option<anyhow::Error> = None;
+                for w in workers {
+                    match w.ack_rx.recv() {
+                        Ok(TpAck::Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!("NemoChonk TP rank {} error: {e}", w.rank));
+                            }
+                        }
+                        Ok(a) => out.push(a),
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!("NemoChonk TP rank {} worker disconnected", w.rank));
+                            }
+                        }
                     }
                 }
-                Ok(a) => out.push(a),
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("NemoChonk TP rank {} worker disconnected", w.rank));
-                    }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
                 }
             }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(out),
+            NemoRank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("NemoChonk cluster master lock poisoned"))?;
+                let (ack, blob): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+                match ack {
+                    ClusterAck::Ok { payload_json } => {
+                        let wa: NemoWireAck = serde_json::from_str(&payload_json)
+                            .context("decode NemoChonk worker ack")?;
+                        let mapped = match wa {
+                            NemoWireAck::Ok => TpAck::Ok,
+                            NemoWireAck::Prefix(n) => TpAck::Prefix(n),
+                            NemoWireAck::Prompt(v) => TpAck::Prompt(v),
+                            NemoWireAck::Logits { offset } => {
+                                ensure!(
+                                    blob.len() % 4 == 0,
+                                    "NemoChonk worker logits blob length {} not divisible by 4",
+                                    blob.len()
+                                );
+                                let floats: Vec<f32> = blob
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                    .collect();
+                                TpAck::Logits(offset, floats)
+                            }
+                        };
+                        Ok(vec![mapped])
+                    }
+                    ClusterAck::Err { message } => bail!("NemoChonk cluster rank 1 error: {message}"),
+                    other => bail!("unexpected NemoChonk cluster rank 1 ack: {other:?}"),
+                }
+            }
         }
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.rank0.reset()?;
-        self.broadcast(|| TpCmd::Reset)?;
-        let _ = self.wait_acks()?;
-        Ok(())
+        self.send_peers(TpCmd::Reset)?;
+        let r0 = self.rank0.reset();
+        let r1 = self.wait_acks();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        r1?;
+        r0
     }
 
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
-        self.rank0.reset_seq_slot(slot)?;
-        self.broadcast(|| TpCmd::ResetSeqSlot(slot))?;
-        let _ = self.wait_acks()?;
-        Ok(())
+        self.send_peers(TpCmd::ResetSeqSlot(slot))?;
+        let r0 = self.rank0.reset_seq_slot(slot);
+        let r1 = self.wait_acks();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        r1?;
+        r0
     }
 
     pub fn clear_prefix_cache(&mut self) {
         self.rank0.clear_prefix_cache();
-        let _ = self.broadcast(|| TpCmd::ClearPrefixCache);
-        let _ = self.wait_acks();
+        if self.send_peers(TpCmd::ClearPrefixCache).is_ok() {
+            let _ = self.wait_acks();
+        }
     }
 
     pub fn set_mtp_depth(&mut self, depth: Option<usize>) {
         self.rank0.set_mtp_depth(depth);
-        let _ = self.broadcast(|| TpCmd::SetMtpDepth(depth));
-        let _ = self.wait_acks();
+        if self.send_peers(TpCmd::SetMtpDepth(depth)).is_ok() {
+            let _ = self.wait_acks();
+        }
     }
 
     pub fn has_draft(&self) -> bool {
@@ -638,19 +1003,28 @@ impl NemoChonkTp {
     }
 
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
-        self.broadcast(|| TpCmd::PrimePrefix(prefix.to_vec()))?;
-        let n = self.rank0.prime_prefix(prefix)?;
-        let _ = self.wait_acks()?;
-        Ok(n)
+        self.send_peers(TpCmd::PrimePrefix(prefix.to_vec()))?;
+        let r0 = self.rank0.prime_prefix(prefix);
+        let r1 = self.wait_acks();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        r1?;
+        r0
     }
 
     /// Full-vocabulary logits: each rank evaluates its vocabulary-parallel LM-head slice and the
     /// coordinator stitches the slices together (decision surfaces only; decode never gathers).
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
-        self.broadcast(|| TpCmd::EvalLogits(ids.to_vec()))?;
+        self.send_peers(TpCmd::EvalLogits(ids.to_vec()))?;
         let off0 = self.rank0.lm_head_rows().0;
-        let local0 = self.rank0.eval_logits(ids)?;
-        let acks = self.wait_acks()?;
+        let local0_res = self.rank0.eval_logits(ids);
+        let acks_res = self.wait_acks();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        let acks = acks_res?;
+        let local0 = local0_res?;
         let mut out = vec![0.0f32; self.cfg.vocab_size];
         for (off, v) in std::iter::once((off0, local0)).chain(acks.into_iter().filter_map(|a| match a {
             TpAck::Logits(off, v) => Some((off, v)),
@@ -663,10 +1037,14 @@ impl NemoChonkTp {
     }
 
     pub fn seed_synthetic_active_context(&mut self, active_len: usize, seed_tok: u32) -> Result<Vec<u32>> {
-        self.broadcast(|| TpCmd::SeedSynthetic { active_len, seed_tok })?;
-        let out = self.rank0.seed_synthetic_active_context(active_len, seed_tok)?;
-        let _ = self.wait_acks()?;
-        Ok(out)
+        self.send_peers(TpCmd::SeedSynthetic { active_len, seed_tok })?;
+        let r0 = self.rank0.seed_synthetic_active_context(active_len, seed_tok);
+        let r1 = self.wait_acks();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        r1?;
+        r0
     }
 
     pub fn generate_stream(
@@ -698,18 +1076,25 @@ impl NemoChonkTp {
         prediction_tokens: Option<&[u32]>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
-        self.gate.reset();
+        let (epoch, gate) = self.next_gate();
         let sample_owned = sample.map(|(c, s)| (*c, s));
         let pred_owned = prediction_tokens.map(|p| p.to_vec());
-        self.broadcast(|| TpCmd::Generate {
+        self.send_peers(TpCmd::Generate {
             prompt: prompt.to_vec(),
             max_new,
             sample: sample_owned,
-            prediction: pred_owned.clone(),
+            prediction: pred_owned,
+            epoch,
+            gate: Arc::clone(&gate),
         })?;
-        let gate = self.gate.clone();
+        let comm_ref = &self.comm;
         let mut seq = 0u64;
         let mut gate_sink = |tok: u32| -> bool {
+            if let InklingTpComm::Tp2(c) = comm_ref {
+                if c.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                    return false;
+                }
+            }
             seq += 1;
             let keep = sink(tok);
             gate.publish(seq, keep);
@@ -721,33 +1106,296 @@ impl NemoChonkTp {
             self.rank0.generate_stream(prompt, max_new, sample, &mut gate_sink)
         };
         if res.is_err() {
-            self.gate.abort.store(true, Ordering::Release);
-            // Publish a stop verdict for any worker currently parked in `wait`.
-            self.gate.published.store(u64::MAX, Ordering::Release);
+            gate.abort();
+            if self.is_rdma_aborted() {
+                self.abort_remote_transport();
+            }
         }
         let acks = self.wait_acks();
-        let stats = res?;
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
         acks?;
-        Ok(stats)
+        res
     }
 }
 
 impl Drop for NemoChonkTp {
     fn drop(&mut self) {
-        for w in &self.workers {
-            let _ = w.cmd_tx.send(TpCmd::Shutdown);
-        }
-        let timeout = Duration::from_secs(2);
-        for w in &mut self.workers {
-            if w.done_rx.recv_timeout(timeout).is_ok() {
-                if let Some(h) = w.handle.take() {
-                    let _ = h.join();
+        match &mut self.peer {
+            NemoRank1Link::Local(workers) => {
+                for w in workers.iter() {
+                    let _ = w.cmd_tx.send(TpCmd::Shutdown);
                 }
-            } else {
-                w.handle.take();
+                let timeout = Duration::from_secs(2);
+                for w in workers.iter_mut() {
+                    if w.done_rx.recv_timeout(timeout).is_ok() {
+                        if let Some(h) = w.handle.take() {
+                            let _ = h.join();
+                        }
+                    } else {
+                        w.handle.take();
+                    }
+                }
+            }
+            NemoRank1Link::Remote { .. } => {
+                self.shutdown_cluster();
             }
         }
     }
+}
+
+fn ensure_gguf_qsc(path: &Path) -> Result<()> {
+    let g = gguf::Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?;
+    let sc_path = path.with_extension("qsc");
+    let stale = match sidecar::Sidecar::open(&sc_path) {
+        Ok(s) => s.needs_rebuild(&g) || s.header().align < 4096,
+        Err(_) => true,
+    };
+    if stale {
+        sidecar::build(&g, &sc_path, 4096)
+            .with_context(|| format!("build .qsc sidecar {}", sc_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Rank 1 worker loop for 2-node RoCEv2 RDMA `TP=2` NemoChonk (`ClusterEngineKind::NemoChonk`).
+pub(crate) fn run_nemochonk_worker(
+    hs: ClusterHandshake,
+    conn: &mut ClusterConn,
+    device: usize,
+) -> Result<()> {
+    let opts: NemoClusterOpts =
+        serde_json::from_str(&hs.opts_json).context("decode NemoChonk cluster handshake opts")?;
+    let dev = Device::get(device).with_context(|| format!("open CUDA device {device}"))?;
+    let ctx = CudaContext::primary(&dev)?;
+
+    let peer_ip_hint: Option<std::net::Ipv4Addr> = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    });
+    let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+        &ctx,
+        1,
+        opts.slot_stride_elems,
+        opts.syncs_per_step,
+        peer_ip_hint,
+        |local_hs| {
+            let (cmd, _): (ClusterCmd, Vec<u8>) = conn
+                .recv_frame()
+                .context("worker await RDMA ring handshake")?;
+            match cmd {
+                ClusterCmd::RdmaExchange(peer_hs) => {
+                    conn.send_frame(&ClusterAck::RdmaExchange(local_hs), &[])
+                        .context("worker send RDMA ring handshake")?;
+                    Ok(peer_hs)
+                }
+                ClusterCmd::Shutdown => {
+                    let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                    bail!("cluster peer requested shutdown before RDMA exchange");
+                }
+                other => {
+                    let msg = format!("expected RdmaExchange, got {other:?}");
+                    let _ = conn.send_frame(&ClusterAck::Err { message: msg.clone() }, &[]);
+                    bail!("{msg}");
+                }
+            }
+        },
+    )?;
+    let comm = Arc::new(comm);
+
+    let model_path = Path::new(&hs.model_path);
+    let mtp_path = hs.draft_path.as_deref().map(Path::new);
+    let open_res: Result<NemoChonkCuda> = (|| {
+        let cfg = if opts.is_gguf {
+            ensure_gguf_qsc(model_path)?;
+            if let Some(mp) = mtp_path {
+                ensure_gguf_qsc(mp)?;
+            }
+            let g = gguf::Gguf::open(model_path)
+                .with_context(|| format!("open NemoChonk GGUF {}", model_path.display()))?;
+            NemoChonkConfig::from_gguf(&g)?
+        } else {
+            NemoChonkConfig::from_dir(model_path)?
+        };
+        let shard1 = NemoTpShard::new(&cfg, 1, 2)?.with_replicate_shared(opts.replicate_shared);
+        let cuda_opts = opts.to_cuda_opts();
+        if opts.is_gguf {
+            NemoChonkCuda::open_rank_gguf(
+                model_path,
+                mtp_path,
+                hs.ctx_len,
+                hs.chunk,
+                cuda_opts,
+                dev,
+                shard1,
+                Some(comm.endpoints[1].clone()),
+            )
+        } else {
+            NemoChonkCuda::open_rank(
+                model_path,
+                hs.ctx_len,
+                hs.chunk,
+                cuda_opts,
+                dev,
+                shard1,
+                Some(comm.endpoints[1].clone()),
+            )
+        }
+    })();
+    let mut runner = match open_res {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = conn.send_frame(&ClusterAck::Err { message: msg }, &[]);
+            mailbox.abort();
+            comm.abort_rdma();
+            return Err(e);
+        }
+    };
+
+    let ready = NemoWorkerReady {
+        dev_name: runner.device_name().to_string(),
+        has_draft: runner.has_draft(),
+    };
+    conn.send_frame(
+        &ClusterAck::Ok {
+            payload_json: serde_json::to_string(&ready)?,
+        },
+        &[],
+    )?;
+
+    let mut _peer_watch = ClusterPeerWatch::start(
+        conn.try_clone_stream()?,
+        Arc::clone(&comm),
+        Arc::clone(&mailbox),
+        "nemochonk-rank1",
+    )?;
+
+    eprintln!(
+        "lunatic-local worker: NemoChonk rank 1 ready (ctx={}, mtp={}, kv={})",
+        runner.slot_ctx_cap(),
+        runner.has_draft(),
+        if runner.kv_fp8() { "fp8_ds_mla" } else { "bf16" },
+    );
+
+    let loop_res: Result<()> = loop {
+        let (cmd, _blob): (ClusterCmd, Vec<u8>) = match conn.recv_frame() {
+            Ok(v) => v,
+            Err(e) => {
+                if crate::cluster::is_cluster_peer_lost(&e) {
+                    eprintln!("lunatic-local worker: Rank 0 disconnected ({e:#}); exiting session");
+                    break Ok(());
+                }
+                break Err(e);
+            }
+        };
+        match cmd {
+            ClusterCmd::Ping => {
+                if let Err(e) = conn.send_frame(&ClusterAck::Pong, &[]) {
+                    break Err(e);
+                }
+            }
+            ClusterCmd::Shutdown => {
+                _peer_watch.stop_and_join();
+                let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                conn.shutdown_both();
+                break Ok(());
+            }
+            ClusterCmd::RdmaExchange(_) => {
+                let _ = conn.send_frame(
+                    &ClusterAck::Err {
+                        message: "unexpected duplicate RdmaExchange".to_string(),
+                    },
+                    &[],
+                );
+            }
+            ClusterCmd::Rpc { op, payload_json } => {
+                if op != "nemochonk" {
+                    let _ = conn.send_frame(
+                        &ClusterAck::Err {
+                            message: format!("unexpected RPC op '{op}' for NemoChonk worker"),
+                        },
+                        &[],
+                    );
+                    continue;
+                }
+                let wire: NemoWireCmd = match serde_json::from_str(&payload_json) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = conn.send_frame(
+                            &ClusterAck::Err {
+                                message: format!("decode NemoWireCmd failed: {e}"),
+                            },
+                            &[],
+                        );
+                        continue;
+                    }
+                };
+                let res: Result<(NemoWireAck, Vec<u8>)> = match wire {
+                    NemoWireCmd::Reset => runner.reset().map(|()| (NemoWireAck::Ok, Vec::new())),
+                    NemoWireCmd::ResetSeqSlot { slot } => {
+                        runner.reset_seq_slot(slot).map(|()| (NemoWireAck::Ok, Vec::new()))
+                    }
+                    NemoWireCmd::ClearPrefixCache => {
+                        runner.clear_prefix_cache();
+                        Ok((NemoWireAck::Ok, Vec::new()))
+                    }
+                    NemoWireCmd::SetMtpDepth { depth } => {
+                        runner.set_mtp_depth(depth);
+                        Ok((NemoWireAck::Ok, Vec::new()))
+                    }
+                    NemoWireCmd::PrimePrefix { prefix } => {
+                        runner.prime_prefix(&prefix).map(|n| (NemoWireAck::Prefix(n), Vec::new()))
+                    }
+                    NemoWireCmd::Generate { prompt, max_new, sample, prediction, epoch } => {
+                        let sample_owned = sample.map(|(c, s)| (CudaSampleCfg::from(c), s));
+                        let sample_ref = sample_owned.as_ref().map(|(c, s)| (c, *s));
+                        let gate = TpTokenGate::new_remote(Arc::clone(&mailbox), false, epoch);
+                        let mut local_seq = 0u64;
+                        let mut sink = |_tok: u32| -> bool {
+                            local_seq += 1;
+                            gate.wait(local_seq)
+                        };
+                        let r = if let Some(pred) = prediction.as_deref() {
+                            runner.chat_stream_with_prediction(&prompt, max_new, sample_ref, Some(pred), &mut sink)
+                        } else {
+                            runner.generate_stream(&prompt, max_new, sample_ref, &mut sink)
+                        };
+                        r.map(|_| (NemoWireAck::Ok, Vec::new()))
+                    }
+                    NemoWireCmd::EvalLogits { ids } => {
+                        let off = runner.lm_head_rows().0;
+                        runner.eval_logits(&ids).map(|v| {
+                            let bytes = bytemuck::cast_slice::<f32, u8>(&v).to_vec();
+                            (NemoWireAck::Logits { offset: off }, bytes)
+                        })
+                    }
+                    NemoWireCmd::SeedSynthetic { active_len, seed_tok } => runner
+                        .seed_synthetic_active_context(active_len, seed_tok)
+                        .map(|p| (NemoWireAck::Prompt(p), Vec::new())),
+                };
+                let send_res = match res {
+                    Ok((ack, out_blob)) => {
+                        let payload_json = serde_json::to_string(&ack)?;
+                        conn.send_frame(&ClusterAck::Ok { payload_json }, &out_blob)
+                    }
+                    Err(e) => conn.send_frame(&ClusterAck::Err { message: format!("{e:#}") }, &[]),
+                };
+                if let Err(e) = send_res {
+                    break Err(e);
+                }
+                if comm.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                    eprintln!("lunatic-local worker: RDMA proxy aborted; exiting session");
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    mailbox.abort();
+    comm.abort_rdma();
+    loop_res
 }
 
 /// Unified TP=1 / TP=2 / TP=4 NemoChonk CUDA engine used by `serve` and `perf_nemochonk`.
@@ -809,6 +1457,32 @@ impl NemoChonkEngine {
                 tp_size,
                 devices_spec,
             )?)))
+        }
+    }
+
+    /// Open a 2-node RoCEv2 RDMA `TP=2` NemoChonk engine (consolidated HF dir or GGUF + optional MTP).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cluster(
+        path: &Path,
+        mtp: Option<&Path>,
+        max_ctx: usize,
+        chunk_size: usize,
+        opts: CudaOpts,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        Ok(Self::Tp(Box::new(NemoChonkTp::open_cluster(
+            path,
+            mtp,
+            max_ctx,
+            chunk_size,
+            opts,
+            peer,
+        )?)))
+    }
+
+    pub fn shutdown_cluster(&mut self) {
+        if let Self::Tp(tp) = self {
+            tp.shutdown_cluster();
         }
     }
 

@@ -4449,10 +4449,34 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_reduce_rmsnorm(NcMoeRed
 // 6. TP sequence-sharded DSA top-k: per-rank local top-K exchange + global merge
 // ============================================================================
 
+#define TP2_FLAG_DESC_WORD 7
+
 struct NcTpState {
     uint64_t step_gen;
+    uint32_t cta_arrive[4];
+    uint32_t _pad_cfg[2];
+    uint64_t cta_done_seq[4];
 };
 
+LF_DEV void nctk_st_release_gpu_u64(uint64_t* p, uint64_t v) {
+#if LF_ARCH >= 700
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#else
+    __threadfence();
+    *(volatile uint64_t*)p = v;
+#endif
+}
+LF_DEV uint64_t nctk_ld_acquire_gpu_u64(const uint64_t* p) {
+#if LF_ARCH >= 700
+    uint64_t v;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    uint64_t v = *(volatile const uint64_t*)p;
+    __threadfence();
+    return v;
+#endif
+}
 LF_DEV void nctk_st_release_sys_u64(uint64_t* p, uint64_t v) {
 #if LF_ARCH >= 700
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
@@ -4471,6 +4495,17 @@ LF_DEV uint64_t nctk_ld_acquire_sys_u64(const uint64_t* p) {
     __threadfence_system();
     return v;
 #endif
+}
+// Writes the 64-bit RDMA proxy descriptor into `own_flag[TP2_FLAG_DESC_WORD]` (word [7], byte
+// offset 56, matching `tp_comm.cu` and `RDMA_FLAG_DESC_BYTE_OFF`) before releasing `own_flag[0]`.
+LF_DEV void nctk_release_desc(uint64_t* own_flag, uint64_t seq, uint32_t byte_len) {
+    uint64_t desc = ((uint64_t)0ULL << 56) | (uint64_t)byte_len;
+#if LF_ARCH >= 700
+    asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(own_flag + TP2_FLAG_DESC_WORD), "l"(desc) : "memory");
+#else
+    *(volatile uint64_t*)(own_flag + TP2_FLAG_DESC_WORD) = desc;
+#endif
+    nctk_st_release_sys_u64(own_flag, seq);
 }
 LF_DEV void nctk_st_wt_u4(uint4* dst, uint4 v) {
 #if LF_ARCH >= 700
@@ -4725,16 +4760,42 @@ extern "C" __global__ void __launch_bounds__(1024) nc_dsa_topk_gather(NcDsaTopkG
     }
     if (tid == 0 && r < a.rows) {
         __threadfence_system();
-        nctk_st_release_sys_u64(own_flag, seq);
         if (n_ranks == 4) {
+            nctk_st_release_sys_u64(own_flag, seq);
             for (int src = 0; src < 4; ++src) {
                 if (src == rank) continue;
                 const uint64_t* fl = nctk_flag_ptr(a.remote_flags, slot, src, 4);
                 while (nctk_ld_acquire_sys_u64(fl) < seq) {}
             }
         } else {
+            uint32_t byte_len = (uint32_t)((uint64_t)a.rows * (uint64_t)K * 8ull);
+            if (a.rows == 1) {
+                nctk_release_desc(own_flag, seq, byte_len);
+            } else {
+                uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+                if (prev + 1u == (uint32_t)a.rows) {
+                    a.state->cta_arrive[slot] = 0u;
+                    __threadfence_system();
+                    nctk_release_desc(own_flag, seq, byte_len);
+                }
+            }
             const uint64_t* fl = nctk_flag_ptr((uint64_t*)a.local_flags, slot, 0, 2);
-            while (nctk_ld_acquire_sys_u64(fl) < seq) {}
+            if (a.rows == 1 || r == 0) {
+                uint64_t f;
+                while (true) {
+                    f = nctk_ld_acquire_sys_u64(fl);
+                    if (f >= seq || f == UINT64_MAX) break;
+                }
+                if (a.rows > 1) {
+                    nctk_st_release_gpu_u64(&a.state->cta_done_seq[slot], f);
+                }
+            } else {
+                uint64_t f;
+                while (true) {
+                    f = nctk_ld_acquire_gpu_u64(&a.state->cta_done_seq[slot]);
+                    if (f >= seq || f == UINT64_MAX) break;
+                }
+            }
         }
     }
     __syncthreads();

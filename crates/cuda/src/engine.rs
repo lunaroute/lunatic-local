@@ -242,6 +242,7 @@ enum Rank1Cmd {
         ids: Vec<u32>,
         max_new: usize,
         sample: Option<(CudaSampleCfg, u64)>,
+        epoch: u64,
         gate: Arc<TpSinkGate>,
         draft_sync: Arc<TpInklingDraftSync>,
     },
@@ -264,6 +265,7 @@ enum Rank1Cmd {
         segs: Vec<OwnedSegment>,
         max_new: usize,
         sample: Option<(CudaSampleCfg, u64)>,
+        epoch: u64,
         gate: Arc<TpSinkGate>,
     },
     VramUsed,
@@ -309,11 +311,104 @@ struct InklingPeer {
     worker_done: mpsc::Receiver<()>,
 }
 
-/// Multi-rank (`TP=2` or `TP=4`) lockstep coordinator for Inkling: rank 0 runs in the caller thread
-/// and ranks `1..n` run the same command loop in per-rank worker threads.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InkClusterOpts {
+    is_hf_dir: bool,
+    load_mtp: bool,
+    fp8_dense_in: bool,
+    mxfp8_wo: bool,
+    fp8_unembed: bool,
+    fp8_mtp: bool,
+    kv_fp8: bool,
+    fp8_prefill_attn_auto: bool,
+    adaptive_spec: bool,
+    max_rows: usize,
+    slot_stride_elems: usize,
+    syncs_per_step: i32,
+    per_rank_host_budget: usize,
+}
+
+impl InkClusterOpts {
+    fn to_cuda_opts(&self) -> CudaOpts {
+        CudaOpts {
+            load_mtp: self.load_mtp,
+            qwen4_nvfp4_moe: false,
+            fp8_dense_in: self.fp8_dense_in,
+            mxfp8_wo: self.mxfp8_wo,
+            fp8_unembed: self.fp8_unembed,
+            fp8_mtp: self.fp8_mtp,
+            kv_fp8: self.kv_fp8,
+            fp8_prefill_attn_auto: self.fp8_prefill_attn_auto,
+            adaptive_spec: self.adaptive_spec,
+            host_kv_mode: crate::runtime::HostKvMode::ForceOff,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InkWorkerReady {
+    dev_name: String,
+    has_mtp: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum InkWireCmd {
+    Warmup,
+    SyncMeasuredRoundMs { ms: Vec<f32> },
+    Reset,
+    Prefill { ids: Vec<u32>, capture_taps: bool },
+    StepLogits { tok: u32, pos: usize },
+    StepM1 { tok: u32, pos: usize },
+    EvalLogits { ids: Vec<u32> },
+    PrimePrefix { prefix: Vec<u32>, ephemeral: bool },
+    SetPromptHints { hints: WirePromptHints },
+    Generate {
+        ids: Vec<u32>,
+        max_new: usize,
+        sample: Option<(WireSampleCfg, u64)>,
+        epoch: u64,
+    },
+    ResetSeqSlot { slot: usize },
+    PrefillRagged { reqs: Vec<(usize, Vec<u32>, Option<(WireSampleCfg, u64)>)> },
+    StepBatched {
+        slots: Vec<usize>,
+        toks: Vec<u32>,
+        pos: Vec<usize>,
+        samp: Vec<Option<(WireSampleCfg, u64)>>,
+    },
+    EvalLogitsMm { segs: Vec<WireSegment> },
+    GenerateMm {
+        segs: Vec<WireSegment>,
+        max_new: usize,
+        sample: Option<(WireSampleCfg, u64)>,
+        epoch: u64,
+    },
+    VramUsed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum InkWireAck {
+    Ok,
+    Vram(usize),
+}
+
+enum InkRank1Link {
+    Local(Vec<InklingPeer>),
+    Remote {
+        master: Mutex<ClusterMaster>,
+        mailbox: Arc<RdmaMailbox>,
+        next_epoch: AtomicU64,
+        peer_watch: Option<ClusterPeerWatch>,
+    },
+}
+
+/// Multi-rank (`TP=2` or `TP=4` local, or 2-node RoCEv2 RDMA `TP=2`) lockstep coordinator for
+/// Inkling: rank 0 runs in the caller thread and ranks `1..n` run the same command loop in
+/// per-rank local threads or a remote cluster worker.
 pub struct TpNInkling {
     rank0: InklingCuda,
-    peers: Vec<InklingPeer>,
+    peer: InkRank1Link,
+    active_draft_sync: Mutex<Option<Arc<TpInklingDraftSync>>>,
     comm: crate::tp::InklingTpComm,
     dev_names: Vec<String>,
 }
@@ -360,7 +455,7 @@ impl TpNInkling {
                                 rank_runner.set_prompt_hints(hints);
                                 Ok(Rank1Ack::Ok)
                             }
-                            Rank1Cmd::Generate { ids, max_new, sample, gate, draft_sync } => {
+                            Rank1Cmd::Generate { ids, max_new, sample, epoch: _, gate, draft_sync } => {
                                 let mut seq = 0u64;
                                 let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
                                 rank_runner
@@ -387,7 +482,7 @@ impl TpNInkling {
                                 let views = borrow_segments(&segs);
                                 rank_runner.eval_logits_mm(&views).map(|_| Rank1Ack::Ok)
                             }
-                            Rank1Cmd::GenerateMm { segs, max_new, sample, gate } => {
+                            Rank1Cmd::GenerateMm { segs, max_new, sample, epoch: _, gate } => {
                                 let views = borrow_segments(&segs);
                                 let mut seq = 0u64;
                                 let sc_ref = sample.as_ref().map(|(c, s)| (c, *s));
@@ -413,53 +508,442 @@ impl TpNInkling {
                 .expect("spawn TP rank thread");
             peers.push(InklingPeer { rank, cmd_tx, ack_rx, worker: Some(worker), worker_done: done_rx });
         }
-        Self { rank0, peers, comm, dev_names }
+        Self {
+            rank0,
+            peer: InkRank1Link::Local(peers),
+            active_draft_sync: Mutex::new(None),
+            comm,
+            dev_names,
+        }
+    }
+
+    /// Open a two-node RoCEv2 RDMA `TP=2` Inkling-2-Mini engine (HF safetensors directory or GGUF + `.qsc`
+    /// with optional `dspark` drafter), auto-spawning or connecting to Rank 1 on `peer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let is_hf_dir = model_path.is_dir();
+        if is_hf_dir && opts.load_mtp && draft_path.is_some() {
+            bail!("Inkling DFlash2 requires a single GPU");
+        }
+        let devs = resolve_tp_devices(1, None)?;
+        let dev0 = devs[0];
+        let (plan, gguf_loaded) = if is_hf_dir {
+            (InklingCuda::plan_cluster_tp2_params_hf(model_path, ctx_len, chunk)?, None)
+        } else {
+            let g = gguf::Gguf::open(model_path)
+                .with_context(|| format!("open Inkling GGUF {}", model_path.display()))?;
+            let sc_path = model_path.with_extension("qsc");
+            let sc_stale = match sidecar::Sidecar::open(&sc_path) {
+                Ok(s) => s.needs_rebuild(&g) || s.header().align < 4096,
+                Err(_) => true,
+            };
+            if sc_stale {
+                sidecar::build(&g, &sc_path, 4096)
+                    .with_context(|| format!("build Inkling sidecar {}", sc_path.display()))?;
+            }
+            let sc = sidecar::Sidecar::open(&sc_path)
+                .with_context(|| format!("open Inkling sidecar {}", sc_path.display()))?;
+            let dspark_g = match draft_path.filter(|_| opts.load_mtp) {
+                Some(dp) => Some(gguf::Gguf::open(dp).with_context(|| format!("open dspark GGUF {}", dp.display()))?),
+                None => None,
+            };
+            let plan = InklingCuda::plan_cluster_tp2_params_gguf(&g, dspark_g.as_ref(), ctx_len, chunk, opts)?;
+            (plan, Some((g, sc, dspark_g)))
+        };
+
+        let cluster_opts = InkClusterOpts {
+            is_hf_dir,
+            load_mtp: opts.load_mtp,
+            fp8_dense_in: opts.fp8_dense_in,
+            mxfp8_wo: opts.mxfp8_wo,
+            fp8_unembed: opts.fp8_unembed,
+            fp8_mtp: opts.fp8_mtp,
+            kv_fp8: opts.kv_fp8,
+            fp8_prefill_attn_auto: opts.fp8_prefill_attn_auto,
+            adaptive_spec: opts.adaptive_spec,
+            max_rows: plan.max_rows,
+            slot_stride_elems: plan.slot_stride_elems,
+            syncs_per_step: plan.syncs_per_step,
+            per_rank_host_budget: plan.per_rank_host_budget,
+        };
+        let abs_model = resolve_cluster_path(model_path)?;
+        let abs_draft = if is_hf_dir {
+            None
+        } else {
+            draft_path.filter(|_| opts.load_mtp).map(resolve_cluster_path).transpose()?
+        };
+        let hs = ClusterHandshake::new(
+            ClusterEngineKind::Inkling,
+            abs_model.to_string_lossy(),
+            abs_draft.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            None,
+            ctx_len,
+            plan.eff_chunk,
+            if opts.load_mtp { 1 } else { 0 },
+            serde_json::to_string(&cluster_opts)?,
+        );
+        let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
+        let ctx0 = Context::primary(&dev0)?;
+        let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let (comm2, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+            &ctx0,
+            0,
+            plan.slot_stride_elems,
+            plan.syncs_per_step,
+            peer_ip_hint,
+            |local_hs| master.exchange_rdma(local_hs),
+        )?;
+        let comm2 = Arc::new(comm2);
+
+        let r0_res = if let Some((g, sc, dspark_g)) = gguf_loaded {
+            InklingCuda::open_single_tp_rank_gguf(
+                &g,
+                &sc,
+                dspark_g.as_ref(),
+                dev0,
+                ctx_len,
+                plan.eff_chunk,
+                plan.max_rows,
+                opts,
+                plan.per_rank_host_budget,
+                comm2.endpoints[0].clone(),
+            )
+        } else {
+            InklingCuda::open_single_tp_rank_hf(
+                model_path,
+                dev0,
+                ctx_len,
+                plan.eff_chunk,
+                plan.max_rows,
+                opts,
+                plan.per_rank_host_budget,
+                comm2.endpoints[0].clone(),
+            )
+        };
+        let r0 = match r0_res {
+            Ok(r) => r,
+            Err(e) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e);
+            }
+        };
+
+        let ready: InkWorkerReady = match master.conn_mut().recv_frame::<ClusterAck>() {
+            Ok((ClusterAck::Ok { payload_json }, _)) => {
+                serde_json::from_str(&payload_json).context("decode Inkling worker ready payload")?
+            }
+            Ok((ClusterAck::Err { message }, _)) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("cluster Rank 1 Inkling load failed: {message}");
+            }
+            Ok((other, _)) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("unexpected cluster Rank 1 ready reply: {other:?}");
+            }
+            Err(e) => {
+                mailbox.abort();
+                comm2.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e).context("wait for cluster Rank 1 Inkling load");
+            }
+        };
+        if r0.has_mtp() != ready.has_mtp {
+            mailbox.abort();
+            comm2.abort_rdma();
+            master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            bail!(
+                "cluster Inkling MTP mismatch between nodes: rank0 has_mtp={} vs rank1 has_mtp={}",
+                r0.has_mtp(),
+                ready.has_mtp
+            );
+        }
+
+        let dev_names = vec![r0.device_name(), ready.dev_name];
+        let watch_stream = master.conn_mut().try_clone_stream()?;
+        let peer_watch = ClusterPeerWatch::start(
+            watch_stream,
+            Arc::clone(&comm2),
+            Arc::clone(&mailbox),
+            "inkling-rank0",
+        )?;
+        let mut tp = Self {
+            rank0: r0,
+            peer: InkRank1Link::Remote {
+                master: Mutex::new(master),
+                mailbox,
+                next_epoch: AtomicU64::new(1),
+                peer_watch: Some(peer_watch),
+            },
+            active_draft_sync: Mutex::new(None),
+            comm: crate::tp::InklingTpComm::Tp2(comm2),
+            dev_names,
+        };
+        // Run concurrent warmup + CUDA graph capture on both ranks (matches `warmup_tp_ranks`).
+        if tp.rank0.cfg.text.vocab_size > 10_000 && !crate::runner::env_flag("INK_NO_WARMUP") {
+            tp.send_remote_wire(&InkWireCmd::Warmup, &[])?;
+            let r0_w = tp.rank0.warmup_and_capture_graphs();
+            let r1_w = tp.wait_ok();
+            if tp.is_rdma_aborted() {
+                return Err(tp.rdma_lost_err());
+            }
+            r1_w?;
+            r0_w?;
+            let ms = tp.rank0.measured_round_ms().to_vec();
+            tp.send_remote_wire(&InkWireCmd::SyncMeasuredRoundMs { ms }, &[])?;
+            tp.wait_ok()?;
+        }
+        Ok(tp)
     }
 
     fn tp_size(&self) -> usize {
-        1 + self.peers.len()
+        match &self.peer {
+            InkRank1Link::Local(peers) => 1 + peers.len(),
+            InkRank1Link::Remote { .. } => 2,
+        }
+    }
+
+    #[inline]
+    fn is_rdma_aborted(&self) -> bool {
+        match &self.comm {
+            crate::tp::InklingTpComm::Tp2(c) => c.rdma_proxy().is_some_and(|p| p.is_aborted()),
+            crate::tp::InklingTpComm::Tp4(_) => false,
+        }
+    }
+
+    fn rdma_lost_err(&self) -> anyhow::Error {
+        let detail = match &self.comm {
+            crate::tp::InklingTpComm::Tp2(c) => c.rdma_proxy().and_then(|p| p.last_error()),
+            crate::tp::InklingTpComm::Tp4(_) => None,
+        }
+        .unwrap_or_else(|| "RDMA proxy aborted".to_string());
+        anyhow::Error::new(ClusterPeerLost(detail))
+    }
+
+    fn abort_remote_transport(&self) {
+        if let InkRank1Link::Remote { master, mailbox, .. } = &self.peer {
+            mailbox.abort();
+            if let crate::tp::InklingTpComm::Tp2(c) = &self.comm {
+                c.abort_rdma();
+            }
+            if let Ok(mut m) = master.lock() {
+                m.conn_mut().shutdown_both();
+            }
+        }
+    }
+
+    pub fn shutdown_cluster(&mut self) {
+        if let InkRank1Link::Remote { master, mailbox, peer_watch, .. } = &mut self.peer {
+            if let Some(mut w) = peer_watch.take() {
+                w.stop_and_join();
+            }
+            if let Ok(mut m) = master.lock() {
+                m.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            }
+            mailbox.abort();
+            if let crate::tp::InklingTpComm::Tp2(c) = &self.comm {
+                c.abort_rdma();
+            }
+        }
+    }
+
+    fn next_gate(&self) -> (u64, Arc<TpTokenGate>) {
+        match &self.peer {
+            InkRank1Link::Local(_) => (0, Arc::new(TpTokenGate::new())),
+            InkRank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (ep, Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, ep)))
+            }
+        }
+    }
+
+    fn next_sync_pair(&self) -> (u64, Arc<TpTokenGate>, Arc<TpInklingDraftSync>) {
+        match &self.peer {
+            InkRank1Link::Local(_) => (0, Arc::new(TpTokenGate::new()), Arc::new(TpInklingDraftSync::new())),
+            InkRank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (
+                    ep,
+                    Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, ep)),
+                    Arc::new(TpInklingDraftSync::new_remote(Arc::clone(mailbox), true, ep)),
+                )
+            }
+        }
+    }
+
+    fn send_remote_wire(&self, wire: &InkWireCmd, blob: &[u8]) -> Result<()> {
+        let InkRank1Link::Remote { master, .. } = &self.peer else {
+            bail!("send_remote_wire called on local TpNInkling");
+        };
+        let payload_json = serde_json::to_string(wire)?;
+        let mut m = master
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Inkling cluster master lock poisoned"))?;
+        m.conn_mut().send_frame(
+            &ClusterCmd::Rpc {
+                op: "inkling".to_string(),
+                payload_json,
+            },
+            blob,
+        )
     }
 
     fn broadcast(&self, cmd: Rank1Cmd) -> Result<()> {
-        let mut cmd = Some(cmd);
-        for (i, p) in self.peers.iter().enumerate() {
-            let msg = if i + 1 == self.peers.len() {
-                cmd.take().unwrap()
-            } else {
-                cmd.as_ref().unwrap().clone()
-            };
-            p.cmd_tx
-                .send(msg)
-                .map_err(|_| anyhow::anyhow!("TP rank {} disconnected", p.rank))?;
+        match &self.peer {
+            InkRank1Link::Local(peers) => {
+                let mut cmd = Some(cmd);
+                for (i, p) in peers.iter().enumerate() {
+                    let msg = if i + 1 == peers.len() {
+                        cmd.take().unwrap()
+                    } else {
+                        cmd.as_ref().unwrap().clone()
+                    };
+                    p.cmd_tx
+                        .send(msg)
+                        .map_err(|_| anyhow::anyhow!("TP rank {} disconnected", p.rank))?;
+                }
+                Ok(())
+            }
+            InkRank1Link::Remote { .. } => {
+                let (wire, blob): (InkWireCmd, Vec<u8>) = match cmd {
+                    Rank1Cmd::Reset => (InkWireCmd::Reset, Vec::new()),
+                    Rank1Cmd::Prefill { ids, capture_taps } => {
+                        (InkWireCmd::Prefill { ids, capture_taps }, Vec::new())
+                    }
+                    Rank1Cmd::StepLogits { tok, pos } => (InkWireCmd::StepLogits { tok, pos }, Vec::new()),
+                    Rank1Cmd::StepM1 { tok, pos } => (InkWireCmd::StepM1 { tok, pos }, Vec::new()),
+                    Rank1Cmd::EvalLogits { ids } => (InkWireCmd::EvalLogits { ids }, Vec::new()),
+                    Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
+                        (InkWireCmd::PrimePrefix { prefix, ephemeral }, Vec::new())
+                    }
+                    Rank1Cmd::SetPromptHints { hints } => (
+                        InkWireCmd::SetPromptHints {
+                            hints: WirePromptHints::from(&hints),
+                        },
+                        Vec::new(),
+                    ),
+                    Rank1Cmd::Generate { ids, max_new, sample, epoch, gate: _, draft_sync: _ } => (
+                        InkWireCmd::Generate {
+                            ids,
+                            max_new,
+                            sample: sample.map(|(c, s)| (WireSampleCfg::from(c), s)),
+                            epoch,
+                        },
+                        Vec::new(),
+                    ),
+                    Rank1Cmd::ResetSeqSlot { slot } => (InkWireCmd::ResetSeqSlot { slot }, Vec::new()),
+                    Rank1Cmd::PrefillRagged { reqs } => (
+                        InkWireCmd::PrefillRagged {
+                            reqs: reqs
+                                .into_iter()
+                                .map(|(sl, ids, cs)| (sl, ids, cs.map(|(c, s)| (WireSampleCfg::from(c), s))))
+                                .collect(),
+                        },
+                        Vec::new(),
+                    ),
+                    Rank1Cmd::StepBatched { slots, toks, pos, samp } => (
+                        InkWireCmd::StepBatched {
+                            slots,
+                            toks,
+                            pos,
+                            samp: samp
+                                .into_iter()
+                                .map(|cs| cs.map(|(c, s)| (WireSampleCfg::from(c), s)))
+                                .collect(),
+                        },
+                        Vec::new(),
+                    ),
+                    Rank1Cmd::EvalLogitsMm { segs } => {
+                        let (wsegs, blob) = encode_segments_wire(&segs);
+                        (InkWireCmd::EvalLogitsMm { segs: wsegs }, blob)
+                    }
+                    Rank1Cmd::GenerateMm { segs, max_new, sample, epoch, gate: _ } => {
+                        let (wsegs, blob) = encode_segments_wire(&segs);
+                        (
+                            InkWireCmd::GenerateMm {
+                                segs: wsegs,
+                                max_new,
+                                sample: sample.map(|(c, s)| (WireSampleCfg::from(c), s)),
+                                epoch,
+                            },
+                            blob,
+                        )
+                    }
+                    Rank1Cmd::VramUsed => (InkWireCmd::VramUsed, Vec::new()),
+                    Rank1Cmd::Shutdown => return Ok(()),
+                };
+                self.send_remote_wire(&wire, &blob)
+            }
         }
-        Ok(())
     }
 
     fn wait_ok(&self) -> Result<()> {
-        let mut first_err: Option<anyhow::Error> = None;
-        for p in &self.peers {
-            match p.ack_rx.recv() {
-                Ok(Rank1Ack::Ok) => {}
-                Ok(Rank1Ack::Vram(_)) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("unexpected TP rank {} ack (expected ok)", p.rank));
+        match &self.peer {
+            InkRank1Link::Local(peers) => {
+                let mut first_err: Option<anyhow::Error> = None;
+                for p in peers {
+                    match p.ack_rx.recv() {
+                        Ok(Rank1Ack::Ok) => {}
+                        Ok(Rank1Ack::Vram(_)) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "unexpected TP rank {} ack (expected ok)",
+                                    p.rank
+                                ));
+                            }
+                        }
+                        Ok(Rank1Ack::Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!("TP rank {} error: {e}", p.rank));
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "TP rank {} worker disconnected",
+                                    p.rank
+                                ));
+                            }
+                        }
                     }
                 }
-                Ok(Rank1Ack::Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("TP rank {} error: {e}", p.rank));
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("TP rank {} worker disconnected", p.rank));
-                    }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
                 }
             }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+            InkRank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Inkling cluster master lock poisoned"))?;
+                let (ack, _): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+                match ack {
+                    ClusterAck::Ok { payload_json } => {
+                        let wa: InkWireAck = serde_json::from_str(&payload_json)
+                            .context("decode Inkling worker ack")?;
+                        match wa {
+                            InkWireAck::Ok => Ok(()),
+                            other => bail!("unexpected Inkling cluster rank 1 ack: {other:?}"),
+                        }
+                    }
+                    ClusterAck::Err { message } => bail!("Inkling cluster rank 1 error: {message}"),
+                    other => bail!("unexpected Inkling cluster rank 1 ack: {other:?}"),
+                }
+            }
         }
     }
 
@@ -467,11 +951,33 @@ impl TpNInkling {
         self.broadcast(Rank1Cmd::VramUsed)?;
         let mut out = Vec::with_capacity(self.tp_size());
         out.push(self.rank0.vram_used_bytes());
-        for p in &self.peers {
-            match p.ack_rx.recv().with_context(|| format!("TP rank {} worker disconnected", p.rank))? {
-                Rank1Ack::Vram(v) => out.push(v),
-                Rank1Ack::Err(e) => bail!("TP rank {} error: {e}", p.rank),
-                Rank1Ack::Ok => out.push(0),
+        match &self.peer {
+            InkRank1Link::Local(peers) => {
+                for p in peers {
+                    match p.ack_rx.recv().with_context(|| format!("TP rank {} worker disconnected", p.rank))? {
+                        Rank1Ack::Vram(v) => out.push(v),
+                        Rank1Ack::Err(e) => bail!("TP rank {} error: {e}", p.rank),
+                        Rank1Ack::Ok => out.push(0),
+                    }
+                }
+            }
+            InkRank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Inkling cluster master lock poisoned"))?;
+                let (ack, _): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+                match ack {
+                    ClusterAck::Ok { payload_json } => {
+                        let wa: InkWireAck = serde_json::from_str(&payload_json)
+                            .context("decode Inkling worker vram ack")?;
+                        match wa {
+                            InkWireAck::Vram(v) => out.push(v),
+                            other => bail!("unexpected Inkling cluster rank 1 vram ack: {other:?}"),
+                        }
+                    }
+                    ClusterAck::Err { message } => bail!("Inkling cluster rank 1 error: {message}"),
+                    other => bail!("unexpected Inkling cluster rank 1 ack: {other:?}"),
+                }
             }
         }
         Ok(out)
@@ -482,18 +988,25 @@ impl Drop for TpNInkling {
     fn drop(&mut self) {
         // See `Tp2Qwen4::drop`: a rank trapped in a coupled `tp_comm.cu` kernel requires a process
         // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
-        for p in &self.peers {
-            let _ = p.cmd_tx.send(Rank1Cmd::Shutdown);
-        }
-        let timeout = std::time::Duration::from_secs(2);
-        for p in &mut self.peers {
-            if p.worker_done.recv_timeout(timeout).is_ok() {
-                if let Some(h) = p.worker.take() {
-                    let _ = h.join();
+        match &mut self.peer {
+            InkRank1Link::Local(peers) => {
+                for p in peers.iter() {
+                    let _ = p.cmd_tx.send(Rank1Cmd::Shutdown);
                 }
-            } else {
-                // Worker is wedged; detach it instead of joining unconditionally.
-                p.worker.take();
+                let timeout = std::time::Duration::from_secs(2);
+                for p in peers.iter_mut() {
+                    if p.worker_done.recv_timeout(timeout).is_ok() {
+                        if let Some(h) = p.worker.take() {
+                            let _ = h.join();
+                        }
+                    } else {
+                        // Worker is wedged; detach it instead of joining unconditionally.
+                        p.worker.take();
+                    }
+                }
+            }
+            InkRank1Link::Remote { .. } => {
+                self.shutdown_cluster();
             }
         }
     }
@@ -1993,9 +2506,9 @@ enum FlRank1Cmd {
     SavePrefixCkpt,
     ReadLocalLogits,
     AttachDFlashWorker { model_path: std::path::PathBuf },
-    GenerateGreedy { ids: Vec<u32>, max_new: usize, gate: Arc<TpSinkGate> },
-    GenerateDFlash { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
-    GenerateBurst { ids: Vec<u32>, max_new: usize, draft_sync: Arc<crate::qwen4::TpDraftSync> },
+    GenerateGreedy { ids: Vec<u32>, max_new: usize, epoch: u64, gate: Arc<TpSinkGate> },
+    GenerateDFlash { ids: Vec<u32>, max_new: usize, epoch: u64, draft_sync: Arc<crate::qwen4::TpDraftSync> },
+    GenerateBurst { ids: Vec<u32>, max_new: usize, epoch: u64, draft_sync: Arc<crate::qwen4::TpDraftSync> },
     VramUsed,
     Shutdown,
 }
@@ -2007,14 +2520,65 @@ enum FlRank1Ack {
     Err(String),
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FlClusterOpts {
+    kv_q8: bool,
+    n_prefix_slots: usize,
+    cluster_total_vram: usize,
+    slot_stride_elems: usize,
+    syncs_per_step: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FlWorkerReady {
+    dev_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum FlWireCmd {
+    Reset,
+    Prefill { ids: Vec<u32> },
+    StepM1 { tok: u32, pos: usize },
+    StepLogits { tok: u32, pos: usize },
+    EvalLogits { ids: Vec<u32> },
+    PrimePrefix { prefix: Vec<u32> },
+    SetPromptHints { hints: WirePromptHints },
+    RestorePrefixOrReset { prompt: Vec<u32> },
+    SavePrefixCkpt,
+    ReadLocalLogits,
+    AttachDFlashWorker,
+    GenerateGreedy { ids: Vec<u32>, max_new: usize, epoch: u64 },
+    GenerateDFlash { ids: Vec<u32>, max_new: usize, epoch: u64 },
+    GenerateBurst { ids: Vec<u32>, max_new: usize, epoch: u64 },
+    VramUsed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum FlWireAck {
+    Ok,
+    Vram(usize),
+    Logits,
+}
+
+enum FlRank1Link {
+    Local {
+        cmd_tx: mpsc::SyncSender<FlRank1Cmd>,
+        ack_rx: mpsc::Receiver<FlRank1Ack>,
+        worker: Option<JoinHandle<()>>,
+        worker_done: mpsc::Receiver<()>,
+    },
+    Remote {
+        master: Mutex<ClusterMaster>,
+        mailbox: Arc<RdmaMailbox>,
+        next_epoch: AtomicU64,
+        peer_watch: Option<ClusterPeerWatch>,
+    },
+}
+
 pub struct Tp2Flint {
     rank0: FlintCuda,
-    cmd_tx: mpsc::SyncSender<FlRank1Cmd>,
-    ack_rx: mpsc::Receiver<FlRank1Ack>,
-    worker: Option<JoinHandle<()>>,
-    /// Signalled by the rank-1 worker on exit so `Drop` can bound its wait instead of blocking
-    /// forever on a worker wedged in a coupled `tp_comm.cu` kernel.
-    worker_done: mpsc::Receiver<()>,
+    peer: FlRank1Link,
+    active_draft_sync: Mutex<Option<Arc<crate::qwen4::TpDraftSync>>>,
     comm: Arc<Tp2Comm>,
     dev_names: [String; 2],
 }
@@ -2058,7 +2622,7 @@ impl Tp2Flint {
                             rank1.attach_dflash_tp2_worker(&g1, &sc1)?;
                             Ok(FlRank1Ack::Ok)
                         })(),
-                        FlRank1Cmd::GenerateGreedy { ids, max_new, gate } => {
+                        FlRank1Cmd::GenerateGreedy { ids, max_new, epoch: _, gate } => {
                             let mut seq = 0u64;
                             rank1
                                 .generate_stream(&ids, max_new, None, &mut |_t| {
@@ -2067,10 +2631,10 @@ impl Tp2Flint {
                                 })
                                 .map(|_| FlRank1Ack::Ok)
                         }
-                        FlRank1Cmd::GenerateDFlash { ids, max_new, draft_sync } => rank1
+                        FlRank1Cmd::GenerateDFlash { ids, max_new, epoch: _, draft_sync } => rank1
                             .generate_stream_dflash_synced(&ids, max_new, (&draft_sync, false), &mut |_| true)
                             .map(|_| FlRank1Ack::Ok),
-                        FlRank1Cmd::GenerateBurst { ids, max_new, draft_sync } => rank1
+                        FlRank1Cmd::GenerateBurst { ids, max_new, epoch: _, draft_sync } => rank1
                             .generate_stream_burst_synced(&ids, max_new, None, &[], (&draft_sync, false), &mut |_| true)
                             .map(|_| FlRank1Ack::Ok),
                         FlRank1Cmd::VramUsed => Ok(FlRank1Ack::Vram(rank1.vram_used_bytes())),
@@ -2089,44 +2653,368 @@ impl Tp2Flint {
 
         Self {
             rank0,
-            cmd_tx,
-            ack_rx,
-            worker: Some(worker),
-            worker_done: done_rx,
+            peer: FlRank1Link::Local {
+                cmd_tx,
+                ack_rx,
+                worker: Some(worker),
+                worker_done: done_rx,
+            },
+            active_draft_sync: Mutex::new(None),
             comm,
             dev_names,
         }
     }
 
+    /// Open a two-node RoCEv2 RDMA `TP=2` Flint engine (with optional `Flint-DFlash2` drafter on
+    /// Rank 0), auto-spawning or connecting to Rank 1 on `peer`.
+    pub fn open_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let g = gguf::Gguf::open(model_path)
+            .with_context(|| format!("open Flint GGUF {}", model_path.display()))?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc_stale = match sidecar::Sidecar::open(&sc_path) {
+            Ok(s) => s.needs_rebuild(&g) || s.header().align < 4096,
+            Err(_) => true,
+        };
+        if sc_stale {
+            sidecar::build(&g, &sc_path, 4096)
+                .with_context(|| format!("build Flint sidecar {}", sc_path.display()))?;
+        }
+        let sc = sidecar::Sidecar::open(&sc_path)
+            .with_context(|| format!("open Flint sidecar {}", sc_path.display()))?;
+
+        let devs = resolve_tp_devices(1, None)?;
+        let dev0 = devs[0];
+        let plan = FlintCuda::plan_cluster_tp2_params(&g, ctx_len, chunk, dev0)?;
+        let opts = FlClusterOpts {
+            kv_q8: plan.kv_q8,
+            n_prefix_slots: plan.n_prefix_slots,
+            cluster_total_vram: plan.cluster_total_vram,
+            slot_stride_elems: plan.slot_stride_elems,
+            syncs_per_step: plan.syncs_per_step,
+        };
+        let abs_model = resolve_cluster_path(model_path)?;
+        // Rank 1 runs zero drafter VRAM for Flint DFlash-2, so do not require `draft_path` on peer.
+        let hs = ClusterHandshake::new(
+            ClusterEngineKind::Flint,
+            abs_model.to_string_lossy(),
+            None,
+            None,
+            ctx_len,
+            plan.eff_chunk,
+            if draft_path.is_some() { 7 } else { 0 },
+            serde_json::to_string(&opts)?,
+        );
+        let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
+        let ctx0 = Context::primary(&dev0)?;
+        let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+            &ctx0,
+            0,
+            plan.slot_stride_elems,
+            plan.syncs_per_step,
+            peer_ip_hint,
+            |local_hs| master.exchange_rdma(local_hs),
+        )?;
+        let comm = Arc::new(comm);
+
+        let overrides = crate::flint::FlintRankOverrides {
+            kv_q8: Some(plan.kv_q8),
+            n_prefix_slots: Some(plan.n_prefix_slots),
+            cluster_total_vram: Some(plan.cluster_total_vram),
+        };
+        let r0_res = FlintCuda::open_single_tp_rank(
+            dev0,
+            &g,
+            &sc,
+            ctx_len,
+            plan.eff_chunk,
+            comm.endpoints[0].clone(),
+            overrides,
+        );
+        let r0 = match r0_res {
+            Ok(r) => r,
+            Err(e) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e);
+            }
+        };
+
+        let ready: FlWorkerReady = match master.conn_mut().recv_frame::<ClusterAck>() {
+            Ok((ClusterAck::Ok { payload_json }, _)) => {
+                serde_json::from_str(&payload_json).context("decode Flint worker ready payload")?
+            }
+            Ok((ClusterAck::Err { message }, _)) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("cluster Rank 1 Flint load failed: {message}");
+            }
+            Ok((other, _)) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                bail!("unexpected cluster Rank 1 ready reply: {other:?}");
+            }
+            Err(e) => {
+                mailbox.abort();
+                comm.abort_rdma();
+                master.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+                return Err(e).context("wait for cluster Rank 1 Flint load");
+            }
+        };
+
+        let dev_names = [r0.device_name(), ready.dev_name];
+        let watch_stream = master.conn_mut().try_clone_stream()?;
+        let peer_watch = ClusterPeerWatch::start(
+            watch_stream,
+            Arc::clone(&comm),
+            Arc::clone(&mailbox),
+            "flint-rank0",
+        )?;
+        let mut tp = Self {
+            rank0: r0,
+            peer: FlRank1Link::Remote {
+                master: Mutex::new(master),
+                mailbox,
+                next_epoch: AtomicU64::new(1),
+                peer_watch: Some(peer_watch),
+            },
+            active_draft_sync: Mutex::new(None),
+            comm,
+            dev_names,
+        };
+        if let Some(dp) = draft_path {
+            tp.attach_dflash(dp, &g, &sc)?;
+        }
+        Ok(tp)
+    }
+
+    #[inline]
+    fn is_rdma_aborted(&self) -> bool {
+        self.comm.rdma_proxy().is_some_and(|p| p.is_aborted())
+    }
+
+    fn rdma_lost_err(&self) -> anyhow::Error {
+        let detail = self
+            .comm
+            .rdma_proxy()
+            .and_then(|p| p.last_error())
+            .unwrap_or_else(|| "RDMA proxy aborted".to_string());
+        anyhow::Error::new(ClusterPeerLost(detail))
+    }
+
+    fn abort_remote_transport(&self) {
+        if let FlRank1Link::Remote { master, mailbox, .. } = &self.peer {
+            mailbox.abort();
+            self.comm.abort_rdma();
+            if let Ok(mut m) = master.lock() {
+                m.conn_mut().shutdown_both();
+            }
+        }
+    }
+
+    pub fn shutdown_cluster(&mut self) {
+        if let FlRank1Link::Remote { master, mailbox, peer_watch, .. } = &mut self.peer {
+            if let Some(mut w) = peer_watch.take() {
+                w.stop_and_join();
+            }
+            if let Ok(mut m) = master.lock() {
+                m.shutdown_sync(DEFAULT_SHUTDOWN_TIMEOUT);
+            }
+            mailbox.abort();
+            self.comm.abort_rdma();
+        }
+    }
+
+    fn next_gate(&self) -> (u64, Arc<TpTokenGate>) {
+        match &self.peer {
+            FlRank1Link::Local { .. } => (0, Arc::new(TpTokenGate::new())),
+            FlRank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (ep, Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), true, ep)))
+            }
+        }
+    }
+
+    fn next_draft_sync(&self) -> (u64, Arc<crate::qwen4::TpDraftSync>) {
+        match &self.peer {
+            FlRank1Link::Local { .. } => (0, Arc::new(crate::qwen4::TpDraftSync::new())),
+            FlRank1Link::Remote { mailbox, next_epoch, .. } => {
+                let ep = next_epoch.fetch_add(1, Ordering::AcqRel);
+                (ep, Arc::new(crate::qwen4::TpDraftSync::new_remote(Arc::clone(mailbox), true, ep)))
+            }
+        }
+    }
+
+    fn send_rank1(&self, cmd: FlRank1Cmd) -> Result<()> {
+        match &self.peer {
+            FlRank1Link::Local { cmd_tx, .. } => cmd_tx
+                .send(cmd)
+                .map_err(|_| anyhow::anyhow!("Flint TP rank 1 disconnected")),
+            FlRank1Link::Remote { master, .. } => {
+                let wire = match cmd {
+                    FlRank1Cmd::Reset => FlWireCmd::Reset,
+                    FlRank1Cmd::Prefill { ids } => FlWireCmd::Prefill { ids },
+                    FlRank1Cmd::StepM1 { tok, pos } => FlWireCmd::StepM1 { tok, pos },
+                    FlRank1Cmd::StepLogits { tok, pos } => FlWireCmd::StepLogits { tok, pos },
+                    FlRank1Cmd::EvalLogits { ids } => FlWireCmd::EvalLogits { ids },
+                    FlRank1Cmd::PrimePrefix { prefix } => FlWireCmd::PrimePrefix { prefix },
+                    FlRank1Cmd::SetPromptHints { hints } => FlWireCmd::SetPromptHints {
+                        hints: WirePromptHints::from(&hints),
+                    },
+                    FlRank1Cmd::RestorePrefixOrReset { prompt } => {
+                        FlWireCmd::RestorePrefixOrReset { prompt }
+                    }
+                    FlRank1Cmd::SavePrefixCkpt => FlWireCmd::SavePrefixCkpt,
+                    FlRank1Cmd::ReadLocalLogits => FlWireCmd::ReadLocalLogits,
+                    FlRank1Cmd::AttachDFlashWorker { .. } => FlWireCmd::AttachDFlashWorker,
+                    FlRank1Cmd::GenerateGreedy { ids, max_new, epoch, gate: _ } => {
+                        FlWireCmd::GenerateGreedy { ids, max_new, epoch }
+                    }
+                    FlRank1Cmd::GenerateDFlash { ids, max_new, epoch, draft_sync: _ } => {
+                        FlWireCmd::GenerateDFlash { ids, max_new, epoch }
+                    }
+                    FlRank1Cmd::GenerateBurst { ids, max_new, epoch, draft_sync: _ } => {
+                        FlWireCmd::GenerateBurst { ids, max_new, epoch }
+                    }
+                    FlRank1Cmd::VramUsed => FlWireCmd::VramUsed,
+                    FlRank1Cmd::Shutdown => return Ok(()),
+                };
+                let payload_json = serde_json::to_string(&wire)?;
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Flint cluster master lock poisoned"))?;
+                m.conn_mut().send_frame(
+                    &ClusterCmd::Rpc {
+                        op: "flint".to_string(),
+                        payload_json,
+                    },
+                    &[],
+                )
+            }
+        }
+    }
+
     fn wait_ok(&self) -> Result<()> {
-        match self.ack_rx.recv().context("Flint TP rank 1 disconnected")? {
-            FlRank1Ack::Ok => Ok(()),
-            FlRank1Ack::Logits(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
-            FlRank1Ack::Vram(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
-            FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+        match &self.peer {
+            FlRank1Link::Local { ack_rx, .. } => match ack_rx.recv().context("Flint TP rank 1 disconnected")? {
+                FlRank1Ack::Ok => Ok(()),
+                FlRank1Ack::Logits(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
+                FlRank1Ack::Vram(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
+                FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+            },
+            FlRank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Flint cluster master lock poisoned"))?;
+                let (ack, _): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+                match ack {
+                    ClusterAck::Ok { payload_json } => {
+                        let wa: FlWireAck =
+                            serde_json::from_str(&payload_json).context("decode Flint worker ack")?;
+                        match wa {
+                            FlWireAck::Ok => Ok(()),
+                            other => bail!("unexpected Flint cluster rank 1 ack: {other:?}"),
+                        }
+                    }
+                    ClusterAck::Err { message } => bail!("Flint cluster rank 1 error: {message}"),
+                    other => bail!("unexpected Flint cluster rank 1 ack: {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn wait_vram(&self) -> Result<usize> {
+        match &self.peer {
+            FlRank1Link::Local { ack_rx, .. } => match ack_rx.recv().context("Flint TP rank 1 disconnected")? {
+                FlRank1Ack::Vram(v) => Ok(v),
+                FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+                _ => bail!("unexpected Flint TP rank 1 ack (expected vram)"),
+            },
+            FlRank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Flint cluster master lock poisoned"))?;
+                let (ack, _): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+                match ack {
+                    ClusterAck::Ok { payload_json } => {
+                        let wa: FlWireAck =
+                            serde_json::from_str(&payload_json).context("decode Flint worker vram ack")?;
+                        match wa {
+                            FlWireAck::Vram(v) => Ok(v),
+                            other => bail!("unexpected Flint cluster rank 1 vram ack: {other:?}"),
+                        }
+                    }
+                    ClusterAck::Err { message } => bail!("Flint cluster rank 1 error: {message}"),
+                    other => bail!("unexpected Flint cluster rank 1 ack: {other:?}"),
+                }
+            }
         }
     }
 
     pub fn attach_dflash(&mut self, draft_path: &Path, g: &gguf::Gguf, sc: &sidecar::Sidecar) -> Result<()> {
         self.rank0.attach_dflash(draft_path, g, sc)?;
-        self.cmd_tx.send(FlRank1Cmd::AttachDFlashWorker {
+        self.send_rank1(FlRank1Cmd::AttachDFlashWorker {
             model_path: g.path.clone(),
         })?;
         self.wait_ok()
     }
 
     fn wait_logits(&self) -> Result<Vec<f32>> {
-        match self.ack_rx.recv().context("Flint TP rank 1 disconnected")? {
-            FlRank1Ack::Logits(v) => Ok(v),
-            FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
-            _ => bail!("unexpected Flint TP rank 1 ack (expected logits)"),
+        match &self.peer {
+            FlRank1Link::Local { ack_rx, .. } => match ack_rx.recv().context("Flint TP rank 1 disconnected")? {
+                FlRank1Ack::Logits(v) => Ok(v),
+                FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+                _ => bail!("unexpected Flint TP rank 1 ack (expected logits)"),
+            },
+            FlRank1Link::Remote { master, .. } => {
+                let mut m = master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Flint cluster master lock poisoned"))?;
+                let (ack, blob): (ClusterAck, Vec<u8>) = m.conn_mut().recv_frame()?;
+                match ack {
+                    ClusterAck::Ok { payload_json } => {
+                        let wa: FlWireAck =
+                            serde_json::from_str(&payload_json).context("decode Flint worker logits ack")?;
+                        match wa {
+                            FlWireAck::Logits => {
+                                anyhow::ensure!(
+                                    blob.len() % 4 == 0,
+                                    "Flint worker logits blob length {} not divisible by 4",
+                                    blob.len()
+                                );
+                                Ok(blob
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                    .collect())
+                            }
+                            other => bail!("unexpected Flint cluster rank 1 logits ack: {other:?}"),
+                        }
+                    }
+                    ClusterAck::Err { message } => bail!("Flint cluster rank 1 error: {message}"),
+                    other => bail!("unexpected Flint cluster rank 1 ack: {other:?}"),
+                }
+            }
         }
     }
 
     fn read_full_logits(&self) -> Result<Vec<f32>> {
-        self.cmd_tx.send(FlRank1Cmd::ReadLocalLogits)?;
+        self.send_rank1(FlRank1Cmd::ReadLocalLogits)?;
         let r0 = self.rank0.read_local_logits();
         let r1 = self.wait_logits();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
         let l1 = r1?;
         let mut l0 = r0?;
         l0.extend_from_slice(&l1);
@@ -2143,17 +3031,22 @@ impl Tp2Flint {
     ) -> Result<CudaSpecStats> {
         let mut stats = CudaSpecStats::default();
         let t0 = std::time::Instant::now();
-        self.cmd_tx.send(FlRank1Cmd::Prefill { ids: prompt.to_vec() })?;
+        self.send_rank1(FlRank1Cmd::Prefill { ids: prompt.to_vec() })?;
         let r0 = self.rank0.prefill(prompt);
-        self.wait_ok()?;
+        let r1 = self.wait_ok();
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        r1?;
         let _ = r0?;
         let mut logits0 = self.read_full_logits()?;
         let mut pp = model::sample::PresencePenalty::new(cfg.presence_penalty, logits0.len());
         let mut next_tok = sample_host_logits_with_presence(&mut logits0, cfg, &mut rng, &pp);
         pp.record(next_tok);
-        self.cmd_tx.send(FlRank1Cmd::SavePrefixCkpt)?;
-        let _ = self.rank0.save_prefix_ckpt();
-        let _ = self.wait_ok();
+        if self.send_rank1(FlRank1Cmd::SavePrefixCkpt).is_ok() {
+            let _ = self.rank0.save_prefix_ckpt();
+            let _ = self.wait_ok();
+        }
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
         let mut pos = self.rank0.pos();
@@ -2162,9 +3055,12 @@ impl Tp2Flint {
                 break;
             }
             let tv = std::time::Instant::now();
-            self.cmd_tx.send(FlRank1Cmd::StepLogits { tok: next_tok, pos })?;
+            self.send_rank1(FlRank1Cmd::StepLogits { tok: next_tok, pos })?;
             let r0 = self.rank0.step_logits(next_tok, pos);
             let r1 = self.wait_logits();
+            if self.is_rdma_aborted() {
+                return Err(self.rdma_lost_err());
+            }
             let l1 = r1?;
             let (_, mut l0) = r0?;
             l0.extend_from_slice(&l1);
@@ -2174,9 +3070,10 @@ impl Tp2Flint {
             pp.record(next_tok);
             pos += 1;
         }
-        self.cmd_tx.send(FlRank1Cmd::SavePrefixCkpt)?;
-        let _ = self.rank0.save_prefix_ckpt();
-        let _ = self.wait_ok();
+        if self.send_rank1(FlRank1Cmd::SavePrefixCkpt).is_ok() {
+            let _ = self.rank0.save_prefix_ckpt();
+            let _ = self.wait_ok();
+        }
         Ok(stats)
     }
 }
@@ -2185,14 +3082,21 @@ impl Drop for Tp2Flint {
     fn drop(&mut self) {
         // See `Tp2Qwen4::drop`: a rank 1 trapped in a coupled `tp_comm.cu` kernel requires a process
         // restart; bound the `join()` wait so `Drop` cannot block forever on a wedged worker.
-        let _ = self.cmd_tx.send(FlRank1Cmd::Shutdown);
-        if self.worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
-            if let Some(h) = self.worker.take() {
-                let _ = h.join();
+        match &mut self.peer {
+            FlRank1Link::Local { cmd_tx, worker, worker_done, .. } => {
+                let _ = cmd_tx.send(FlRank1Cmd::Shutdown);
+                if worker_done.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                    if let Some(h) = worker.take() {
+                        let _ = h.join();
+                    }
+                } else {
+                    // Worker is wedged; detach it instead of joining unconditionally.
+                    worker.take();
+                }
             }
-        } else {
-            // Worker is wedged; detach it instead of joining unconditionally.
-            self.worker.take();
+            FlRank1Link::Remote { .. } => {
+                self.shutdown_cluster();
+            }
         }
     }
 }
@@ -4311,6 +5215,32 @@ impl CudaEngine {
         Ok(Self::FlintTp2(Box::new(Tp2Flint::spawn(r0, r1, comm))))
     }
 
+    /// Open a 2-node RoCEv2 RDMA `TP=2` Flint engine (with optional `Flint-DFlash2` drafter).
+    pub fn open_flint_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let tp = Tp2Flint::open_cluster(model_path, draft_path, ctx_len, chunk, peer)?;
+        Ok(Self::FlintTp2(Box::new(tp)))
+    }
+
+    /// Open a 2-node RoCEv2 RDMA `TP=2` Inkling-2-Mini engine (HF directory or GGUF + `.qsc`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_inkling_cluster(
+        model_path: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let tp = TpNInkling::open_cluster(model_path, draft_path, ctx_len, chunk, opts, peer)?;
+        Ok(Self::InklingTpN(Box::new(tp)))
+    }
+
     pub fn open_qwen35(
         model_path: &Path,
         ctx_len: usize,
@@ -4979,13 +5909,9 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => Ok(vec![r.vram_used_bytes()]),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::VramUsed)?;
+                tp.send_rank1(FlRank1Cmd::VramUsed)?;
                 let v0 = tp.rank0.vram_used_bytes();
-                let v1 = match tp.ack_rx.recv()? {
-                    FlRank1Ack::Vram(v) => v,
-                    FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
-                    _ => bail!("unexpected Flint TP rank 1 ack (expected vram)"),
-                };
+                let v1 = tp.wait_vram()?;
                 Ok(vec![v0, v1])
             }
             Self::Qwen35Tp1 { runner, .. } => Ok(vec![runner.vram_used_bytes()]),
@@ -5008,7 +5934,11 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::Reset)?;
                 let r0 = tp.rank0.reset();
                 let r1 = tp.wait_ok();
-                r0.and(r1)
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                r1?;
+                r0
             }
             Self::Qwen4Tp1 { runner, .. } => runner.reset(),
             Self::Qwen4Tp2(tp) => {
@@ -5025,10 +5955,14 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.reset(),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::Reset)?;
+                tp.send_rank1(FlRank1Cmd::Reset)?;
                 let r0 = tp.rank0.reset();
                 let r1 = tp.wait_ok();
-                r0.and(r1)
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                r1?;
+                r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.reset(),
             Self::Qwen35Tp2(tp) => {
@@ -5094,9 +6028,11 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.set_prompt_hints(hints),
             Self::InklingTpN(tp) => {
-                let _ = tp.broadcast(Rank1Cmd::SetPromptHints { hints: hints.clone() });
+                let sent = tp.broadcast(Rank1Cmd::SetPromptHints { hints: hints.clone() }).is_ok();
                 tp.rank0.set_prompt_hints(hints);
-                let _ = tp.wait_ok();
+                if sent {
+                    let _ = tp.wait_ok();
+                }
             }
             Self::Qwen4Tp1 { runner, .. } => runner.set_prompt_hints(hints),
             Self::Qwen4Tp2(tp) => {
@@ -5111,9 +6047,11 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.set_prompt_hints(hints),
             Self::FlintTp2(tp) => {
-                let _ = tp.cmd_tx.send(FlRank1Cmd::SetPromptHints { hints: hints.clone() });
+                let sent = tp.send_rank1(FlRank1Cmd::SetPromptHints { hints: hints.clone() }).is_ok();
                 tp.rank0.set_prompt_hints(hints);
-                let _ = tp.wait_ok();
+                if sent {
+                    let _ = tp.wait_ok();
+                }
             }
             Self::Qwen35Tp1 { runner, .. } => runner.set_prompt_hints(hints),
             Self::Qwen35Tp2(tp) => {
@@ -5191,6 +6129,9 @@ impl CudaEngine {
                     tp.rank0.prime_prefix(prefix)
                 };
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5225,9 +6166,12 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.prime_prefix(prefix),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
+                tp.send_rank1(FlRank1Cmd::PrimePrefix { prefix: prefix.to_vec() })?;
                 let r0 = tp.rank0.prime_prefix(prefix);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5277,9 +6221,12 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.restore_prefix_or_reset(prompt),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::RestorePrefixOrReset { prompt: prompt.to_vec() })?;
+                tp.send_rank1(FlRank1Cmd::RestorePrefixOrReset { prompt: prompt.to_vec() })?;
                 let r0 = tp.rank0.restore_prefix_or_reset(prompt);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5313,6 +6260,9 @@ impl CudaEngine {
                 })?;
                 let r0 = tp.rank0.prefill(ids, capture_taps);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5339,9 +6289,12 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.prefill(ids),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::Prefill { ids: ids.to_vec() })?;
+                tp.send_rank1(FlRank1Cmd::Prefill { ids: ids.to_vec() })?;
                 let r0 = tp.rank0.prefill(ids);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5372,6 +6325,9 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::StepLogits { tok, pos })?;
                 let r0 = tp.rank0.step_logits(tok, pos);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5400,9 +6356,12 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.step_logits(tok, pos),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::StepLogits { tok, pos })?;
+                tp.send_rank1(FlRank1Cmd::StepLogits { tok, pos })?;
                 let r0 = tp.rank0.step_logits(tok, pos);
                 let r1 = tp.wait_logits();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 let l1 = r1?;
                 let (arg, mut l0) = r0?;
                 l0.extend_from_slice(&l1);
@@ -5442,6 +6401,9 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::StepM1 { tok, pos })?;
                 let r0 = tp.rank0.step_m1(tok, pos);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5462,9 +6424,12 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.step_m1(tok, pos),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::StepM1 { tok, pos })?;
+                tp.send_rank1(FlRank1Cmd::StepM1 { tok, pos })?;
                 let r0 = tp.rank0.step_m1(tok, pos);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5492,6 +6457,9 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::EvalLogits { ids: ids.to_vec() })?;
                 let r0 = tp.rank0.eval_logits(ids);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5520,9 +6488,12 @@ impl CudaEngine {
             }
             Self::FlintTp1(r) => r.eval_local_logits(ids),
             Self::FlintTp2(tp) => {
-                tp.cmd_tx.send(FlRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
+                tp.send_rank1(FlRank1Cmd::EvalLogits { ids: ids.to_vec() })?;
                 let r0 = tp.rank0.eval_local_logits(ids);
                 let r1 = tp.wait_logits();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 let l1 = r1?;
                 let (mut l0, hit) = r0?;
                 l0.extend_from_slice(&l1);
@@ -5594,6 +6565,9 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::EvalLogitsMm { segs: owned })?;
                 let r0 = tp.rank0.eval_logits_mm(segs);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -5656,24 +6630,37 @@ impl CudaEngine {
             Self::InklingTp1(r) => r.generate_stream_mm(segs, max_new, sample, sink),
             Self::InklingTpN(tp) => {
                 let owned = own_segments(segs);
-                let gate = Arc::new(TpSinkGate::new());
+                let (epoch, gate) = tp.next_gate();
                 tp.broadcast(Rank1Cmd::GenerateMm {
                     segs: owned,
                     max_new,
                     sample: sample.map(|(c, s)| (*c, s)),
+                    epoch,
                     gate: Arc::clone(&gate),
                 })?;
                 let mut seq = 0u64;
+                let comm_ref = &tp.comm;
                 let r0 = tp.rank0.generate_stream_mm(segs, max_new, sample, &mut |t| {
+                    if let crate::tp::InklingTpComm::Tp2(c) = comm_ref {
+                        if c.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                            return false;
+                        }
+                    }
                     let ok = sink(t);
                     seq += 1;
                     gate.publish(seq, ok);
                     ok
                 });
                 if r0.is_err() {
-                    gate.publish(u64::MAX >> 1, false);
+                    gate.abort();
+                    if tp.is_rdma_aborted() {
+                        tp.abort_remote_transport();
+                    }
                 }
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -6085,13 +7072,18 @@ impl CudaEngine {
                             && !crate::runner::env_flag("LUNATIC_NO_BURST")
                             && model::suffix::suffix_enabled() =>
                     {
-                        let draft_sync = Arc::new(crate::qwen4::TpDraftSync::new());
-                        tp.cmd_tx.send(FlRank1Cmd::GenerateBurst {
+                        let (epoch, draft_sync) = tp.next_draft_sync();
+                        if let Ok(mut g) = tp.active_draft_sync.lock() {
+                            *g = Some(Arc::clone(&draft_sync));
+                        }
+                        tp.send_rank1(FlRank1Cmd::GenerateBurst {
                             ids: suffix.to_vec(),
                             max_new,
+                            epoch,
                             draft_sync: Arc::clone(&draft_sync),
                         })?;
                         let mut out = Vec::with_capacity(max_new.min(256));
+                        let comm_ref = &tp.comm;
                         let r0 = tp.rank0.generate_stream_burst_synced(
                             suffix,
                             max_new,
@@ -6099,14 +7091,26 @@ impl CudaEngine {
                             shadow_views,
                             (&draft_sync, true),
                             &mut |t| {
+                                if comm_ref.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                                    return false;
+                                }
                                 out.push(t);
                                 sink(t)
                             },
                         );
-                        if r0.is_err() {
+                        if r0.is_err() || !draft_sync.is_remote() {
                             draft_sync.abort();
+                            if r0.is_err() && tp.is_rdma_aborted() {
+                                tp.abort_remote_transport();
+                            }
+                        }
+                        if let Ok(mut g) = tp.active_draft_sync.lock() {
+                            *g = None;
                         }
                         let r1 = tp.wait_ok();
+                        if tp.is_rdma_aborted() {
+                            return Err(tp.rdma_lost_err());
+                        }
                         r1?;
                         (out, r0?)
                     }
@@ -6174,22 +7178,31 @@ impl CudaEngine {
         match self {
             Self::InklingTp1(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::InklingTpN(tp) => {
-                let gate = Arc::new(TpSinkGate::new());
-                let draft_sync = Arc::new(TpInklingDraftSync::new());
+                let (epoch, gate, draft_sync) = tp.next_sync_pair();
+                if let Ok(mut g) = tp.active_draft_sync.lock() {
+                    *g = Some(Arc::clone(&draft_sync));
+                }
                 tp.broadcast(Rank1Cmd::Generate {
                     ids: ids.to_vec(),
                     max_new,
                     sample: sample.map(|(c, s)| (*c, s)),
+                    epoch,
                     gate: Arc::clone(&gate),
                     draft_sync: Arc::clone(&draft_sync),
                 })?;
                 let mut seq = 0u64;
+                let comm_ref = &tp.comm;
                 let r0 = tp.rank0.generate_stream_synced(
                     ids,
                     max_new,
                     sample,
                     Some((&draft_sync, true)),
                     &mut |t| {
+                        if let crate::tp::InklingTpComm::Tp2(c) = comm_ref {
+                            if c.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                                return false;
+                            }
+                        }
                         let ok = sink(t);
                         seq += 1;
                         gate.publish(seq, ok);
@@ -6198,11 +7211,20 @@ impl CudaEngine {
                 );
                 if r0.is_err() {
                     draft_sync.abort();
-                    gate.publish(u64::MAX >> 1, false);
+                    gate.abort();
+                    if tp.is_rdma_aborted() {
+                        tp.abort_remote_transport();
+                    }
+                }
+                if let Ok(mut g) = tp.active_draft_sync.lock() {
+                    *g = None;
                 }
                 let r1 = tp.wait_ok();
                 if std::env::var_os("LUNATIC_LOG_DRAFT_SYNC").is_some() && draft_sync.mismatches() > 0 {
                     eprintln!("[TpInklingDraftSync] resolved {} rank0/rank1 draft mismatch(es)", draft_sync.mismatches());
+                }
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
                 }
                 r1?;
                 r0
@@ -6405,34 +7427,58 @@ impl CudaEngine {
                     return Ok((out, stats));
                 }
                 if tp.rank0.has_dflash() && !crate::runner::env_flag("LUNATIC_NO_DFLASH") {
-                    let draft_sync = Arc::new(crate::qwen4::TpDraftSync::new());
-                    tp.cmd_tx.send(FlRank1Cmd::GenerateDFlash {
+                    let (epoch, draft_sync) = tp.next_draft_sync();
+                    if let Ok(mut g) = tp.active_draft_sync.lock() {
+                        *g = Some(Arc::clone(&draft_sync));
+                    }
+                    tp.send_rank1(FlRank1Cmd::GenerateDFlash {
                         ids: ids.to_vec(),
                         max_new,
+                        epoch,
                         draft_sync: Arc::clone(&draft_sync),
                     })?;
+                    let comm_ref = &tp.comm;
                     let r0 = tp.rank0.generate_stream_dflash_synced(
                         ids,
                         max_new,
                         (&draft_sync, true),
                         &mut |t| {
+                            if comm_ref.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                                return false;
+                            }
                             out.push(t);
                             sink(t)
                         },
                     );
-                    draft_sync.abort();
+                    if r0.is_err() || !draft_sync.is_remote() {
+                        draft_sync.abort();
+                        if r0.is_err() && tp.is_rdma_aborted() {
+                            tp.abort_remote_transport();
+                        }
+                    }
+                    if let Ok(mut g) = tp.active_draft_sync.lock() {
+                        *g = None;
+                    }
                     let r1 = tp.wait_ok();
+                    if tp.is_rdma_aborted() {
+                        return Err(tp.rdma_lost_err());
+                    }
                     r1?;
                     return Ok((out, r0?));
                 }
-                let gate = Arc::new(TpSinkGate::new());
-                tp.cmd_tx.send(FlRank1Cmd::GenerateGreedy {
+                let (epoch, gate) = tp.next_gate();
+                tp.send_rank1(FlRank1Cmd::GenerateGreedy {
                     ids: ids.to_vec(),
                     max_new,
+                    epoch,
                     gate: Arc::clone(&gate),
                 })?;
                 let mut seq = 0u64;
+                let comm_ref = &tp.comm;
                 let r0 = tp.rank0.generate_stream(ids, max_new, None, &mut |t| {
+                    if comm_ref.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                        return false;
+                    }
                     out.push(t);
                     let ok = sink(t);
                     seq += 1;
@@ -6440,9 +7486,15 @@ impl CudaEngine {
                     ok
                 });
                 if r0.is_err() {
-                    gate.publish(u64::MAX >> 1, false);
+                    gate.abort();
+                    if tp.is_rdma_aborted() {
+                        tp.abort_remote_transport();
+                    }
                 }
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 Ok((out, r0?))
             }
@@ -6664,7 +7716,11 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::ResetSeqSlot { slot })?;
                 let r0 = tp.rank0.reset_seq_slot(slot);
                 let r1 = tp.wait_ok();
-                r0.and(r1)
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                r1?;
+                r0
             }
             Self::Qwen35Tp1 { runner, .. } => runner.reset_seq_slot(slot),
             Self::Qwen35Tp2(tp) => {
@@ -6702,6 +7758,9 @@ impl CudaEngine {
                 tp.broadcast(Rank1Cmd::PrefillRagged { reqs: owned })?;
                 let r0 = tp.rank0.prefill_ragged_slots(reqs);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -6807,6 +7866,9 @@ impl CudaEngine {
                 })?;
                 let r0 = tp.rank0.step_batched_slots(slots, toks, pos, samp);
                 let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
                 r1?;
                 r0
             }
@@ -6932,6 +7994,8 @@ impl CudaEngine {
         match self {
             Self::Qwen4Tp2(tp) => tp.shutdown_cluster(),
             Self::Qwen35Tp2(tp) => tp.shutdown_cluster(),
+            Self::FlintTp2(tp) => tp.shutdown_cluster(),
+            Self::InklingTpN(tp) => tp.shutdown_cluster(),
             _ => {}
         }
     }
@@ -8559,18 +9623,591 @@ fn run_qwen4_hf_worker(
     loop_res
 }
 
-/// Runs the `lunatic-local worker` TCP server, dispatching validated sessions to the concrete
-/// Rank 1 engine handler (`Qwen4Gguf`, `Qwen4Hf`, `Qwen35Gguf`, `Qwen35Hf` wired; remaining
-/// families return a clear not-yet-wired error until Tasks 6–8).
-pub fn run_cluster_worker(listen: &str, oneshot: bool, device: usize) -> Result<()> {
-    crate::cluster::run_worker(listen, oneshot, device, move |hs, mut conn| match hs.engine_kind {
-        ClusterEngineKind::Qwen4Gguf => run_qwen4_gguf_worker(hs, &mut conn, device),
-        ClusterEngineKind::Qwen4Hf => run_qwen4_hf_worker(hs, &mut conn, device),
-        ClusterEngineKind::Qwen35Gguf | ClusterEngineKind::Qwen35Hf => {
-            run_qwen35_worker(hs, &mut conn, device)
+fn run_flint_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usize) -> Result<()> {
+    let opts: FlClusterOpts =
+        serde_json::from_str(&hs.opts_json).context("decode Flint cluster handshake opts")?;
+    let dev = Device::get(device).with_context(|| format!("open CUDA device {device}"))?;
+    let ctx = Context::primary(&dev)?;
+
+    let peer_ip_hint: Option<std::net::Ipv4Addr> = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    });
+    let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+        &ctx,
+        1,
+        opts.slot_stride_elems,
+        opts.syncs_per_step,
+        peer_ip_hint,
+        |local_hs| {
+            let (cmd, _): (ClusterCmd, Vec<u8>) = conn
+                .recv_frame()
+                .context("worker await RDMA ring handshake")?;
+            match cmd {
+                ClusterCmd::RdmaExchange(peer_hs) => {
+                    conn.send_frame(&ClusterAck::RdmaExchange(local_hs), &[])
+                        .context("worker send RDMA ring handshake")?;
+                    Ok(peer_hs)
+                }
+                ClusterCmd::Shutdown => {
+                    let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                    bail!("cluster peer requested shutdown before RDMA exchange");
+                }
+                other => {
+                    let msg = format!("expected RdmaExchange, got {other:?}");
+                    let _ = conn.send_frame(&ClusterAck::Err { message: msg.clone() }, &[]);
+                    bail!("{msg}");
+                }
+            }
+        },
+    )?;
+    let comm = Arc::new(comm);
+
+    let model_path = Path::new(&hs.model_path);
+    let open_res: Result<FlintCuda> = (|| {
+        let g = gguf::Gguf::open(model_path)
+            .with_context(|| format!("open Flint GGUF {}", model_path.display()))?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc_stale = match sidecar::Sidecar::open(&sc_path) {
+            Ok(s) => s.needs_rebuild(&g) || s.header().align < 4096,
+            Err(_) => true,
+        };
+        if sc_stale {
+            sidecar::build(&g, &sc_path, 4096)
+                .with_context(|| format!("build Flint sidecar {}", sc_path.display()))?;
         }
-        _ => crate::cluster::unwired_worker_dispatch(hs, &mut conn),
+        let sc = sidecar::Sidecar::open(&sc_path)
+            .with_context(|| format!("open Flint sidecar {}", sc_path.display()))?;
+        let overrides = crate::flint::FlintRankOverrides {
+            kv_q8: Some(opts.kv_q8),
+            n_prefix_slots: Some(opts.n_prefix_slots),
+            cluster_total_vram: Some(opts.cluster_total_vram),
+        };
+        FlintCuda::open_single_tp_rank(
+            dev,
+            &g,
+            &sc,
+            hs.ctx_len,
+            hs.chunk,
+            comm.endpoints[1].clone(),
+            overrides,
+        )
+    })();
+    let mut runner = match open_res {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = conn.send_frame(&ClusterAck::Err { message: msg }, &[]);
+            mailbox.abort();
+            comm.abort_rdma();
+            return Err(e);
+        }
+    };
+
+    let ready = FlWorkerReady {
+        dev_name: runner.device_name(),
+    };
+    conn.send_frame(
+        &ClusterAck::Ok {
+            payload_json: serde_json::to_string(&ready)?,
+        },
+        &[],
+    )?;
+
+    let mut _peer_watch = ClusterPeerWatch::start(
+        conn.try_clone_stream()?,
+        Arc::clone(&comm),
+        Arc::clone(&mailbox),
+        "flint-rank1",
+    )?;
+
+    eprintln!(
+        "lunatic-local worker: Flint rank 1 ready (ctx={}, chunk={}, kv={}, VRAM={:.2} GiB)",
+        runner.ctx_cap,
+        runner.chunk,
+        if runner.kv_q8 { "q8_0" } else { "f16" },
+        runner.vram_used_bytes() as f64 / (1u64 << 30) as f64
+    );
+
+    let loop_res: Result<()> = loop {
+        let (cmd, _blob): (ClusterCmd, Vec<u8>) = match conn.recv_frame() {
+            Ok(v) => v,
+            Err(e) => {
+                if crate::cluster::is_cluster_peer_lost(&e) {
+                    eprintln!("lunatic-local worker: Rank 0 disconnected ({e:#}); exiting session");
+                    break Ok(());
+                }
+                break Err(e);
+            }
+        };
+        match cmd {
+            ClusterCmd::Ping => {
+                if let Err(e) = conn.send_frame(&ClusterAck::Pong, &[]) {
+                    break Err(e);
+                }
+            }
+            ClusterCmd::Shutdown => {
+                _peer_watch.stop_and_join();
+                let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                conn.shutdown_both();
+                break Ok(());
+            }
+            ClusterCmd::RdmaExchange(_) => {
+                let _ = conn.send_frame(
+                    &ClusterAck::Err {
+                        message: "unexpected duplicate RdmaExchange".to_string(),
+                    },
+                    &[],
+                );
+            }
+            ClusterCmd::Rpc { op, payload_json } => {
+                if op != "flint" {
+                    let _ = conn.send_frame(
+                        &ClusterAck::Err {
+                            message: format!("unexpected RPC op '{op}' for Flint worker"),
+                        },
+                        &[],
+                    );
+                    continue;
+                }
+                let wire: FlWireCmd = match serde_json::from_str(&payload_json) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = conn.send_frame(
+                            &ClusterAck::Err {
+                                message: format!("decode FlWireCmd failed: {e}"),
+                            },
+                            &[],
+                        );
+                        continue;
+                    }
+                };
+                let res: Result<(FlWireAck, Vec<u8>)> = match wire {
+                    FlWireCmd::Reset => runner.reset().map(|()| (FlWireAck::Ok, Vec::new())),
+                    FlWireCmd::Prefill { ids } => runner.prefill(&ids).map(|_| (FlWireAck::Ok, Vec::new())),
+                    FlWireCmd::StepM1 { tok, pos } => {
+                        runner.step_m1(tok, pos).map(|_| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::StepLogits { tok, pos } => runner.step_logits(tok, pos).map(|(_, l)| {
+                        (FlWireAck::Logits, bytemuck::cast_slice::<f32, u8>(&l).to_vec())
+                    }),
+                    FlWireCmd::EvalLogits { ids } => runner.eval_local_logits(&ids).map(|(l, _)| {
+                        (FlWireAck::Logits, bytemuck::cast_slice::<f32, u8>(&l).to_vec())
+                    }),
+                    FlWireCmd::PrimePrefix { prefix } => {
+                        runner.prime_prefix(&prefix).map(|_| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::SetPromptHints { hints } => {
+                        runner.set_prompt_hints(hints.into());
+                        Ok((FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::RestorePrefixOrReset { prompt } => {
+                        runner.restore_prefix_or_reset(&prompt).map(|_| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::SavePrefixCkpt => {
+                        runner.save_prefix_ckpt().map(|()| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::ReadLocalLogits => runner.read_local_logits().map(|l| {
+                        (FlWireAck::Logits, bytemuck::cast_slice::<f32, u8>(&l).to_vec())
+                    }),
+                    FlWireCmd::AttachDFlashWorker => (|| {
+                        let g1 = gguf::Gguf::open(model_path)?;
+                        let sc1 = sidecar::Sidecar::open(&model_path.with_extension("qsc"))?;
+                        runner.attach_dflash_tp2_worker(&g1, &sc1)?;
+                        Ok((FlWireAck::Ok, Vec::new()))
+                    })(),
+                    FlWireCmd::GenerateGreedy { ids, max_new, epoch } => {
+                        let gate = TpTokenGate::new_remote(Arc::clone(&mailbox), false, epoch);
+                        let mut seq = 0u64;
+                        runner
+                            .generate_stream(&ids, max_new, None, &mut |_t| {
+                                seq += 1;
+                                gate.wait(seq)
+                            })
+                            .map(|_| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::GenerateDFlash { ids, max_new, epoch } => {
+                        let draft_sync =
+                            crate::qwen4::TpDraftSync::new_remote(Arc::clone(&mailbox), false, epoch);
+                        runner
+                            .generate_stream_dflash_synced(&ids, max_new, (&draft_sync, false), &mut |_| true)
+                            .map(|_| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::GenerateBurst { ids, max_new, epoch } => {
+                        let draft_sync =
+                            crate::qwen4::TpDraftSync::new_remote(Arc::clone(&mailbox), false, epoch);
+                        runner
+                            .generate_stream_burst_synced(
+                                &ids,
+                                max_new,
+                                None,
+                                &[],
+                                (&draft_sync, false),
+                                &mut |_| true,
+                            )
+                            .map(|_| (FlWireAck::Ok, Vec::new()))
+                    }
+                    FlWireCmd::VramUsed => Ok((FlWireAck::Vram(runner.vram_used_bytes()), Vec::new())),
+                };
+                let send_res = match res {
+                    Ok((ack, out_blob)) => {
+                        let payload_json = serde_json::to_string(&ack)?;
+                        conn.send_frame(&ClusterAck::Ok { payload_json }, &out_blob)
+                    }
+                    Err(e) => conn.send_frame(&ClusterAck::Err { message: format!("{e:#}") }, &[]),
+                };
+                if let Err(e) = send_res {
+                    break Err(e);
+                }
+                if comm.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                    eprintln!("lunatic-local worker: RDMA proxy aborted; exiting session");
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    mailbox.abort();
+    comm.abort_rdma();
+    loop_res
+}
+
+fn run_inkling_worker(hs: ClusterHandshake, conn: &mut ClusterConn, device: usize) -> Result<()> {
+    let opts: InkClusterOpts =
+        serde_json::from_str(&hs.opts_json).context("decode Inkling cluster handshake opts")?;
+    let dev = Device::get(device).with_context(|| format!("open CUDA device {device}"))?;
+    let ctx = Context::primary(&dev)?;
+
+    let peer_ip_hint: Option<std::net::Ipv4Addr> = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    });
+    let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+        &ctx,
+        1,
+        opts.slot_stride_elems,
+        opts.syncs_per_step,
+        peer_ip_hint,
+        |local_hs| {
+            let (cmd, _): (ClusterCmd, Vec<u8>) = conn
+                .recv_frame()
+                .context("worker await RDMA ring handshake")?;
+            match cmd {
+                ClusterCmd::RdmaExchange(peer_hs) => {
+                    conn.send_frame(&ClusterAck::RdmaExchange(local_hs), &[])
+                        .context("worker send RDMA ring handshake")?;
+                    Ok(peer_hs)
+                }
+                ClusterCmd::Shutdown => {
+                    let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                    bail!("cluster peer requested shutdown before RDMA exchange");
+                }
+                other => {
+                    let msg = format!("expected RdmaExchange, got {other:?}");
+                    let _ = conn.send_frame(&ClusterAck::Err { message: msg.clone() }, &[]);
+                    bail!("{msg}");
+                }
+            }
+        },
+    )?;
+    let comm = Arc::new(comm);
+
+    let model_path = Path::new(&hs.model_path);
+    let cuda_opts = opts.to_cuda_opts();
+    let open_res: Result<InklingCuda> = (|| {
+        if opts.is_hf_dir {
+            InklingCuda::open_single_tp_rank_hf(
+                model_path,
+                dev,
+                hs.ctx_len,
+                hs.chunk,
+                opts.max_rows,
+                cuda_opts,
+                opts.per_rank_host_budget,
+                comm.endpoints[1].clone(),
+            )
+        } else {
+            let g = gguf::Gguf::open(model_path)
+                .with_context(|| format!("open Inkling GGUF {}", model_path.display()))?;
+            let sc_path = model_path.with_extension("qsc");
+            let sc_stale = match sidecar::Sidecar::open(&sc_path) {
+                Ok(s) => s.needs_rebuild(&g) || s.header().align < 4096,
+                Err(_) => true,
+            };
+            if sc_stale {
+                sidecar::build(&g, &sc_path, 4096)
+                    .with_context(|| format!("build Inkling sidecar {}", sc_path.display()))?;
+            }
+            let sc = sidecar::Sidecar::open(&sc_path)
+                .with_context(|| format!("open Inkling sidecar {}", sc_path.display()))?;
+            let dspark_g = match hs.draft_path.as_deref().filter(|_| cuda_opts.load_mtp) {
+                Some(dp) => Some(gguf::Gguf::open(Path::new(dp))?),
+                None => None,
+            };
+            InklingCuda::open_single_tp_rank_gguf(
+                &g,
+                &sc,
+                dspark_g.as_ref(),
+                dev,
+                hs.ctx_len,
+                hs.chunk,
+                opts.max_rows,
+                cuda_opts,
+                opts.per_rank_host_budget,
+                comm.endpoints[1].clone(),
+            )
+        }
+    })();
+    let mut runner = match open_res {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = conn.send_frame(&ClusterAck::Err { message: msg }, &[]);
+            mailbox.abort();
+            comm.abort_rdma();
+            return Err(e);
+        }
+    };
+
+    let ready = InkWorkerReady {
+        dev_name: runner.device_name(),
+        has_mtp: runner.has_mtp(),
+    };
+    conn.send_frame(
+        &ClusterAck::Ok {
+            payload_json: serde_json::to_string(&ready)?,
+        },
+        &[],
+    )?;
+
+    let mut _peer_watch = ClusterPeerWatch::start(
+        conn.try_clone_stream()?,
+        Arc::clone(&comm),
+        Arc::clone(&mailbox),
+        "inkling-rank1",
+    )?;
+
+    eprintln!(
+        "lunatic-local worker: Inkling rank 1 ready (ctx={}, chunk={}, mtp={}, kv={}, VRAM={:.2} GiB)",
+        runner.slot_ctx_cap(),
+        runner.chunk,
+        runner.has_mtp(),
+        if runner.kv_fp8() { "fp8" } else { "bf16" },
+        runner.vram_used_bytes() as f64 / (1u64 << 30) as f64
+    );
+
+    let loop_res: Result<()> = loop {
+        let (cmd, blob): (ClusterCmd, Vec<u8>) = match conn.recv_frame() {
+            Ok(v) => v,
+            Err(e) => {
+                if crate::cluster::is_cluster_peer_lost(&e) {
+                    eprintln!("lunatic-local worker: Rank 0 disconnected ({e:#}); exiting session");
+                    break Ok(());
+                }
+                break Err(e);
+            }
+        };
+        match cmd {
+            ClusterCmd::Ping => {
+                if let Err(e) = conn.send_frame(&ClusterAck::Pong, &[]) {
+                    break Err(e);
+                }
+            }
+            ClusterCmd::Shutdown => {
+                _peer_watch.stop_and_join();
+                let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                conn.shutdown_both();
+                break Ok(());
+            }
+            ClusterCmd::RdmaExchange(_) => {
+                let _ = conn.send_frame(
+                    &ClusterAck::Err {
+                        message: "unexpected duplicate RdmaExchange".to_string(),
+                    },
+                    &[],
+                );
+            }
+            ClusterCmd::Rpc { op, payload_json } => {
+                if op != "inkling" {
+                    let _ = conn.send_frame(
+                        &ClusterAck::Err {
+                            message: format!("unexpected RPC op '{op}' for Inkling worker"),
+                        },
+                        &[],
+                    );
+                    continue;
+                }
+                let wire: InkWireCmd = match serde_json::from_str(&payload_json) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = conn.send_frame(
+                            &ClusterAck::Err {
+                                message: format!("decode InkWireCmd failed: {e}"),
+                            },
+                            &[],
+                        );
+                        continue;
+                    }
+                };
+                let res: Result<InkWireAck> = match wire {
+                    InkWireCmd::Warmup => runner.warmup_and_capture_graphs().map(|()| InkWireAck::Ok),
+                    InkWireCmd::SyncMeasuredRoundMs { ms } => {
+                        let mut arr = runner.measured_round_ms();
+                        for (dst, &src) in arr.iter_mut().zip(ms.iter()) {
+                            *dst = src;
+                        }
+                        runner.set_measured_round_ms(arr);
+                        Ok(InkWireAck::Ok)
+                    }
+                    InkWireCmd::Reset => runner.reset().map(|()| InkWireAck::Ok),
+                    InkWireCmd::Prefill { ids, capture_taps } => {
+                        runner.prefill(&ids, capture_taps).map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::StepLogits { tok, pos } => {
+                        runner.step_logits(tok, pos).map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::StepM1 { tok, pos } => {
+                        runner.step_m1(tok, pos).map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::EvalLogits { ids } => {
+                        runner.eval_logits(&ids).map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::PrimePrefix { prefix, ephemeral } => {
+                        let r = if ephemeral {
+                            runner.prime_prefix_ephemeral(&prefix)
+                        } else {
+                            runner.prime_prefix(&prefix)
+                        };
+                        r.map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::SetPromptHints { hints } => {
+                        runner.set_prompt_hints(hints.into());
+                        Ok(InkWireAck::Ok)
+                    }
+                    InkWireCmd::Generate { ids, max_new, sample, epoch } => {
+                        let gate = TpTokenGate::new_remote(Arc::clone(&mailbox), false, epoch);
+                        let draft_sync =
+                            TpInklingDraftSync::new_remote(Arc::clone(&mailbox), false, epoch);
+                        let sample_owned = sample.map(|(c, s)| (CudaSampleCfg::from(c), s));
+                        let sc_ref = sample_owned.as_ref().map(|(c, s)| (c, *s));
+                        let mut seq = 0u64;
+                        runner
+                            .generate_stream_synced(
+                                &ids,
+                                max_new,
+                                sc_ref,
+                                Some((&draft_sync, false)),
+                                &mut |_t| {
+                                    seq += 1;
+                                    gate.wait(seq)
+                                },
+                            )
+                            .map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::ResetSeqSlot { slot } => {
+                        runner.reset_seq_slot(slot).map(|()| InkWireAck::Ok)
+                    }
+                    InkWireCmd::PrefillRagged { reqs } => {
+                        let owned: Vec<(usize, Vec<u32>, Option<(CudaSampleCfg, u64)>)> = reqs
+                            .into_iter()
+                            .map(|(sl, ids, cs)| (sl, ids, cs.map(|(c, s)| (CudaSampleCfg::from(c), s))))
+                            .collect();
+                        let views: Vec<(usize, &[u32], Option<(CudaSampleCfg, u64)>)> = owned
+                            .iter()
+                            .map(|(sl, ids, cs)| (*sl, ids.as_slice(), *cs))
+                            .collect();
+                        runner.prefill_ragged_slots(&views).map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::StepBatched { slots, toks, pos, samp } => {
+                        let samp_conv: Vec<Option<(CudaSampleCfg, u64)>> = samp
+                            .into_iter()
+                            .map(|cs| cs.map(|(c, s)| (CudaSampleCfg::from(c), s)))
+                            .collect();
+                        runner
+                            .step_batched_slots(&slots, &toks, &pos, &samp_conv)
+                            .map(|_| InkWireAck::Ok)
+                    }
+                    InkWireCmd::EvalLogitsMm { segs } => (|| {
+                        let owned = decode_segments_wire(&segs, &blob)?;
+                        let views = borrow_segments(&owned);
+                        runner.eval_logits_mm(&views).map(|_| InkWireAck::Ok)
+                    })(),
+                    InkWireCmd::GenerateMm { segs, max_new, sample, epoch } => (|| {
+                        let owned = decode_segments_wire(&segs, &blob)?;
+                        let views = borrow_segments(&owned);
+                        let gate = TpTokenGate::new_remote(Arc::clone(&mailbox), false, epoch);
+                        let sample_owned = sample.map(|(c, s)| (CudaSampleCfg::from(c), s));
+                        let sc_ref = sample_owned.as_ref().map(|(c, s)| (c, *s));
+                        let mut seq = 0u64;
+                        runner
+                            .generate_stream_mm(&views, max_new, sc_ref, &mut |_t| {
+                                seq += 1;
+                                gate.wait(seq)
+                            })
+                            .map(|_| InkWireAck::Ok)
+                    })(),
+                    InkWireCmd::VramUsed => Ok(InkWireAck::Vram(runner.vram_used_bytes())),
+                };
+                let send_res = match res {
+                    Ok(ack) => {
+                        let payload_json = serde_json::to_string(&ack)?;
+                        conn.send_frame(&ClusterAck::Ok { payload_json }, &[])
+                    }
+                    Err(e) => conn.send_frame(&ClusterAck::Err { message: format!("{e:#}") }, &[]),
+                };
+                if let Err(e) = send_res {
+                    break Err(e);
+                }
+                if comm.rdma_proxy().is_some_and(|p| p.is_aborted()) {
+                    eprintln!("lunatic-local worker: RDMA proxy aborted; exiting session");
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    mailbox.abort();
+    comm.abort_rdma();
+    loop_res
+}
+
+/// Runs the `lunatic-local worker` TCP server, dispatching validated sessions to the concrete
+/// Rank 1 engine handler (`Qwen4Gguf`, `Qwen4Hf`, `Qwen35Gguf`, `Qwen35Hf`, `Flint`, `Inkling`,
+/// `NemoChonk` wired; remaining families return a clear not-yet-wired error until Tasks 7–8).
+pub fn run_cluster_worker(listen: &str, oneshot: bool, device: usize) -> Result<()> {
+    crate::cluster::run_worker(listen, oneshot, device, move |hs, mut conn| {
+        dispatch_cluster_worker(hs, &mut conn, device)
     })
+}
+
+/// Like [`run_cluster_worker`], using an already-bound [`std::net::TcpListener`] (handy for
+/// zero-port-race loopback tests).
+pub fn run_cluster_worker_with_listener(
+    listener: std::net::TcpListener,
+    oneshot: bool,
+    device: usize,
+) -> Result<()> {
+    crate::cluster::run_worker_with_listener(listener, oneshot, device, move |hs, mut conn| {
+        dispatch_cluster_worker(hs, &mut conn, device)
+    })
+}
+
+fn dispatch_cluster_worker(
+    hs: ClusterHandshake,
+    conn: &mut ClusterConn,
+    device: usize,
+) -> Result<()> {
+    match hs.engine_kind {
+        ClusterEngineKind::Qwen4Gguf => run_qwen4_gguf_worker(hs, conn, device),
+        ClusterEngineKind::Qwen4Hf => run_qwen4_hf_worker(hs, conn, device),
+        ClusterEngineKind::Qwen35Gguf | ClusterEngineKind::Qwen35Hf => {
+            run_qwen35_worker(hs, conn, device)
+        }
+        ClusterEngineKind::Flint => run_flint_worker(hs, conn, device),
+        ClusterEngineKind::Inkling => run_inkling_worker(hs, conn, device),
+        ClusterEngineKind::NemoChonk => crate::nemochonk_tp::run_nemochonk_worker(hs, conn, device),
+        _ => crate::cluster::unwired_worker_dispatch(hs, conn),
+    }
 }
 
 #[cfg(test)]

@@ -17,8 +17,13 @@ fn open_plain_for_parity(
     opts: cuda::CudaOpts,
     tp: usize,
     devices: Option<&str>,
+    peer: Option<&cuda::cluster::PeerSpec>,
 ) -> Result<cuda::CudaEngine> {
-    cuda::CudaEngine::open_auto(model_path, None, ctx, chunk, opts.with_mtp(false), 1, tp, devices)
+    if let Some(p) = peer {
+        cuda::CudaEngine::open_inkling_cluster(model_path, None, ctx, chunk, opts.with_mtp(false), p)
+    } else {
+        cuda::CudaEngine::open_auto(model_path, None, ctx, chunk, opts.with_mtp(false), 1, tp, devices)
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -71,7 +76,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         cuda::toy_ckpt::write_toy_checkpoint(dir.path(), false, true)?;
         let opts = cuda::CudaOpts::fast(true);
-        let plain = open_plain_for_parity(dir.path(), 512, 64, opts, 1, None)?;
+        let plain = open_plain_for_parity(dir.path(), 512, 64, opts, 1, None, None)?;
         assert!(!plain.has_mtp());
         assert_eq!(plain.opts(), opts.with_mtp(false));
         assert!(plain.kv_fp8());
@@ -99,6 +104,7 @@ fn run_cuda(
     draft_path: Option<&Path>,
     tp_size: usize,
     devices_spec: Option<&str>,
+    peer_spec: Option<&cuda::cluster::PeerSpec>,
     n_iters: u32,
     no_draft: bool,
     bf16: bool,
@@ -136,16 +142,20 @@ fn run_cuda(
         opts.kv_fp8 = false;
         opts.fp8_prefill_attn_auto = false;
     }
-    let mut runner = cuda::CudaEngine::open_auto(
-        model_path,
-        draft_path,
-        ctx,
-        chunk,
-        opts,
-        1,
-        tp_size,
-        devices_spec,
-    )?;
+    let mut runner = if let Some(peer) = peer_spec {
+        cuda::CudaEngine::open_inkling_cluster(model_path, draft_path, ctx, chunk, opts, peer)?
+    } else {
+        cuda::CudaEngine::open_auto(
+            model_path,
+            draft_path,
+            ctx,
+            chunk,
+            opts,
+            1,
+            tp_size,
+            devices_spec,
+        )?
+    };
     let draft_name = if !runner.has_mtp() {
         "plain"
     } else if model_path.is_dir() && draft_path.is_some() {
@@ -415,7 +425,7 @@ fn run_cuda(
         }
         drop(runner);
 
-        let mut plain_runner = open_plain_for_parity(model_path, ctx, chunk, opts, tp_size, devices_spec)?;
+        let mut plain_runner = open_plain_for_parity(model_path, ctx, chunk, opts, tp_size, devices_spec, peer_spec)?;
         let mut exact_matches = 0usize;
         let mut total_rounds = 0usize;
         let mut total_drafted = 0usize;
@@ -670,7 +680,18 @@ OPTIONS:
     } else {
         None
     };
-    let tp_size = flag_u32("--tp", 1).max(1) as usize;
+    let peer_raw = flag_str("--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let tp_size = if peer_raw.is_some() {
+        let t = flag_u32("--tp", 2) as usize;
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        flag_u32("--tp", 1).max(1) as usize
+    };
     let devices_spec = flag_str("--devices");
     let draft_opt = flag_str("--draft");
     let prompt_override = flag_str("--prompt");
@@ -695,9 +716,24 @@ OPTIONS:
         let _ = (seed, dump_tokens, &sample_cfg);
         #[cfg(feature = "cuda")]
         {
+            let peer_spec = peer_raw
+                .as_deref()
+                .map(cuda::cluster::PeerSpec::parse)
+                .transpose()?;
+            if peer_spec.is_some()
+                && std::env::var("LUNATIC_PEER_BIN").ok().map_or(true, |v| v.trim().is_empty())
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let sib = exe.with_file_name("lunatic-local");
+                    if sib.is_file() {
+                        unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+                    }
+                }
+            }
             let default_ctx = (niah_len + 4096).max(32_768);
             let ctx = flag_u32("--ctx", default_ctx as u32) as usize;
-            let min_vram = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref());
+            let local_tp = if peer_spec.is_some() { 1 } else { tp_size };
+            let min_vram = cuda::runtime::min_device_total_vram_bytes(local_tp, devices_spec.as_deref());
             let default_chunk = if min_vram > 0 && min_vram <= 18 * (1usize << 30) {
                 if tp_size <= 1 { 512 } else { 1024 }
             } else if tp_size <= 1 && ctx > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD {
@@ -715,6 +751,7 @@ OPTIONS:
                 draft_opt.as_deref().map(Path::new),
                 tp_size,
                 devices_spec.as_deref(),
+                peer_spec.as_ref(),
                 n_iters,
                 no_draft,
                 bf16,

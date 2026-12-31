@@ -492,3 +492,102 @@ fn tp2_flint_burst_edit_matches_plain_greedy() -> Result<()> {
     assert_eq!(short_out, plain_out[..12]);
     Ok(())
 }
+
+#[test]
+fn flint_cluster_rdma_tp2_matches_tp1_plain_dflash_burst_and_sampled() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] flint_cluster_rdma_tp2: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    init()?;
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_flint_cluster.gguf");
+    let df_path = tmp.path().join("Flint-DFlash2-cluster-toy.gguf");
+    build_toy_flint(&gguf_path)?;
+    let g = gguf::Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &gguf_path.with_extension("qsc"), 4096)?;
+    let sc = sidecar::Sidecar::open(&gguf_path.with_extension("qsc"))?;
+    build_toy_dflash_for_flint(&df_path, 128, &[0, 2], 4)?;
+
+    let prompt: Vec<u32> = vec![3, 7, 11, 19, 23, 29, 31, 37];
+    let mut tp1 = CudaEngine::open_flint_from_loaded(&g, &sc, 128, 32, 1, Some("0"))?;
+    let (l1, _) = tp1.eval_logits(&prompt)?;
+    tp1.reset()?;
+    let (ref_out, _) = tp1.generate_stream(&prompt, 16, None, &mut |_| true)?;
+    drop(tp1);
+
+    // 1. Plain + BurstEdit + sampled + eval_logits over RDMA cluster TP=2.
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = std::thread::spawn(move || cuda::engine::run_cluster_worker_with_listener(listener, true, 0));
+        let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+        let mut eng = CudaEngine::open_flint_cluster(&gguf_path, None, 128, 32, &peer)?;
+
+        let (l2, _) = eng.eval_logits(&prompt)?;
+        let cos = {
+            let dot: f64 = l1.iter().zip(&l2).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let n1: f64 = l1.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+            let n2: f64 = l2.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (n1 * n2)
+        };
+        assert!(cos > 0.9995, "Flint cluster eval_logits cos={cos:.6}");
+
+        eng.reset()?;
+        let (out_plain, _) = eng.generate_stream(&prompt, 16, None, &mut |_| true)?;
+        assert_eq!(out_plain, ref_out, "Flint cluster plain greedy mismatch");
+
+        eng.reset()?;
+        let (out_burst, st_burst) =
+            eng.chat_stream_with_prediction(&prompt, 16, None, Some(&ref_out), &[], &mut |_| true)?;
+        assert_eq!(out_burst, ref_out, "Flint cluster BurstEdit mismatch");
+        assert!(st_burst.accepted > 0, "Flint cluster BurstEdit should accept tokens");
+
+        // Sampled replay determinism
+        let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 16, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        eng.reset()?;
+        let (sa, _) = eng.generate_stream(&prompt, 10, Some((&scfg, 42)), &mut |_| true)?;
+        eng.reset()?;
+        let (sb, _) = eng.generate_stream(&prompt, 10, Some((&scfg, 42)), &mut |_| true)?;
+        assert_eq!(sa, sb, "Flint cluster sampled replay diverged");
+
+        eng.shutdown_cluster();
+        drop(eng);
+        worker.join().expect("flint worker join")?;
+    }
+
+    // 2. DFlash-2 over RDMA cluster TP=2 (incl. early client cancel).
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = std::thread::spawn(move || cuda::engine::run_cluster_worker_with_listener(listener, true, 0));
+        let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+        let mut eng = CudaEngine::open_flint_cluster(&gguf_path, Some(&df_path), 128, 32, &peer)?;
+        assert!(eng.has_dflash());
+
+        let (out_df, st_df) = eng.generate_stream(&prompt, 16, None, &mut |_| true)?;
+        assert_eq!(out_df, ref_out, "Flint cluster DFlash-2 greedy mismatch");
+        assert!(st_df.drafted > 0, "Flint cluster DFlash-2 must draft tokens");
+
+        // Early stop must not desync or hang Rank 1; follow-up turn must match.
+        eng.reset()?;
+        let mut seen = 0usize;
+        let (short_out, _) = eng.generate_stream(&prompt, 16, None, &mut |_| {
+            seen += 1;
+            seen < 5
+        })?;
+        assert_eq!(short_out, ref_out[..5]);
+
+        eng.reset()?;
+        let (after_cancel, _) = eng.generate_stream(&prompt, 8, None, &mut |_| true)?;
+        assert_eq!(after_cancel, ref_out[..8]);
+
+        eng.shutdown_cluster();
+        drop(eng);
+        worker.join().expect("flint dflash worker join")?;
+    }
+    Ok(())
+}

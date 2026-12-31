@@ -396,3 +396,116 @@ fn tp2_inkling_sampled_spec_and_m1_fallback_stay_rank_locked_and_deterministic()
     Ok(())
 }
 
+#[test]
+fn inkling_cluster_rdma_tp2_matches_tp1_hf_mtp_sampled_and_mm() -> Result<()> {
+    if !has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] inkling_cluster_rdma_tp2: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    cuda::toy_ckpt::write_toy_checkpoint(dir.path(), true, true)?;
+    let prompt: Vec<u32> = vec![1, 5, 11, 17, 23, 29, 31, 37];
+    let opts = CudaOpts::fast(true);
+
+    let mut tp1 = CudaEngine::open_auto(dir.path(), None, 256, 32, opts, 1, 1, Some("0"))?;
+    let (tp1_logits, _) = tp1.eval_logits(&prompt)?;
+    let n_embd = tp1.n_embd();
+    // Synthetic multimodal image segment (`2` patch embeddings of `n_embd` floats).
+    let fake_img = model::vision::EncodedImage {
+        n_tokens: 2,
+        embds: (0..2 * n_embd).map(|i| ((i % 19) as f32 - 9.0) * 0.03).collect(),
+        nx: 2,
+        ny: 1,
+        is_mrope: false,
+        encode_ms: 0.0,
+    };
+    let mm_segs = [
+        model::vision::InputSegment::Text(&prompt[..3]),
+        model::vision::InputSegment::Image(&fake_img),
+        model::vision::InputSegment::Text(&prompt[3..]),
+    ];
+    tp1.reset()?;
+    let (tp1_mm_logits, _) = tp1.eval_logits_mm(&mm_segs)?;
+    drop(tp1);
+
+    // Force speculative draft width 4 on random toy weights (whose confidence is ~1/V) so
+    // `TpInklingDraftSync::Remote` exercises both `publish_round` and `publish_verdict`.
+    unsafe { std::env::set_var("INK_SPEC_W", "4"); }
+    let scfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 16, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+    let mut local_tp2 = CudaEngine::open_hf_tp2_simulated_on_single_gpu(
+        dir.path(),
+        Device::get(0)?,
+        256,
+        32,
+        opts,
+        1,
+    )?;
+    let (local_tp2_greedy, _) = local_tp2.generate_stream(&prompt, 12, None, &mut |_| true)?;
+    local_tp2.reset()?;
+    let (local_tp2_sampled, _) = local_tp2.generate_stream(&prompt, 12, Some((&scfg, 42)), &mut |_| true)?;
+    local_tp2.reset()?;
+    let (local_tp2_mm_out, _) = local_tp2.chat_stream_mm(&mm_segs, 6, None, &mut |_| true)?;
+    drop(local_tp2);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let worker = std::thread::spawn(move || cuda::engine::run_cluster_worker_with_listener(listener, true, 0));
+    let peer = cuda::cluster::PeerSpec::Direct { addr: addr.to_string() };
+    let mut eng = CudaEngine::open_inkling_cluster(dir.path(), None, 256, 32, opts, &peer)?;
+    assert!(eng.has_mtp());
+
+    let (cl_logits, _) = eng.eval_logits(&prompt)?;
+    let cos = {
+        let dot: f64 = tp1_logits.iter().zip(&cl_logits).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let n1: f64 = tp1_logits.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let n2: f64 = cl_logits.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (n1 * n2)
+    };
+    assert!(cos > 0.99, "Inkling cluster eval_logits cos={cos:.6}");
+
+    // Greedy + MTP speculative decode over RDMA + TpInklingDraftSync::Remote must match local TP=2 bit-for-bit!
+    eng.reset()?;
+    let (cl_greedy, st_greedy) = eng.generate_stream(&prompt, 12, None, &mut |_| true)?;
+    assert_eq!(cl_greedy, local_tp2_greedy, "Inkling cluster greedy+MTP diverged from local TP=2");
+    assert!(st_greedy.drafted > 0, "Inkling cluster MTP must draft tokens");
+
+    // Sampled + MTP speculative decode with verdict sync over RDMA must match local TP=2 bit-for-bit!
+    eng.reset()?;
+    let (sa, _) = eng.generate_stream(&prompt, 12, Some((&scfg, 42)), &mut |_| true)?;
+    assert_eq!(sa, local_tp2_sampled, "Inkling cluster sampled+MTP diverged from local TP=2");
+    eng.reset()?;
+    let (sb, _) = eng.generate_stream(&prompt, 12, Some((&scfg, 42)), &mut |_| true)?;
+    assert_eq!(sa, sb, "Inkling cluster sampled replay diverged");
+
+    eng.reset()?;
+    let mut seen = 0usize;
+    let (short_out, _) = eng.generate_stream(&prompt, 12, None, &mut |_| {
+        seen += 1;
+        seen < 4
+    })?;
+    assert_eq!(short_out, local_tp2_greedy[..4]);
+
+    // Multimodal WireSegment + binary blob forwarding (`EvalLogitsMm` & `GenerateMm`).
+    eng.reset()?;
+    let (cl_mm_logits, _) = eng.eval_logits_mm(&mm_segs)?;
+    let mm_cos = {
+        let dot: f64 = tp1_mm_logits.iter().zip(&cl_mm_logits).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let n1: f64 = tp1_mm_logits.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let n2: f64 = cl_mm_logits.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (n1 * n2)
+    };
+    assert!(mm_cos > 0.99, "Inkling cluster EvalLogitsMm cos={mm_cos:.6}");
+    eng.reset()?;
+    let (mm_out, _) = eng.chat_stream_mm(&mm_segs, 6, None, &mut |_| true)?;
+    assert_eq!(mm_out, local_tp2_mm_out, "Inkling cluster GenerateMm diverged from local TP=2");
+
+    eng.shutdown_cluster();
+    drop(eng);
+    unsafe { std::env::remove_var("INK_SPEC_W"); }
+    worker.join().expect("inkling worker join")?;
+    Ok(())
+}
+

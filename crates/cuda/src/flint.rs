@@ -821,6 +821,25 @@ pub struct FlintCuda {
     vram_baseline_free: usize,
 }
 
+/// Cluster-wide parameters planned by Rank 0 for 2-node RDMA `TP=2` Flint.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlintClusterPlan {
+    pub eff_chunk: usize,
+    pub kv_q8: bool,
+    pub n_prefix_slots: usize,
+    pub cluster_total_vram: usize,
+    pub slot_stride_elems: usize,
+    pub syncs_per_step: i32,
+}
+
+/// Optional cluster-synced overrides for [`FlintCuda::open_single_tp_rank`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FlintRankOverrides {
+    pub kv_q8: Option<bool>,
+    pub n_prefix_slots: Option<usize>,
+    pub cluster_total_vram: Option<usize>,
+}
+
 impl FlintCuda {
     pub fn open_on_device(
         dev: Device,
@@ -861,6 +880,82 @@ impl FlintCuda {
             None,
             free_before,
             total_vram,
+            FlintRankOverrides::default(),
+        )
+    }
+
+    /// Cluster-wide parameters planned by Rank 0 and transmitted to Rank 1 during 2-node RDMA
+    /// `TP=2` handshake so both nodes agree on chunk size, KV quantization, prefix-slot count,
+    /// and RDMA ring sizing.
+    pub(crate) fn plan_cluster_tp2_params(
+        g: &Gguf,
+        ctx_len: usize,
+        chunk: usize,
+        dev0: Device,
+    ) -> Result<FlintClusterPlan> {
+        let full_cfg = FlintCudaConfig::from_gguf(g)?;
+        let _ = full_cfg.sharded(2)?;
+        let ctx0 = Context::primary(&dev0)?;
+        let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
+        let max_ch = if total0 >= 40 * (1usize << 30) { 2048 } else { 1024 };
+        let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
+        let eff_chunk = chunk.clamp(16, max_ch).min(ctx_aligned).max(16);
+        let kv_q8 = match std::env::var("FLINT_KV_Q8").ok().as_deref() {
+            Some("0") | Some("false") => false,
+            Some("1") | Some("true") => true,
+            _ => !(total0 >= 80 * (1usize << 30) && ctx_aligned <= 131_072),
+        };
+        let n_prefix_slots = if total0 >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let syncs_per_step = ((2 * full_cfg.n_layer as usize + 8) as i32).max(TP2_DEFAULT_SYNCS_PER_STEP);
+        let slot_stride_elems = (eff_chunk.max(16) * (full_cfg.n_embd as usize).max(256)).next_multiple_of(128);
+        Ok(FlintClusterPlan {
+            eff_chunk,
+            kv_q8,
+            n_prefix_slots,
+            cluster_total_vram: total0,
+            slot_stride_elems,
+            syncs_per_step,
+        })
+    }
+
+    /// Open a single `TP=2` rank (`rank = 0` or `1`) bound to a caller-supplied `TpRankEndpoints`
+    /// (used by 2-node RoCEv2 RDMA cluster `TP=2`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_single_tp_rank(
+        dev: Device,
+        g: &Gguf,
+        sc: &Sidecar,
+        ctx_len: usize,
+        eff_chunk: usize,
+        tp_ep: TpRankEndpoints,
+        overrides: FlintRankOverrides,
+    ) -> Result<Self> {
+        let rank = tp_ep.rank;
+        ensure!(rank < 2 && tp_ep.n_ranks == 2, "Flint single TP rank requires rank 0/1 of 2");
+        let full_cfg = FlintCudaConfig::from_gguf(g)?;
+        let local_cfg = full_cfg.sharded(2)?;
+        let sm = Sm::from_cc(dev.compute_capability()?);
+        let ctx = Context::primary(&dev)?;
+        let (free_before, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let weights = FlintWeights::load(&ctx, g, sc, &full_cfg, &local_cfg, None, rank, 2)?;
+        let cluster_total_vram = overrides.cluster_total_vram.unwrap_or(total_vram);
+        Self::finish_open(
+            dev,
+            sm,
+            ctx,
+            stream,
+            kernels,
+            full_cfg,
+            local_cfg,
+            weights,
+            ctx_len,
+            eff_chunk,
+            Some(tp_ep),
+            free_before,
+            cluster_total_vram,
+            overrides,
         )
     }
 
@@ -918,6 +1013,7 @@ impl FlintCuda {
             Some(comm.endpoints[0].clone()),
             free0_before,
             cluster_total_vram,
+            FlintRankOverrides::default(),
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -933,6 +1029,7 @@ impl FlintCuda {
             Some(comm.endpoints[1].clone()),
             free1_before,
             cluster_total_vram,
+            FlintRankOverrides::default(),
         )?;
         Ok((r0, r1, comm))
     }
@@ -952,18 +1049,19 @@ impl FlintCuda {
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
         cluster_total_vram: usize,
+        overrides: FlintRankOverrides,
     ) -> Result<Self> {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         weights.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
         let eff_chunk = chunk.min(ctx_aligned).max(16);
-        let kv_q8 = match std::env::var("FLINT_KV_Q8").ok().as_deref() {
+        let kv_q8 = overrides.kv_q8.unwrap_or_else(|| match std::env::var("FLINT_KV_Q8").ok().as_deref() {
             Some("0") | Some("false") => false,
             Some("1") | Some("true") => true,
             // Lossless FP16 KV on >=80 GiB cards / 128 GB GB10 up to 128K (+22% 32K prefill);
             // keep Q8_0 KV default on 16-48 GiB cards so 128K still fits a single 24 GiB GPU.
             _ => !(cluster_total_vram >= 80 * (1usize << 30) && ctx_aligned <= 131_072),
-        };
+        });
         let nkv = local_cfg.n_kv as usize;
         let hd = local_cfg.head_dim as usize;
         let kv_head_u32 = if kv_q8 { 34usize } else { hd / 2 };
@@ -977,7 +1075,9 @@ impl FlintCuda {
 
         // `FlintPrefixSlot` only copies the 513-token SWA window (~10 MiB/slot), so keep 2 slots
         // on 16 GiB GPUs for full Turn-2 prefix-cache hit rate.
-        let n_prefix_slots = if cluster_total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let n_prefix_slots = overrides
+            .n_prefix_slots
+            .unwrap_or_else(|| if cluster_total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize });
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {
@@ -2611,6 +2711,7 @@ impl FlintCuda {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.45);
 
+            let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
                 round += 1;
                 let rem_ctx = self.ctx_cap - pos;
@@ -2627,6 +2728,7 @@ impl FlintCuda {
                     let stop = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
                     sync.publish_post(round, 1, next_tok as usize, stop);
                     if stop {
+                        sent_done = true;
                         break;
                     }
                     continue;
@@ -2705,10 +2807,13 @@ impl FlintCuda {
                 };
                 sync.publish_post(round, eff_keep, bonus as usize, done);
                 if done {
+                    sent_done = true;
                     break;
                 }
             }
-            sync.abort();
+            if !sent_done {
+                sync.abort();
+            }
         } else {
             let mut batch = [0u32; 16];
             loop {
@@ -2785,6 +2890,7 @@ impl FlintCuda {
                 shadow_views,
             );
             let mut gov = model::burst_draft::SpecGovernor::new();
+            let mut sent_done = false;
             while emitted < max_new && pos < self.ctx_cap {
                 round += 1;
                 let cap = crate::host::max_burst_draft_tokens(emitted, max_new, pos, self.ctx_cap);
@@ -2835,6 +2941,7 @@ impl FlintCuda {
                     };
                     sync.publish_post(round, eff_keep, bonus as usize, done);
                     if done {
+                        sent_done = true;
                         break;
                     }
                     continue;
@@ -2854,10 +2961,13 @@ impl FlintCuda {
                 let done = !sink(next_tok) || emitted >= max_new || pos >= self.ctx_cap;
                 sync.publish_post(round, 1, next_tok as usize, done);
                 if done {
+                    sent_done = true;
                     break;
                 }
             }
-            sync.abort();
+            if !sent_done {
+                sync.abort();
+            }
         } else {
             let mut batch = [0u32; 16];
             loop {

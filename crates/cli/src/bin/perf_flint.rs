@@ -14,6 +14,7 @@ fn run_cuda(
     verify_dflash_parity: bool,
     tp_size: usize,
     devices_spec: Option<&str>,
+    peer_spec: Option<&cuda::cluster::PeerSpec>,
     ctx: usize,
     chunk: usize,
     iters: usize,
@@ -40,7 +41,6 @@ fn run_cuda(
         }
     };
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
-    let mut eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
     let resolved_df = if no_draft || tp_size > 2 {
         None
     } else if let Some(p) = dflash_path {
@@ -48,9 +48,15 @@ fn run_cuda(
     } else {
         cuda::dflash::discover_dflash_gguf(model_path, None)
     };
-    if let Some(ref df_p) = resolved_df {
-        eng.attach_dflash(df_p, &g, &sc)?;
-    }
+    let mut eng = if let Some(peer) = peer_spec {
+        cuda::CudaEngine::open_flint_cluster(model_path, resolved_df.as_deref(), ctx, chunk, peer)?
+    } else {
+        let mut e = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
+        if let Some(ref df_p) = resolved_df {
+            e.attach_dflash(df_p, &g, &sc)?;
+        }
+        e
+    };
     let vram_gib = eng.vram_used_bytes() as f64 / (1u64 << 30) as f64;
     println!(
         "loaded flint CUDA ({}) | ctx={} chunk={} | max_rank_VRAM={:.2} GiB in {:.2}s",
@@ -79,7 +85,11 @@ fn run_cuda(
             df_runs.push((label, pids, df_out, st_df, df_dec_s));
         }
         drop(eng);
-        let mut ref_eng = cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?;
+        let mut ref_eng = if let Some(peer) = peer_spec {
+            cuda::CudaEngine::open_flint_cluster(model_path, None, ctx, chunk, peer)?
+        } else {
+            cuda::CudaEngine::open_flint_from_loaded(&g, &sc, ctx, chunk, tp_size, devices_spec)?
+        };
         for (label, pids, df_out, st_df, df_dec_s) in df_runs {
             ref_eng.reset()?;
             let tw_ref = Instant::now();
@@ -306,7 +316,18 @@ fn main() -> Result<()> {
     let do_niah = has("--niah");
     let ppl_file = flag_s("--ppl");
     let max_ppl = flag_u("--max-tokens", 512);
-    let tp_size = flag_u("--tp", 1).max(1);
+    let peer_raw = flag_s("--peer").or_else(|| {
+        std::env::var("LUNATIC_PEER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let tp_size = if peer_raw.is_some() {
+        let t = flag_u("--tp", 2);
+        anyhow::ensure!(t == 2, "--peer requires --tp 2 (got --tp {t})");
+        2
+    } else {
+        flag_u("--tp", 1).max(1)
+    };
     let devices_spec = flag_s("--devices");
     let batch_b = flag_u("--batch", 0);
     if batch_b > 1 {
@@ -351,9 +372,24 @@ fn main() -> Result<()> {
     if use_cuda {
         #[cfg(feature = "cuda")]
         {
+            let peer_spec = peer_raw
+                .as_deref()
+                .map(cuda::cluster::PeerSpec::parse)
+                .transpose()?;
+            if peer_spec.is_some()
+                && std::env::var("LUNATIC_PEER_BIN").ok().map_or(true, |v| v.trim().is_empty())
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let sib = exe.with_file_name("lunatic-local");
+                    if sib.is_file() {
+                        unsafe { std::env::set_var("LUNATIC_PEER_BIN", &sib) };
+                    }
+                }
+            }
+            let local_tp = if peer_spec.is_some() { 1 } else { tp_size };
             let def_ch = cuda::runtime::default_prefill_chunk(
                 tp_size,
-                cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec.as_deref()),
+                cuda::runtime::min_device_total_vram_bytes(local_tp, devices_spec.as_deref()),
             );
             let chunk = flag_u("--chunk", def_ch);
             return run_cuda(
@@ -363,6 +399,7 @@ fn main() -> Result<()> {
                 verify_dflash_parity,
                 tp_size,
                 devices_spec.as_deref(),
+                peer_spec.as_ref(),
                 ctx as usize,
                 chunk,
                 iters,
