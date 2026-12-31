@@ -1027,8 +1027,8 @@ fn qwen4_auto_banks_enabled(slots: usize, n_conc_slots: usize) -> bool {
 }
 
 #[cfg(feature = "vulkan")]
-fn use_qwen35_metal_dense(arch: &str, slots_est: u64) -> bool {
-    cfg!(target_os = "macos") && arch == "qwen35" && slots_est <= 1
+fn use_qwen35_metal_dense(arch: &str, slots_est: u64, has_nvfp4: bool) -> bool {
+    cfg!(target_os = "macos") && arch == "qwen35" && slots_est <= 1 && !has_nvfp4
 }
 
 /// Auto-discover a sibling `dflash` speculative drafter GGUF next to `model` (e.g. `qwen35-4b-dflash-Q4_K_M.gguf`).
@@ -3530,7 +3530,7 @@ impl Engine {
                     }
                     (ModelGraph::Hunyuan(Box::new(hy)), stops)
                 }
-            } else if use_qwen35_metal_dense(arch, slots_est) {
+            } else if use_qwen35_metal_dense(arch, slots_est, g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4))) {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
                     discover_dflash(model)
@@ -8772,10 +8772,11 @@ mod queue_order_tests {
         assert!(!qwen4_auto_banks_enabled(6, 6));
         // On macOS, lanes mode (`slots > 1, n_conc_slots == 0`) still enables auto_banks.
         assert_eq!(qwen4_auto_banks_enabled(4, 0), cfg!(target_os = "macos"));
-        // Dense qwen35 stays on Qwen35MetalEngine only for slots <= 1 on macOS.
-        assert_eq!(use_qwen35_metal_dense("qwen35", 1), cfg!(target_os = "macos"));
-        assert!(!use_qwen35_metal_dense("qwen35", 2));
-        assert!(!use_qwen35_metal_dense("qwen35moe", 1));
+        // Dense qwen35 stays on Qwen35MetalEngine only for non-NVFP4 slots <= 1 on macOS.
+        assert_eq!(use_qwen35_metal_dense("qwen35", 1, false), cfg!(target_os = "macos"));
+        assert!(!use_qwen35_metal_dense("qwen35", 1, true));
+        assert!(!use_qwen35_metal_dense("qwen35", 2, false));
+        assert!(!use_qwen35_metal_dense("qwen35moe", 1, false));
     }
 
     #[test]
