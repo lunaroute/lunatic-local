@@ -781,7 +781,8 @@ impl RdmaMailbox {
             if self.aborted.load(Ordering::Acquire) {
                 bail!("RdmaMailbox aborted while waiting for CQ");
             }
-            let n = drain_cq_rail(&self.rail, &tx.qp, &mut tx.sq_head, &mut wcs)?;
+            let n = drain_cq_rail(&self.rail, &tx.qp, &mut tx.sq_head, &mut wcs)
+                .inspect_err(|_| self.abort())?;
             if n == 0 {
                 std::hint::spin_loop();
             }
@@ -807,19 +808,21 @@ impl RdmaMailbox {
             || next_tail.saturating_sub(tx.last_sig_tail) >= SIGNAL_INTERVAL_WRS;
 
         let remote_slot = self.peer_rx.addr + slot_off as u64;
-        self.rail.post_write_with_flag(
-            &tx.qp,
-            tx_base,
-            self.tx_lkey,
-            total_len as u32,
-            remote_slot,
-            self.peer_rx.rkey,
-            seq,
-            remote_slot + RDMA_MAILBOX_FLAG_OFF as u64,
-            self.peer_rx.rkey,
-            next_tail,
-            signaled,
-        )?;
+        self.rail
+            .post_write_with_flag(
+                &tx.qp,
+                tx_base,
+                self.tx_lkey,
+                total_len as u32,
+                remote_slot,
+                self.peer_rx.rkey,
+                seq,
+                remote_slot + RDMA_MAILBOX_FLAG_OFF as u64,
+                self.peer_rx.rkey,
+                next_tail,
+                signaled,
+            )
+            .inspect_err(|_| self.abort())?;
 
         tx.sq_tail = next_tail;
         if signaled {
@@ -830,7 +833,8 @@ impl RdmaMailbox {
         }
 
         // Opportunistic non-blocking CQ drain
-        let _ = drain_cq_rail(&self.rail, &tx.qp, &mut tx.sq_head, &mut wcs)?;
+        let _ = drain_cq_rail(&self.rail, &tx.qp, &mut tx.sq_head, &mut wcs)
+            .inspect_err(|_| self.abort())?;
         Ok(())
     }
 

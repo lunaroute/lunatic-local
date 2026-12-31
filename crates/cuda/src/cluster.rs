@@ -761,12 +761,34 @@ impl ClusterMaster {
         Self::finish_handshake(conn, Some(child_wrap), peer, hs)
     }
 
+    fn handshake_timeouts() -> (Duration, Duration) {
+        if let Some(ms) = std::env::var("LUNATIC_CLUSTER_HANDSHAKE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+        {
+            let d = Duration::from_millis(ms);
+            return (d, d);
+        }
+        (Duration::from_secs(15), Duration::from_secs(30))
+    }
+
     fn finish_handshake(
         mut conn: ClusterConn,
         mut ssh_child: Option<SshWorkerChild>,
         peer: PeerSpec,
         hs: &ClusterHandshake,
     ) -> Result<Self> {
+        let (write_timeout, read_timeout) = Self::handshake_timeouts();
+        if let Err(e) = conn
+            .set_write_timeout(Some(write_timeout))
+            .and_then(|()| conn.set_read_timeout(Some(read_timeout)))
+        {
+            if let Some(ref mut c) = ssh_child {
+                c.wait_or_kill(Duration::from_secs(2));
+            }
+            return Err(e).context("configure cluster handshake socket timeouts");
+        }
         if let Err(e) = conn.send_frame(hs, &[]) {
             if let Some(ref mut c) = ssh_child {
                 c.wait_or_kill(Duration::from_secs(2));
@@ -783,12 +805,24 @@ impl ClusterMaster {
             }
         };
         match reply {
-            HandshakeReply::Ok => Ok(Self {
-                conn,
-                ssh_child,
-                peer,
-                shut_down: false,
-            }),
+            HandshakeReply::Ok => {
+                if let Err(e) = conn
+                    .set_write_timeout(None)
+                    .and_then(|()| conn.set_read_timeout(None))
+                {
+                    conn.shutdown_both();
+                    if let Some(ref mut c) = ssh_child {
+                        c.wait_or_kill(Duration::from_secs(2));
+                    }
+                    return Err(e).context("clear cluster handshake socket timeouts");
+                }
+                Ok(Self {
+                    conn,
+                    ssh_child,
+                    peer,
+                    shut_down: false,
+                })
+            }
             HandshakeReply::Err { message } => {
                 conn.shutdown_both();
                 if let Some(ref mut c) = ssh_child {

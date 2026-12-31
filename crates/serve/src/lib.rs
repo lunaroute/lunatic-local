@@ -1715,6 +1715,14 @@ impl Engine {
                 pp_env == 1,
                 "--peer does not support pipeline parallelism (--pp {pp_env}); only --pp 1 --tp 2 is supported"
             );
+            let slots_env: usize = std::env::var("LUNATIC_SLOTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            anyhow::ensure!(
+                slots_env == 1,
+                "--peer cluster TP=2 requires --slots 1 (got --slots {slots_env})"
+            );
             let is_supported_cluster_gguf = model.is_file()
                 && gguf::Gguf::open(model)
                     .ok()

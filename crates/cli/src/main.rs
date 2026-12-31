@@ -1014,6 +1014,21 @@ fn main() -> Result<()> {
                 pp_env,
             )?;
             if let Some(ref p) = peer {
+                anyhow::ensure!(
+                    !args.iter().any(|a| a == "--cpu"),
+                    "--peer requires CUDA GPUs and cannot be combined with --cpu"
+                );
+                let slots_check = flag_opt("--slots")
+                    .or_else(|| {
+                        std::env::var("LUNATIC_SLOTS")
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                    })
+                    .unwrap_or(1);
+                anyhow::ensure!(
+                    slots_check == 1,
+                    "--peer cluster TP=2 requires --slots 1 (got --slots {slots_check})"
+                );
                 #[cfg(feature = "cuda")]
                 {
                     let _ = cuda::cluster::PeerSpec::parse(p)?;

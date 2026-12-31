@@ -516,3 +516,54 @@ fn cluster_peer_lost_error_classified_for_serve_exit() {
 
     let _ = worker.join().expect("worker join");
 }
+
+#[test]
+fn cluster_master_finish_handshake_respects_bounded_timeout() {
+    struct EnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var("LUNATIC_CLUSTER_HANDSHAKE_TIMEOUT_MS", v) },
+                None => unsafe { std::env::remove_var("LUNATIC_CLUSTER_HANDSHAKE_TIMEOUT_MS") },
+            }
+        }
+    }
+    let _guard = EnvGuard {
+        prev: std::env::var_os("LUNATIC_CLUSTER_HANDSHAKE_TIMEOUT_MS"),
+    };
+    unsafe { std::env::set_var("LUNATIC_CLUSTER_HANDSHAKE_TIMEOUT_MS", "100") };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let silent_srv = thread::spawn(move || {
+        let (_stream, _) = listener.accept().expect("accept");
+        // Keep the connection open without sending HandshakeReply until the client times out.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let peer = PeerSpec::Direct {
+        addr: addr.to_string(),
+    };
+    let hs = sample_handshake("/tmp/ignored.gguf".to_string());
+    let start = Instant::now();
+    let err = match ClusterMaster::connect_or_spawn(&peer, &hs) {
+        Ok(_) => panic!("silent peer must fail handshake with timeout"),
+        Err(e) => e,
+    };
+    let elapsed = start.elapsed();
+
+    let _ = done_tx.send(());
+    let _ = silent_srv.join();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "handshake timeout should bound wait promptly, took {elapsed:?}"
+    );
+    assert!(
+        is_cluster_peer_lost(&err),
+        "handshake timeout should classify as peer-lost, got: {err:#}"
+    );
+}
