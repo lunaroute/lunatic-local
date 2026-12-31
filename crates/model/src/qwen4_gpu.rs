@@ -2192,6 +2192,29 @@ fn qwen4_kv_fmt_from(ctx_aligned: u32, hd: usize, exact: bool, env_fmt: Option<&
     }
 }
 
+fn kv_context_rows(ctx: u32) -> u32 {
+    ctx.next_multiple_of(8).max(64)
+}
+
+fn concurrent_slots(slots: usize) -> usize {
+    if slots > 1 { slots.min(8) } else { 0 }
+}
+
+/// KV to reserve before choosing resident weight placement. Concurrent slots use
+/// a full scratch region as well. Reserve for that fallback even if lanes may fit.
+/// Count the optional MTP layer only when requested. Excludes index and history buffers.
+pub fn kv_reservation_bytes(gpu: &Gpu, cfg: &Qwen4Config, ctx: u32, slots: usize, mtp: bool) -> u64 {
+    let rows = kv_context_rows(ctx);
+    let hd = cfg.head_dim as usize;
+    let fmt = qwen4_kv_fmt(rows, hd, exact_verify(gpu));
+    let layers = u64::from(cfg.n_qsa_layers()) + u64::from(mtp);
+    let regions = concurrent_slots(slots) + 1;
+    layers.saturating_mul(u64::from(cfg.head_count_kv) * 2)
+        .saturating_mul(u64::from(rows))
+        .saturating_mul(fmt.head_bytes(hd) as u64)
+        .saturating_mul(regions as u64)
+}
+
 fn qwen4_kv_fmt(ctx_aligned: u32, hd: usize, exact: bool) -> Qwen4KvFmt {
     qwen4_kv_fmt_from(
         ctx_aligned,
@@ -2204,6 +2227,8 @@ fn qwen4_kv_fmt(ctx_aligned: u32, hd: usize, exact: bool) -> Qwen4KvFmt {
 
 #[test]
 fn qwen4_kv_fmt_selection_rules() {
+    assert_eq!([0, 1, 2, 8, 64].map(concurrent_slots), [0, 0, 2, 8, 8]);
+    assert_eq!([1, 8192, 8193].map(kv_context_rows), [64, 8192, 8200]);
     // Explicit QWEN4_KV_FMT takes precedence over legacy QWEN4_KV_Q8.
     assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("f16"), Some("1")), Qwen4KvFmt::F16);
     assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("q8"), Some("0")), Qwen4KvFmt::Q8);
@@ -2494,7 +2519,7 @@ impl Qwen4Gpu {
             && kernels::qwen4::verify_nax_ok(gpu)
             && !matches!(std::env::var("LUNATIC_QWEN4_M16").ok().as_deref(), Some("0" | "false"));
         let m_cap = batch_m.max(1).max(df2_bs).max(if allow_m16 { 16 } else { 0 });
-        let ctx_aligned = ctx.next_multiple_of(8).max(64);
+        let ctx_aligned = kv_context_rows(ctx);
         if slots == 0 {
             bail!("Qwen4: --slots must be positive");
         }
@@ -2985,7 +3010,7 @@ impl Qwen4Gpu {
         };
         let moe_streamer = if is_moe_streaming {
             let kv_head_u32_est = kv_fmt.head_u32(hd) as u64;
-            let conc_est = if slots > 1 { slots.min(8) } else { 0 };
+            let conc_est = concurrent_slots(slots);
             let regions_est = (conc_est + 1) as u64;
             let kv_bytes_exact = (ctx_aligned as u64)
                 .saturating_mul(n_qsa_total as u64)
@@ -3167,7 +3192,7 @@ impl Qwen4Gpu {
         // Concurrent decode slots (`--slots N`, N > 1, Vulkan & macOS Metal when `lanes == 0`):
         // `N` user slots (capped at 8) plus the single-sequence scratch at region/state slot 0.
         // History banks are off in this mode.
-        let n_conc_slots = if slots > 1 && lanes == 0 { slots.min(8) } else { 0 };
+        let n_conc_slots = if lanes == 0 { concurrent_slots(slots) } else { 0 };
         let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
         let base_state_slots = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
         let n_slots_state = base_state_slots.max(conc_regions);

@@ -3803,9 +3803,16 @@ fn kv_estimate_follows_what_the_engine_allocates() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_qwen4_kv")? else { return Ok(()) };
     let (sc, cfg) = (Sidecar::open(&tmp.join("toy.qsc"))?, Qwen4Config::from_gguf(&g)?);
-    common::assert_kv_estimate("qwen4", &g, &gpu, |ctx| {
-        Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, 2, None, true).unwrap();
-    });
+    for (slots, mtp) in [(1, true), (1, false), (2, false)] {
+        common::assert_kv_growth(
+            &format!("qwen4 slots={slots} mtp={mtp}"),
+            &gpu,
+            |ctx| {
+                Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, ctx, 8, None, mtp, None, slots).unwrap();
+            },
+            |ctx| model::qwen4_gpu::kv_reservation_bytes(&gpu, &cfg, ctx, slots, mtp),
+        );
+    }
     std::fs::remove_dir_all(tmp)?;
     Ok(())
 }

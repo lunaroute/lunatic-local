@@ -19,7 +19,9 @@ pub fn open_trunk(g: &Gguf, gpu: &Gpu, align: u64, reserved: u64, drafter: u64) 
 }
 
 /// Bytes of KV cache the Metal engine for `g` allocates, from the model's own shape and the engine's
-/// default KV format. `None` when the architecture is not one of these.
+/// default KV format. This device-independent estimate assumes Q8 for long Qwen4 contexts.
+/// For Qwen4 placement use [`crate::qwen4_gpu::kv_reservation_bytes`] instead.
+/// `None` when the architecture is not one of these.
 pub fn kv_bytes(g: &Gguf, ctx: u32, slots: u64) -> Option<u64> {
     let arch = g.meta.get_str("general.architecture")?;
     let n = u64::from(ctx);

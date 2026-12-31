@@ -14,18 +14,25 @@ pub fn qwen38_27b() -> &'static Path {
 /// and never by more. `build` makes the engine for a context length.
 #[cfg(feature = "vulkan")]
 #[allow(dead_code)]
-pub fn assert_kv_estimate(name: &str, g: &gguf::Gguf, gpu: &vk::Gpu, mut build: impl FnMut(u32)) {
+pub fn assert_kv_estimate(name: &str, g: &gguf::Gguf, gpu: &vk::Gpu, build: impl FnMut(u32)) {
+    let kv = |ctx: u32| model::weight_image::kv_bytes(g, ctx, 1).unwrap_or_else(|| panic!("{name}: no KV estimate"));
+    assert_kv_growth(name, gpu, build, kv);
+    assert_eq!(model::weight_image::kv_bytes(g, 16_384, 3), Some(3 * kv(16_384)), "{name}: slots");
+}
+
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+pub fn assert_kv_growth(name: &str, gpu: &vk::Gpu, mut build: impl FnMut(u32), kv: impl Fn(u32) -> u64) {
     let mut allocated = |ctx: u32| {
         let before = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
         build(ctx);
         gpu.allocated.load(std::sync::atomic::Ordering::Relaxed) - before
     };
-    let kv = |ctx: u32| model::weight_image::kv_bytes(g, ctx, 1).unwrap_or_else(|| panic!("{name}: no KV estimate"));
     let _warm = allocated(16_384); // shared weight windows are counted once
     let real = allocated(32_768) - allocated(16_384);
     let estimate = kv(32_768) - kv(16_384);
+    eprintln!("{name}: estimated {estimate} B, allocated {real} B");
     assert!(estimate <= real && estimate * 3 >= real * 2, "{name}: estimated {estimate} B, allocated {real} B");
-    assert_eq!(model::weight_image::kv_bytes(g, 16_384, 3), Some(3 * kv(16_384)), "{name}: slots");
 }
 
 /// Run one test of this binary again in its own process, with the shaders and command queue macOS 15 has.

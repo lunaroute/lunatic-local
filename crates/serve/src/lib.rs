@@ -3198,8 +3198,15 @@ impl Engine {
                 {
                     // NemoChonk's `kv_est` already follows its shape. `kv_est` keeps its flat 16 KiB per
                     // token for the others, because it also decides on MoE streaming.
-                    let kv = model::weight_image::kv_bytes(&g, ctx, slots_est).unwrap_or(kv_est);
                     let drafter = drafter_bytes(&g, model, draft_path, n_draft);
+                    let kv = if arch_peek == "qwen4exp" {
+                        let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
+                        // Before opening the drafter, allow for an MTP layer, including fallback from DFlash.
+                        let mtp = (n_draft > 0 || draft_path.is_some()) && (cfg.nextn_layers > 0 || drafter > 0);
+                        model::qwen4_gpu::kv_reservation_bytes(&gpu, &cfg, ctx, slots_est as usize, mtp)
+                    } else {
+                        model::weight_image::kv_bytes(&g, ctx, slots_est).unwrap_or(kv_est)
+                    };
                     model::weight_image::open_trunk(&g, &gpu, 16_384, kv, drafter)?
                 }
                 #[cfg(not(target_os = "macos"))]
