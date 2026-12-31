@@ -2050,9 +2050,18 @@ impl Qwen35Gpu {
             let head_u32_est = if kv_q8 { 68u64 } else { (hd / 2) as u64 };
             let kv_bytes_exact = (ctx as u64)
                 .saturating_mul((n_attn + usize::from(has_mtp)) as u64)
-                .saturating_mul(2 * (nkv as u64) * head_u32_est * 4);
-            // Exact live `i_kv_cache` + compact 256 MiB margin for history anchors.
+                .saturating_mul(2 * (nkv as u64) * head_u32_est * 4)
+                .saturating_mul(conc_regions as u64);
+            let extra_state_exact = if n_conc_slots > 0 {
+                let per_slot = (n_gdn * nv * ds * ds * 4
+                    + n_gdn * conv_dim * (cfg.conv_kernel as usize - 1) * 4) as u64;
+                per_slot.saturating_mul((2 * n_conc_slots) as u64)
+            } else {
+                0
+            };
+            // Exact live `i_kv_cache` + multislot state/snapshots + compact 256 MiB margin for history anchors.
             let kv_res = kv_bytes_exact
+                .saturating_add(extra_state_exact)
                 .saturating_add(256u64 << 20)
                 .saturating_add(dflash_res);
             let ms = crate::moe_stream::ModelMoeStreamer::new(

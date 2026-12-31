@@ -2985,15 +2985,32 @@ impl Qwen4Gpu {
         };
         let moe_streamer = if is_moe_streaming {
             let kv_head_u32_est = kv_fmt.head_u32(hd) as u64;
+            let conc_est = if slots > 1 { slots.min(8) } else { 0 };
+            let regions_est = (conc_est + 1) as u64;
             let kv_bytes_exact = (ctx_aligned as u64)
                 .saturating_mul(n_qsa_total as u64)
                 .saturating_mul(2 * (nkv as u64) * kv_head_u32_est * 4)
-                .saturating_mul(slots.max(1) as u64);
+                .saturating_mul(regions_est);
             let idx_pool_exact = (n_qsa_total as u64)
                 .saturating_mul((ctx_aligned / 4) as u64)
-                .saturating_mul((idx_hd * 2) as u64);
+                .saturating_mul((idx_hd * 2) as u64)
+                .saturating_mul(regions_est);
+            let idx_raw_exact = (n_qsa_total as u64)
+                .saturating_mul(4096)
+                .saturating_mul((idx_hd * 2) as u64)
+                .saturating_mul(regions_est);
+            let extra_state_exact = if conc_est > 0 {
+                let per_slot = (n_gdn * nv * d_state * d_state * 2
+                    + n_gdn * conv_dim * (cfg.conv_kernel as usize - 1) * 4
+                    + hc_dim * cfg.ple_conv_hist().max(1) as usize * 4) as u64;
+                per_slot.saturating_mul((2 * conc_est) as u64)
+            } else {
+                0
+            };
             let kv_res = kv_bytes_exact
                 .saturating_add(idx_pool_exact)
+                .saturating_add(idx_raw_exact)
+                .saturating_add(extra_state_exact)
                 .saturating_add(256u64 << 20);
             let ms = crate::moe_stream::ModelMoeStreamer::new(
                 gpu,
@@ -6228,8 +6245,11 @@ impl Qwen4Gpu {
             2
         } else if b <= 4 && self.cmd_m4.is_some() {
             4
+        } else if b <= 8 && self.cmd_m8.is_some() {
+            8
         } else {
             anyhow::ensure!(self.cmd_batch.is_some(), "step_decode_slots requires a batched graph (batch_m > 1)");
+            anyhow::ensure!(self.batch_m <= 8, "step_decode_slots requires cmd_m8 when batch_m > 8 (got {})", self.batch_m);
             self.batch_m
         };
         let e = self.cfg.n_embd as usize;
@@ -6274,7 +6294,7 @@ impl Qwen4Gpu {
             frame[16 + m] = positions[m] as u32;
             frame[24 + m] = (slot_ids[m] + 1) as u32;
         }
-        for m in b..m_graph.max(b) {
+        for m in b..m_graph.min(8).max(b) {
             frame[16 + m] = 0;
             frame[24 + m] = (slot_ids[0] + 1) as u32;
         }
@@ -6283,6 +6303,7 @@ impl Qwen4Gpu {
             1 => &self.cmd_m1,
             2 if self.cmd_m2.is_some() => self.cmd_m2.as_ref().unwrap(),
             4 if self.cmd_m4.is_some() => self.cmd_m4.as_ref().unwrap(),
+            8 if self.cmd_m8.is_some() => self.cmd_m8.as_ref().unwrap(),
             _ => self.cmd_batch.as_ref().unwrap(),
         };
         if self.moe_streamer.is_some() {

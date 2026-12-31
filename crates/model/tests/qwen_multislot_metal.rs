@@ -524,6 +524,18 @@ fn qwen4_multislot_matches_single_slot_and_handles_slots_above_max_lanes() -> Re
     let ms6 = Qwen4Gpu::new_with_lanes(&g, &cfg, &sc, &gpu, 128, 8, None, false, None, 6, 6)?;
     assert_eq!(ms6.max_lanes(), 0);
     assert_eq!(ms6.n_conc_slots(), 6);
+    drop(ms6);
+
+    // Regression: batch_m = 16 (e.g. M5+ with DFlash-2 or --n-draft 15) + b = 5 active slots must
+    // select cmd_m8 instead of falling through to m_graph = 16 and panicking on frame[24 + 8].
+    let mut ms16 = Qwen4Gpu::new_with_lanes(&g, &cfg, &sc, &gpu, 128, 16, None, false, None, 6, 0)?;
+    assert_eq!(ms16.n_conc_slots(), 6);
+    let p_list: Vec<Vec<u32>> = (0..5u32).map(|k| (1 + k * 5..=16 + k * 5).collect()).collect();
+    let reqs: Vec<(usize, &[u32])> = p_list.iter().enumerate().map(|(i, p)| (i, p.as_slice())).collect();
+    let toks = ms16.prefill_ragged_slots(&gpu, &reqs)?;
+    let positions: Vec<usize> = p_list.iter().map(|p| p.len()).collect();
+    let next = ms16.step_decode_slots(&gpu, &[0, 1, 2, 3, 4], &toks, &positions)?;
+    assert_eq!(next.len(), 5);
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
