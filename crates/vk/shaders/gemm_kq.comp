@@ -23,7 +23,8 @@ layout(push_constant) uniform PC {
     uint n_rows;
     uint n_blocks; // k / 256
     uint n_tok;    // T
-    uint pad;
+    uint swap;     // 1: grid is (token tiles, row tiles) so one row tile's token tiles run
+                   //    consecutively and reuse its weights from L2
 } pc;
 
 const uint ONES = 0x01010101u;
@@ -131,8 +132,8 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint tx = t & 15u;
     uint ty = t >> 4u;
-    uint row0 = gl_WorkGroupID.x * 64u;
-    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint row0 = (pc.swap != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x) * 64u;
+    uint tok0 = (pc.swap != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y) * 64u;
 
     uint lr = t >> 3u; // 0..31
     uint lj = t & 7u;  // 0..7

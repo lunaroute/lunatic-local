@@ -116,6 +116,8 @@ pub struct PcGemm {
     pub n_rows: u32,
     pub n_blocks: u32,
     pub n_tok: u32,
+    /// `gemm_kq_xmx` / `gemm_kq`: 1 = the dispatch grid is (token tiles, row tiles) so the token
+    /// tiles of one 64-row weight tile run consecutively and reuse it from L2. 0 = (rows, tokens).
     pub pad: u32,
 }
 

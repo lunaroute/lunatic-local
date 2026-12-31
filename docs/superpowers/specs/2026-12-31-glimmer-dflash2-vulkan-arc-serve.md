@@ -114,9 +114,17 @@ Other findings:
 Verify is at ~95 GB/s ≈ 93 % of the 102 GB/s streaming ceiling for one 15.7 GiB weight pass;
 propose is at ~79 GB/s over 1.8 GiB drafter + shortlist (~7 ms above its floor); the tap commit
 (K/V via `qwen4_mm`, ~7 ms, ~3.5 %) and the propose tail are the only parts left in the round.
-A larger next lever for Glimmer on Arc is prefill: `gemm_kq_xmx` Q4_K sustains only ~31–36 GB/s
-effective there (weights re-read per 64-token tile; 624-token prefill 5.1 s ≈ 123 tok/s), which
-also dominates cold image TTFT — not addressed here.
+Prefill on Arc (a follow-up to the DFlash work): the prefill GEMMs re-read each weight row once
+per 64-token grid-y tile, so a 256-token chunk streamed the trunk 4×. Dispatching them
+token-tile-major (`PcGemm.pad = 1`, grid `(token tiles, row tiles)`) keeps one 64-row weight tile
+in L2 across its token tiles: `gemm_kq_xmx` Q4_K kernel A/B 1.34× (`4096×6656×256`), 1.16–1.18×
+(`19968×6656×256`, `6656×19968×256`), 1.04× (`×512`), bit-identical; fresh 801-token prompt
+4.29–4.68 s vs 5.82–7.52 s row-major (1.35–1.5×; `LUNATIC_GLIMMER_PF_SWAP=0` opts out). Remaining
+prefill levers measured: `qwen4_mm` Q4_K F16 128×256 is 1.21–1.81× faster than `gemm_kq_xmx` on
+the wide-N `q`/`ff_gate` shapes but ~1.0× on `o`/`ff_down`; the `gemm_kq_xmx` epilogue already
+writes coalesced (no change). Note this laptop's `xe` GPU `power_profile` is `power_saving`
+(2500 MHz boost for ~5 s, then 900 MHz), so absolute prefill timings swing up to ~3× between runs
+— all comparisons above are paired/alternating.
 
 ## Verification
 

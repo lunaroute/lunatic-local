@@ -264,8 +264,21 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
   draft shortlist. A follow-up question about the same image (shared prefix 0 with a text-first
   prompt) is also drafted. Ignored parity test:
   `glimmer_vk_dflash2_matches_plain_greedy_on_image_prompt`.
-- Text on the same server: prefill ~90–140 tok/s, decode ~155 ms/tok ≈ 6.4 tok/s plain, or
-  **13–39 tok/s with the default DFlash-2 drafter** (see the next section). Repeated *text*
+- **Prefill grid swap (token-tile-major):** every Glimmer prefill GEMM (`gemm_kq_xmx` and the
+  dp4a `gemm_kq` fallback) now dispatches with token tiles fastest (`PcGemm.pad = 1`, grid
+  `(token tiles, row tiles)`), so the up-to-4 token tiles of one 64-row weight tile run
+  consecutively and reuse it from L2 instead of streaming every weight row once per tile
+  (`LUNATIC_GLIMMER_PF_SWAP=0` opts out). Kernel A/B (`gemm_kq_xmx_q4k_swap_bench`, bit-identical
+  outputs): `4096×6656×256` 2.44 → 1.81 ms (**1.34×**), `19968×6656×256` 5.05 → 4.34 ms (1.16×),
+  `6656×19968×256` 5.36 → 4.54 ms (1.18×), `19968×6656×512` 9.35 → 8.98 ms (1.04×). End to end
+  (fresh 801-token prompt, A–B–A–B): **4.29–4.68 s (171–187 tok/s)** vs 5.82–7.52 s row-major
+  (**1.35–1.5×**), greedy output byte-identical. Caveat: this laptop's `xe` `power_profile` is
+  `power_saving`, so the iGPU boosts to 2500 MHz for only ~5 s before settling at 900 MHz; absolute
+  timings swing ~3× between runs (fresh 815-token prompt ranged 4.95–26.9 s) — compare paired or
+  alternating runs, not single numbers.
+- Text on the same server: prefill **~170–190 tok/s** on a fresh 800-token prompt with the swap
+  grid (was ~90–140), decode ~155 ms/tok ≈ 6.4 tok/s plain, or **13–39 tok/s with the default
+  DFlash-2 drafter** (see the next section). Repeated *text*
   prompts still re-prefill when the drafter is attached (`anchor-gap`) unless the request is the
   exact continuation of the cached conversation turn.
 - Trunk quants on Intel Arc: `Q8_0`, `IQ4_XS`, **`Q4_K` and `Q5_K`** prefill via the XMX int8
@@ -284,10 +297,10 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
 | 8960 × 1536 × 512 | 6.73 ms (2.09) | 7.68 ms (1.84) | **1.14×** |
 
   End to end on `serve` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `--ctx 4096 --no-draft`, cold
-  624-token prompt, fresh server per run): XMX Q4_K prefill `first_ms` 5880 / 4614 / 5556 / 4401 ms
-  (median ~5.1 s ≈ **123 tok/s**) vs the dp4a dispatch (`pipe_gemm_kq` without Q4_K/Q5_K) 7588 /
-  6232 ms (median 6.9 s ≈ 90 tok/s) — **~1.36×**; decode unchanged (`~6.5 tok/s`), answer identical
-  ("The animal mentioned in the text is the fox.").
+  624-token prompt, fresh server per run, measured before the grid swap below): XMX Q4_K prefill
+  `first_ms` 5880 / 4614 / 5556 / 4401 ms (median ~5.1 s ≈ **123 tok/s**) vs the dp4a dispatch
+  (`pipe_gemm_kq` without Q4_K/Q5_K) 7588 / 6232 ms (median 6.9 s ≈ 90 tok/s) — **~1.36×**; decode
+  unchanged (`~6.5 tok/s`), answer identical ("The animal mentioned in the text is the fox.").
   Double-buffered staging (`gemm_kq_xmx.comp` ping-pongs its shared weight/activation buffers so the
   next 32-block's global loads overlap the cooperative-matrix multiply; one barrier per 32-block):
   5-run medians, old → new — Q8_0 `8960×1536×512` `5.71 → 4.31 ms` (**1.32×**), `1536×6144×512`

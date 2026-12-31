@@ -1514,8 +1514,24 @@ impl GlimmerGpu {
 
             let m = chunk as u32;
             let gy_m = m.div_ceil(64);
+            // Token-tile-major grid: the token tiles of one 64-row weight tile launch consecutively
+            // and reuse it from L2. At prefill chunk sizes (up to 256 tokens = 4 token tiles) the
+            // default row-major grid streams every weight row once per token tile.
+            let swap_grid = m > 64
+                && std::env::var("LUNATIC_GLIMMER_PF_SWAP").map(|v| v != "0").unwrap_or(true);
             let pc_g = |rows: usize, k: usize| {
-                bytemuck::bytes_of(&PcGemm { n_rows: rows as u32, n_blocks: (k / 256) as u32, n_tok: m, pad: 0 }).to_vec()
+                bytemuck::bytes_of(&PcGemm {
+                    n_rows: rows as u32,
+                    n_blocks: (k / 256) as u32,
+                    n_tok: m,
+                    pad: u32::from(swap_grid),
+                })
+                .to_vec()
+            };
+            let mm = |pipe: usize, rows: usize, k: usize, bar: bool| -> GlStep {
+                let n = (rows as u32).div_ceil(64);
+                let (gx, gy) = if swap_grid { (gy_m, n) } else { (n, gy_m) };
+                GlStep(pipe, pc_g(rows, k), gx, gy, bar)
             };
 
             let mut steps: Vec<GlStep> = Vec::with_capacity(self.pf_layers.len() * 14 + 6);
@@ -1527,10 +1543,10 @@ impl GlimmerGpu {
 
             for pl in &self.pf_layers {
                 let kv_len = if pl.is_swa { self.swa_ring_len } else { self.ctx };
-                steps.push(GlStep(pl.mm_q, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, true));
-                steps.push(GlStep(pl.mm_k, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, false));
-                steps.push(GlStep(pl.mm_v, pc_g(kv_dim, h), (kv_dim as u32).div_ceil(64), gy_m, false));
-                steps.push(GlStep(pl.mm_gate, pc_g(q_dim, h), (q_dim as u32).div_ceil(64), gy_m, false));
+                steps.push(mm(pl.mm_q, q_dim, h, true));
+                steps.push(mm(pl.mm_k, kv_dim, h, false));
+                steps.push(mm(pl.mm_v, kv_dim, h, false));
+                steps.push(mm(pl.mm_gate, q_dim, h, false));
 
                 let flags = ((pl.use_rope as u32) << 1) | (pl.is_swa as u32);
                 steps.push(GlStep(
@@ -1546,14 +1562,14 @@ impl GlimmerGpu {
                 steps.push(GlStep(pl.op_attn_pf, bytemuck::bytes_of(&pc_a).to_vec(), m.div_ceil(self.attn_bq), nh as u32, true));
                 steps.push(GlStep(pl.op_attn_gate_q, q4_op_push(GL_OP_ATTN_GATE_Q, q_dim as u32, 0, 0, 0, 0, 0.0, 0.0), (q_dim / 256) as u32, m, true));
 
-                steps.push(GlStep(pl.mm_o, pc_g(h, q_dim), (h as u32).div_ceil(64), gy_m, true));
+                steps.push(mm(pl.mm_o, h, q_dim, true));
                 steps.push(GlStep(pl.op_post_attn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, u32::MAX, 0, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, true));
 
-                steps.push(GlStep(pl.mm_ff_gate, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, true));
-                steps.push(GlStep(pl.mm_ff_up, pc_g(n_ff, h), (n_ff as u32).div_ceil(64), gy_m, false));
+                steps.push(mm(pl.mm_ff_gate, n_ff, h, true));
+                steps.push(mm(pl.mm_ff_up, n_ff, h, false));
                 steps.push(GlStep(pl.op_swiglu_q, q4_op_push(GL_OP_SWIGLU_Q, n_ff as u32, 0, 0, 0, 0, 0.0, 0.0), (n_ff / 256) as u32, m, true));
 
-                steps.push(GlStep(pl.mm_ff_down, pc_g(h, n_ff), (h as u32).div_ceil(64), gy_m, true));
+                steps.push(mm(pl.mm_ff_down, h, n_ff, true));
                 steps.push(GlStep(pl.op_post_ffn, q4_op_push(GL_OP_POST_NORM_RES_PRE_NORM_Q, h as u32, pl.tap_idx, n_taps as u32, 0, 0, self.cfg.post_norm_eps, self.cfg.rms_eps), m, 1, true));
             }
 

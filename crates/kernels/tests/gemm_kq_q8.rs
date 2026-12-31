@@ -286,3 +286,66 @@ fn gemm_kq_xmx_q4k_vs_dp4a_bench() {
         );
     }
 }
+
+/// Prefill grid order A/B on `gemm_kq_xmx` Q4_K at Glimmer's prefill shapes: row-major
+/// (`swap = 0`) streams every weight row once per 64-token tile; token-tile-major (`swap = 1`,
+/// pushed as `PcGemm.pad = 1` with the grid dims swapped) keeps one 64-row weight tile in L2.
+/// Ignored: allocates up to ~120 MB per shape.
+#[test]
+#[ignore]
+fn gemm_kq_xmx_q4k_swap_bench() {
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coop_mat_i8_xmx {
+        eprintln!("skipping: no Intel XMX int8 cooperative matrix (8x16x32 S8->S32)");
+        return;
+    }
+    let iters = 10u32;
+    for &(m, k, n) in &[(4096usize, 6656usize, 256usize), (19968, 6656, 256), (6656, 19968, 256), (19968, 6656, 512)] {
+        let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+        let (codes, params) = q4k_rows(m, k);
+        let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bc, &codes).unwrap();
+        let bp = gpu.alloc((params.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bp, &params).unwrap();
+        let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let ba = gpu.alloc((n * k) as u64).unwrap();
+        let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+        let by = gpu.alloc((n * m * 4) as u64).unwrap();
+        let dummy = gpu.alloc(16).unwrap();
+        let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+        let px = pipe_gemm_kq(&gpu, quant::Canonical::Q4K, &bc, &bp, &ba, &bs, &by).unwrap();
+        let nx = (m as u32).div_ceil(64);
+        let nt = (n as u32).div_ceil(64);
+        let mut time = |swap: u32, gx: u32, gy: u32| -> f64 {
+            let pc = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: swap };
+            let cmd = gpu.record_items(&[Item::Dispatch3(&px, bytemuck::bytes_of(&pc), gx, gy, 1, true)]).unwrap();
+            for _ in 0..2 { gpu.submit_recorded(&cmd).unwrap(); }
+            let t = Instant::now();
+            for _ in 0..iters { gpu.submit_recorded(&cmd).unwrap(); }
+            t.elapsed().as_secs_f64() / iters as f64
+        };
+        let s0 = time(0, nx, nt);
+        let s1 = time(1, nt, nx);
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        eprintln!(
+            "Q4_K {m:5}x{k:5}x{n:3}: rows-major {:.2} ms ({:.2} TF/s) | token-major {:.2} ms ({:.2} TF/s) | {:.2}x",
+            s0 * 1e3, flops / s0 / 1e12, s1 * 1e3, flops / s1 / 1e12, s0 / s1
+        );
+        // Same arithmetic either way: the two grids must agree bit-for-bit.
+        let mut a = vec![0f32; n * m];
+        let mut b = vec![0f32; n * m];
+        let pc0 = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 0 };
+        let pc1 = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 1 };
+        let c0 = gpu.record_items(&[Item::Dispatch3(&px, bytemuck::bytes_of(&pc0), nx, nt, 1, true)]).unwrap();
+        let c1 = gpu.record_items(&[Item::Dispatch3(&px, bytemuck::bytes_of(&pc1), nt, nx, 1, true)]).unwrap();
+        gpu.submit_recorded(&c0).unwrap();
+        gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut a)).unwrap();
+        gpu.submit_recorded(&c1).unwrap();
+        gpu.read_buf(&by, bytemuck::cast_slice_mut(&mut b)).unwrap();
+        assert!(a == b, "swap grid changed the output at m={m} k={k} n={n}");
+    }
+}

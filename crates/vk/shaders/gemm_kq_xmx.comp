@@ -36,7 +36,8 @@ layout(push_constant) uniform PC {
     uint n_rows;
     uint n_blocks; // k / 256
     uint n_tok;    // T
-    uint pad;
+    uint swap;     // 1: grid is (token tiles, row tiles) — token tiles of one row tile run
+                   //    consecutively and reuse its weights from L2 (integrated GPUs, prefill)
 } pc;
 
 // Two ping-pong buffers per stage: stratum `cb = k32 & 1`.
@@ -182,8 +183,8 @@ void main() {
     uint lr = t >> 1u;                   // 0..63 staged row / token
     uint lh = t & 1u;                    // 0/1 -> uints [0..4) / [4..8) of the 32-int8 row
 
-    uint row0 = gl_WorkGroupID.x * 64u;
-    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint row0 = (pc.swap != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x) * 64u;
+    uint tok0 = (pc.swap != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y) * 64u;
     uint n_rows = pc.n_rows;
     uint n_tok = pc.n_tok;
     uint n_q8 = pc.n_blocks * 8u;
