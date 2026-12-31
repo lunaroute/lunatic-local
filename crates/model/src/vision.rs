@@ -191,7 +191,7 @@ impl VisionConfig {
         };
         let factor = patch_size * n_merge;
         // Keep max_pos <= 2305 (768x768 for patch=16 -> 2304 patches = 576 tokens; 640x640..960x960 for patch=20!)
-        let max_pixels = match arch {
+        let mut max_pixels = match arch {
             VisionArch::Qwen3Vl => g
                 .meta
                 .get_u32("clip.vision.image_max_pixels")
@@ -201,13 +201,20 @@ impl VisionConfig {
             VisionArch::Inkling2v => 920 * 920,
             VisionArch::MuseGlimmer => max_image_tokens.saturating_mul(factor * factor),
         };
+        if let Ok(raw) = std::env::var("LUNATIC_MAX_PIXELS") {
+            if let Ok(v) = raw.trim().parse::<usize>() {
+                if v >= factor * factor {
+                    max_pixels = max_pixels.min(v);
+                }
+            }
+        }
         let min_pixels = match arch {
             VisionArch::Qwen3Vl => g
                 .meta
                 .get_u32("clip.vision.image_min_pixels")
                 .map(|v| v as usize)
                 .filter(|&v| v >= factor * factor && v <= max_pixels)
-                .unwrap_or(64 * 64),
+                .unwrap_or((64 * 64).min(max_pixels)),
             VisionArch::Inkling2v => 40 * 40,
             VisionArch::MuseGlimmer => factor * factor,
         };

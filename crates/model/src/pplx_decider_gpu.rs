@@ -22,8 +22,8 @@ use gguf::Gguf;
 use half::f16;
 use kernels::nemotron_decision::{
     attn_br_for_hd, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_Q35_ATTN_GATE_F16, ND_OP_Q35_KV_NORM_MROPE_F16, ND_OP_Q35_Q_NORM_MROPE_F16,
-    ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_SWIGLU_F16,
+    ND_OP_GATHER_PAIR_U32, ND_OP_Q35_ATTN_GATE_F16, ND_OP_Q35_KV_NORM_MROPE_F16,
+    ND_OP_Q35_Q_NORM_MROPE_F16, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{
     canonical_mm_fmt, gdn_nax_scratch, mm_prefill_int8_nax_supported, mm_prefill_nax_supported,
@@ -128,6 +128,8 @@ struct Int8NaxMm {
 
 #[derive(Clone, Copy)]
 struct MmPipes {
+    pi_n8: Option<(usize, u32, u32)>,
+    pi_n16: Option<(usize, u32, u32)>,
     pi_sm: usize,
     bm_sm: u32,
     bn_sm: u32,
@@ -287,6 +289,25 @@ impl DenseW {
             None
         };
 
+        // Narrow-N tiles on macOS (`32×8` for `N <= 8`, `32×16` for `9..=16`) accelerate final-layer
+        // `prune_last` matmuls (where `n_readouts` is 1..16) by ~2-4× vs `64×64`!
+        let (pi_n8, pi_n16) = if cfg!(target_os = "macos") {
+            let fmt = canonical_mm_fmt(self.canon);
+            let p8 = pipe_q4_mm_acc(
+                gpu, fmt, true, om, 32, 8, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
+            )?;
+            pipes.push(p8);
+            let i8 = pipes.len() - 1;
+            let p16 = pipe_q4_mm_acc(
+                gpu, fmt, true, om, 32, 16, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
+            )?;
+            pipes.push(p16);
+            let i16 = pipes.len() - 1;
+            (Some((i8, 32, 8)), Some((i16, 32, 16)))
+        } else {
+            (None, None)
+        };
+
         // M5+ Metal 4 NAX F16-activation matmul (`qwen4_prefill_nax.metal`) for all supported quants.
         if mm_prefill_nax_supported(gpu, self.canon, om, self.rows, self.k, 1) {
             let sgs = if om == 0 && self.rows > PREFILL_NAX_ROWS && self.rows <= 288 && self.k >= 2048 {
@@ -300,7 +321,7 @@ impl DenseW {
             pipes.push(p);
             let pi = pipes.len() - 1;
             let (bm, bn) = (sgs * 32, PREFILL_NAX_TOKENS);
-            return Ok(MmPipes { pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8 });
+            return Ok(MmPipes { pi_n8, pi_n16, pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8 });
         }
 
         // M1–M4 Metal 4 keeps 64×64 (WG=128) for ALL N so `USE_DIRECT_MPP` stays active on long/vision prompts;
@@ -312,14 +333,14 @@ impl DenseW {
         pipes.push(p_sm);
         let pi_sm = pipes.len() - 1;
         if cfg!(target_os = "macos") {
-            Ok(MmPipes { pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8 })
+            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8 })
         } else {
             let p_lg = pipe_q4_mm_acc(
                 gpu, fmt, true, om, 64, 128, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
             )?;
             pipes.push(p_lg);
             let pi_lg = pipes.len() - 1;
-            Ok(MmPipes { pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8 })
+            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8 })
         }
     }
 }
@@ -398,10 +419,9 @@ enum LayerPipes {
 
 #[derive(Clone, PartialEq, Eq)]
 struct RecKey {
-    n_tok: usize,
+    eff_n: usize,
     n_readouts: usize,
     prune_last: bool,
-    readout_pos_if_pruned: Vec<u32>,
     isolated: bool,
     gdn_ctx_len: usize,
     n_gdn_segs: u32,
@@ -440,12 +460,14 @@ struct Workspace {
     i_seg_table: usize,
     i_seg_table_last: usize,
     i_readout_pos: usize,
+    i_prune_pos: usize,
     i_out_f16: usize,
     i_out_f32: usize,
     // Pipelines bound to these workspace buffers
     pipes: Vec<Pipe>,
     layers: Vec<LayerPipes>,
     p_swiglu: usize,
+    p_gather_pair: usize,
     p_final_add: usize,
     p_gather_norm: usize,
     // 16-entry LRU cache of recorded command buffers for repeated / bucketed shapes
@@ -714,6 +736,7 @@ impl PplxDeciderGpu {
         let i_seg_table = alloc_u32(&mut bufs, gpu, MAX_SEGS * 8)?;
         let i_seg_table_last = alloc_u32(&mut bufs, gpu, cap_q * 8)?;
         let i_readout_pos = alloc_u32(&mut bufs, gpu, cap_q)?;
+        let i_prune_pos = alloc_u32(&mut bufs, gpu, cap_q)?;
         let i_out_f16 = alloc_u32(&mut bufs, gpu, cap_q * (e / 2))?;
         let i_out_f32 = alloc_f32(&mut bufs, gpu, cap_q * e)?;
 
@@ -886,6 +909,14 @@ impl PplxDeciderGpu {
             pipes.push(p);
             pipes.len() - 1
         };
+        let p_gather_pair = {
+            let p = pipe_nd_op(
+                gpu, ND_OP_GATHER_PAIR_U32, &bufs[i_h], &bufs[i_out_f32], &bufs[i_xn_f16],
+                &bufs[i_out_f16], &bufs[i_prune_pos], dummy, dummy, dummy,
+            )?;
+            pipes.push(p);
+            pipes.len() - 1
+        };
         let p_final_add = {
             let p = pipe_nd_op(
                 gpu, ND_OP_RES_ADD_RMSNORM_F16, &bufs[i_h], &bufs[i_sub], &self.keep[self.i_out_norm],
@@ -926,11 +957,13 @@ impl PplxDeciderGpu {
             i_seg_table,
             i_seg_table_last,
             i_readout_pos,
+            i_prune_pos,
             i_out_f16,
             i_out_f32,
             pipes,
             layers: layer_pipes,
             p_swiglu,
+            p_gather_pair,
             p_final_add,
             p_gather_norm,
             rec_cache: Vec::new(),
@@ -971,27 +1004,63 @@ impl PplxDeciderGpu {
         }
         let n_codes = readout_weights_f32.len() / e;
 
-        self.ensure_workspace(gpu, n_tok, n_readouts)?;
+        // 64-token dummy-segment length bucketing on M5+ NAX (<= 512 tok): pad short variable-length
+        // prompts up to the next 64-token bucket with one isolated dummy segment (zero readouts ->
+        // 0.000000 bit-exact) so random-length HTTP streams hit cached RecordedCmds & N>=128 INT8 NAX.
+        // Skipped on M1–M4 (compute-bound, where padding extra dummy tokens adds wall time).
+        let bucket_n = if self.use_nax_summary
+            && !batch.isolated
+            && n_tok < 512
+            && n_tok % 64 != 0
+            && n_tok.next_multiple_of(64) <= self.max_ctx
+            && batch.attn_segments.len() + 1 <= MAX_SEGS
+            && batch.gdn_seg_starts.len() + 1 <= MAX_SEGS
+        {
+            n_tok.next_multiple_of(64)
+        } else {
+            n_tok
+        };
+        let has_pad = bucket_n > n_tok;
+
+        self.ensure_workspace(gpu, bucket_n, n_readouts)?;
         let ws = self.ws.as_mut().unwrap();
 
-        // Full last-layer readout pruning: when the final layer is full attention and readout_positions
-        // are strictly increasing, compute K/V on all N tokens, then compact ONLY the `n_readouts`
-        // rows of `i_xn_f16` and `i_h` and run final `attn_q`, `q_prep`, `attn` (1-Q segments),
-        // `attn_gate`, `attn_output`, and final SwiGLU MLP on ONLY `n_readouts` rows!
         let last_is_attn = matches!(ws.layers.last(), Some(LayerPipes::Attn { .. }));
-        let strictly_inc = batch
-            .readout_positions
-            .windows(2)
-            .all(|w| w[0] < w[1]);
-        let prune_last = last_is_attn && n_readouts < n_tok && strictly_inc;
+        let prune_last = last_is_attn && n_readouts < bucket_n;
 
-        gpu.write_buf(&ws.bufs[ws.i_h], bytemuck::cast_slice(embeds_f32))?;
-        let mrope_flat: Vec<u32> = batch.mrope_pos.iter().flat_map(|p| *p).collect();
+        if has_pad {
+            let mut pad_emb = vec![0.0f32; bucket_n * e];
+            pad_emb[..embeds_f32.len()].copy_from_slice(embeds_f32);
+            gpu.write_buf(&ws.bufs[ws.i_h], bytemuck::cast_slice(&pad_emb))?;
+        } else {
+            gpu.write_buf(&ws.bufs[ws.i_h], bytemuck::cast_slice(embeds_f32))?;
+        }
+        let mut mrope_flat: Vec<u32> = Vec::with_capacity(bucket_n * 3);
+        for p in &batch.mrope_pos {
+            mrope_flat.extend_from_slice(p);
+        }
+        if has_pad {
+            mrope_flat.resize(bucket_n * 3, 0);
+        }
         gpu.write_buf(&ws.bufs[ws.i_mrope_pos], bytemuck::cast_slice(&mrope_flat))?;
-        gpu.write_buf(&ws.bufs[ws.i_seg_table], bytemuck::cast_slice(&batch.attn_segments))?;
+
+        let mut attn_segs = batch.attn_segments.clone();
+        if has_pad {
+            attn_segs.push(DecisionSegment::new(
+                n_tok as u32,
+                bucket_n as u32,
+                n_tok as u32,
+                bucket_n as u32,
+                0,
+                0,
+            ));
+        }
+        gpu.write_buf(&ws.bufs[ws.i_seg_table], bytemuck::cast_slice(&attn_segs))?;
+
         if prune_last {
             let compacted: Vec<u32> = (0..n_readouts as u32).collect();
             gpu.write_buf(&ws.bufs[ws.i_readout_pos], bytemuck::cast_slice(&compacted))?;
+            gpu.write_buf(&ws.bufs[ws.i_prune_pos], bytemuck::cast_slice(&batch.readout_positions))?;
             let mut mrope_last = Vec::with_capacity(n_readouts * 3);
             let mut segs_last = Vec::with_capacity(n_readouts);
             for (ri, &rpos) in batch.readout_positions.iter().enumerate() {
@@ -1018,18 +1087,18 @@ impl PplxDeciderGpu {
         }
 
         // Build GDN context & segmented frame descriptors (including `seg[3]` cumulative 4-tok groups for NAX).
-        let n_gdn_segs = batch.gdn_seg_starts.len() as u32;
+        let n_gdn_segs = (batch.gdn_seg_starts.len() + usize::from(has_pad)) as u32;
         if batch.isolated && batch.gdn_ctx_len > 0 {
             let fr_ctx: [u32; 8] = [0, 0, 1, batch.gdn_ctx_len as u32, 0, 0, 0, 0];
             gpu.write_buf(&ws.bufs[ws.i_fr_ctx], bytemuck::cast_slice(&fr_ctx))?;
         }
-        let mut fr_seg = vec![0u32; 8 + batch.gdn_seg_starts.len() * 4];
+        let mut fr_seg = vec![0u32; 8 + (n_gdn_segs as usize) * 4];
         fr_seg[0] = 0;
         fr_seg[1] = 0;
         fr_seg[2] = 1;
-        fr_seg[3] = 0x4000_0000u32 | (n_tok as u32);
+        fr_seg[3] = 0x4000_0000u32 | (bucket_n as u32);
         fr_seg[5] = n_gdn_segs;
-        fr_seg[6] = 8; // stab offset
+        fr_seg[6] = 8;
         fr_seg[7] = 0;
         let mut max_gdn_seg = 0u32;
         let mut cum_g4 = 0u32;
@@ -1047,25 +1116,31 @@ impl PplxDeciderGpu {
             fr_seg[8 + i * 4 + 3] = cum_g4;
             cum_g4 += slen.div_ceil(4);
         }
+        if has_pad {
+            let i = batch.gdn_seg_starts.len();
+            let slen = (bucket_n - n_tok) as u32;
+            max_gdn_seg = max_gdn_seg.max(slen);
+            fr_seg[8 + i * 4] = n_tok as u32;
+            fr_seg[8 + i * 4 + 1] = slen;
+            fr_seg[8 + i * 4 + 3] = cum_g4;
+        }
         gpu.write_buf(&ws.bufs[ws.i_fr_seg], bytemuck::cast_slice(&fr_seg))?;
 
-        let max_seg_q = batch
-            .attn_segments
+        let max_seg_q = attn_segs
             .iter()
             .map(|s| s.q_end.saturating_sub(s.q_start))
             .max()
             .unwrap_or(1);
 
         let key = RecKey {
-            n_tok,
+            eff_n: bucket_n,
             n_readouts,
             prune_last,
-            readout_pos_if_pruned: if prune_last { batch.readout_positions.clone() } else { Vec::new() },
             isolated: batch.isolated,
             gdn_ctx_len: batch.gdn_ctx_len,
             n_gdn_segs,
             max_gdn_seg,
-            n_attn_segs: batch.attn_segments.len() as u32,
+            n_attn_segs: attn_segs.len() as u32,
             max_seg_q,
         };
 
@@ -1079,7 +1154,7 @@ impl PplxDeciderGpu {
             }
         }
 
-        let n32 = n_tok as u32;
+        let n32 = bucket_n as u32;
         let e32 = q.n_embd;
         let n_ff = match q.ffn {
             Qwen35Ffn::Dense { n_ff } => n_ff,
@@ -1128,7 +1203,11 @@ impl PplxDeciderGpu {
                     return;
                 }
             }
-            let (pi, bm, bn) = if n_eff > 512 {
+            let (pi, bm, bn) = if n_eff <= 8 {
+                p.pi_n8.unwrap_or((p.pi_sm, p.bm_sm, p.bn_sm))
+            } else if n_eff <= 16 {
+                p.pi_n16.unwrap_or((p.pi_sm, p.bm_sm, p.bn_sm))
+            } else if n_eff > 512 {
                 (p.pi_lg, p.bm_lg, p.bn_lg)
             } else {
                 (p.pi_sm, p.bm_sm, p.bn_sm)
@@ -1249,16 +1328,14 @@ impl PplxDeciderGpu {
                             nd_op_push(ND_OP_Q35_KV_NORM_MROPE_F16, nkv, hd, q.rope_dims, packed_sec, n32, eps, q.rope_base),
                             nkv, n32, 1, true,
                         ));
-                        let h_row = (e * 4) as u64;
-                        let x_row = (e * 2) as u64;
-                        for (dst_i, &rpos) in batch.readout_positions.iter().enumerate() {
-                            let src_i = rpos as u64;
-                            let dst_u = dst_i as u64;
-                            if src_i != dst_u {
-                                steps.push(Step::Copy(ws.i_h, src_i * h_row, ws.i_h, dst_u * h_row, h_row));
-                                steps.push(Step::Copy(ws.i_xn_f16, src_i * x_row, ws.i_xn_f16, dst_u * x_row, x_row));
-                            }
-                        }
+                        // Position-independent GPU gather into idle `i_out_f32`/`i_out_f16`, then fixed-offset Copy back to 0..nq!
+                        steps.push(Step::Dispatch(
+                            ws.p_gather_pair,
+                            nd_op_push(ND_OP_GATHER_PAIR_U32, e32, e32 / 2, 0, 0, 0, 0.0, 0.0),
+                            e32.div_ceil(256), nq, 1, false,
+                        ));
+                        steps.push(Step::Copy(ws.i_out_f32, 0, ws.i_h, 0, (n_readouts * e * 4) as u64));
+                        steps.push(Step::Copy(ws.i_out_f16, 0, ws.i_xn_f16, 0, (n_readouts * e * 2) as u64));
                         push_mm(&mut steps, *p_q, 2 * nh * hd, nq, e32, true);
                         steps.push(Step::Dispatch(
                             *p_q_prep_last,
@@ -1308,14 +1385,14 @@ impl PplxDeciderGpu {
                         let pc_attn = PcNdAttn {
                             n_head: nh,
                             n_kv: nkv,
-                            n_segs: batch.attn_segments.len() as u32,
+                            n_segs: attn_segs.len() as u32,
                             pad: 0,
                             scale: attn_scale,
                         };
                         steps.push(Step::Dispatch(
                             *p_attn,
                             bytemuck::bytes_of(&pc_attn).to_vec(),
-                            max_seg_q.div_ceil(br), nh, batch.attn_segments.len() as u32, true,
+                            max_seg_q.div_ceil(br), nh, attn_segs.len() as u32, true,
                         ));
 
                         let total_pairs = n32 * nh * (hd / 2);

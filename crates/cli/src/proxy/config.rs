@@ -34,6 +34,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--moe-profile",
     "--kv-snapshot",
     "--quant",
+    "--max-pixels",
     "--device",
     "--mode",
     "--max-tokens",

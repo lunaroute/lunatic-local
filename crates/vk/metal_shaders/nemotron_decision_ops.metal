@@ -29,6 +29,7 @@ constant uint ND_OP_GATHER_NORM_F16     = 4u;
 constant uint ND_OP_Q35_Q_NORM_MROPE_F16  = 5u;
 constant uint ND_OP_Q35_KV_NORM_MROPE_F16 = 6u;
 constant uint ND_OP_Q35_ATTN_GATE_F16     = 7u;
+constant uint ND_OP_GATHER_PAIR_U32       = 8u;
 
 inline float warp_sum(float v) {
     v += simd_shuffle_xor(v, 16u);
@@ -366,6 +367,18 @@ kernel void main0(
         float2 g = float2(as_type<half2>(b1u[p]));
         float2 y = a / (1.0f + exp(-g));
         b2u[p] = pack_f16x2(y.x, y.y);
+        return;
+    }
+
+    // 8: Gather `n_readouts` rows of two buffers at `b4u[r]` into contiguous rows `0..n_readouts`.
+    // Dispatch: (ceil(max(a0, a1) / 256), n_readouts, 1).
+    // b0u=src0, b1u=dst0, b2u=src1, b3u=dst1, b4u=readout_pos. Push: a0=stride0_u32, a1=stride1_u32.
+    if (op == ND_OP_GATHER_PAIR_U32) {
+        uint r = wg_id.y;
+        uint tok = b4u[r];
+        uint i = wg_id.x * 256u + t;
+        if (i < pc.a0) { b1u[r * pc.a0 + i] = b0u[tok * pc.a0 + i]; }
+        if (i < pc.a1) { b3u[r * pc.a1 + i] = b2u[tok * pc.a1 + i]; }
         return;
     }
 }

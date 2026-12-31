@@ -14,6 +14,7 @@ pub const ND_OP_GATHER_NORM_F16: u32 = 4;
 pub const ND_OP_Q35_Q_NORM_MROPE_F16: u32 = 5;
 pub const ND_OP_Q35_KV_NORM_MROPE_F16: u32 = 6;
 pub const ND_OP_Q35_ATTN_GATE_F16: u32 = 7;
+pub const ND_OP_GATHER_PAIR_U32: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

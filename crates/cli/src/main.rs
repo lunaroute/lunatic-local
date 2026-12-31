@@ -1239,6 +1239,10 @@ fn main() -> Result<()> {
                 unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
                 unsafe { std::env::set_var("LUNATIC_PPLX_QUANT", &q) };
             }
+            if let Some(mp) = flag_opt("--max-pixels") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_MAX_PIXELS", mp.to_string()) };
+            }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
