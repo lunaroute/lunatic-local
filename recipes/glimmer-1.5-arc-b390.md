@@ -206,7 +206,9 @@ the 1.8 GiB drafter + LM-head shortlist at `~79 GB/s`.
 ## Vulkan `mmproj` vision on Arc B390 (verified 2026-12-29)
 
 `serve` auto-discovers a sibling `mmproj*.gguf` and runs the 50-layer `muse_glimmer_vision` tower
-on Intel XMX: `pipe_q4_mm_acc` ViT GEMMs, head-major F16 Q/K/V from `vit_rope_wmma.comp`, and
+on Intel XMX: `pipe_q4_mm_acc` ViT GEMMs with the **N-tile-major grid** (`SWAP_GRID`, now honoured
+by the Xe XMX `qwen4_mm` path too: one weight block stays in L2 across its N tiles;
+`LUNATIC_VISION_SWAP=0` opts out), head-major F16 Q/K/V from `vit_rope_wmma.comp`, and
 **XMX cooperative-matrix windowed attention** (`COHERE_OP_ENC_ATTN` / `asr_attn_xmx.comp`, d_head
 96, per-row `[seg_start, seg_end)` bounds) — no Wave32 WMMA needed. (The old generic
 `VIT_OP_ATTN_BIDIR_F16` fallback is still used on devices without cooperative matrices; a
@@ -241,8 +243,12 @@ Measured on the 640×488 `llama.cpp/tools/mtmd/test-1.jpeg` (NYT "MEN WALK ON MO
 - **ViT embeddings are cached per image in the server** (`VisionEmbCache` in `serve`, keyed by
   `(FNV-1a 64 of the raw image bytes, byte length)`, FIFO, 8 entries / 96 MiB of embeddings, shared
   by chat, `/v1/decisions` and `/v1/systemone`; `encode_ms = 0.0` on a hit). A single encode is
-  ~**1.3 s** per 640×488 image on the Arc after the XMX attention change (was ~3.5 s; GEMMs now
-  dominate — `up_mm` 19 ms/layer at 1200 tokens); expect ~5.8 s for the first image request after
+  ~**1.15 s** per 640×488 image on the Arc after the XMX attention + Xe `SWAP_GRID` changes (was
+  ~3.5 s; GEMMs now dominate — `up_mm` 19 ms/layer at 1200 tokens); real 50L
+  `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` encode, warm medians A–B–A–B, `SWAP_GRID` on vs off:
+  224×224 `128` vs `132 ms` (1.04×), 448×448 **`398` vs `451 ms` (1.13×)**, 784×560 **`864` vs
+  `987 ms` (1.14×)**, 1120×840 `2,135` vs `2,279 ms` (1.07×); expect ~5.8 s for the first image
+  request after
   startup (the projector materialises lazily, ~1.6 GiB Q8_0). Measured (`--ctx 8192 --no-draft`,
   NYT 640×488, chat headline prompt, 444 prompt tokens): first image request 5.1–6.2 s; **repeated
   identical image `first_ms` 358–366 ms**, total `1.32 s` for 6 output tokens, identical answer

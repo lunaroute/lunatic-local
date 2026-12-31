@@ -1969,7 +1969,6 @@ pub fn pipe_q4_mm_acc_grid(
             32,
         );
     }
-    let _ = swap_grid;
     if cfg!(target_os = "macos") {
         let (wg, sg_m) = match (bm, bn) {
             (128, 256) | (64, 256) => (1024u32, 4u32),
@@ -2018,7 +2017,17 @@ pub fn pipe_q4_mm_acc_grid(
         &[codes, params, x, y, aux_in, aux_out],
         20,
         wg,
-        &[(0, fmt), (1, x_f16 as u32), (2, out_mode), (3, bm), (4, bn), (5, wg), (6, f16_acc as u32), (7, sg_m)],
+        &[
+            (0, fmt),
+            (1, x_f16 as u32),
+            (2, out_mode),
+            (3, bm),
+            (4, bn),
+            (5, wg),
+            (6, f16_acc as u32),
+            (7, sg_m),
+            (8, swap_grid as u32),
+        ],
         16,
     )
 }

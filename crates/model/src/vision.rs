@@ -1303,9 +1303,16 @@ impl VisionEncoder {
             pipes.len() - 1
         };
         const VIT_MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
-        // Wave32: 128x64 tiles with the N-tile-major grid (`SWAP_GRID`) keep one weight block in L2
-        // across its N tiles; measured 2-3x over 128x128 on the Glimmer ViT GEMMs (up/qkv/dn).
-        let (mm_bm, mm_bn, swap_grid) = if use_vit_wmma(gpu) { (128u32, 64u32, true) } else { (VIT_MM_TILE, VIT_MM_TILE, false) };
+        // N-tile-major grid (`SWAP_GRID`) keeps one weight block in L2 across its N tiles: Wave32
+        // uses 128x64 tiles (measured 2-3x over 128x128 on the Glimmer ViT GEMMs), Intel Xe 128x128
+        // (its XMX `qwen4_mm` path honours SWAP_GRID too). Metal ignores the spec constant.
+        let swap_ok = !cfg!(target_os = "macos")
+            && std::env::var("LUNATIC_VISION_SWAP").map(|v| v != "0").unwrap_or(true);
+        let (mm_bm, mm_bn, swap_grid) = if use_vit_wmma(gpu) {
+            (128u32, 64u32, swap_ok)
+        } else {
+            (VIT_MM_TILE, VIT_MM_TILE, swap_ok)
+        };
         let mk_mm = |pipes: &mut Vec<Pipe>, keep: &[Buf], w: VitW, x_f16: usize, y_f32: usize| -> Result<usize> {
             let params = if w.fmt == Q4_MM_Q8 { &keep[w.ci + 1] } else { &keep[i_dummy] };
             let p = pipe_q4_mm_acc_grid(gpu, w.fmt, true, 0, mm_bm, mm_bn, false, swap_grid, &keep[w.ci], params, &keep[x_f16], &keep[y_f32], &keep[i_dummy], &keep[i_dummy])?;
