@@ -380,7 +380,7 @@ impl CudaGraph {
         matches!(self, Self::Glimmer(_)) || matches!(self, Self::Engine(r) if r.is_glimmer())
     }
     pub fn is_nemotron_decision(&self) -> bool {
-        matches!(self, Self::NemotronDecision(_) | Self::PplxDecider { .. })
+        matches!(self, Self::NemotronDecision(_))
     }
     pub fn is_hunyuan(&self) -> bool {
         matches!(self, Self::Hunyuan(_))
