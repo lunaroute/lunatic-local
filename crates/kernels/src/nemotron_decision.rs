@@ -79,6 +79,33 @@ pub fn pipe_nd_op(
     }
 }
 
+/// Whether the decision attention runs its Neural-Accelerator path: a head size of 128 on a Metal
+/// device with the accelerators, opt-in with `LUNATIC_DEC_ATTN=1`. The tile path is the default
+/// on every device until the kernel passes the decision set the plan holds for it.
+pub fn attn_long_context(gpu: &Gpu, head_dim: u32) -> bool {
+    if !cfg!(target_os = "macos") || head_dim != 128 || !gpu.has_nax() {
+        return false;
+    }
+    std::env::var("LUNATIC_DEC_ATTN").as_deref() == Ok("1")
+}
+
+/// States of at most this many tokens may use [`attn_long_context`]'s path; longer ones keep the
+/// tile path, because on a 100,000-token state whose tile-path answers sat at the threshold it
+/// changed two of three choices (probabilities by up to 0.066), while at 8K to 32K tokens it
+/// kept every choice of the frozen set.
+pub const ATTENTION_LONG_CONTEXT_MAX_TOKENS: u32 = 32_768;
+
+/// [`ATTENTION_LONG_CONTEXT_MAX_TOKENS`], or `LUNATIC_DEC_ATTN_MAX_TOKENS` when it names a
+/// smaller limit.
+pub fn attention_long_context_max_tokens() -> u32 {
+    std::env::var("LUNATIC_DEC_ATTN_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(ATTENTION_LONG_CONTEXT_MAX_TOKENS, |v| v.min(ATTENTION_LONG_CONTEXT_MAX_TOKENS))
+}
+
+
+
 pub fn pipe_nd_attn(
     gpu: &Gpu,
     head_dim: u32,
@@ -88,14 +115,41 @@ pub fn pipe_nd_attn(
     out_f16: &Buf,
     seg_table: &Buf,
 ) -> Result<Pipe> {
+    // Strictly the tile path: every other user of this wrapper (the pplx decider, which shares
+    // the shader with its own geometry and slack) keeps it; the Neural-Accelerator path is chosen
+    // explicitly by `pipe_nd_attn_with` in the engines that supply its geometry.
+    pipe_nd_attn_with(gpu, head_dim, q_f16, k_f16, v_f16, out_f16, seg_table, false)
+}
+
+/// As [`pipe_nd_attn`], with the Neural-Accelerator path (`long_context`) selected explicitly, so
+/// an engine can hold one pipe of each kind and choose per request.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_nd_attn_with(
+    gpu: &Gpu,
+    head_dim: u32,
+    q_f16: &Buf,
+    k_f16: &Buf,
+    v_f16: &Buf,
+    out_f16: &Buf,
+    seg_table: &Buf,
+    long_context: bool,
+) -> Result<Pipe> {
     let br = attn_br_for_hd(head_dim);
+    let long_ctx = long_context;
+    let specs_3 = [(0, head_dim), (1, br), (2, 1u32)];
     let specs_mac = [(0, head_dim), (1, br)];
     let specs_vk = [(0, head_dim)];
-    let specs: &[(u32, u32)] = if cfg!(target_os = "macos") { &specs_mac } else { &specs_vk };
-    if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
-        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs, 32)
+    let specs: &[(u32, u32)] = if cfg!(target_os = "macos") {
+        if long_ctx { &specs_3 } else { &specs_mac }
     } else {
-        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs)
+        &specs_vk
+    };
+    // The Neural-Accelerator path runs four simdgroups per threadgroup; the tile path runs eight.
+    let threads = if long_ctx { 128 } else { 256 };
+    if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, threads, specs, 32)
+    } else {
+        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, threads, specs)
     }
 }
 

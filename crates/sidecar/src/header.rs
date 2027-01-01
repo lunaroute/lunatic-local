@@ -117,6 +117,10 @@ pub struct SidecarHeader {
     pub src_size: u64,
     pub src_mtime_ns: u128,
     pub src_inode: u64,
+    /// Forensic digest of the source shards. Builders now leave it zero (`sidecar::build` and
+    /// the in-memory image) to skip a second serial pass over the source; freshness is decided by
+    /// `src_size`, `src_mtime_ns`, `src_inode` and `hparams_fp`, so a sidecar written by an
+    /// older build with a nonzero digest is just as reusable.
     pub src_sha256: [u8; 32],
     pub hparams_fp: [u8; 32],
     pub tensors: Vec<Entry>,

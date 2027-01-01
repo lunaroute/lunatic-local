@@ -94,6 +94,18 @@ impl Meta {
         }
     }
 
+    /// Borrowed string-array items: host code that only reads a large vocabulary/merges table
+    /// does not need to clone every string out of metadata.
+    pub fn get_str_refs(&self, key: &str) -> Option<Vec<&str>> {
+        match self.map.get(key)? {
+            Value::Arr(items) => Some(
+                items.iter().filter_map(|v| match v { Value::Str(s) => Some(s.as_str()), _ => None })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn get_i32_array(&self, key: &str) -> Option<Vec<i32>> {
         match self.map.get(key)? {
             Value::Arr(items) => Some(

@@ -156,7 +156,7 @@ flowchart TB
 | Bidirectional / hybrid decision encoders | Nemotron-3.5-Decision-8B (`mistral3`), Perplexity Decider v1.3 27B & Flash v1.3 5B (`pplx-decider-v4`, Metal, Vulkan, DGX Spark & Ampere/RTX 3090 CUDA) |
 | Speech encoder-decoder and neural audio generation | Whisper and Qwen3-TTS |
 
-The engine reads GGUF files and selected native checkpoint directories. For most GGUF models on Linux, the first load builds a reusable `.qsc` weight cache beside the file, about as large as the model. On a Mac whose installed RAM exceeds the model's estimated needs by 8 GiB, the same layout is built in memory at each start and nothing is written; `--sidecar file` keeps the disk cache instead. Both are separate from the in-memory prompt cache.
+The engine reads GGUF files and selected native checkpoint directories. For most GGUF models on Linux and on a Mac with a writable model directory and enough free disk space, the first load builds a reusable `.qsc` weight cache beside the file, about as large as the model. On macOS, `--sidecar auto` prefers that reclaimable file-backed image (warm starts reuse it) and falls back to an in-memory layout when the volume is tight or read-only; `--sidecar memory` always builds in memory and writes nothing. Both are separate from the in-memory prompt cache.
 
 Depending on the model and backend, MTP, DFlash, or DSpark propose several tokens for the model to verify together. For edits, `BurstEdit` can reuse text supplied through the OpenAI `prediction` field. See the [engine layout](docs/BENCHMARKS.md#workspace-structure) and [decision batching design](AGENTS.md#core-architecture).
 

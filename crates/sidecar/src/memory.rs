@@ -16,16 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Source bytes per read: long enough for full SSD throughput, small enough to share out evenly.
-const CHUNK: u64 = 4 << 20;
+pub(crate) const CHUNK: u64 = 4 << 20;
 /// Uncached reads bypass the page cache only when offset, length and buffer are page-aligned.
-const PAGE: u64 = 16_384;
+pub(crate) const PAGE: u64 = 16_384;
 const MAX_WORKERS: usize = 16;
 
 /// Reads past the page cache on macOS while alive. The flag belongs to the open file, so restore it.
-struct Uncached<'a>(&'a [File]);
+pub(crate) struct Uncached<'a>(&'a [File]);
 
 impl<'a> Uncached<'a> {
-    fn new(files: &'a [File]) -> Self {
+    pub(crate) fn new(files: &'a [File]) -> Self {
         Self::set(files, true);
         Self(files)
     }
@@ -66,14 +66,14 @@ impl Image {
     }
 }
 
-enum Job {
+pub(crate) enum Job {
     /// Split `src_len` bytes at `src_off` of a shard into its two destinations.
     Split { entry: usize, shard: usize, src_off: u64, src_len: u64, codes_at: u64, params_at: u64 },
     /// Convert a whole `F8_E4M3` tensor.
     Convert { entry: usize, scale: f32 },
 }
 
-fn split_blocks(src: &[u8], canonical: Canonical, codes: &mut [u8], params: &mut [u8]) {
+pub(crate) fn split_blocks(src: &[u8], canonical: Canonical, codes: &mut [u8], params: &mut [u8]) {
     if params.is_empty() {
         codes.copy_from_slice(src);
         return;
@@ -93,7 +93,7 @@ fn split_blocks(src: &[u8], canonical: Canonical, codes: &mut [u8], params: &mut
 }
 
 /// Read at least `[off, off + len)` with aligned requests and return exactly that range.
-fn read_range<'b>(f: &File, buf: &'b mut [u8], off: u64, len: u64) -> Result<&'b [u8]> {
+pub(crate) fn read_range<'b>(f: &File, buf: &'b mut [u8], off: u64, len: u64) -> Result<&'b [u8]> {
     let start = off - off % PAGE;
     let skip = (off - start) as usize;
     let need = skip + len as usize;
@@ -110,7 +110,7 @@ fn read_range<'b>(f: &File, buf: &'b mut [u8], off: u64, len: u64) -> Result<&'b
     Ok(&buf[skip..need])
 }
 
-fn plan_jobs(g: &Gguf, layout: &TwoStreamLayout) -> Result<Vec<Job>> {
+pub(crate) fn plan_jobs(g: &Gguf, layout: &TwoStreamLayout) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for (entry, e) in layout.header.tensors.iter().enumerate() {
         if let Some(&scale) = layout.f8_scales.get(&e.name) {

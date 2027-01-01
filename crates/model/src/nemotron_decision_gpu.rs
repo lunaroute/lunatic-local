@@ -12,9 +12,9 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_attn_paired, pipe_nd_op, PcNdAttn,
-    ND_ATTN_PAIRED_BR, ND_OP_GATHER_NORM_F16, ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16,
-    ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn, pipe_nd_attn_paired, pipe_nd_attn_with,
+    pipe_nd_op, PcNdAttn, ND_ATTN_PAIRED_BR, ND_OP_GATHER_NORM_F16, ND_OP_QUANT_Q8_128,
+    ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
 use kernels::tables_u32;
@@ -499,10 +499,12 @@ struct NdWorkspace {
     i_ro_pos: usize,
     i_ro_f32: usize,
     pipes: Vec<Pipe>,
+    /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
+    attn_long: Option<usize>,
     steps: Vec<OpTemplate>,
     /// The attention pipe covers two heads a threadgroup (see [`decision_paired_attention`]).
     pair_attn: bool,
-    cached_key: Option<(u32, u32, u32, u32)>,
+    cached_key: Option<(u32, u32, u32, u32, u32)>,
     /// Chained (watchdog-sized) submissions rather than one giant command buffer: a single queue
     /// submit longer than the Xe (~5 s) or amdgpu (~2 s) job watchdog resets the device.
     cached_cmd: Option<RecordedChain>,
@@ -584,6 +586,25 @@ impl NdWorkspace {
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
         let pair_attn = decision_paired_attention(gpu, cfg);
+        // One shared Neural-Accelerator attention pipe across all layers (binds only workspace buffers),
+        // used for states within the measured length when LUNATIC_DEC_ATTN=1 selects it.
+        let attn_long = if attn_long_context(gpu, hd) {
+            let p = pipe_nd_attn_with(
+                gpu,
+                hd,
+                &bufs[i_q16],
+                &bufs[i_k16],
+                &bufs[i_v16],
+                &bufs[i_attn16],
+                &bufs[i_segs],
+                true,
+            )?;
+            pipes.push(p);
+            Some(pipes.len() - 1)
+        } else {
+            None
+        };
+
         // Initial layer 0 RMSNorm
         {
             let p = pipe_nd_op(
@@ -684,14 +705,23 @@ impl NdWorkspace {
             }
 
             {
+                // The tile pipe, whatever LUNATIC_DEC_ATTN says: it is the default and it serves
+                // every state longer than the measured length. On a device without the accelerator
+                // matrix it may instead cover two heads a threadgroup (`LUNATIC_DECISION_PAIRED=1`).
                 let p = if pair_attn {
                     pipe_nd_attn_paired(
                         gpu, &bufs[i_q16], &bufs[i_k16], &bufs[i_v16], &bufs[i_attn16], &bufs[i_segs],
                     )?
                 } else {
-                    pipe_nd_attn(
-                        gpu, hd, &bufs[i_q16], &bufs[i_k16], &bufs[i_v16], &bufs[i_attn16],
+                    pipe_nd_attn_with(
+                        gpu,
+                        hd,
+                        &bufs[i_q16],
+                        &bufs[i_k16],
+                        &bufs[i_v16],
+                        &bufs[i_attn16],
                         &bufs[i_segs],
+                        false,
                     )?
                 };
                 pipes.push(p);
@@ -846,6 +876,7 @@ impl NdWorkspace {
             pipes,
             steps,
             pair_attn,
+            attn_long,
             cached_key: None,
             cached_cmd: None,
         };
@@ -861,12 +892,14 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_segs: u32,
         n_ro: u32,
+        max_keys: u32,
     ) -> Result<()> {
-        let key = (n_tok, max_q_tiles, n_segs, n_ro);
+        let key = (n_tok, max_q_tiles, n_segs, n_ro, max_keys);
         if self.cached_key != Some(key) {
             let mut pushes = Vec::with_capacity(self.steps.len());
             let mut meta = Vec::with_capacity(self.steps.len());
             let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let attn_long = self.attn_long;
 
             for st in &self.steps {
                 match st {
@@ -930,12 +963,28 @@ impl NdWorkspace {
                             n_head: cfg.n_head,
                             n_kv: cfg.n_kv,
                             n_segs,
-                            pad: 0,
+                            pad: n_tok,
                             scale: attn_scale,
                         };
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                        let heads = if self.pair_attn { cfg.n_head / 2 } else { cfg.n_head };
-                        meta.push((*pi, max_q_tiles.max(1), heads, n_segs, *bar));
+                        // The Neural-Accelerator pipe serves states within the measured length; the
+                        // tile pipe serves everything longer, whatever the variable says. The
+                        // length is the longest run of keys one segment attends (`max_keys`): the
+                        // numerical exposure of the accelerator path grows with that span, not with
+                        // how many segments the layout packs. The earlier test on the packed row
+                        // count (`n_tok`) sent every three-question request above about 10,900 state
+                        // tokens to the tile pipe while the ruling names 32,768 state tokens. A
+                        // state cache that prefills only a suffix must still choose on cached plus
+                        // new keys (one attention mode for a hit and its capture), or refuse the
+                        // combination until an exact mixed test qualifies it. The path is shader
+                        // specialization 2 of `nemotron_decision_attn.metal`; another change that
+                        // needs a specialization of that shader takes a different id or an
+                        // explicitly exclusive mode.
+                        let (pi_use, heads) = match attn_long {
+                            Some(p) if max_keys <= kernels::nemotron_decision::attention_long_context_max_tokens() => (p, cfg.n_head),
+                            _ => (*pi, if self.pair_attn { cfg.n_head / 2 } else { cfg.n_head }),
+                        };
+                        meta.push((pi_use, max_q_tiles.max(1), heads, n_segs, *bar));
                     }
                 }
             }
@@ -1279,9 +1328,17 @@ impl NemotronDecisionGpu {
             .max()
             .unwrap_or(1)
             .max(1);
+        // The longest run of keys any one segment attends: the state plus that segment's own
+        // rows under the default layout, however many segments the request packs. This is the
+        // length the attention path is chosen for.
+        let max_keys = segments
+            .iter()
+            .map(|s| s.k0_end.saturating_sub(s.k0_start).saturating_add(s.k1_end.saturating_sub(s.k1_start)))
+            .max()
+            .unwrap_or(0);
 
         self.ws
-            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32)?;
+            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32, max_keys)?;
 
         let mut ro_f32 = vec![0.0f32; n_ro * n_embd];
         gpu.read_buf(&self.ws.bufs[self.ws.i_ro_f32], bytemuck::cast_slice_mut(&mut ro_f32))?;

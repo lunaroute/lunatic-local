@@ -209,6 +209,33 @@ fn hardware_gpu() -> Option<vk::Gpu> {
 #[cfg(feature = "vulkan")]
 #[test]
 fn pplx_decider_nd_attn_hd256_matches_cpu() -> Result<()> {
+    nd_attn_matches_cpu(256)
+}
+
+/// The shared attention constructor with head size 128, the head size the Decision engine's
+/// Neural-Accelerator path is written for, on a device that has the accelerators and with the
+/// Decision engine's opt-in flag set: the outputs must be the tile path's, and nothing may be
+/// written past the segments' rows.
+#[cfg(feature = "vulkan")]
+#[test]
+fn pplx_decider_nd_attn_hd128_matches_cpu_with_the_decision_flag_set() -> Result<()> {
+    // The flag is inherited at startup in a child process running this same test, so no test
+    // changes the process environment while other tests and Metal threads run.
+    const CHILD: &str = "LUNATIC_TEST_PPLX_ATTN_FLAG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "pplx_decider_nd_attn_hd128_matches_cpu_with_the_decision_flag_set"])
+            .env("LUNATIC_DEC_ATTN", "1")
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success(), "the attention with the Decision engine's flag set is not the tile path");
+        return Ok(());
+    }
+    nd_attn_matches_cpu(128)
+}
+
+#[cfg(feature = "vulkan")]
+fn nd_attn_matches_cpu(hd: usize) -> Result<()> {
     use half::f16;
     use kernels::nemotron_decision::{PcNdAttn, attn_br_for_hd, pipe_nd_attn};
     use model::nemotron_decision::DecisionSegment;
@@ -220,7 +247,6 @@ fn pplx_decider_nd_attn_hd256_matches_cpu() -> Result<()> {
     let n_tok = 41usize;
     let n_head = 4usize;
     let n_kv = 2usize;
-    let hd = 256usize;
     let scale = (hd as f32).sqrt().recip();
 
     let q_f32 = gen_f32_vec(n_tok * n_head * hd, 101, 0.0, 0.6);
@@ -248,13 +274,24 @@ fn pplx_decider_nd_attn_hd256_matches_cpu() -> Result<()> {
     let b_q = gpu.alloc((q_u32.len() * 4) as u64)?;
     let b_k = gpu.alloc((k_u32.len() * 4) as u64)?;
     let b_v = gpu.alloc((v_u32.len() * 4) as u64)?;
-    let b_o = gpu.alloc((q_u32.len() * 4) as u64)?;
+    // Thirty-two rows of slack after the output (`32 * n_head * (hd / 2)` packed words), filled
+    // with a sentinel: the kernel must not write past the segments' rows, and a path that stages
+    // a full 32-row tile past the end overruns into the sentinel rather than past the buffer.
+    const SLACK_ROWS: usize = 32;
+    const SENTINEL: u8 = 0xA5;
+    let b_o = gpu.alloc(((q_u32.len() + SLACK_ROWS * n_head * hd * 2) * 4) as u64)?;
     let b_s = gpu.alloc((segs.len() * 32) as u64)?;
     gpu.write_buf(&b_q, bytemuck::cast_slice(&q_u32))?;
     gpu.write_buf(&b_k, bytemuck::cast_slice(&k_u32))?;
     gpu.write_buf(&b_v, bytemuck::cast_slice(&v_u32))?;
     gpu.write_buf(&b_s, bytemuck::cast_slice(&segs))?;
+    gpu.write_buf(&b_o, &vec![SENTINEL; (q_u32.len() + SLACK_ROWS * n_head * hd * 2) * 4])?;
 
+    // The shared constructor must give this engine the tile path even while the Decision
+    // engine's opt-in flag for the Neural-Accelerator path is set (inherited from the
+    // environment in the child process of the head-size-128 test): this engine has its own
+    // segment geometry and no slack rows, and that path's output staging assumes the Decision
+    // engine's.
     let pipe = pipe_nd_attn(&gpu, hd as u32, &b_q, &b_k, &b_v, &b_o, &b_s)?;
     let br = attn_br_for_hd(hd as u32);
     let max_seg_q = segs.iter().map(|s| s.q_end - s.q_start).max().unwrap_or(1);
@@ -278,15 +315,20 @@ fn pplx_decider_nd_attn_hd256_matches_cpu() -> Result<()> {
         1,
     )?;
 
-    let mut out_raw = vec![0u8; q_u32.len() * 4];
+    let mut out_raw = vec![0u8; (q_u32.len() + SLACK_ROWS * n_head * hd * 2) * 4];
     gpu.read_buf(&b_o, &mut out_raw)?;
+    assert!(
+        out_raw[q_u32.len() * 4..].iter().all(|&b| b == SENTINEL),
+        "the attention wrote past the segments' rows"
+    );
     let out_u32: &[u32] = bytemuck::cast_slice(&out_raw);
     let mut gpu_out = vec![0.0f32; n_tok * n_head * hd];
-    for (i, &w) in out_u32.iter().enumerate() {
+    for (i, &w) in out_u32.iter().enumerate().take(q_u32.len()) {
         gpu_out[i * 2] = f16::from_bits((w & 0xFFFF) as u16).to_f32();
         gpu_out[i * 2 + 1] = f16::from_bits((w >> 16) as u16).to_f32();
     }
 
+    assert!(gpu_out.iter().all(|v| v.is_finite()), "the attention produced a non-finite output");
     let gqa = n_head / n_kv;
     let mut max_err = 0.0f32;
     for seg in &segs {
@@ -333,7 +375,7 @@ fn pplx_decider_nd_attn_hd256_matches_cpu() -> Result<()> {
     }
     assert!(
         max_err < 5e-3,
-        "HD=256 bidirectional attention max_err={max_err}"
+        "HD={hd} bidirectional attention max_err={max_err}"
     );
     Ok(())
 }
