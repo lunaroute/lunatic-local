@@ -18,11 +18,40 @@ pub enum PfCmd<'a> {
 
 struct MmOp {
     pipe: usize,
-    /// The same multiply with the wide token tile, for chunks of at least `WIDE_BN` tokens.
+    /// The same multiply with the wide token tile, for chunks of at least `WIDE_BN` tokens; for a
+    /// Q4_K or Q6_K tensor with 16-bit weight copies it is the pipe that reads the copy.
     pipe_w: Option<usize>,
+    /// Token tile of `pipe_w`.
+    w_tile: u32,
     bm: u32,
     rows: u32,
     k: u32,
+    /// Pipe that fills this multiply's 16-bit weight copy before `pipe_w` reads it (see
+    /// [`f16_weight_copies`]).
+    dequant: Option<usize>,
+}
+
+/// Whether the trunk matrix multiplies read their Q4_K and Q6_K tensors as 16-bit copies for
+/// chunks of at least [`WIDE_BN`] tokens. The quantized kernel dequantizes every weight tile
+/// once per token tile; one flat dequantizing dispatch into a shared scratch, then the direct
+/// Metal 4 path over it, is faster on the chips listed here and gives the same 16-bit products
+/// and sums bit for bit. A chunk shorter than `WIDE_BN` keeps the quantized pipe, because the
+/// dequantizing dispatch costs the same for any chunk length while the multiply time it saves
+/// grows with the chunk: with copies on shorter chunks the prefill is 7 to 14 percent slower at
+/// 40 to 96 tokens on the M1 and 6 to 8 percent slower at 32 tokens on the M5 Ultra. Measured on
+/// Qwen3.5-0.8B and 4B (hidden size at most 2560); the 9B model loses on the M5 Ultra because its
+/// 16-bit weights are re-read by every token tile. `LUNATIC_PF_F16=0` disables and `=1` forces
+/// the copies on any Metal device.
+fn f16_weight_copies(gpu: &Gpu, cfg: &crate::Config) -> bool {
+    // Measured on dense Qwen3.5 models only (hidden size at most 2560).
+    if !cfg!(target_os = "macos") || cfg.hunyuan || cfg.n_embd > 2560 {
+        return false;
+    }
+    match std::env::var("LUNATIC_PF_F16").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => matches!(gpu.device_name().as_str(), "Apple M2 Ultra" | "Apple M4 Max" | "Apple M5 Ultra"),
+    }
 }
 
 /// Fewest tokens a chunk must have to use the wide token tile; shorter chunks keep the 64-token tile,
@@ -33,9 +62,15 @@ impl MmOp {
     /// The pipe for a chunk of `n_tok` tokens and the token tile its `n` grid divides by.
     fn tile_for(&self, n_tok: u32) -> (usize, u32) {
         match self.pipe_w {
-            Some(p) if n_tok >= WIDE_BN => (p, WIDE_BN),
+            Some(p) if n_tok >= WIDE_BN => (p, self.w_tile),
             _ => (self.pipe, 64),
         }
+    }
+
+    /// The dequantizing dispatch this chunk needs before its multiply, when the chunk reads a
+    /// 16-bit weight copy.
+    fn copies_for(&self, n_tok: u32) -> Option<usize> {
+        self.dequant.filter(|_| n_tok >= WIDE_BN && self.pipe_w.is_some())
     }
 }
 
@@ -126,6 +161,8 @@ pub struct GpuPrefill {
     pub max_spec: usize,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
+    /// The 16-bit weight scratch of the trunk multiplies (`f16_weight_copies`), empty otherwise.
+    f16_keep: Vec<Buf>,
     layers: Vec<PfLayer>,
     i_h: usize,
     i_x_f16: usize,
@@ -304,7 +341,11 @@ impl GpuPrefill {
         // keep the 64-token tile.
         let wide_bn = if wide_bn == WIDE_BN { WIDE_BN } else { 64 };
 
-        let make_mm_bn = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
+        let f16_copies = f16_weight_copies(gpu, cfg);
+        let mut f16_keep: Vec<Buf> = Vec::new();
+        // (index into `f16_keep`, bytes) of the shared 16-bit weight scratch.
+        let mut f16_scratch: Option<(usize, u64)> = None;
+        let make_mm_bn = |pipes: &mut Vec<Pipe>, f16: Option<(&mut Vec<Buf>, &mut Option<(usize, u64)>)>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
             let plan = Resident::plan(sc, name)?;
             let fmt = mm_fmt(plan.canonical)?;
             let meta = dec.matvecs.iter().find(|m| m.name == name).with_context(|| format!("missing trunk matvec {name}"))?;
@@ -339,29 +380,66 @@ impl GpuPrefill {
                 )?;
                 Ok(push_pipe(pipes, p))
             };
+            // 16-bit weight copies for the 64-token-tile request over a Q4_K or Q6_K tensor.
+            if bn == 64 && f16_copies && plan.canonical != Canonical::Nvfp4
+                && matches!(plan.canonical, Canonical::Q4K | Canonical::Q6K)
+            {
+                if let Some((fk, scratch)) = f16 {
+                    let bytes = plan.rows as u64 * plan.weights_per_row as u64 * 2;
+                    let idx = match *scratch {
+                        Some((i, have)) if have >= bytes => i,
+                        _ => {
+                            let buf = gpu.alloc(bytes)?;
+                            fk.push(buf);
+                            let i = fk.len() - 1;
+                            *scratch = Some((i, bytes));
+                            i
+                        }
+                    };
+                    let p_deq = push_pipe(pipes, kernels::qwen4::pipe_q4_dequant_f16(gpu, fmt, codes, params, tab, &fk[idx], &keep[i_dummy])?);
+                    let p_f16 = pipe_q4_mm_acc(
+                        gpu,
+                        kernels::qwen4::Q4_MM_F16,
+                        true,
+                        u32::from(out_f16),
+                        64,
+                        64,
+                        false,
+                        &fk[idx],
+                        params,
+                        &keep[x_idx],
+                        &keep[y_idx],
+                        tab,
+                        &keep[i_dummy],
+                    )?;
+                    return Ok(MmOp { pipe: make(pipes, 64)?, pipe_w: Some(push_pipe(pipes, p_f16)), w_tile: 64, bm, rows: plan.rows, k: plan.weights_per_row, dequant: Some(p_deq) });
+                }
+            }
             let pipe_w = if bn == 64 && bn_tile != 64 { Some(make(pipes, bn_tile)?) } else { None };
             let pipe = if pipe_w.is_some() { make(pipes, 64)? } else { make(pipes, bn_tile)? };
             Ok(MmOp {
                 pipe,
                 pipe_w,
+                w_tile: bn_tile,
                 bm,
                 rows: plan.rows,
                 k: plan.weights_per_row,
+                dequant: None,
             })
         };
-        let make_mm_opt = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, _f16_acc: bool| -> Result<MmOp> {
-            make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 64)
+        let make_mm_opt = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, _f16_acc: bool, f16: Option<(&mut Vec<Buf>, &mut Option<(usize, u64)>)>| -> Result<MmOp> {
+            make_mm_bn(pipes, f16, keep, name, x_idx, y_idx, out_f16, 64)
         };
         let make_mm_tiers = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool| -> Result<(SpecTiers, u32, u32)> {
-            let p16 = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 16)?;
+            let p16 = make_mm_bn(pipes, None, keep, name, x_idx, y_idx, out_f16, 16)?;
             let p8 = if cfg!(target_os = "macos") {
-                let op = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 8)?;
+                let op = make_mm_bn(pipes, None, keep, name, x_idx, y_idx, out_f16, 8)?;
                 (op.pipe, op.bm)
             } else {
                 (p16.pipe, p16.bm)
             };
             let p4 = if cfg!(target_os = "macos") {
-                let op = make_mm_bn(pipes, keep, name, x_idx, y_idx, out_f16, 4)?;
+                let op = make_mm_bn(pipes, None, keep, name, x_idx, y_idx, out_f16, 4)?;
                 (op.pipe, op.bm)
             } else {
                 (p16.pipe, p16.bm)
@@ -447,25 +525,51 @@ impl GpuPrefill {
                             4,
                         )
                     };
-                    let p_wide = if wide_bn != 64 {
-                        Some(push_pipe(
+                    // 16-bit copies of the fused tensor: one dequantizing dispatch over the merged
+                    // codes, then the direct path; `p64` stays for short chunks.
+                    let mut f16 = Some((&mut f16_keep, &mut f16_scratch));
+                    let (p_wide, w_tile, dequant) = if f16_copies && matches!(eg.canonical, Canonical::Q4K | Canonical::Q6K) {
+                        let (fk, scratch) = f16.take().context("16-bit copy of the fused gate and up tensors")?;
+                        let bytes = tot_rows as u64 * k as u64 * 2;
+                        let idx = match *scratch {
+                            Some((i, have)) if have >= bytes => i,
+                            _ => {
+                                let buf = gpu.alloc(bytes)?;
+                                fk.push(buf);
+                                let i = fk.len() - 1;
+                                *scratch = Some((i, bytes));
+                                i
+                            }
+                        };
+                        let p_deq = push_pipe(&mut pipes, kernels::qwen4::pipe_q4_dequant_f16(gpu, fmt, &keep[ci], &keep[pi], tab, &fk[idx], &keep[i_dummy])?);
+                        let p = push_pipe(
                             &mut pipes,
-                            pipe_q4_mm_acc(gpu, fmt, true, 1, 64, wide_bn, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
-                        ))
+                            pipe_q4_mm_acc(gpu, kernels::qwen4::Q4_MM_F16, true, 1, 64, 64, false, &fk[idx], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                        );
+                        (Some(p), 64, Some(p_deq))
+                    } else if wide_bn != 64 {
+                        (
+                            Some(push_pipe(
+                                &mut pipes,
+                                pipe_q4_mm_acc(gpu, fmt, true, 1, 64, wide_bn, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                            )),
+                            wide_bn,
+                            None,
+                        )
                     } else {
-                        None
+                        (None, 64, None)
                     };
-                    Some((MmOp { pipe: p64, pipe_w: p_wide, bm: 64, rows: tot_rows, k }, [(p4, bm4), (p8, bm8), (p16, 32)]))
+                    Some((MmOp { pipe: p64, pipe_w: p_wide, w_tile, bm: 64, rows: tot_rows, k, dequant }, [(p4, bm4), (p8, bm8), (p16, 32)]))
                 }
                 _ => None,
             };
 
             let (mm_ffn_gate, mm_ffn_up, fused_fg_tiers) = if let Some((gu_op, gu_tiers)) = fused_gu {
-                (gu_op, MmOp { pipe: 0, pipe_w: None, bm: 64, rows: 0, k: 0 }, Some(gu_tiers))
+                (gu_op, MmOp { pipe: 0, pipe_w: None, w_tile: 64, bm: 64, rows: 0, k: 0, dequant: None }, Some(gu_tiers))
             } else {
                 (
-                    make_mm_opt(&mut pipes, &keep, &g_name, i_x_f16, i_gate, true, false)?,
-                    make_mm_opt(&mut pipes, &keep, &u_name, i_x_f16, i_up, true, false)?,
+                    make_mm_opt(&mut pipes, &keep, &g_name, i_x_f16, i_gate, true, false, Some((&mut f16_keep, &mut f16_scratch)))?,
+                    make_mm_opt(&mut pipes, &keep, &u_name, i_x_f16, i_up, true, false, Some((&mut f16_keep, &mut f16_scratch)))?,
                     None,
                 )
             };
@@ -473,17 +577,17 @@ impl GpuPrefill {
                 &mut pipes,
                 Elem::new(gpu, &keep[i_gate], &keep[i_up], &keep[i_dummy], &keep[i_dummy], &keep[i_mid16])?.pipe,
             );
-            let mm_ffn_down = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ffn_down.weight"), i_mid16, i_y, true, false)?;
+            let mm_ffn_down = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ffn_down.weight"), i_mid16, i_y, true, false, Some((&mut f16_keep, &mut f16_scratch)))?;
 
             match cfg.block_kind(il) {
                 BlockKind::Gdn => {
                     let blk = gdn_no;
                     let b_idx = blk as usize;
                     gdn_no += 1;
-                    let mm_qkv   = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_qkv.weight"), i_x_f16, i_qkv, true, false)?;
-                    let mm_gate  = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_gate.weight"), i_x_f16, i_z, true, false)?;
-                    let mm_beta  = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_beta.weight"), i_x_f16, i_beta, false, false)?;
-                    let mm_alpha = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_alpha.weight"), i_x_f16, i_alpha, false, false)?;
+                    let mm_qkv   = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_qkv.weight"), i_x_f16, i_qkv, true, false, Some((&mut f16_keep, &mut f16_scratch)))?;
+                    let mm_gate  = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_gate.weight"), i_x_f16, i_z, true, false, Some((&mut f16_keep, &mut f16_scratch)))?;
+                    let mm_beta  = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_beta.weight"), i_x_f16, i_beta, false, false, Some((&mut f16_keep, &mut f16_scratch)))?;
+                    let mm_alpha = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_alpha.weight"), i_x_f16, i_alpha, false, false, Some((&mut f16_keep, &mut f16_scratch)))?;
 
                     let dtb = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.ssm_dt.bias"))?)?;
                     let ssa = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.ssm_a"))?)?;
@@ -506,7 +610,7 @@ impl GpuPrefill {
                         &mut pipes,
                         Elem::new(gpu, &keep[i_gdn_out], &keep[i_z], &keep[snw], &keep[i_dummy], &keep[i_mid16])?.pipe,
                     );
-                    let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_out.weight"), i_mid16, i_y, true, false)?;
+                    let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.ssm_out.weight"), i_mid16, i_y, true, false, Some((&mut f16_keep, &mut f16_scratch)))?;
 
                     let mm_qkv_s   = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_qkv.weight"), i_x_f16, qkv_spec_bufs[b_idx], true)?.0;
                     let mm_gate_s  = make_mm_tiers(&mut pipes, &keep, &format!("blk.{il}.attn_gate.weight"), i_x_f16, i_z, true)?.0;
@@ -577,9 +681,9 @@ impl GpuPrefill {
                 BlockKind::Attn => {
                     let (ikv, ivv) = dec.kv_idx[attn_no];
                     attn_no += 1;
-                    let mm_q = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_q.weight"), i_x_f16, i_q_full, false, false)?;
-                    let mm_k = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_k.weight"), i_x_f16, i_k, false, false)?;
-                    let mm_v = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_v.weight"), i_x_f16, i_v, false, false)?;
+                    let mm_q = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_q.weight"), i_x_f16, i_q_full, false, false, Some((&mut f16_keep, &mut f16_scratch)))?;
+                    let mm_k = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_k.weight"), i_x_f16, i_k, false, false, Some((&mut f16_keep, &mut f16_scratch)))?;
+                    let mm_v = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_v.weight"), i_x_f16, i_v, false, false, Some((&mut f16_keep, &mut f16_scratch)))?;
 
                     let qnw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.attn_q_norm.weight"))?)?;
                     let knw = upload_f32(&mut keep, gpu, &dequant_1d(g, &format!("blk.{il}.attn_k_norm.weight"))?)?;
@@ -612,7 +716,7 @@ impl GpuPrefill {
                             attn_pipe(gpu, &keep[i_qg], &keep[i_v], &dec.keep[ikv], &dec.keep[ivv], &keep[i_mid16], &keep[i_frame])?
                         },
                     );
-                    let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_output.weight"), i_mid16, i_y, true, false)?;
+                    let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_output.weight"), i_mid16, i_y, true, false, Some((&mut f16_keep, &mut f16_scratch)))?;
 
                     let (mm_fg_s, mm_fu_s) = if let Some(gu_t) = fused_fg_tiers {
                         (gu_t, [(0usize, 32u32); 3])
@@ -682,6 +786,7 @@ impl GpuPrefill {
             max_spec,
             pipes,
             keep,
+            f16_keep,
             layers,
             i_h,
             i_x_f16,
@@ -818,6 +923,14 @@ impl GpuPrefill {
             let add_mm = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool), mm: &MmOp, bar: bool| {
                 let pc = PcQ4Mm { m: mm.rows, n: n_tok, k: mm.k, split_k: 1, hc: 0 };
                 let (pipe, bn) = mm.tile_for(n_tok);
+                // A multiply that reads a 16-bit copy waits for its dequantizing dispatch whatever the caller asked for.
+                let bar = match mm.copies_for(n_tok) {
+                    Some(pd) => {
+                        add_pf(pd, bytemuck::bytes_of(&pc).to_vec(), (mm.rows * (mm.k / 32) * 4).div_ceil(128), 1, true);
+                        true
+                    }
+                    None => bar,
+                };
                 add_pf(pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(mm.bm), n_tok.div_ceil(bn), bar);
             };
 
@@ -1120,6 +1233,13 @@ impl GpuPrefill {
         let add_mm = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, u32, bool), mm: &MmOp, bar: bool| {
             let pc = PcQ4Mm { m: mm.rows, n: n_tok, k: mm.k, split_k: 1, hc: 0 };
             let (pipe, bn) = mm.tile_for(n_tok);
+            let bar = match mm.copies_for(n_tok) {
+                Some(pd) => {
+                    add_pf(pd, bytemuck::bytes_of(&pc).to_vec(), (mm.rows * (mm.k / 32) * 4).div_ceil(128), 1, 1, true);
+                    true
+                }
+                None => bar,
+            };
             add_pf(pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(mm.bm), n_tok.div_ceil(bn), 1, bar);
         };
 

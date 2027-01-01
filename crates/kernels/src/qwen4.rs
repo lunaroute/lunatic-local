@@ -1936,6 +1936,16 @@ pub fn pipe_q4_mm_acc(
 /// `pipe_q4_mm_acc` with `SWAP_GRID`: dispatch as `(n_tiles, m_tiles, 1)` so every N tile of one
 /// weight block runs consecutively and reuses it from L2 (Wave32 WMMA only; ignored elsewhere).
 #[allow(clippy::too_many_arguments)]
+/// `out_mode` of `qwen4_mm` that dequantizes a tensor's rows into plain 16-bit weights at `y`
+/// (row-major `[rows][k]`, the layout of the F16 weight format); one threadgroup per 64 rows.
+pub const Q4_MM_OUT_DEQ_F16: u32 = 4;
+
+/// Metal only: dequantize `codes` and `params` (a tensor of `rows` by `k` weights) into the
+/// 16-bit buffer `out`, in one dispatch of `rows / 64` threadgroups.
+pub fn pipe_q4_dequant_f16(gpu: &Gpu, fmt: u32, codes: &Buf, params: &Buf, tab: &Buf, out: &Buf, dummy: &Buf) -> Result<Pipe> {
+    pipe_q4_mm_acc(gpu, fmt, true, Q4_MM_OUT_DEQ_F16, 64, 64, false, codes, params, dummy, out, tab, dummy)
+}
+
 pub fn pipe_q4_mm_acc_grid(
     gpu: &Gpu,
     fmt: u32,
