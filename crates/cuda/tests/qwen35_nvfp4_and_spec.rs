@@ -2809,6 +2809,58 @@ fn qwen35_external_mtp_discovery_and_moe_mtp_parity() -> Result<()> {
         assert!(st_s.drafted > 0, "MoE MTP sampled did not draft");
         assert_eq!(plain_s, mtp_s, "MoE MTP sampled parity mismatch");
 
+        mtp.reset()?;
+        let (_, st_chat) = mtp.chat_stream(&prompt, n, Some((&cfg, seed)), &mut |_| true)?;
+        assert!(st_chat.drafted > 0, "unpenalized MoE chat did not draft");
+
+        for (temp, presence_penalty) in [(0.0, 1.5), (0.6, -0.5)] {
+            let penalized = CudaSampleCfg { temp, presence_penalty, ..cfg };
+            let sample = Some((&penalized, seed));
+
+            // Construct the reference from single-step logits. Penalize each distinct
+            // reply ID once, excluding the prompt, independently of the MTP routing.
+            plain.reset()?;
+            let (mut logits, hit) = plain.eval_logits(&prompt)?;
+            assert_eq!(hit, 0);
+            let mut expected = Vec::with_capacity(n);
+            let mut rng = seed;
+            for i in 0..n {
+                for (id, logit) in logits.iter_mut().enumerate() {
+                    if expected.contains(&(id as u32)) {
+                        *logit -= presence_penalty;
+                    }
+                }
+                let tok = cuda::runner::sample_host_logits(&logits, &penalized, &mut rng);
+                expected.push(tok);
+                if i + 1 < n {
+                    logits = plain.step_logits(tok, prompt.len() + i)?.1;
+                }
+            }
+
+            mtp.reset()?;
+            let (chat, stats) = mtp.chat_stream(&prompt, n, sample, &mut |_| true)?;
+            assert_eq!(stats.drafted, 0, "penalized chat used MTP at temp={temp}");
+            assert_eq!(chat, expected, "penalized chat diverged at temp={temp}");
+
+            mtp.reset()?;
+            let (direct, stats) = mtp.generate_stream(&prompt, n, sample, &mut |_| true)?;
+            assert_eq!(stats.drafted, 0, "penalized generation used MTP at temp={temp}");
+            assert_eq!(direct, expected, "penalized generation diverged at temp={temp}");
+
+            // Both engine entry points can bypass the public runner entirely.
+            mtp.reset()?;
+            let CudaEngine::Qwen35Tp1 { runner, n_draft } = &mut mtp else {
+                panic!("expected the inline TP=1 runner");
+            };
+            let mut output = Vec::new();
+            let stats = runner.generate_stream_mtp_sampled(&prompt, n, *n_draft, sample, &mut |tok| {
+                output.push(tok);
+                true
+            })?;
+            assert_eq!(stats.drafted, 0, "penalized runner used MTP at temp={temp}");
+            assert_eq!(output, expected, "penalized runner diverged at temp={temp}");
+        }
+
         // A MoE MTP prompt longer than one chunk (48 > chunk 32) must still leave a restorable
         // interior-chunk prefix anchor so the next turn hits the prefix cache (`save_prefix_ckpt`
         // after the MTP priming loop + `save_generation_prefix` allowed on >= 3 slots).

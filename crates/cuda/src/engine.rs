@@ -7429,7 +7429,7 @@ impl CudaEngine {
                                 Qwen4Cuda::can_stochastic_mtp(sc)
                                     || crate::qwen4::can_gpu_row_sample(is_q4_tp1, 1, sc)
                             }))
-                        || (self.is_qwen35() && sample.is_some()));
+                        || (self.is_qwen35() && sample.is_some_and(|(sc, _)| Qwen35Cuda::can_sample_mtp(sc))));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
                 match self {
                     Self::Qwen4Tp1 { runner, .. } => {
@@ -7457,23 +7457,9 @@ impl CudaEngine {
                         )?;
                         (out, st)
                     }
-                    Self::Qwen35Tp1 { runner, n_draft }
-                        if !greedy && runner.has_mtp && *n_draft > 0 && !runner.has_dflash() =>
-                    {
-                        let mut out = Vec::with_capacity(max_new.min(256));
-                        let st = runner.generate_stream_mtp_sampled(
-                            suffix,
-                            max_new,
-                            *n_draft,
-                            sample,
-                            &mut |t| {
-                                out.push(t);
-                                sink(t)
-                            },
-                        )?;
-                        (out, st)
-                    }
-                    Self::Qwen35Tp1 { runner, n_draft } if !(greedy && runner.has_mtp && *n_draft > 0) => {
+                    // Keep prediction inputs on the plain path. MTP uses the same dispatch
+                    // as direct generation below, including its sampler eligibility checks.
+                    Self::Qwen35Tp1 { runner, .. } if !use_mtp || (!greedy && runner.has_dflash()) => {
                         let mut out = Vec::with_capacity(max_new.min(256));
                         let st = runner.generate_stream_with_burst(
                             suffix,
@@ -7926,7 +7912,6 @@ impl CudaEngine {
                 Ok((out, r0?))
             }
             Self::Qwen35Tp1 { runner, n_draft } => {
-                let has_pp = sample.is_some_and(|(sc, _)| sc.has_presence_penalty());
                 let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                 let mut out = Vec::with_capacity(max_new.min(256));
                 let mut wrapped = |t: u32| -> bool {
@@ -7935,7 +7920,9 @@ impl CudaEngine {
                 };
                 let stats = if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
-                } else if !has_pp && !greedy && runner.has_mtp && *n_draft > 0 && !runner.has_dflash() {
+                } else if runner.has_mtp && *n_draft > 0 && !runner.has_dflash()
+                    && sample.is_some_and(|(sc, _)| Qwen35Cuda::can_sample_mtp(sc))
+                {
                     runner.generate_stream_mtp_sampled(ids, max_new, *n_draft, sample, &mut wrapped)?
                 } else {
                     runner.generate_stream(ids, max_new, sample, &mut wrapped)?
