@@ -57,6 +57,27 @@ fn decision_device_working_set() -> Option<(u64, bool)> {
     None
 }
 
+/// Largest fitting decision context, scanning every distinct workspace-growth cap from the model
+/// max down. The scan is robust to a piecewise workspace estimate (flat vs tiled scratch) where a
+/// monotone binary search could under-select on a tight heap; the 2048 fallback is only an
+/// advertised cap when nothing fits (every later workspace growth is still runtime-guarded and
+/// rejected with a client error before allocation), matching the historical default.
+fn choose_decision_ctx(model_max: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    if fits(model_max) {
+        return model_max;
+    }
+    let step = model::nemotron_decision_gpu::WORKSPACE_GROWTH_QUANTUM;
+    let mut k = model_max / step;
+    while k >= 1 {
+        let ctx = k.saturating_mul(step);
+        if fits(ctx) {
+            return ctx;
+        }
+        k -= 1;
+    }
+    model_max.min(2048)
+}
+
 /// Default `--ctx` for a decision-only model when the caller did not specify one. Returns `None`
 /// for every non-decision path so the historical 2048/32768 defaults stay untouched. The chosen
 /// context is the largest 64-token-multiple that fits the measured working set using the exact
@@ -127,28 +148,7 @@ fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
             .saturating_add(DECISION_FIT_RESERVE_BYTES)
             <= limit
     };
-    let chosen = if fits(model_max) {
-        model_max
-    } else {
-        // Search 64-token tiles for the largest context whose workspace fits.
-        let max_tile = model_max / 64;
-        let (mut lo, mut hi, mut best) = (1usize, max_tile, 0usize);
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let ctx = mid.saturating_mul(64);
-            if fits(ctx) {
-                best = ctx;
-                lo = mid + 1;
-            } else {
-                hi = mid.saturating_sub(1);
-            }
-        }
-        if best > 0 {
-            best
-        } else {
-            model_max.min(2048)
-        }
-    };
+    let chosen = choose_decision_ctx(model_max, fits);
     eprintln!(
         "lunatic-local: decision-only default --ctx {chosen} (model max {model_max}; working set {:.2} GiB, weights {:.2} GiB, {DECISION_FIT_MARGIN_PCT}% margin, reserve {:.2} GiB); pass --ctx to override",
         heap as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -2218,5 +2218,26 @@ mod tests {
         let text = dory2_info("toy", &cfg, 4096, Some(1 << 30), &hf_bf16).unwrap();
         assert!(text.contains("1.00 GiB (HF, BF16)"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod decision_ctx_tests {
+    use super::choose_decision_ctx;
+
+    #[test]
+    fn decision_ctx_scan_handles_tight_nonmonotone_heap() {
+        // 2048 (flat scratch) does not fit, 2560 (tiled scratch) fits, and larger caps do not.
+        let fits = |ctx: usize| match ctx {
+            2560 => true,
+            2048 | 3072 | 3584 | 4096 => false,
+            _ => ctx <= 1024,
+        };
+        assert_eq!(choose_decision_ctx(4096, fits), 2560);
+        // No cap fits: keep the historical 2048 default (capped by a smaller model max).
+        assert_eq!(choose_decision_ctx(4096, |_| false), 2048);
+        assert_eq!(choose_decision_ctx(1536, |_| false), 1536);
+        // A fitting model max is returned exactly even when it is not a 512-token multiple.
+        assert_eq!(choose_decision_ctx(3000, |ctx| ctx == 3000), 3000);
     }
 }

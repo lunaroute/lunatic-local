@@ -2602,7 +2602,17 @@ pub fn evaluate_decisions(
             let suffix_refs: Vec<&[u32]> = suffixes.iter().map(|v| v.as_slice()).collect();
             let (all_logits, n_toks, temp_choice, temp_score, temp_noul) = eng
                 .eval_nemotron_decision_batch(&state_ids, &suffix_refs)
-                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("nemotron decision eval: {e}")))?;
+                .map_err(|e| {
+                    let status = if e
+                        .downcast_ref::<model::nemotron_decision_gpu::WorkspaceFitError>()
+                        .is_some()
+                    {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    mk_err(status, format!("nemotron decision eval: {e}"))
+                })?;
             total_input_tokens = n_toks;
 
             for (qi, &orig_idx) in active_indices.iter().enumerate() {

@@ -139,6 +139,21 @@ pub fn workspace_uses_int8(gpu: &Gpu) -> bool {
     decider_int8(gpu)
 }
 
+/// Typed pre-allocation fit-guard rejection. Kept as its own error so the HTTP decision surface
+/// can return a client error (400) rather than a generic 500 while keeping the actionable detail.
+#[derive(Debug, Clone)]
+pub struct WorkspaceFitError {
+    pub message: String,
+}
+
+impl std::fmt::Display for WorkspaceFitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkspaceFitError {}
+
 /// Exact sum of every GPU buffer [`NdWorkspace::build`] allocates for these caps, including the
 /// 4-byte allocation floor and the optional int8 XMX scratch buffers. The pre-allocation fit guard
 /// uses this bound; `bufs.iter().map(|b| b.size)` must match it at build time.
@@ -891,13 +906,16 @@ impl NemotronDecisionGpu {
                 let limit = heap.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
                 let projected = self.base_gpu_bytes.saturating_add(new_ws_bytes);
                 if projected > limit {
-                    bail!(
-                        "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
+                    let message = format!(
+                        "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; \
+                         projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, \
+                         {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
                         new_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                         projected as f64 / (1024.0 * 1024.0 * 1024.0),
                         limit as f64 / (1024.0 * 1024.0 * 1024.0),
                         self.base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     );
+                    return Err(anyhow::Error::new(WorkspaceFitError { message }));
                 }
             }
             self.ws.release();
