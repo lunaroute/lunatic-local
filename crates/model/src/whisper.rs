@@ -140,32 +140,45 @@ impl WhisperMelFrontend {
     /// Compute Whisper log-mel spectrogram `[n_frames, n_mels]` for `n_frames` (must be even, <= 3000).
     /// Pass `n_frames = 3000` for the classic 30-second window, or a shorter multiple of 128 for dynamic-length encoding.
     pub fn extract_frames(&self, pcm: &[f32], n_frames: usize) -> Vec<f32> {
+        const SILENCE_LOG_MEL: f32 = -10.0; // log10(1e-10)
         let n_frames = n_frames.clamp(128, WHISPER_CHUNK_FRAMES);
         let n_audio = n_frames * WHISPER_HOP_LENGTH;
         let pad = WHISPER_N_FFT / 2; // 200
-        let mut padded = vec![0.0f32; n_audio + 2 * pad];
         let copy_n = pcm.len().min(n_audio);
+        let n_mels = self.n_mels;
+        if copy_n == 0 {
+            return vec![(SILENCE_LOG_MEL + 4.0) * 0.25; n_frames * n_mels];
+        }
+
+        // A window starting after the copied PCM is all zero. If any such
+        // windows fit, the samples reflected at the right edge are also zero:
+        // the copied PCM ends at least one hop plus `pad` before that edge.
+        let live_frames = (pad + copy_n).div_ceil(WHISPER_HOP_LENGTH).min(n_frames);
+        let mut padded = vec![0.0f32; (live_frames - 1) * WHISPER_HOP_LENGTH + WHISPER_N_FFT];
         padded[pad..pad + copy_n].copy_from_slice(&pcm[..copy_n]);
         // Reflect padding (`torch.stft(..., center=True, pad_mode="reflect")`)
         for i in 0..pad {
             padded[pad - 1 - i] = padded[pad + 1 + i];
-            padded[pad + n_audio + i] = padded[pad + n_audio - 2 - i];
+        }
+        let right = pad + n_audio;
+        for i in 0..padded.len().saturating_sub(right) {
+            padded[right + i] = padded[right - 2 - i];
         }
 
-        let n_mels = self.n_mels;
         let mut mel = vec![0.0f32; n_frames * n_mels];
+        let (live_mel, silence) = mel.split_at_mut(live_frames * n_mels);
         let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
-        let chunk = n_frames.div_ceil(n_threads);
+        let chunk = live_frames.div_ceil(n_threads);
         let mut chunk_maxes = vec![f32::NEG_INFINITY; n_threads];
 
         std::thread::scope(|s| {
-            let mut rest = mel.as_mut_slice();
+            let mut rest = &mut *live_mel;
             let mut max_rest = chunk_maxes.as_mut_slice();
             let padded_ref = padded.as_slice();
             for tid in 0..n_threads {
                 let f0 = tid * chunk;
-                if f0 >= n_frames { break; }
-                let cnt = chunk.min(n_frames - f0);
+                if f0 >= live_frames { break; }
+                let cnt = chunk.min(live_frames - f0);
                 let (dst, tail) = rest.split_at_mut(cnt * n_mels);
                 rest = tail;
                 let (m_slot, m_tail) = max_rest.split_at_mut(1);
@@ -256,9 +269,10 @@ impl WhisperMelFrontend {
 
         let gmax = chunk_maxes.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let floor = gmax - 8.0;
-        for v in &mut mel {
+        for v in live_mel {
             *v = (v.max(floor) + 4.0) * 0.25;
         }
+        silence.fill((SILENCE_LOG_MEL.max(floor) + 4.0) * 0.25);
         mel
     }
 
@@ -670,6 +684,27 @@ mod tests {
         let mel = fe.extract_30s(&pcm);
         assert_eq!(mel.len(), WHISPER_CHUNK_FRAMES * 128);
         assert!(mel.iter().all(|v| v.is_finite() && *v >= -1.5 && *v <= 2.0));
+    }
+
+    #[test]
+    fn whisper_mel_implicit_padding_matches_explicit_zeros() {
+        let fe = WhisperMelFrontend::new(80);
+        let frames = 129;
+        let samples = frames * WHISPER_HOP_LENGTH;
+        let mut pcm = vec![0.0; samples + 1];
+        // Surround the last skippable frame boundary, the start of samples
+        // reflected at the right edge, and the truncation boundary.
+        for len in [0, 1, 120, 121, samples - 361, samples - 360, samples - 359,
+                    samples - 201, samples - 200, samples - 121, samples - 120,
+                    samples - 119, samples - 1, samples, samples + 1] {
+            for (i, v) in pcm[..len].iter_mut().enumerate() {
+                *v = (i as f32 * 0.05).sin() * 0.7 + 0.1;
+            }
+            let implicit = fe.extract_frames(&pcm[..len], frames);
+            let explicit = fe.extract_frames(&pcm, frames);
+            assert_eq!(implicit, explicit, "PCM length {len}");
+            pcm[..len].fill(0.0);
+        }
     }
 
     #[test]
