@@ -6833,6 +6833,10 @@ fn qwen4_exact_width_graphs_bit_parity_toy() -> Result<()> {
 fn qwen4_exact_width_graphs_bit_parity_real() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(path) = std::env::var("QWEN4_REAL_GGUF") else { return Ok(()) };
+    // Exact-width graphs are Apple9-only; Apple8 takes the padded graph and has no slot for m.
+    if Gpu::new()?.apple_family() != 9 {
+        return Ok(());
+    }
     let g = Gguf::open(Path::new(&path))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let n_layer = cfg.n_layer() as usize;
