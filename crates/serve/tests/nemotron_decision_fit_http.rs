@@ -1,7 +1,7 @@
 #![cfg(feature = "vulkan")]
 //! Env-gated HTTP test (set `NEMOTRON_DECISION_GGUF` to the real Decision-8B GGUF):
-//! an over-fit `/v1/systemone` request must return a 400 client error before allocating the
-//! workspace, and a subsequent short request must stay byte-identical/usable.
+//! over-fit `/v1/systemone` and `/v1/decisions` requests must return a 400 client error before
+//! allocating the workspace, and subsequent short requests must stay identical/usable.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -80,38 +80,62 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
         }
         let base = "Account Beta has a duplicate $499 card charge. The customer requests a refund. \
                     Service is online. No one else reported the problem.";
-        let body = |state: &str| {
+        let systemone_body = |state: &str| {
             json!({
                 "model": "default",
                 "state": state,
                 "questions": {"duplicate": {"type": "noul", "instructions": "Was there a duplicate charge?"}},
             })
         };
-        let (before_status, before) = tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", body(base))).await??;
-        assert_eq!(before_status, 200, "short request failed: {before}");
+        let decisions_body = |state: &str| {
+            json!({
+                "model": "default",
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": state}]}],
+                "questions": [{"type": "predicate", "name": "duplicate", "instructions": "Was there a duplicate charge?"}],
+            })
+        };
+        let (before_sys, sys_before) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", systemone_body(base))).await??;
+        assert_eq!(before_sys, 200, "short /v1/systemone failed: {sys_before}");
+        let (before_dec, dec_before) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", decisions_body(base))).await??;
+        assert_eq!(before_dec, 200, "short /v1/decisions failed: {dec_before}");
 
         // Calibrate the per-repeat token count so the over-fit body is deterministically ~120K
         // tokens (above the M4-class working-set fit, below the model max).
         let cal_state = format!("{base} ").repeat(17);
-        let (cal_status, cal) = tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", body(&cal_state))).await??;
+        let (cal_status, cal) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", systemone_body(&cal_state))).await??;
         assert_eq!(cal_status, 200, "calibration request failed: {cal}");
-        let n1 = before["usage"]["input_tokens"].as_u64().expect("short usage input_tokens") as f64;
+        let n1 = sys_before["usage"]["input_tokens"].as_u64().expect("short usage input_tokens") as f64;
         let n17 = cal["usage"]["input_tokens"].as_u64().expect("calibration usage input_tokens") as f64;
         let per_rep = ((n17 - n1) / 16.0).max(1.0);
         let reps = (((120_000.0 - n1) / per_rep).ceil() as usize).max(1);
         let long_state = format!("{base} ").repeat(reps);
-        let (rej_status, rej) =
-            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", body(&long_state))).await??;
-        assert_eq!(rej_status, 400, "expected client-error fit rejection, got {rej}");
-        let detail = rej["detail"].as_str().unwrap_or_else(|| {
-            rej["error"]["message"].as_str().unwrap_or("")
-        });
-        assert!(detail.contains("working-set limit"), "unexpected fit detail: {detail}");
 
-        // The old workspace must remain usable and produce identical short-request answers.
-        let (after_status, after) = tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", body(base))).await??;
-        assert_eq!(after_status, 200, "post-rejection short request failed: {after}");
-        assert_eq!(before["answers"], after["answers"], "short request changed after rejected growth");
+        let long_sys = long_state.clone();
+        let (rej_sys, sys_rej) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", systemone_body(&long_sys))).await??;
+        assert_eq!(rej_sys, 400, "expected client-error /v1/systemone fit rejection, got {sys_rej}");
+        let detail = sys_rej["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("working-set limit"), "unexpected /v1/systemone fit detail: {detail}");
+
+        let (rej_dec, dec_rej) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", decisions_body(&long_state))).await??;
+        assert_eq!(rej_dec, 400, "expected client-error /v1/decisions fit rejection, got {dec_rej}");
+        let detail = dec_rej["error"]["message"].as_str().unwrap_or("");
+        assert!(detail.contains("working-set limit"), "unexpected /v1/decisions fit detail: {detail}");
+
+        // The old workspace must remain usable and produce identical short-request answers on
+        // both decision surfaces after the two rejected growth attempts.
+        let (after_sys, sys_after) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", systemone_body(base))).await??;
+        assert_eq!(after_sys, 200, "post-rejection /v1/systemone failed: {sys_after}");
+        assert_eq!(sys_before["answers"], sys_after["answers"], "/v1/systemone changed after rejected growth");
+        let (after_dec, dec_after) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", decisions_body(base))).await??;
+        assert_eq!(after_dec, 200, "post-rejection /v1/decisions failed: {dec_after}");
+        assert_eq!(dec_before["answers"], dec_after["answers"], "/v1/decisions changed after rejected growth");
         srv.abort();
         Ok::<(), anyhow::Error>(())
     })?;

@@ -139,6 +139,16 @@ pub fn workspace_uses_int8(gpu: &Gpu) -> bool {
     decider_int8(gpu)
 }
 
+/// Whether `base_gpu_bytes + workspace_bytes` stays within the conservative 95% working-set
+/// limit. `heap_bytes == 0` means the backend did not report a working set, so no limit is applied.
+pub fn workspace_fits_in_heap(base_gpu_bytes: u64, workspace_bytes: u64, heap_bytes: u64) -> bool {
+    if heap_bytes == 0 {
+        return true;
+    }
+    let limit = heap_bytes.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
+    base_gpu_bytes.saturating_add(workspace_bytes) <= limit
+}
+
 /// Typed pre-allocation fit-guard rejection. Kept as its own error so the HTTP decision surface
 /// can return a client error (400) rather than a generic 500 while keeping the actionable detail.
 #[derive(Debug, Clone)]
@@ -857,6 +867,17 @@ impl NemotronDecisionGpu {
             .allocated
             .load(std::sync::atomic::Ordering::Relaxed)
             .saturating_sub(ws.bytes());
+        let heap = gpu.device_local_heap_bytes();
+        if !workspace_fits_in_heap(base_gpu_bytes, ws.bytes(), heap) {
+            let limit = heap.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
+            bail!(
+                "Nemotron-3.5-Decision initial workspace does not fit: base {:.2} GiB + workspace {:.2} GiB > {:.2} GiB working-set limit ({WORKSPACE_HEAP_MARGIN_PCT}% of {:.2} GiB)",
+                base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                ws.bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                limit as f64 / (1024.0 * 1024.0 * 1024.0),
+                heap as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         Ok(Self {
             cfg: cfg.clone(),
             keep,
@@ -902,21 +923,19 @@ impl NemotronDecisionGpu {
             let new_b = n_ro.next_power_of_two().max(old_b);
             let new_ws_bytes = estimate_workspace_bytes(gpu, &self.cfg, new_n, new_segs, new_b);
             let heap = gpu.device_local_heap_bytes();
-            if heap > 0 {
+            if !workspace_fits_in_heap(self.base_gpu_bytes, new_ws_bytes, heap) {
                 let limit = heap.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
                 let projected = self.base_gpu_bytes.saturating_add(new_ws_bytes);
-                if projected > limit {
-                    let message = format!(
-                        "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; \
-                         projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, \
-                         {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
-                        new_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        projected as f64 / (1024.0 * 1024.0 * 1024.0),
-                        limit as f64 / (1024.0 * 1024.0 * 1024.0),
-                        self.base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    );
-                    return Err(anyhow::Error::new(WorkspaceFitError { message }));
-                }
+                let message = format!(
+                    "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; \
+                     projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, \
+                     {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
+                    new_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    projected as f64 / (1024.0 * 1024.0 * 1024.0),
+                    limit as f64 / (1024.0 * 1024.0 * 1024.0),
+                    self.base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                return Err(anyhow::Error::new(WorkspaceFitError { message }));
             }
             self.ws.release();
             match NdWorkspace::build(
@@ -1067,5 +1086,24 @@ impl NemotronDecisionGpu {
             &weights,
             n_vocab,
         )
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{workspace_fits_in_heap, WORKSPACE_HEAP_MARGIN_PCT};
+
+    #[test]
+    fn workspace_fit_guard_allows_exact_margin_and_rejects_over_limit() {
+        let heap = 100u64 * 1024 * 1024 * 1024;
+        let limit = heap * WORKSPACE_HEAP_MARGIN_PCT / 100;
+        assert!(workspace_fits_in_heap(0, limit, heap));
+        assert!(!workspace_fits_in_heap(0, limit + 1, heap));
+        assert!(workspace_fits_in_heap(limit / 2, limit - limit / 2, heap));
+        assert!(!workspace_fits_in_heap(limit / 2, limit - limit / 2 + 1, heap));
+        // Initial load uses the same predicate: base over the margin must reject before serving.
+        assert!(!workspace_fits_in_heap(limit + 1, 0, heap));
+        // Unknown heap skips the guard rather than rejecting valid loads.
+        assert!(workspace_fits_in_heap(u64::MAX, u64::MAX, 0));
     }
 }
