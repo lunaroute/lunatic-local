@@ -4,15 +4,17 @@
 //! Llama-4 per-position query temperature scaling (`nemotron_decision_ops`), and arbitrary
 //! multi-segment bidirectional FlashAttention-2 (`nemotron_decision_attn`).
 
+use crate::decider_b256;
 use crate::flint::read_weight_scale_scalar;
 use crate::moe_stream::HostEmbTable;
 use crate::nemotron_decision::{yarn_inv_freqs, DecisionSegment, NemotronDecisionConfig};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;
-use kernels::inkling::{pipe_gemm_kq, PcGemm};
+use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
     attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
+    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16,
+    ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
 use kernels::tables_u32;
@@ -127,16 +129,17 @@ fn projection_imports_cover_streams_without_covering_host_tables() {
     }
 }
 
-/// Intel Xe int8 XMX dense-GEMM path (`gemm_kq_xmx` t64 with per-32-block Q8 activations,
-/// `LUNATIC_DECIDER_INT8=0` opts out). The tile is fixed at 64x64 for every batch size and each
-/// output's k-loop is independent of `n_tok`, so Q=1 and Q=N keep the exact batch invariance.
+/// Int8 cooperative-matrix dense-GEMM path (`gemm_kq_xmx` on Xe, `gemm_kq_wmma` on RDNA, with
+/// per-32-block Q8 activations; `LUNATIC_DECIDER_INT8=0` opts out). The tile is fixed at 64x64
+/// for every batch size and each output's k-loop is independent of `n_tok`, so Q=1 and Q=N keep
+/// the exact batch invariance.
 fn decider_int8(gpu: &Gpu) -> bool {
     !cfg!(target_os = "macos")
-        && gpu.coop_mat_i8_xmx
+        && (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
         && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true)
 }
 
-fn int8_xmx_canon(c: Canonical) -> bool {
+fn int8_kq_canon(c: Canonical) -> bool {
     matches!(c, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K | Canonical::Q8 | Canonical::Iq4Xs)
 }
 
@@ -288,6 +291,7 @@ struct NdMmPipe {
     bn: u32,
     swap: bool,
     i8: bool,
+    b256: bool,
 }
 
 struct NdDenseW {
@@ -297,6 +301,7 @@ struct NdDenseW {
     canon: Canonical,
     k: u32,
     rows: u32,
+    b256: bool,
 }
 
 impl NdDenseW {
@@ -307,7 +312,22 @@ impl NdDenseW {
         keep: &mut Vec<Buf>,
         i_dummy: usize,
         name: &str,
+        use_b256: bool,
     ) -> Result<Self> {
+        if use_b256 {
+            if let Some(w) = decider_b256::try_upload(gpu, g, name, keep)? {
+                let i_ws = upload_f32(keep, gpu, &[1.0])?;
+                return Ok(Self {
+                    ci: w.codes,
+                    pi: w.scales,
+                    i_ws,
+                    canon: w.canon,
+                    k: w.k,
+                    rows: w.rows,
+                    b256: true,
+                });
+            }
+        }
         let sc = weights.sc;
         let entry = sc.tensor(name).with_context(|| format!("missing sidecar tensor {name}"))?;
         let ci = keep.len();
@@ -324,7 +344,7 @@ impl NdDenseW {
         let rows = entry.dims.get(1).copied().unwrap_or(1) as u32;
         let scale = read_weight_scale_scalar(g, name)?;
         let i_ws = upload_f32(keep, gpu, &[scale])?;
-        Ok(Self { ci, pi, i_ws, canon: entry.canonical, k, rows })
+        Ok(Self { ci, pi, i_ws, canon: entry.canonical, k, rows, b256: false })
     }
 
     fn pipe(
@@ -338,14 +358,39 @@ impl NdDenseW {
         y_buf: &Buf,
         x_q8: Option<(&Buf, &Buf)>,
     ) -> Result<NdMmPipe> {
+        if self.b256 {
+            let Some((xq8, xsa)) = x_q8 else {
+                bail!("b256 GEMM requires quantized activations");
+            };
+            let p = pipe_gemm_decider_i8_128(
+                gpu,
+                &keep[self.ci],
+                &keep[self.pi],
+                xq8,
+                xsa,
+                y_buf,
+            )?;
+            pipes.push(p);
+            return Ok(NdMmPipe {
+                pi: pipes.len() - 1,
+                bm: 64,
+                bn: 64,
+                swap: false,
+                i8: true,
+                b256: true,
+            });
+        }
         let swap = !cfg!(target_os = "macos")
-            && gpu.coop_mat_i8_xmx
+            && (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
             && std::env::var("LUNATIC_DECIDER_SWAP").map(|v| v != "0").unwrap_or(true);
-        if decider_int8(gpu) && int8_xmx_canon(self.canon) && self.k % 256 == 0 {
+        if decider_int8(gpu) && int8_kq_canon(self.canon) && self.k % 256 == 0 {
             if let Some((xq8, xsa)) = x_q8 {
                 let p = pipe_gemm_kq(gpu, self.canon, &keep[self.ci], &keep[self.pi], xq8, xsa, y_buf)?;
                 pipes.push(p);
-                return Ok(NdMmPipe { pi: pipes.len() - 1, bm: 64, bn: 64, swap, i8: true });
+                // RDNA `gemm_kq_wmma` is faster row-major (its non-swap path keeps the GRP=2 L2
+                // swizzle); Intel XMX `gemm_kq_xmx` wants token-tile-major beyond one tile.
+                let swap_i8 = swap && gpu.coop_mat_i8_xmx;
+                return Ok(NdMmPipe { pi: pipes.len() - 1, bm: 64, bn: 64, swap: swap_i8, i8: true, b256: false });
             }
         }
         let fmt = canonical_mm_fmt(self.canon);
@@ -356,7 +401,7 @@ impl NdDenseW {
         };
         let dummy = &keep[i_dummy];
         // Lock a single consistent (64x64) tile across all batch sizes so Q=1 and Q=N
-        // share identical FP16 accumulation trees (0.000000 JevBench BAT invariance). Intel Xe
+        // share identical FP16 accumulation trees (0.000000 JevBench BAT invariance). Xe / RDNA
         // may dispatch the grid token-tile-major (`SWAP_GRID`), which only reorders workgroups
         // and keeps each output's accumulation tree unchanged.
         let (bm, bn) = (64u32, 64u32);
@@ -365,7 +410,7 @@ impl NdDenseW {
             aux, dummy,
         )?;
         pipes.push(p);
-        Ok(NdMmPipe { pi: pipes.len() - 1, bm, bn, swap, i8: false })
+        Ok(NdMmPipe { pi: pipes.len() - 1, bm, bn, swap, i8: false, b256: false })
     }
 }
 
@@ -391,12 +436,14 @@ enum OpTemplate {
         bar: bool,
         swap: bool,
         i8: bool,
+        b256: bool,
     },
-    /// Per-32-block Q8 activation quantization (`VIT_OP_QUANT_Q8`) for the int8 XMX GEMMs.
+    /// Per-32-block Q8 activation quantization (`VIT_OP_QUANT_Q8`) for the int8 XMX/RDNA GEMMs.
     Quant {
         pi: usize,
         k: u32,
         bar: bool,
+        b256: bool,
     },
     Op {
         pi: usize,
@@ -431,8 +478,7 @@ struct NdWorkspace {
     steps: Vec<OpTemplate>,
     cached_key: Option<(u32, u32, u32, u32)>,
     /// Chained (watchdog-sized) submissions rather than one giant command buffer: a single queue
-    /// submit longer than the Xe job watchdog (~5 s on the power_saving iGPU) resets the device
-    /// (a 1,628-token state takes ~6.4 s, a 2,228-token state ~11.4 s).
+    /// submit longer than the Xe (~5 s) or amdgpu (~2 s) job watchdog resets the device.
     cached_cmd: Option<RecordedChain>,
 }
 
@@ -469,6 +515,7 @@ impl NdWorkspace {
         cap_n: usize,
         cap_segs: usize,
         cap_b: usize,
+        use_b256: bool,
     ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let qd = cfg.q_dim() as usize;
@@ -501,6 +548,13 @@ impl NdWorkspace {
         let i_sa_at = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (qd / 32).max(1) } else { 1 })?;
         let i_q8_ff = alloc_bytes(&mut bufs, gpu, if use_i8 { (cap_n * ff) as u64 } else { 4 })?;
         let i_sa_ff = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (ff / 32).max(1) } else { 1 })?;
+        let use_b = use_i8 && use_b256;
+        let i_q8_xn_b = alloc_bytes(&mut bufs, gpu, if use_b { (cap_n * e) as u64 } else { 4 })?;
+        let i_sa_xn_b = alloc_f32(&mut bufs, gpu, if use_b { cap_n * (e / 128).max(1) } else { 1 })?;
+        let i_q8_at_b = alloc_bytes(&mut bufs, gpu, if use_b { (cap_n * qd) as u64 } else { 4 })?;
+        let i_sa_at_b = alloc_f32(&mut bufs, gpu, if use_b { cap_n * (qd / 128).max(1) } else { 1 })?;
+        let i_q8_ff_b = alloc_bytes(&mut bufs, gpu, if use_b { (cap_n * ff) as u64 } else { 4 })?;
+        let i_sa_ff_b = alloc_f32(&mut bufs, gpu, if use_b { cap_n * (ff / 128).max(1) } else { 1 })?;
 
         let mut pipes = Vec::with_capacity(layers.len() * 20 + 8);
         let mut steps = Vec::with_capacity(layers.len() * 14 + 4);
@@ -534,28 +588,47 @@ impl NdWorkspace {
             });
         }
 
-        let q_xn = use_i8.then(|| (&bufs[i_q8_xn], &bufs[i_sa_xn]));
-        let q_at = use_i8.then(|| (&bufs[i_q8_at], &bufs[i_sa_at]));
-        let q_ff = use_i8.then(|| (&bufs[i_q8_ff], &bufs[i_sa_ff]));
-        let (mut p_q_xn, mut p_q_at, mut p_q_ff) = (0usize, 0usize, 0usize);
+        let q_xn_o = use_i8.then(|| (&bufs[i_q8_xn], &bufs[i_sa_xn]));
+        let q_at_o = use_i8.then(|| (&bufs[i_q8_at], &bufs[i_sa_at]));
+        let q_ff_o = use_i8.then(|| (&bufs[i_q8_ff], &bufs[i_sa_ff]));
+        let q_xn_b = use_b.then(|| (&bufs[i_q8_xn_b], &bufs[i_sa_xn_b]));
+        let q_at_b = use_b.then(|| (&bufs[i_q8_at_b], &bufs[i_sa_at_b]));
+        let q_ff_b = use_b.then(|| (&bufs[i_q8_ff_b], &bufs[i_sa_ff_b]));
+        let (mut p_q_xn_o, mut p_q_at_o, mut p_q_ff_o) = (0usize, 0usize, 0usize);
         if use_i8 {
-            pipes.push(pipe_vit_op(gpu, VIT_OP_QUANT_Q8, &bufs[i_xn], &bufs[i_q8_xn], &bufs[i_sa_xn], d, d, d, d, d)?);
-            p_q_xn = pipes.len() - 1;
-            pipes.push(pipe_vit_op(gpu, VIT_OP_QUANT_Q8, &bufs[i_attn16], &bufs[i_q8_at], &bufs[i_sa_at], d, d, d, d, d)?);
-            p_q_at = pipes.len() - 1;
-            pipes.push(pipe_vit_op(gpu, VIT_OP_QUANT_Q8, &bufs[i_ff16], &bufs[i_q8_ff], &bufs[i_sa_ff], d, d, d, d, d)?);
-            p_q_ff = pipes.len() - 1;
+            let mut mk_old = |pipes: &mut Vec<Pipe>, inp: &Buf, q8: &Buf, sa: &Buf| -> Result<usize> {
+                pipes.push(pipe_vit_op(gpu, VIT_OP_QUANT_Q8, inp, q8, sa, d, d, d, d, d)?);
+                Ok(pipes.len() - 1)
+            };
+            p_q_xn_o = mk_old(&mut pipes, &bufs[i_xn], &bufs[i_q8_xn], &bufs[i_sa_xn])?;
+            p_q_at_o = mk_old(&mut pipes, &bufs[i_attn16], &bufs[i_q8_at], &bufs[i_sa_at])?;
+            p_q_ff_o = mk_old(&mut pipes, &bufs[i_ff16], &bufs[i_q8_ff], &bufs[i_sa_ff])?;
+        }
+        let (mut p_q_xn_b, mut p_q_at_b, mut p_q_ff_b) = (0usize, 0usize, 0usize);
+        if use_b {
+            let mut mk_b = |pipes: &mut Vec<Pipe>, inp: &Buf, q8: &Buf, sa: &Buf| -> Result<usize> {
+                pipes.push(pipe_nd_op(gpu, ND_OP_QUANT_Q8_128, inp, q8, sa, d, d, d, d, d)?);
+                Ok(pipes.len() - 1)
+            };
+            p_q_xn_b = mk_b(&mut pipes, &bufs[i_xn], &bufs[i_q8_xn_b], &bufs[i_sa_xn_b])?;
+            p_q_at_b = mk_b(&mut pipes, &bufs[i_attn16], &bufs[i_q8_at_b], &bufs[i_sa_at_b])?;
+            p_q_ff_b = mk_b(&mut pipes, &bufs[i_ff16], &bufs[i_q8_ff_b], &bufs[i_sa_ff_b])?;
         }
 
         for (il, lyr) in layers.iter().enumerate() {
-            let pq = lyr.w_q.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_q32], q_xn)?;
-            let pk = lyr.w_k.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_k32], q_xn)?;
-            let pv = lyr.w_v.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_v32], q_xn)?;
-            if pq.i8 || pk.i8 || pv.i8 {
-                steps.push(OpTemplate::Quant { pi: p_q_xn, k: cfg.n_embd, bar: true });
+            let pq = lyr.w_q.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_q32], if lyr.w_q.b256 { q_xn_b } else { q_xn_o })?;
+            let pk = lyr.w_k.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_k32], if lyr.w_k.b256 { q_xn_b } else { q_xn_o })?;
+            let pv = lyr.w_v.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_v32], if lyr.w_v.b256 { q_xn_b } else { q_xn_o })?;
+            let need_b = pq.b256 || pk.b256 || pv.b256;
+            let need_o = (pq.i8 && !pq.b256) || (pk.i8 && !pk.b256) || (pv.i8 && !pv.b256);
+            if need_b {
+                steps.push(OpTemplate::Quant { pi: p_q_xn_b, k: cfg.n_embd, bar: true, b256: true });
+            }
+            if need_o {
+                steps.push(OpTemplate::Quant { pi: p_q_xn_o, k: cfg.n_embd, bar: !need_b, b256: false });
             }
             for (r, w, bar) in [(&pq, &lyr.w_q, true), (&pk, &lyr.w_k, false), (&pv, &lyr.w_v, false)] {
-                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: w.rows, k: w.k, bar, swap: r.swap, i8: r.i8 });
+                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: w.rows, k: w.k, bar, swap: r.swap, i8: r.i8, b256: r.b256 });
             }
 
             {
@@ -608,11 +681,13 @@ impl NdWorkspace {
             }
 
             {
-                let r = lyr.w_o.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_attn16], &bufs[i_sub], q_at)?;
-                if r.i8 {
-                    steps.push(OpTemplate::Quant { pi: p_q_at, k: cfg.q_dim(), bar: true });
+                let r = lyr.w_o.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_attn16], &bufs[i_sub], if lyr.w_o.b256 { q_at_b } else { q_at_o })?;
+                if r.b256 {
+                    steps.push(OpTemplate::Quant { pi: p_q_at_b, k: cfg.q_dim(), bar: true, b256: true });
+                } else if r.i8 {
+                    steps.push(OpTemplate::Quant { pi: p_q_at_o, k: cfg.q_dim(), bar: true, b256: false });
                 }
-                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_o.rows, k: lyr.w_o.k, bar: true, swap: r.swap, i8: r.i8 });
+                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_o.rows, k: lyr.w_o.k, bar: true, swap: r.swap, i8: r.i8, b256: r.b256 });
             }
 
             {
@@ -639,13 +714,18 @@ impl NdWorkspace {
             }
 
             {
-                let pg = lyr.w_gate.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_ff0], q_xn)?;
-                let pu = lyr.w_up.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_ff1], q_xn)?;
-                if pg.i8 || pu.i8 {
-                    steps.push(OpTemplate::Quant { pi: p_q_xn, k: cfg.n_embd, bar: true });
+                let pg = lyr.w_gate.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_ff0], if lyr.w_gate.b256 { q_xn_b } else { q_xn_o })?;
+                let pu = lyr.w_up.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_xn], &bufs[i_ff1], if lyr.w_up.b256 { q_xn_b } else { q_xn_o })?;
+                let need_b = pg.b256 || pu.b256;
+                let need_o = (pg.i8 && !pg.b256) || (pu.i8 && !pu.b256);
+                if need_b {
+                    steps.push(OpTemplate::Quant { pi: p_q_xn_b, k: cfg.n_embd, bar: true, b256: true });
                 }
-                steps.push(OpTemplate::Mm { pi: pg.pi, bm: pg.bm, bn: pg.bn, m: lyr.w_gate.rows, k: lyr.w_gate.k, bar: true, swap: pg.swap, i8: pg.i8 });
-                steps.push(OpTemplate::Mm { pi: pu.pi, bm: pu.bm, bn: pu.bn, m: lyr.w_up.rows, k: lyr.w_up.k, bar: false, swap: pu.swap, i8: pu.i8 });
+                if need_o {
+                    steps.push(OpTemplate::Quant { pi: p_q_xn_o, k: cfg.n_embd, bar: !need_b, b256: false });
+                }
+                steps.push(OpTemplate::Mm { pi: pg.pi, bm: pg.bm, bn: pg.bn, m: lyr.w_gate.rows, k: lyr.w_gate.k, bar: true, swap: pg.swap, i8: pg.i8, b256: pg.b256 });
+                steps.push(OpTemplate::Mm { pi: pu.pi, bm: pu.bm, bn: pu.bn, m: lyr.w_up.rows, k: lyr.w_up.k, bar: false, swap: pu.swap, i8: pu.i8, b256: pu.b256 });
             }
 
             {
@@ -672,11 +752,13 @@ impl NdWorkspace {
             }
 
             {
-                let r = lyr.w_down.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_ff16], &bufs[i_sub], q_ff)?;
-                if r.i8 {
-                    steps.push(OpTemplate::Quant { pi: p_q_ff, k: cfg.n_ff, bar: true });
+                let r = lyr.w_down.pipe(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs[i_ff16], &bufs[i_sub], if lyr.w_down.b256 { q_ff_b } else { q_ff_o })?;
+                if r.b256 {
+                    steps.push(OpTemplate::Quant { pi: p_q_ff_b, k: cfg.n_ff, bar: true, b256: true });
+                } else if r.i8 {
+                    steps.push(OpTemplate::Quant { pi: p_q_ff_o, k: cfg.n_ff, bar: true, b256: false });
                 }
-                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_down.rows, k: lyr.w_down.k, bar: true, swap: r.swap, i8: r.i8 });
+                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_down.rows, k: lyr.w_down.k, bar: true, swap: r.swap, i8: r.i8, b256: r.b256 });
             }
 
             let next_norm = if il + 1 < layers.len() {
@@ -766,11 +848,11 @@ impl NdWorkspace {
 
             for st in &self.steps {
                 match st {
-                    OpTemplate::Mm { pi, bm, bn, m, k, bar, swap, i8 } => {
+                    OpTemplate::Mm { pi, bm, bn, m, k, bar, swap, i8, b256 } => {
                         if *i8 {
                             let pc = PcGemm {
                                 n_rows: *m,
-                                n_blocks: *k / 256,
+                                n_blocks: if *b256 { *k / 128 } else { *k / 256 },
                                 n_tok,
                                 pad: u32::from(*swap),
                             };
@@ -788,9 +870,24 @@ impl NdWorkspace {
                         let (gx, gy) = if *swap { (n_tok.div_ceil(*bn), m.div_ceil(*bm)) } else { (m.div_ceil(*bm), n_tok.div_ceil(*bn)) };
                         meta.push((*pi, gx, gy, 1u32, *bar));
                     }
-                    OpTemplate::Quant { pi, k, bar } => {
-                        pushes.push(q4_op_push(VIT_OP_QUANT_Q8, *k, 0, 0, 0, 0, 0.0, 0.0));
-                        meta.push((*pi, 1u32, n_tok, 1u32, *bar));
+                    OpTemplate::Quant { pi, k, bar, b256 } => {
+                        if *b256 {
+                            let gx = (u64::from(n_tok) * u64::from(*k / 128) * 2).div_ceil(256) as u32;
+                            pushes.push(nd_op_push(
+                                ND_OP_QUANT_Q8_128,
+                                *k,
+                                n_tok,
+                                0,
+                                0,
+                                0,
+                                0.0,
+                                0.0,
+                            ));
+                            meta.push((*pi, gx, 1u32, 1u32, *bar));
+                        } else {
+                            pushes.push(q4_op_push(VIT_OP_QUANT_Q8, *k, 0, 0, 0, 0, 0.0, 0.0));
+                            meta.push((*pi, 1u32, n_tok, 1u32, *bar));
+                        }
                     }
                     OpTemplate::Op {
                         pi,
@@ -825,7 +922,14 @@ impl NdWorkspace {
                 .zip(pushes.iter())
                 .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
                 .collect();
-            self.cached_cmd = Some(gpu.record_chain(&items, 32)?);
+            // Split into watchdog-sized submissions on Linux so one compute submission stays
+            // under amdgpu's 2 s ring timeout and Intel Xe's 5 s job timeout.
+            let batch = if cfg!(target_os = "macos") {
+                items.len().max(1)
+            } else {
+                (32 * 1024 / n_tok.max(1) as usize).clamp(16, 32)
+            };
+            self.cached_cmd = Some(gpu.record_chain(&items, batch)?);
             self.cached_key = Some(key);
         }
 
@@ -852,12 +956,14 @@ pub struct NemotronDecisionGpu {
     /// imported sidecar windows; `gpu.allocated` is cumulative and never decremented on drop).
     base_gpu_bytes: u64,
     ws: NdWorkspace,
+    use_b256: bool,
 }
 
 pub use crate::nemotron_decision::read_decision_output_rows;
 
 impl NemotronDecisionGpu {
     pub fn new(g: &Gguf, cfg: &NemotronDecisionConfig, sc: &Sidecar, gpu: &Gpu) -> Result<Self> {
+        let use_b256 = decider_int8(gpu) && decider_b256::enabled(gpu, g);
         let mut keep = Vec::with_capacity(cfg.n_layer as usize * 16 + 16);
         let i_dummy = alloc_bytes(&mut keep, gpu, 64)?;
         let tab_u32 = tables_u32();
@@ -894,13 +1000,13 @@ impl NemotronDecisionGpu {
             layers.push(NdLayerW {
                 i_attn_norm,
                 i_ffn_norm,
-                w_q: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_q.weight"))?,
-                w_k: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_k.weight"))?,
-                w_v: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_v.weight"))?,
-                w_o: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_output.weight"))?,
-                w_gate: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_gate.weight"))?,
-                w_up: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_up.weight"))?,
-                w_down: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_down.weight"))?,
+                w_q: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_q.weight"), use_b256)?,
+                w_k: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_k.weight"), use_b256)?,
+                w_v: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_v.weight"), use_b256)?,
+                w_o: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_output.weight"), use_b256)?,
+                w_gate: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_gate.weight"), use_b256)?,
+                w_up: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_up.weight"), use_b256)?,
+                w_down: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_down.weight"), use_b256)?,
             });
         }
 
@@ -920,6 +1026,7 @@ impl NemotronDecisionGpu {
             cap_n,
             cap_segs,
             cap_b,
+            use_b256,
         )?;
 
         let base_gpu_bytes = gpu
@@ -952,6 +1059,7 @@ impl NemotronDecisionGpu {
             emb_scale,
             base_gpu_bytes,
             ws,
+            use_b256,
         })
     }
 
@@ -1010,6 +1118,7 @@ impl NemotronDecisionGpu {
                 new_n,
                 new_segs,
                 new_b,
+                self.use_b256,
             ) {
                 Ok(ws) => self.ws = ws,
                 Err(err) => {
@@ -1026,6 +1135,7 @@ impl NemotronDecisionGpu {
                         old_n,
                         old_segs,
                         old_b,
+                        self.use_b256,
                     ) {
                         Ok(old_ws) => self.ws = old_ws,
                         Err(restore_err) => {

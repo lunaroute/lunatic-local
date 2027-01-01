@@ -80,6 +80,10 @@ vs `1.92`). Real 8B GPU-vs-CPU parity on Arc (`NEMOTRON_DECISION_GGUF=<gguf> car
 --features vulkan -p model --test nemotron_decision nemotron_decision_real_8b_gpu_vs_cpu_parity -- --ignored`):
 `cos=1.000000 mad=0.029469` with `LUNATIC_DECIDER_INT8=0` (`cos=0.999999 mad=0.074` with the default int8 XMX dense GEMM). The Perplexity `pplx-decider-v4` models on the same Vulkan stack are
 covered in [`recipes/pplx-decider/pplx-decider-arc-b390.md`](../pplx-decider/pplx-decider-arc-b390.md).
+**AMD Strix Point (Radeon 890M RADV)** runs the same GGUF and HF NVFP4 checkpoints with `qwen4_mm`
+`SWAP_GRID` and int8 `gemm_kq_wmma` (row-major) plus token-scaled `record_chain` submissions so
+amdgpu's 2 s ring timeout no longer wedges >256-token requests — see
+[`recipes/pplx-decider/pplx-decider-rdna35.md`](../pplx-decider/pplx-decider-rdna35.md).
 
 ## Nemotron-3.5-Lightning-30B-A3B (IQ4_XS, inline MTP)
 

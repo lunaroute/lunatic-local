@@ -2298,7 +2298,10 @@ impl Engine {
                 #[cfg(feature = "vulkan")]
                 {
                 let gpu = vk::Gpu::new()?;
-                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
+                let locate = resolve_locate_slot(model)?;
+                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new_with_b256(
+                    &g, &cfg, &sc, &gpu, ctx as usize, locate.is_none(),
+                )?;
                 let resolved_mmproj = if no_mmproj {
                     None
                 } else if let Some(p) = mmproj_path {
@@ -2332,7 +2335,6 @@ impl Engine {
                 } else {
                     None
                 };
-                let locate = resolve_locate_slot(model)?;
                 let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                 let max_model_len = (ctx as usize).min(cfg.qwen35.ctx_len as usize) as u32;
                 return Ok(Self {
@@ -3962,8 +3964,10 @@ impl Engine {
                 let mut cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
                 let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
                     resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
-                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
                 let locate = resolve_locate_slot(model)?;
+                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new_with_b256(
+                    &g, &cfg, &sc, &gpu, ctx as usize, locate.is_none(),
+                )?;
                 (
                     ModelGraph::PplxDecider {
                         engine: Box::new(pd_gpu),

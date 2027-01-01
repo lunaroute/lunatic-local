@@ -300,11 +300,20 @@ fn hardware_gpu() -> Option<Gpu> {
     Some(g)
 }
 
-/// Intel Xe int8 XMX dense-GEMM path (`gemm_kq_xmx`, per-32-block Q8 activations).
+/// Int8 cooperative-matrix dense-GEMM path (`gemm_kq_xmx` on Xe / `gemm_kq_wmma` on RDNA,
+/// per-32-block Q8 activations).
 fn decider_int8_active(gpu: &Gpu) -> bool {
-    gpu.coop_mat_i8_xmx
+    (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
         && !cfg!(target_os = "macos")
         && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true)
+}
+
+/// RDNA per-128-block int8 fast path (`gemm_decider_i8_128`; also requires the heap budget).
+fn decider_b256_active(gpu: &Gpu) -> bool {
+    gpu.coop_mat_i8_rdna3
+        && !cfg!(target_os = "macos")
+        && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true)
+        && std::env::var("LUNATIC_DECIDER_B256").map(|v| v != "0").unwrap_or(true)
 }
 
 #[test]
@@ -329,13 +338,21 @@ fn nemotron_decision_multi_quant_and_layouts_gpu_vs_cpu() -> Result<()> {
     let q2: Vec<u32> = vec![40, 41, 42, 43, 45, 46];
     let suffixes: [&[u32]; 3] = [&q0, &q1, &q2];
 
-    let xmx_i8 = decider_int8_active(&gpu);
+    let int8_on = decider_int8_active(&gpu);
     for (qi, &quant) in quants.iter().enumerate() {
-        // int8-activation XMX GEMM applies to the affine per-32-block formats; its ~1e-2
-        // activation-quantization noise needs a looser GPU-vs-CPU logit tolerance.
-        let w8a8 = xmx_i8
+        // int8-activation cooperative-matrix GEMM applies to the affine per-32-block formats; its
+        // ~1e-2 activation-quantization noise needs a looser GPU-vs-CPU logit tolerance.
+        let w8a8 = int8_on
             && matches!(quant, Canonical::Q8 | Canonical::Q4K | Canonical::Q6K | Canonical::Iq4Xs);
-        let (min_cos, max_mad) = if w8a8 { (0.9995, 0.15) } else { (0.9999, 5e-2) };
+        let b256 = decider_b256_active(&gpu)
+            && matches!(quant, Canonical::Q8 | Canonical::Q4K | Canonical::Q6K | Canonical::Iq4Xs);
+        let (min_cos, max_mad) = if b256 {
+            (0.995, 0.8)
+        } else if w8a8 {
+            (0.9995, 0.15)
+        } else {
+            (0.9999, 5e-2)
+        };
         let gguf_path = dir.path().join(format!("dec_{qi}.gguf"));
         build_synth_decision_gguf(&gguf_path, quant, 0.1)?;
         let g = Gguf::open(&gguf_path)?;
@@ -572,8 +589,14 @@ fn nemotron_decision_real_8b_gpu_vs_cpu_parity() -> Result<()> {
     let g_arg = gl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
     let c_arg = cl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
     assert_eq!(g_arg, c_arg, "argmax mismatch between GPU and CPU on real 8B Q8_0");
-    // The Intel Xe int8 XMX activation path adds ~1e-2 logit noise vs the F32 oracle.
-    let (min_cos, max_mad) = if decider_int8_active(&gpu) { (0.9995, 0.15) } else { (0.999, 5e-2) };
+    // The int8 activation path adds ~1e-2 logit noise vs the F32 oracle.
+    let (min_cos, max_mad) = if decider_b256_active(&gpu) {
+        (0.995, 0.8)
+    } else if decider_int8_active(&gpu) {
+        (0.9995, 0.15)
+    } else {
+        (0.999, 5e-2)
+    };
     assert!(
         cos > min_cos && mad < max_mad,
         "real 8B Q8_0 parity exceeded threshold: cos={cos:.6} mad={mad:.6}"

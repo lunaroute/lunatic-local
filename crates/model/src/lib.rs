@@ -59,6 +59,7 @@ pub mod nemotron_asr;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_asr_gpu;
 pub mod nemotron_decision;
+pub(crate) mod decider_b256;
 pub mod nemotron_decision_hf;
 pub mod pplx_decider;
 #[cfg(feature = "vulkan")]

@@ -1906,7 +1906,7 @@ fn pplx_decider_hf_gdn_vhead_perm_custom_codes_and_mmproj_invalidation() -> Resu
 
 #[cfg(feature = "vulkan")]
 #[test]
-fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()> {
+fn pplx_decider_gpu_int8_gemm_matches_cpu_and_order_invariance() -> Result<()> {
     use model::pplx_decider_gpu::PplxDeciderGpu;
     use sidecar::Sidecar;
 
@@ -1928,7 +1928,7 @@ fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()>
     let mut eng = PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, 512)?;
 
     // Context + two separate-question sequences long enough that the packed batch has n_tok >= 64
-    // (the threshold at which the Intel Xe int8 XMX GEMM path takes over).
+    // (the threshold at which the int8 cooperative-matrix GEMM path takes over).
     let ctx: Vec<u32> = (0..30).map(|i| (i % 20) as u32 + 1).collect();
     let s0: Vec<u32> = (0..25).map(|i| (i % 17) as u32 + 21).collect();
     let s1: Vec<u32> = (0..21).map(|i| (i % 13) as u32 + 5).collect();
@@ -1948,11 +1948,11 @@ fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()>
     let cpu_out = cpu.eval_readouts(&g, &packed, &batch, &readout)?;
     let gpu_out = eng.eval_readouts(&gpu, &packed, &batch, &readout)?;
 
-    let int8_on = gpu.coop_mat_i8_xmx
+    let int8_on = (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
         && !cfg!(target_os = "macos")
         && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true);
     if int8_on {
-        assert!(eng.xe_int8_active(), "int8 XMX path should be active on Xe with Q8_0 weights");
+        assert!(eng.int8_gemm_active(), "int8 cooperative-matrix path should be active with Q8_0 weights");
     }
     let mut max_err = 0.0f32;
     for qi in 0..2 {
@@ -1960,7 +1960,7 @@ fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()>
             max_err = max_err.max((cpu_out[qi][c] - gpu_out[qi][c]).abs());
         }
     }
-    eprintln!("pplx int8_xmx_active={} gpu-vs-cpu max_err={max_err:.5}", eng.xe_int8_active());
+    eprintln!("pplx int8_gemm_active={} gpu-vs-cpu max_err={max_err:.5}", eng.int8_gemm_active());
     // Per-32-block int8 activations add ~1e-2 logit noise vs the F32 CPU oracle.
     assert!(max_err < 5e-2, "GPU vs CPU max_err={max_err}");
 

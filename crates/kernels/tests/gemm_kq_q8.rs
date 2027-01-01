@@ -655,9 +655,10 @@ fn dense_prefill_q4k_int8_vs_f16_bench() {
     }
 }
 
-/// Decision-engine dense GEMM A/B on Intel Xe: F16 `qwen4_mm` tiles with SWAP_GRID vs int8 XMX
-/// `gemm_kq_xmx` (t64 / t128, swap) at the real pplx-decider-flash (Q8_0 weights, Qwen3.5-4B
-/// backbone) and Nemotron-3.5-Decision-8B (Q4_K) shapes and prompt lengths.
+/// Decision-engine dense GEMM A/B on Intel Xe (`gemm_kq_xmx`, t64 / t128, token-tile-major grid)
+/// and AMD RDNA 3/3.5 (`gemm_kq_wmma`, row-major): F16 `qwen4_mm` tiles with SWAP_GRID vs the int8
+/// cooperative-matrix GEMM at the real pplx-decider-flash (Q8_0 weights, Qwen3.5-4B backbone) and
+/// Nemotron-3.5-Decision-8B (Q4_K) shapes and prompt lengths.
 #[test]
 #[ignore]
 fn decider_dense_gemm_bench() {
@@ -665,8 +666,8 @@ fn decider_dense_gemm_bench() {
     use kernels::qwen4::{pipe_q4_mm_acc_grid, PcQ4Mm, Q4_MM_Q4K, Q4_MM_Q8};
     use std::time::Instant;
     let Ok(gpu) = Gpu::new() else { return };
-    if !gpu.coop_mat_i8_xmx {
-        eprintln!("skipping: no Intel XMX int8 cooperative matrix");
+    if !(gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3) {
+        eprintln!("skipping: no int8 cooperative matrix (Intel XMX / AMD RDNA WMMA)");
         return;
     }
     let iters = 5u32;
@@ -714,7 +715,11 @@ fn decider_dense_gemm_bench() {
         gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
         let canon = if q8 { quant::Canonical::Q8 } else { quant::Canonical::Q4K };
         let pi64 = pipe_gemm_kq(&gpu, canon, &bc, &bp, &ba, &bs, &by).unwrap();
-        let pi128 = pipe_gemm_kq_xmx_t128(&gpu, canon, &bc, &bp, &ba, &bs, &by).unwrap().unwrap();
+        let pi128 = if gpu.coop_mat_i8_xmx {
+            pipe_gemm_kq_xmx_t128(&gpu, canon, &bc, &bp, &ba, &bs, &by).unwrap()
+        } else {
+            None
+        };
         let mut time = |p: &vk::Pipe, swap: bool, kind: u8, bm: u32, bn: u32, tile: u32| -> f64 {
             let nr = (m as u32).div_ceil(bm);
             let nt = (n as u32).div_ceil(bn);
@@ -734,23 +739,34 @@ fn decider_dense_gemm_bench() {
         };
         let pf = |bm: u32, bn: u32| pipe_q4_mm_acc_grid(&gpu, fmt, true, 0, bm, bn, false, true, &bc, &bp, &bx16, &by, &dummy, &dummy).unwrap();
         let p64 = pf(64, 64); let p64x128 = pf(64, 128); let p128 = pf(128, 128);
+        // Intel XMX `gemm_kq_xmx` uses token-tile-major (`swap`); RDNA `gemm_kq_wmma` is faster
+        // row-major (its non-swap path keeps the GRP=2 L2 swizzle).
+        let i8_swap = gpu.coop_mat_i8_xmx;
         let f64a = time(&p64, true, 0, 64, 64, 0);
         let f128a = time(&p64x128, true, 0, 64, 128, 0);
         let f256a = time(&p128, true, 0, 128, 128, 0);
-        let i64a = time(&pi64, true, 1, 64, 64, 64);
-        let i128a = time(&pi128, true, 1, 64, 64, 128);
+        let i64a = time(&pi64, i8_swap, 1, 64, 64, 64);
+        let i128a = pi128.as_ref().map(|p| time(p, i8_swap, 1, 64, 64, 128));
         let f64b = time(&p64, true, 0, 64, 64, 0);
         let f128b = time(&p64x128, true, 0, 64, 128, 0);
         let f256b = time(&p128, true, 0, 128, 128, 0);
-        let i64b = time(&pi64, true, 1, 64, 64, 64);
-        let i128b = time(&pi128, true, 1, 64, 64, 128);
+        let i64b = time(&pi64, i8_swap, 1, 64, 64, 64);
+        let i128b = pi128.as_ref().map(|p| time(p, i8_swap, 1, 64, 64, 128));
         let f64 = (f64a + f64b) / 2.0; let f128 = (f128a + f128b) / 2.0; let f256 = (f256a + f256b) / 2.0;
-        let i64 = (i64a + i64b) / 2.0; let i128 = (i128a + i128b) / 2.0;
+        let i64 = (i64a + i64b) / 2.0;
         let flops = 2.0 * m as f64 * k as f64 * n as f64;
-        eprintln!(
-            "{label:18} {m:5}x{k:5}x{n:3}: F16 64x64 {:.2}ms ({:.1}TF/s) | 64x128 {:.2}ms | 128x128 {:.2}ms | i8-t64 {:.2}ms ({:.2}x64) | i8-t128 {:.2}ms ({:.2}x64, {:.2}x128x128)",
-            f64 * 1e3, flops / f64 / 1e12, f128 * 1e3, f256 * 1e3,
-            i64 * 1e3, f64 / i64, i128 * 1e3, f64 / i128, f256 / i128
-        );
+        if let (Some(a), Some(b)) = (i128a, i128b) {
+            let i128 = (a + b) / 2.0;
+            eprintln!(
+                "{label:18} {m:5}x{k:5}x{n:3}: F16 64x64 {:.2}ms ({:.1}TF/s) | 64x128 {:.2}ms | 128x128 {:.2}ms | i8-t64 {:.2}ms ({:.2}x64) | i8-t128 {:.2}ms ({:.2}x64, {:.2}x128x128)",
+                f64 * 1e3, flops / f64 / 1e12, f128 * 1e3, f256 * 1e3,
+                i64 * 1e3, f64 / i64, i128 * 1e3, f64 / i128, f256 / i128
+            );
+        } else {
+            eprintln!(
+                "{label:18} {m:5}x{k:5}x{n:3}: F16 64x64 {:.2}ms ({:.1}TF/s) | 64x128 {:.2}ms | 128x128 {:.2}ms | i8-t64 {:.2}ms ({:.2}x64) | i8-t128 n/a",
+                f64 * 1e3, flops / f64 / 1e12, f128 * 1e3, f256 * 1e3, i64 * 1e3, f64 / i64
+            );
+        }
     }
 }
