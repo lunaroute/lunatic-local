@@ -4,7 +4,7 @@ Ready-to-adapt `lunatic-local proxy` configurations. Paths in a config resolve f
 
 ## Dedicated decision-only models (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
 
-You can include pure decision-only models alongside chat and audio models in any proxy YAML — either a `pplx-decider-v4` GGUF (with optional sibling/`--mmproj` vision projector), a `pplx-decider-v4` HF safetensors directory (`args: ["--quant", "q8_0"]`), or a `Nemotron-3.5-Decision-8B` GGUF:
+You can include pure decision-only models alongside chat and audio models in any proxy YAML — either a `pplx-decider-v4` GGUF (with optional sibling/`--mmproj` vision projector), a `pplx-decider-v4` HF safetensors directory (`args: ["--quant", "q8_0"]`), or a `Nemotron-3.5-Decision-8B` GGUF or HF safetensors directory (`BF16` or `NVFP4`):
 
 ```yaml
 models:
@@ -17,6 +17,8 @@ groups:
     models: [decider]
     startup: lazy
 ```
+
+On high-memory CUDA hosts like NVIDIA DGX Spark (`GB10`, 128 GiB UMA), both HF directories (`pplx-decider-flash-v1.3 --quant q8_0` at ~10 GiB and `nemotron-3.5-decision-8b-nvfp4` at ~14.9 GiB with Blackwell `MXFP8`) fit unpooled and stay co-resident with zero eviction latency (verified live on GB10: `pplx-flash` `40.7 ms` warm / `62.4 ms` 2-request JSON-array batch / `176.2 ms` warm 1280×720 JPEG, `nemotron-decision` `85.6 ms` warm, or put both in an `exclusive_pool` for ~0.46 s drain + 4–5.5 s switch).
 
 The proxy advertises `surfaces: ["decisions", "systemone"]` (and `vision: true` when a projector or HF `vision_config` is present) even before first load, rejects chat/generation calls pre-load with HTTP 400, and routes both `/v1/decisions` and `/v1/systemone` (including JSON-array batches `[req1, req2, ...]`).
 

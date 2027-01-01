@@ -81,6 +81,12 @@ Calibration parity on the AGENTS.md ticket (`SUP-9042`) & PR check (`bf16` refer
 - `urgency` score: `1.98212` -> **`1.98155`** -> `1.97969`
 - `/v1/decisions` `can_merge` / `merge`: `0.99888 / 0.99935` -> **`0.99873 / 0.99933`** -> `0.99838 / 0.99945`
 
+Proxy mode (`lunatic-local proxy`) on GB10: `pplx-decider-flash-v1.3` (`q8_0`) and
+`nemotron-3.5-decision-8b-nvfp4` fit unpooled side by side (~25 GiB combined) with zero
+eviction (`40.7 ms` warm `pplx-flash`, `62.4 ms` 2-request JSON-array `/v1/systemone` batch,
+`176.2 ms` warm 1280×720 JPEG, `85.6 ms` warm `nemotron-decision`), or switch via an
+`exclusive_pool` in `0.46 s` drain + `3.9–5.5 s` load.
+
 ## Verification
 
 ```bash
