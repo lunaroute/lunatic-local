@@ -4549,7 +4549,7 @@ impl Engine {
             return ModelDialect::NemotronH;
         }
         #[cfg(feature = "cuda")]
-        if matches!(self.backend, Backend::Cuda { graph: CudaGraph::NemotronH { .. } }) {
+        if matches!(self.backend, Backend::Cuda { graph: CudaGraph::NemotronH { .. }, .. }) {
             return ModelDialect::NemotronH;
         }
         if self.is_nemotron_decision() {
