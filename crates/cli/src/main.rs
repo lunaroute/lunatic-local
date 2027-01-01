@@ -149,6 +149,9 @@ fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
             kv_dim,
             n_ff,
             use_i8,
+            // The 16-bit weight scratch is enabled per device at load; counting it on every
+            // Metal host keeps the fit verdict on the safe side.
+            cfg!(target_os = "macos"),
         );
         weights_bytes
             .saturating_add(workspace)
