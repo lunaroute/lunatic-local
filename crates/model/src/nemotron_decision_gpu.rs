@@ -17,9 +17,8 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16,
-    ND_OP_SWIGLU_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_with, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
+    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
 use kernels::tables_u32;
@@ -216,7 +215,6 @@ fn suffix_kv_extra_bytes(cfg: &NemotronDecisionConfig, cap_n: usize, kv_rows: us
         .saturating_sub(base_full.saturating_add(base_tile))
         .saturating_mul(2)
 }
-
 /// Whether the Vulkan backend will add its int8 XMX workspace scratch buffers on this device.
 pub fn workspace_uses_int8(gpu: &Gpu) -> bool {
     decider_int8(gpu)
@@ -274,6 +272,7 @@ pub fn estimate_workspace_bytes_for_dims(
     kv_dim: usize,
     n_ff: usize,
     use_i8: bool,
+    f16_copies: bool,
 ) -> u64 {
     let n = |x: usize, y: usize| x.saturating_mul(y);
     let tile_n = workspace_tile_tokens(cap_n);
@@ -308,6 +307,9 @@ pub fn estimate_workspace_bytes_for_dims(
         total = total.saturating_add(4 * 3); // i_q8_xn/i_q8_at/i_q8_ff
         total = total.saturating_add(ws_f32_bytes(1) * 3); // i_sa_*
     }
+    if f16_copies && cap_n >= DECISION_F16_MIN_TOKENS as usize {
+        total = total.saturating_add((n(n_ff.max(q_dim), n_embd) * 2) as u64); // i_f16
+    }
     total
 }
 
@@ -330,6 +332,7 @@ pub fn estimate_workspace_bytes(
         cfg.kv_dim() as usize,
         cfg.n_ff as usize,
         decider_int8(gpu),
+        decision_f16_copies(gpu),
     )
 }
 
@@ -353,6 +356,51 @@ struct NdDenseW {
 }
 
 impl NdDenseW {
+    /// The two pipes a long request uses instead of the quantized pipe: a dequantizing dispatch
+    /// of this projection into the shared 16-bit scratch, then the stock pipe over that copy.
+    /// Same products and sums as the quantized pipe, bit for bit; `None` for formats or layouts
+    /// whose copy does not reproduce it.
+    #[allow(clippy::too_many_arguments)]
+    fn f16_pipes(
+        &self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        i_tab: usize,
+        i_dummy: usize,
+        pipes: &mut Vec<Pipe>,
+        bufs: &[Buf],
+        i_f16: usize,
+        x_buf: &Buf,
+        y_buf: &Buf,
+    ) -> Result<Option<(usize, usize)>> {
+        if self.b256 || !f16_copy_canon(self.canon) {
+            return Ok(None);
+        }
+        let fmt = canonical_mm_fmt(self.canon);
+        let aux = if self.canon == Canonical::Nvfp4 { &keep[self.i_ws] } else { &keep[i_tab] };
+        pipes.push(kernels::qwen4::pipe_q4_dequant_f16(
+            gpu, fmt, &keep[self.ci], &keep[self.pi], aux, &bufs[i_f16], &keep[i_dummy],
+        )?);
+        let deq = pipes.len() - 1;
+        pipes.push(pipe_q4_mm_acc_grid(
+            gpu,
+            kernels::qwen4::Q4_MM_F16,
+            true,
+            0,
+            64,
+            64,
+            false,
+            false,
+            &bufs[i_f16],
+            &keep[self.pi],
+            x_buf,
+            y_buf,
+            aux,
+            &keep[i_dummy],
+        )?);
+        Ok(Some((deq, pipes.len() - 1)))
+    }
+
     fn upload(
         gpu: &Gpu,
         g: &Gguf,
@@ -482,6 +530,40 @@ enum NdKvMode {
     Suffix,
 }
 
+/// Fewest tokens a request needs before its dense projections read 16-bit weight copies. The
+/// dequantizing dispatch before a projection costs the same at any length while the multiply time
+/// the copy saves grows with the request.
+pub const DECISION_F16_MIN_TOKENS: u32 = 1024;
+
+/// Whether the dense projections of the decision model read 16-bit weight copies: on the
+/// M2 Ultra and the M5 Ultra, the chips measured for this model so far; `LUNATIC_DEC_F16=0`
+/// disables and `=1` forces the copies on any Metal device. The quantized kernel dequantizes
+/// every weight tile once per token tile; one flat dequantizing dispatch into a shared scratch,
+/// then the stock pipe over the 16-bit weights, gives the same products and sums bit for bit.
+/// Drained at 8,192 tokens on the M5 Ultra the six projections take 23 to 33 percent less time
+/// each. Through the server on that chip a 6,000-word state takes 10 percent less time with one
+/// question (6.33 against 5.70 s) and with eight (16.59 against 14.85 s), and a 24,000-word state
+/// 4 percent less (55.95 against 53.59 s). On the M2 Ultra a 9,507-token state takes 16.6 percent
+/// less with one question (21.49 against 17.92 s) and 16.3 percent less with eight (23.01 against
+/// 19.26 s), with 0.3 GB more peak memory for the scratch. The down projection keeps the
+/// quantized kernel, because every token tile re-reads its long 16-bit rows and it is 38 percent
+/// slower from copies.
+pub fn decision_f16_copies(gpu: &vk::Gpu) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    match std::env::var("LUNATIC_DEC_F16").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => matches!(gpu.device_name().as_str(), "Apple M2 Ultra" | "Apple M5 Ultra"),
+    }
+}
+
+/// The weight formats whose 16-bit copies reproduce the quantized kernel's products bit for bit.
+fn f16_copy_canon(c: Canonical) -> bool {
+    matches!(c, Canonical::Q4K | Canonical::Q6K | Canonical::Q8)
+}
+
 enum OpTemplate {
     Mm {
         pi: usize,
@@ -493,6 +575,9 @@ enum OpTemplate {
         swap: bool,
         i8: bool,
         b256: bool,
+        /// The dequantizing dispatch and the pipe over the 16-bit copy, when this projection
+        /// reads copies ([`decision_f16_copies`]).
+        f16: Option<(usize, usize)>,
     },
     /// Per-32-block Q8 activation quantization (`VIT_OP_QUANT_Q8`) for the int8 XMX/RDNA GEMMs.
     Quant {
@@ -661,11 +746,37 @@ impl<'a> NdItem<'a> {
 }
 
 impl OpTemplate {
-    fn bind_shape(
-        &self, n_tok: u32, max_q_tiles: u32, n_ro: u32, attention: PcNdAttn, ordered: bool,
-    ) -> NdItem<'_> {
+    fn push_items<'a>(
+        &'a self,
+        items: &mut Vec<NdItem<'a>>,
+        n_tok: u32,
+        max_q_tiles: u32,
+        n_ro: u32,
+        attention: PcNdAttn,
+        attn_override: Option<usize>,
+        ordered: bool,
+    ) {
         match self {
-            Self::Mm { pi, bm, bn, m, k, bar, swap, i8, b256 } => {
+            Self::Mm { pi, bm, bn, m, k, bar, swap, i8, b256, f16 } => {
+                let use_f16 = f16.filter(|_| n_tok >= DECISION_F16_MIN_TOKENS);
+                if let Some((deq, _)) = use_f16 {
+                    // Fill the shared 16-bit copy first; the multiply waits for it whatever
+                    // the step's own barrier flag says.
+                    let pc_fill = PcQ4Mm { m: *m, n: 0, k: *k, split_k: 1, hc: 0 };
+                    let gx = (u64::from(*m) * u64::from(*k / 32) * 4).div_ceil(128) as u32;
+                    items.push(NdItem::Dispatch {
+                        pipe: deq,
+                        push: NdPush::Mm(pc_fill),
+                        x: gx,
+                        y: 1,
+                        z: 1,
+                        barrier: true,
+                    });
+                }
+                let (pipe, bar) = match use_f16 {
+                    Some((_, p16)) => (p16, true),
+                    None => (*pi, *bar || ordered),
+                };
                 let (x, y) = if *swap {
                     (n_tok.div_ceil(*bn), m.div_ceil(*bm))
                 } else {
@@ -681,9 +792,9 @@ impl OpTemplate {
                 } else {
                     NdPush::Mm(PcQ4Mm { m: *m, n: n_tok, k: *k, split_k: 1, hc: 1 })
                 };
-                NdItem::Dispatch {
-                    pipe: *pi, push, x, y, z: 1, barrier: *bar || ordered,
-                }
+                items.push(NdItem::Dispatch {
+                    pipe, push, x, y, z: 1, barrier: bar,
+                });
             }
             Self::Quant { pi, k, bar, b256 } => {
                 let (push, x, y) = if *b256 {
@@ -692,21 +803,21 @@ impl OpTemplate {
                 } else {
                     (q4_op_push(VIT_OP_QUANT_Q8, *k, 0, 0, 0, 0, 0.0, 0.0), 1, n_tok)
                 };
-                NdItem::Dispatch { pipe: *pi, push: NdPush::Quant(push), x, y, z: 1, barrier: *bar || ordered }
+                items.push(NdItem::Dispatch { pipe: *pi, push: NdPush::Quant(push), x, y, z: 1, barrier: *bar || ordered });
             }
             Self::Op { pi, push, gx, gy_mode, bar } => {
                 let y = match gy_mode {
                     GyMode::Tokens => n_tok,
                     GyMode::Readouts => n_ro,
                 };
-                NdItem::Dispatch {
+                items.push(NdItem::Dispatch {
                     pipe: *pi, push: NdPush::Fixed(push), x: *gx, y, z: 1, barrier: *bar || ordered,
-                }
+                });
             }
-            Self::Attn { pi, bar } => NdItem::Dispatch {
-                pipe: *pi, push: NdPush::Attention(attention), x: max_q_tiles.max(1),
+            Self::Attn { pi, bar } => items.push(NdItem::Dispatch {
+                pipe: attn_override.unwrap_or(*pi), push: NdPush::Attention(attention), x: max_q_tiles.max(1),
                 y: attention.n_head, z: attention.n_segs, barrier: *bar || ordered,
-            },
+            }),
             Self::KvCopy { .. } => unreachable!("KvCopy is expanded by the flat item builder"),
         }
     }
@@ -729,11 +840,13 @@ struct NdWorkspace {
     i_ro_pos: usize,
     i_ro_f32: usize,
     pipes: Vec<Pipe>,
+    /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
+    attn_long: Option<usize>,
     steps: Vec<OpTemplate>,
     schedule: Vec<NdLayerSchedule>,
     kv_mode: NdKvMode,
     kv_scratch_rows: usize,
-    cached_key: Option<(u32, u32, u32, u32, u64)>,
+    cached_key: Option<(u32, u32, u32, u32, u32, u64)>,
     /// Bound command size for tiled Metal and preserve watchdog splitting on Vulkan.
     cached_cmd: Option<RecordedChain>,
 }
@@ -891,6 +1004,15 @@ impl NdWorkspace {
         let i_sa_at = alloc_f32(&mut bufs, gpu, if use_i8 { tile_n * (qd / 32).max(1) } else { 1 })?;
         let i_q8_ff = alloc_bytes(&mut bufs, gpu, if use_i8 { (tile_n * ff) as u64 } else { 4 })?;
         let i_sa_ff = alloc_f32(&mut bufs, gpu, if use_i8 { tile_n * (ff / 32).max(1) } else { 1 })?;
+        // One projection's 16-bit copy at a time; the gate projection (n_ff by n_embd) is the
+        // largest whose copy the engine reads (the down projection keeps its quantized pipe). A
+        // workspace capped below the copy floor never dispatches a copy, so it reserves nothing;
+        // a longer request grows the workspace first.
+        let i_f16 = if decision_f16_copies(gpu) && cap_n as u64 >= u64::from(DECISION_F16_MIN_TOKENS) {
+            alloc_bytes(&mut bufs, gpu, (ff.max(qd) * e * 2) as u64)?
+        } else {
+            usize::MAX
+        };
         let use_b = use_i8 && use_b256;
 
         let mut pipes = Vec::with_capacity(layers.len() * 20 + 8);
@@ -902,6 +1024,24 @@ impl NdWorkspace {
         let nkv = cfg.n_kv;
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
+        // One shared Neural-Accelerator attention pipe across all layers (binds only workspace buffers),
+        // used for states within the measured length when LUNATIC_DEC_ATTN=1 selects it.
+        let attn_long = if attn_long_context(gpu, hd) {
+            let p = pipe_nd_attn_with(
+                gpu,
+                hd,
+                &bufs[q.full],
+                &bufs[k.full],
+                &bufs[v.full],
+                &bufs[attn.full],
+                &bufs[i_segs],
+                true,
+            )?;
+            pipes.push(p);
+            Some(pipes.len() - 1)
+        } else {
+            None
+        };
 
         // Initial layer 0 RMSNorm
         {
@@ -967,8 +1107,10 @@ impl NdWorkspace {
             if need_o {
                 steps.push(OpTemplate::Quant { pi: p_q_xn_o, k: cfg.n_embd, bar: !need_b, b256: false });
             }
-            for (r, w, bar) in [(&pq, &lyr.w_q, true), (&pk, &lyr.w_k, false), (&pv, &lyr.w_v, false)] {
-                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: w.rows, k: w.k, bar, swap: r.swap, i8: r.i8, b256: r.b256 });
+            let f16_copies = decision_f16_copies(gpu) && i_f16 != usize::MAX;
+            for (r, w, bar, xb, yb) in [(&pq, &lyr.w_q, true, xn.tile, i_q32), (&pk, &lyr.w_k, false, xn.tile, i_k32), (&pv, &lyr.w_v, false, xn.tile, i_v32)] {
+                let f16 = if f16_copies { w.f16_pipes(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs, i_f16, &bufs[xb], &bufs[yb])? } else { None };
+                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: w.rows, k: w.k, bar, swap: r.swap, i8: r.i8, b256: r.b256, f16 });
             }
 
             {
@@ -1006,10 +1148,11 @@ impl NdWorkspace {
             if !tiled {
                 steps.push(OpTemplate::KvCopy { layer: il });
             }
-
             let attention_step = steps.len();
             {
-                let p = pipe_nd_attn(
+                // The tile pipe, whatever LUNATIC_DEC_ATTN says: it is the default and it serves
+                // every state longer than the measured length.
+                let p = pipe_nd_attn_with(
                     gpu,
                     hd,
                     &bufs[q.full],
@@ -1017,6 +1160,7 @@ impl NdWorkspace {
                     &bufs[v.full],
                     &bufs[attn.full],
                     &bufs[i_segs],
+                    false,
                 )?;
                 pipes.push(p);
                 steps.push(OpTemplate::Attn {
@@ -1032,7 +1176,8 @@ impl NdWorkspace {
                 } else if r.i8 {
                     steps.push(OpTemplate::Quant { pi: p_q_at_o, k: cfg.q_dim(), bar: true, b256: false });
                 }
-                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_o.rows, k: lyr.w_o.k, bar: true, swap: r.swap, i8: r.i8, b256: r.b256 });
+                let f16 = if f16_copies { lyr.w_o.f16_pipes(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs, i_f16, &bufs[attn.tile], &bufs[i_sub])? } else { None };
+                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_o.rows, k: lyr.w_o.k, bar: true, swap: r.swap, i8: r.i8, b256: r.b256, f16 });
             }
 
             {
@@ -1069,8 +1214,11 @@ impl NdWorkspace {
                 if need_o {
                     steps.push(OpTemplate::Quant { pi: p_q_xn_o, k: cfg.n_embd, bar: !need_b, b256: false });
                 }
-                steps.push(OpTemplate::Mm { pi: pg.pi, bm: pg.bm, bn: pg.bn, m: lyr.w_gate.rows, k: lyr.w_gate.k, bar: true, swap: pg.swap, i8: pg.i8, b256: pg.b256 });
-                steps.push(OpTemplate::Mm { pi: pu.pi, bm: pu.bm, bn: pu.bn, m: lyr.w_up.rows, k: lyr.w_up.k, bar: false, swap: pu.swap, i8: pu.i8, b256: pu.b256 });
+                let f16_copies = decision_f16_copies(gpu) && i_f16 != usize::MAX;
+                let f16_g = if f16_copies { lyr.w_gate.f16_pipes(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs, i_f16, &bufs[xn.tile], &bufs[i_ff0])? } else { None };
+                let f16_u = if f16_copies { lyr.w_up.f16_pipes(gpu, keep, i_tab, i_dummy, &mut pipes, &bufs, i_f16, &bufs[xn.tile], &bufs[i_ff1])? } else { None };
+                steps.push(OpTemplate::Mm { pi: pg.pi, bm: pg.bm, bn: pg.bn, m: lyr.w_gate.rows, k: lyr.w_gate.k, bar: true, swap: pg.swap, i8: pg.i8, b256: pg.b256, f16: f16_g });
+                steps.push(OpTemplate::Mm { pi: pu.pi, bm: pu.bm, bn: pu.bn, m: lyr.w_up.rows, k: lyr.w_up.k, bar: false, swap: pu.swap, i8: pu.i8, b256: pu.b256, f16: f16_u });
             }
 
             {
@@ -1103,7 +1251,9 @@ impl NdWorkspace {
                 } else if r.i8 {
                     steps.push(OpTemplate::Quant { pi: p_q_ff_o, k: cfg.n_ff, bar: true, b256: false });
                 }
-                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_down.rows, k: lyr.w_down.k, bar: true, swap: r.swap, i8: r.i8, b256: r.b256 });
+                // The down projection keeps its quantized pipe: every token tile re-reads its long
+                // 16-bit rows, which measured 38 percent slower than dequantizing per tile.
+                steps.push(OpTemplate::Mm { pi: r.pi, bm: r.bm, bn: r.bn, m: lyr.w_down.rows, k: lyr.w_down.k, bar: true, swap: r.swap, i8: r.i8, b256: r.b256, f16: None });
             }
 
             let next_norm = if il + 1 < layers.len() {
@@ -1182,6 +1332,7 @@ impl NdWorkspace {
             i_ro_pos,
             i_ro_f32,
             pipes,
+            attn_long,
             steps,
             schedule,
             kv_mode,
@@ -1197,6 +1348,7 @@ impl NdWorkspace {
         Ok(ws)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
         gpu: &Gpu,
@@ -1205,6 +1357,7 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_segs: u32,
         n_ro: u32,
+        max_keys: u32,
         cache: Option<&DecisionStateKvCache>,
     ) -> Result<()> {
         let kv_tag = match (self.kv_mode, cache) {
@@ -1212,21 +1365,24 @@ impl NdWorkspace {
             (NdKvMode::Suffix, Some(cache)) => (cache.generation() << 2) | 2,
             _ => 0,
         };
-        let key = (n_tok, max_q_tiles, n_segs, n_ro, kv_tag);
+        let key = (n_tok, max_q_tiles, n_segs, n_ro, max_keys, kv_tag);
         if self.cached_key != Some(key) {
             let recorded = {
                 let attention = PcNdAttn {
                     n_head: cfg.n_head,
                     n_kv: cfg.n_kv,
                     n_segs,
-                    pad: 0,
+                    pad: n_tok,
                     scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                 };
+                let attn_override = self
+                    .attn_long
+                    .filter(|_| max_keys <= kernels::nemotron_decision::attention_long_context_max_tokens());
                 let tiled = self.tile_n < self.cap_n;
                 let ops = if tiled {
-                    self.tile_items(n_tok as usize, max_q_tiles, n_ro, attention, cache)?
+                    self.tile_items(n_tok as usize, max_q_tiles, n_ro, attention, attn_override, cache)?
                 } else {
-                    self.flat_items(n_tok, max_q_tiles, n_ro, attention, cache)?
+                    self.flat_items(n_tok, max_q_tiles, n_ro, attention, attn_override, cache)?
                 };
                 let items: Vec<_> = ops
                     .iter()
@@ -1255,10 +1411,11 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_ro: u32,
         attention: PcNdAttn,
+        attn_override: Option<usize>,
         cache: Option<&'a DecisionStateKvCache>,
     ) -> Result<Vec<NdItem<'a>>> {
         let stride = self.k.stride;
-        let mut items = Vec::with_capacity(self.steps.len() + 8);
+        let mut items = Vec::with_capacity(self.steps.len() * 2 + 8);
         for st in &self.steps {
             match st {
                 OpTemplate::KvCopy { layer } => match (self.kv_mode, cache) {
@@ -1266,7 +1423,7 @@ impl NdWorkspace {
                         anyhow::ensure!(*layer < cache.num_layers(), "state cache layer {layer} out of range");
                         let bytes = cache.state_len() as u64 * stride;
                         anyhow::ensure!(
-                            cache.state_len() <= self.cap_n
+                            cache.state_len() <= n_tok as usize
                                 && bytes <= self.bufs[self.k.full].size
                                 && bytes <= self.bufs[self.v.full].size,
                             "capture K/V buffer overflow"
@@ -1331,7 +1488,7 @@ impl NdWorkspace {
                         bail!("suffix workspace requires an engine state cache");
                     }
                 },
-                other => items.push(other.bind_shape(n_tok, max_q_tiles, n_ro, attention, false)),
+                other => other.push_items(&mut items, n_tok, max_q_tiles, n_ro, attention, attn_override, false),
             }
         }
         Ok(items)
@@ -1343,6 +1500,7 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_ro: u32,
         attention: PcNdAttn,
+        attn_override: Option<usize>,
         cache: Option<&'a DecisionStateKvCache>,
     ) -> Result<Vec<NdItem<'a>>> {
         let stride = self.k.stride;
@@ -1362,9 +1520,9 @@ impl NdWorkspace {
         let tiles = || (0..n_tok).step_by(self.tile_n).map(|off| (off, self.tile_n.min(n_tok - off)));
         let mut items = Vec::with_capacity(n_tiles * (self.steps.len() + self.schedule.len() * 9));
         let emit = |items: &mut Vec<NdItem<'a>>, ops: &'a [OpTemplate], count: usize| {
-            items.extend(ops.iter().enumerate().map(|(i, op)| {
-                op.bind_shape(count as u32, max_q_tiles, n_ro, attention, i == 0)
-            }));
+            for (i, op) in ops.iter().enumerate() {
+                op.push_items(items, count as u32, max_q_tiles, n_ro, attention, attn_override, i == 0);
+            }
         };
 
         for (off, count) in tiles() {
@@ -1896,8 +2054,16 @@ impl NemotronDecisionGpu {
             .max()
             .unwrap_or(1)
             .max(1);
+        // The longest run of keys any one segment attends: the state plus that segment's own
+        // rows under the default layout, however many segments the request packs. This is the
+        // length the attention path is chosen for.
+        let max_keys = segments
+            .iter()
+            .map(|s| s.k0_end.saturating_sub(s.k0_start).saturating_add(s.k1_end.saturating_sub(s.k1_start)))
+            .max()
+            .unwrap_or(0);
 
-        ws.submit(gpu, cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32, cache)?;
+        ws.submit(gpu, cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32, max_keys, cache)?;
 
         let mut ro_f32 = vec![0.0f32; n_ro * n_embd];
         gpu.read_buf(&ws.bufs[ws.i_ro_f32], bytemuck::cast_slice_mut(&mut ro_f32))?;
@@ -2426,7 +2592,7 @@ mod fit_tests {
         let fits = |tokens| {
             let cap = workspace_growth_cap(tokens, WORKSPACE_INITIAL_CAP_N);
             let workspace = estimate_workspace_bytes_for_dims(
-                cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B, 4096, 4096, 1024, 14_336, false,
+                cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B, 4096, 4096, 1024, 14_336, false, false,
             );
             workspace_fits_in_heap(4600 * MIB, workspace, 5250 * MIB)
         };

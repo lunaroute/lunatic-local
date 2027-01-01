@@ -258,6 +258,22 @@ impl Gguf {
         }
     }
 
+    /// Drop tokenizer arrays parsed into GGUF metadata and `Vocab` once `Tokenizer` has built
+    /// its own tables. Qwen35Metal keeps `Gguf` for runtime metadata only and never reads them.
+    pub fn strip_tokenizer_metadata(&mut self) {
+        for key in [
+            "tokenizer.ggml.tokens",
+            "tokenizer.ggml.merges",
+            "tokenizer.ggml.scores",
+            "tokenizer.ggml.token_type",
+        ] {
+            self.meta.map.remove(key);
+        }
+        self.vocab.tokens = Vec::new();
+        self.vocab.merges = Vec::new();
+        self.vocab.scores = Vec::new();
+    }
+
     pub fn advise_dontneed(&self) {
         unsafe {
             libc::madvise(

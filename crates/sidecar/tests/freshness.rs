@@ -61,3 +61,25 @@ fn forced_stale_mtime_does_not_cause_a_rebuild_loop() {
     let sc2 = sidecar::Sidecar::open(&sc2_path).unwrap();
     assert!(!sc2.needs_rebuild(&g2), "exactly one rebuild, no loop");
 }
+
+#[test]
+fn digest_is_forensic_only_for_freshness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (g, sc) = build_pair(tmp.path());
+    // The parallel builder no longer hashes the source.
+    assert_eq!(sc.header().src_sha256, [0u8; 32]);
+    assert!(!sc.needs_rebuild(&g));
+    // A sidecar from an older build carries a digest; identical size, mtime and inode keep it fresh.
+    let mut old = sc.header().clone();
+    old.src_sha256 = [0xAB; 32];
+    let path = tmp.path().join("m.qsc");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let hdr = old.to_bytes();
+    assert_eq!(hdr.len(), sc.header().to_bytes().len(), "fixed-size digest keeps the header length");
+    bytes[..hdr.len()].copy_from_slice(&hdr);
+    std::fs::write(&path, &bytes).unwrap();
+    let old_sc = sidecar::Sidecar::open(&path).unwrap();
+    assert_eq!(old_sc.header().src_sha256, [0xAB; 32]);
+    assert!(!old_sc.needs_rebuild(&g), "a nonzero digest does not force a rebuild");
+}
+

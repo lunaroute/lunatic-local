@@ -83,10 +83,33 @@ pub struct GpuDecode {
     /// (out keep-idx, wave parity) -> staging keep-idx (CPU-written rows)
     staging_of: std::collections::HashMap<(usize, usize), usize>,
     pub(crate) role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
+    /// Host-side embedding rows drawn from the resident sidecar image, avoiding GGUF page faults.
+    pub(crate) emb_reader: sidecar::RowReader,
 }
 
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
+/// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
+/// of the online-softmax updates, on Metal. Off by default; `LUNATIC_ATTN_STAGE=4` or `=8`
+/// enables it (the two values measured; the value sizes arrays in the shader), anything
+/// else keeps the plain loop.
+fn attend_stage() -> u32 {
+    stage_from_text(std::env::var("LUNATIC_ATTN_STAGE").ok().as_deref())
+}
+
+/// The variable's text: a measured batch size, or anything else for the plain loop.
+fn stage_from_text(text: Option<&str>) -> u32 {
+    stage_from(text.and_then(|v| v.parse::<u32>().ok()))
+}
+
+/// The measured batch sizes only; any other value means the plain loop.
+fn stage_from(requested: Option<u32>) -> u32 {
+    match requested {
+        Some(4) => 4,
+        Some(8) => 8,
+        _ => 0,
+    }
+}
 pub const OP_DELTA: u32 = 1000;
 pub const OP_ATTEND_FUSED: u32 = 1001;
 pub const OP_ARGMAX_STAGE1: u32 = 1002;
@@ -361,6 +384,8 @@ impl GpuDecode {
         let mut kv_idx: Vec<(usize, usize)> = Vec::new();
 
 
+        // Read once per graph: the staged loop of the fused decode attention (Metal, 256-wide heads).
+        let attn_stage = if cfg!(target_os = "macos") { attend_stage() } else { 0 };
         for il in 0..cfg.n_layer() {
             // rms norm pipe: A=h, W=attn_norm, O=xn
             let w = dequant_full(g, &format!("blk.{il}.attn_norm.weight"))?;
@@ -525,9 +550,16 @@ impl GpuDecode {
                         // the matrix prefill scratch and gated attention branches.
                         // Stage eight KV rows per SIMD group without changing reduction order.
                         let specs = [(0, cfg.head_dim), (1, 6), (2, 8)];
+                        let staged = [(0u32, cfg.head_dim), (1, 3), (2, attn_stage)];
                         let p_af = gpu.new_pipe(kernels::ATTN_SPV, &[
                             b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
-                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan { &specs } else { &[] })?;
+                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan {
+                            &specs
+                        } else if attn_stage > 1 {
+                            &staged
+                        } else {
+                            &[]
+                        })?;
                         attend_fused_idx.insert(il, push_pipe(&mut pipes, p_af));
                     }
                 }
@@ -1105,30 +1137,18 @@ impl GpuDecode {
             lane_plan,
             staging_of: staging_of.clone(),
             role_idx,
+            emb_reader: sc.row_reader("token_embd.weight")?,
         };
         Ok(graph)
     }
 
     /// One token through the graph. Returns (argmax token, seconds).
-    pub fn step(&self, gpu: &Gpu, g: &Gguf, token: u32, pos: u32) -> Result<(u32, f64)> {
+    pub fn step(&self, gpu: &Gpu, _g: &Gguf, token: u32, pos: u32) -> Result<(u32, f64)> {
         let e = self.cfg.n_embd as usize;
         // embedding row into h
         {
-            let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-            let bytes = g.tensor_bytes("token_embd.weight")?;
-            let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
-            let be = canon.block_elems() as usize;
-            let bb = canon.block_bytes() as usize;
-            let blocks_per_row = e.div_ceil(be);
-            let start = token as usize * blocks_per_row;
             let mut emb = vec![0f32; e];
-            for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
-                .chunks_exact(bb)
-                .take(e.div_ceil(be))
-                .enumerate()
-            {
-                quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
-            }
+            self.emb_reader.dequant_row(token as usize, &mut emb)?;
             gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&emb))?;
         }
 
@@ -2885,7 +2905,7 @@ impl GpuDecode {
     fn verify_run_steps(
         &self,
         gpu: &Gpu,
-        g: &Gguf,
+        _g: &Gguf,
         v: &Verify,
         sched: &[Step],
         tokens: &[u32],
@@ -2894,21 +2914,8 @@ impl GpuDecode {
         let e = self.cfg.n_embd as usize;
         anyhow::ensure!(tokens.len() == v.lanes, "{} lanes requested, graph has {}", tokens.len(), v.lanes);
         for (m, tok) in tokens.iter().enumerate() {
-            let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-            let bytes = g.tensor_bytes("token_embd.weight")?;
-            let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
-            let be = canon.block_elems() as usize;
-            let bb = canon.block_bytes() as usize;
-            let blocks_per_row = e.div_ceil(be);
-            let start = *tok as usize * blocks_per_row;
             let mut emb = vec![0f32; e];
-            for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
-                .chunks_exact(bb)
-                .take(e.div_ceil(be))
-                .enumerate()
-            {
-                quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
-            }
+            self.emb_reader.dequant_row(*tok as usize, &mut emb)?;
             gpu.write_buf(&v.keep[v.i_h[m]], bytemuck::cast_slice(&emb))?;
         }
 
@@ -3180,24 +3187,11 @@ impl GpuDecode {
 
     /// dequant embedding rows for tokens[start..] into one host buffer and
     /// upload once into plane slots [start..] — one transfer for the batch
-    pub fn mtp_set_emb_batch(&self, gpu: &Gpu, g: &Gguf, tokens: &[u32], start: usize) -> Result<()> {
+    pub fn mtp_set_emb_batch(&self, gpu: &Gpu, _g: &Gguf, tokens: &[u32], start: usize) -> Result<()> {
         let e = self.cfg.n_embd as usize;
-        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let blocks_per_row = e.div_ceil(be);
         let mut rows = vec![0f32; tokens.len() * e];
         for (r, tok) in tokens.iter().enumerate() {
-            let start_b = *tok as usize * blocks_per_row;
-            for (i, src) in bytes[start_b * bb..(start_b + blocks_per_row) * bb]
-                .chunks_exact(bb)
-                .take(e.div_ceil(be))
-                .enumerate()
-            {
-                quant::dequant_block(canon, src, &mut rows[r * e + i * be..r * e + (i + 1) * be]);
-            }
+            self.emb_reader.dequant_row(*tok as usize, &mut rows[r * e..(r + 1) * e])?;
         }
         gpu.write_buf_at(
             &self.mtp.keep[self.mtp.i_emb],
@@ -3208,23 +3202,10 @@ impl GpuDecode {
     }
 
     /// dequant an embedding row into the draft's emb buffer (slot 0)
-    pub fn mtp_set_emb(&self, gpu: &Gpu, g: &Gguf, token: u32) -> Result<()> {
+    pub fn mtp_set_emb(&self, gpu: &Gpu, _g: &Gguf, token: u32) -> Result<()> {
         let e = self.cfg.n_embd as usize;
-        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let blocks_per_row = e.div_ceil(be);
-        let start = token as usize * blocks_per_row;
         let mut emb = vec![0f32; e];
-        for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
-            .chunks_exact(bb)
-            .take(e.div_ceil(be))
-            .enumerate()
-        {
-            quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
-        }
+        self.emb_reader.dequant_row(token as usize, &mut emb)?;
         gpu.write_buf(&self.mtp.keep[self.mtp.i_emb], bytemuck::cast_slice(&emb))?;
         Ok(())
     }
@@ -3519,16 +3500,10 @@ impl GpuDecode {
 
     fn build_mm_embds_mrope(
         &self,
-        g: &Gguf,
+        _g: &Gguf,
         segs: &[crate::vision::InputSegment<'_>],
     ) -> Result<(Vec<Vec<f32>>, Vec<(u32, u32, u32)>, u32)> {
         let e = self.cfg.n_embd as usize;
-        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let blocks_per_row = e.div_ceil(be);
 
         let mut embds = Vec::new();
         let mut mrope = Vec::new();
@@ -3537,15 +3512,8 @@ impl GpuDecode {
             match seg {
                 crate::vision::InputSegment::Text(ids) => {
                     for &tok in *ids {
-                        let start = tok as usize * blocks_per_row;
                         let mut emb = vec![0f32; e];
-                        for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
-                            .chunks_exact(bb)
-                            .take(blocks_per_row)
-                            .enumerate()
-                        {
-                            quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
-                        }
+                        self.emb_reader.dequant_row(tok as usize, &mut emb)?;
                         embds.push(emb);
                         mrope.push((rpos, rpos, rpos));
                         rpos += 1;
@@ -3652,12 +3620,6 @@ impl GpuDecode {
 
         // Autoregressive 1-token decode using verify lane 0 with explicit `(kv_pos, rope_pos)`!
         let e = self.cfg.n_embd as usize;
-        let t = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("token_embd")?;
-        let bytes = g.tensor_bytes("token_embd.weight")?;
-        let canon = quant::Canonical::from_ggml(t.ty.unwrap()).unwrap();
-        let be = canon.block_elems() as usize;
-        let bb = canon.block_bytes() as usize;
-        let blocks_per_row = e.div_ceil(be);
         let mut emb = vec![0f32; e];
         let mut out = Vec::with_capacity(n_gen);
         for step_i in 0..n_gen {
@@ -3666,14 +3628,7 @@ impl GpuDecode {
             if !sink(next) || step_i + 1 >= n_gen || kv_pos >= self.ctx as usize {
                 break;
             }
-            let start = next as usize * blocks_per_row;
-            for (i, src) in bytes[start * bb..(start + blocks_per_row) * bb]
-                .chunks_exact(bb)
-                .take(blocks_per_row)
-                .enumerate()
-            {
-                quant::dequant_block(canon, src, &mut emb[i * be..(i + 1) * be]);
-            }
+            self.emb_reader.dequant_row(next as usize, &mut emb)?;
             let e_trio = [emb.as_slice(), emb.as_slice(), emb.as_slice()];
             let p_trio = [(rope_pos, rope_pos, rope_pos); 3];
             let c = self.verify_run_embds_mrope(gpu, &self.v, &e_trio, kv_pos as u32, &p_trio)?;
@@ -3694,6 +3649,24 @@ impl GpuDecode {
 
 #[cfg(test)]
 mod op_class_tests {
+
+    #[test]
+    fn attention_stage_accepts_the_measured_batches_only() {
+        assert_eq!(super::stage_from(None), 0);
+        assert_eq!(super::stage_from(Some(0)), 0);
+        assert_eq!(super::stage_from(Some(1)), 0);
+        assert_eq!(super::stage_from(Some(2)), 0);
+        assert_eq!(super::stage_from(Some(4)), 4);
+        assert_eq!(super::stage_from(Some(8)), 8);
+        assert_eq!(super::stage_from(Some(16)), 0);
+        assert_eq!(super::stage_from(Some(u32::MAX)), 0);
+        assert_eq!(super::stage_from_text(None), 0);
+        assert_eq!(super::stage_from_text(Some("")), 0);
+        assert_eq!(super::stage_from_text(Some("oops")), 0);
+        assert_eq!(super::stage_from_text(Some("-4")), 0);
+        assert_eq!(super::stage_from_text(Some("4")), 4);
+        assert_eq!(super::stage_from_text(Some("8")), 8);
+    }
     use super::*;
 
     #[test]

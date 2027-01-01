@@ -3012,6 +3012,18 @@ Measured on **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, 48 SMs, 121.69 GiB unif
 
 - **Proxy mode (`lunatic-local proxy`):** both HF directories run co-resident unpooled on GB10 (~25 GiB combined: `pplx-flash` `40.7 ms`, `nemotron-decision` `85.6 ms`, `pplx-flash` 2-request JSON-array `/v1/systemone` `62.4 ms`, 4 concurrent requests `176.6 ms`) or in an `exclusive_pool` (`0.46 s` drain + `3.9–5.5 s` switch); chat endpoints reject pre-load in `0.3 ms`.
 
+### Dedicated Decision Encoders on NVIDIA RTX 3090 (`sm_86` Ampere CUDA: `pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+Measured on `1× NVIDIA GeForce RTX 3090` (`sm_86`, 82 SMs, 24 GiB GDDR6X, 936 GB/s, CUDA 13.5, `0` `ptxas` stack spills in `pplx_decider.cu` and `nemotron_decision.cu`), loopback HTTP `/v1/systemone` & `/v1/decisions` medians. `PplxDeciderCuda` packs quantized weights into per-channel `int8` (`W8A8` `IMMA.16832`, 3-stage XOR-swizzled `cp.async`, `2 CTAs/SM`, folded RMSNorm + 1-pass `pplx_res_add_rmsnorm_w8a8`, fused `pplx_gdn_norm_gate_w8a8`, `pplx_swiglu_bf16_w8a8`, and 256-thread `BQ = 128, BK = 16` `pplx_seg_fa_hmma_d256` with `__any_sync` skip-rescale; `LUNATIC_NO_PPLX_W8A8=1` opt-out), pinning the RTX 3090 at `348 W / 350 W TDP` and beating DGX Spark (`GB10`) across every workload. `NemotronDecisionCuda` defaults to lossless `BF16` `HMMA.16816` (`14.06 GiB`, `cos = 0.999996`, `BAT = 0.00000000`; `LUNATIC_NO_ND_BF16=1` opt-out to `4.61 GiB` `QscLinear`, `LUNATIC_ND_W8A8=1` opt-in for `7.2 GiB` folded-norm `W8A8`). Full recipes: [`recipes/pplx-decider/pplx-decider-rtx3090.md`](../recipes/pplx-decider/pplx-decider-rtx3090.md) and [`recipes/nemotron-3.5/nemotron-3.5-rtx3090.md`](../recipes/nemotron-3.5/nemotron-3.5-rtx3090.md).
+
+| Model / Mode | `1Q` short | `3Q` ticket | `Q=8` medium | `Q=4` long | Shared-state / alt mode | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`pplx-decider-flash-v1.3` (`Q8_0`, W8A8)** | **`13.8 ms`** | **`27.5 ms`** | **`365.9 ms`** (`12,528 tok/s`, 4.6Kt) | **`2,150 ms`** (`11,220 tok/s`, 24.1Kt) | `isolated`: **`19.0 / 72.5 / 562.3 ms`** | **`1.37–1.90×`** over `Q8_0` IMMA32 baseline (`18.8 / 41.8 / 696 / 3,728 ms`); 1280×720 JPEG `123.0 ms` warm (`1.66×`); `~5.0 GiB` VRAM |
+| **`Nemotron-3.5-Decision-8B` (`Q4_K_M`, BF16 HMMA)** | **`54.4 ms`** | **`102.2 ms`** | **`1,305 ms`** (5.3Kt) | **`3,343 ms`** (13.0Kt) | `state_sees_no_questions`: **`90.2 / 283.4 / 880.1 ms`** | **`1.34–1.49×`** over `Q4_K_M` IMMA32 (`58.7 / 136.5 / 1,946 / 4,763 ms`), **`cos = 0.999996`**, **`BAT = 0.00000000`**; `14.06 GiB` VRAM |
+| **`Nemotron-3.5-Decision-8B` (`LUNATIC_ND_W8A8=1`)** | **`30.2 ms`** | **`61.5 ms`** | **`709.7 ms`** | **`1,957 ms`** | `state_sees_no_questions`: **`48.3 / 161.6 / 531.2 ms`** | Opt-in folded-norm `W8A8` (`7.2 GiB` VRAM, **`2.74×`** over baseline, **`BAT = 0.00000000`**, `cos = 0.9974`) |
+
+- **Proxy mode (`lunatic-local proxy`):** `pplx-decider-flash-v1.3` (`W8A8`, `~5.0 GiB`) and `Nemotron-3.5-Decision-8B` (`BF16 HMMA`, `~14.4 GiB`) run co-resident unpooled on a single 24 GiB RTX 3090 (`18,926 MiB` used, `5,220 MiB` free): `pplx-flash` `27.8 ms` 3Q warm / `45.9 ms` 2-request JSON-array `/v1/systemone` / `68.8 ms` warm 1280×720 JPEG, `nemotron-decision` `93.8 ms` 3Q warm.
+
 ### Upstream `llama.cpp` baseline
 
 `llama.cpp/` is kept as an unmodified upstream checkout solely for benchmarking and parity

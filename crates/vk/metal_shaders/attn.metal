@@ -33,6 +33,7 @@ struct Pc {
     uint  meta;    // ATTEND_PREFILL/ATTEND_PLAIN_PREFILL/ATTEND_DFLASH: `n_tok | (l_main << 16) | (parent_b << 24)`
 };
 
+
 kernel void main0(
     device const float* A       [[buffer(0)]],
     device float*       B       [[buffer(1)]],
@@ -219,17 +220,8 @@ kernel void main0(
                 }
             }
 
-            // Wait for warp 0 to finish softmax before loading the V tile.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Rescale the output tiles by per-row alpha and load V into sh_kv.
-            float a_r0 = sh_alpha[q0 + tr0];
-            float a_r1 = sh_alpha[q0 + tr1];
-            #pragma unroll
-            for (uint d8 = 0u; d8 < tiles; ++d8) {
-                o_acc[d8].thread_elements()[0] *= a_r0;
-                o_acc[d8].thread_elements()[1] *= a_r1;
-            }
+            // QK's barrier released sh_kv. V staging does not touch the
+            // softmax scratch, so one barrier can publish both results.
             for (uint idx4 = t; idx4 < 16u * (FA_HD / 4u); idx4 += 256u) {
                 uint vr = idx4 / (FA_HD / 4u);
                 uint vc = (idx4 % (FA_HD / 4u)) * 4u;
@@ -241,6 +233,21 @@ kernel void main0(
                 *reinterpret_cast<threadgroup half4*>(sh_kv + vr * STRIDE_H + vc) = vv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Rescale each accumulator through a diagonal tile built in registers: element
+            // (r, c) is alpha_r on the diagonal and zero elsewhere, so the simdgroup multiply
+            // gives alpha_r * o[r][c] plus zeros, which is the scalar rescale bit for bit. The
+            // accumulators stay simdgroup matrices. Taking their thread elements for a scalar
+            // multiply makes them addressable, and under sustained load that costs more than the
+            // rest of the step: on an M5 Ultra sixty back-to-back batches of eight dispatches of
+            // this kernel take 336 ms with the scalar loop and 114 ms with this form.
+            simdgroup_float8x8 dmat;
+            dmat.thread_elements()[0] = (tr0 == tc0) ? sh_alpha[q0 + tr0] : 0.0f;
+            dmat.thread_elements()[1] = (tr1 == tc1) ? sh_alpha[q0 + tr1] : 0.0f;
+            #pragma unroll
+            for (uint d8 = 0u; d8 < tiles; ++d8) {
+                simdgroup_multiply(o_acc[d8], dmat, o_acc[d8]);
+            }
 
             // 4. P @ V: each warp owns half of the head's output channels.
             simdgroup_half8x8 mp0, mp1;
@@ -337,19 +344,23 @@ kernel void main0(
         float m_w = -3.4e38f;
         float l_w = 0.0f;
         uint cursor = kv_start + warp;
-#if defined(SPEC_1) && SPEC_1 == 6u && SPEC_0 == 128u && defined(SPEC_2) && SPEC_2 > 1
-        // Stage several independent KV loads per lane before the dependent
-        // online-softmax updates. The scalar tail never reads beyond kv_len.
+#if defined(SPEC_2) && SPEC_2 > 1 && ((SPEC_1 == 6u && SPEC_0 == 128u) || (SPEC_1 == 3u && SPEC_0 == 256u))
+        // Stage several positions' K and V loads per lane ahead of the dependent online-softmax
+        // updates: each score is the plain loop's ordered dot and the recurrence runs over the
+        // positions in the plain loop's order, so the result is the plain loop's. Used by the
+        // 128-wide plain decode (op 6) and the 256-wide fused gated decode (op 3). The scalar
+        // tail never reads beyond kv_len.
         constexpr uint batch = SPEC_2;
+        constexpr uint staged_pairs = (FA_HD == 128u) ? 2u : 4u;
         for (; cursor + (batch - 1u) * KV_WARPS < kv_len; cursor += batch * KV_WARPS) {
             float scores[batch];
-            half2 values[batch][2];
+            half2 values[batch][staged_pairs];
             #pragma unroll
             for (uint i = 0; i < batch; ++i) {
                 uint base = (cursor + i * KV_WARPS) * kvw2 + kvh2 + lane;
                 float d = 0.0f;
                 #pragma unroll
-                for (uint c = 0; c < 2; ++c) {
+                for (uint c = 0; c < staged_pairs; ++c) {
                     float2 k = float2(as_type<half2>(K[base + c * 32u]));
                     values[i][c] = as_type<half2>(V[base + c * 32u]);
                     d = fma(q2[c].x, k.x, fma(q2[c].y, k.y, d));
@@ -364,7 +375,7 @@ kernel void main0(
                 l_w = l_w * alpha + w;
                 m_w = next;
                 #pragma unroll
-                for (uint c = 0; c < 2; ++c) {
+                for (uint c = 0; c < staged_pairs; ++c) {
                     acc2[c] = fma(float2(w), float2(values[i][c]), acc2[c] * alpha);
                 }
             }
