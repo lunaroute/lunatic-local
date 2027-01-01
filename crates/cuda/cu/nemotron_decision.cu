@@ -309,10 +309,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void nd_seg_fa_hmma_d128(const _
             mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 1));
             mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 2));
 
-            float m_lo_new = fmaxf(m_lo, mb_lo);
-            float m_hi_new = fmaxf(m_hi, mb_hi);
-            float a_lo = (!first_tile) ? exp2f(m_lo - m_lo_new) : 0.f;
-            float a_hi = (!first_tile) ? exp2f(m_hi - m_hi_new) : 0.f;
+            bool upd_lo = !first_tile && (mb_lo > m_lo);
+            bool upd_hi = !first_tile && (mb_hi > m_hi);
+            float m_lo_new = first_tile ? mb_lo : fmaxf(m_lo, mb_lo);
+            float m_hi_new = first_tile ? mb_hi : fmaxf(m_hi, mb_hi);
+            float a_lo = upd_lo ? exp2f(m_lo - m_lo_new) : (first_tile ? 0.f : 1.f);
+            float a_hi = upd_hi ? exp2f(m_hi - m_hi_new) : (first_tile ? 0.f : 1.f);
             m_lo = m_lo_new; m_hi = m_hi_new;
 
             float lb_lo = 0.f, lb_hi = 0.f;
@@ -335,10 +337,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void nd_seg_fa_hmma_d128(const _
             lb_hi += __shfl_xor_sync(0xffffffffu, lb_hi, 2);
             l_lo = fmaf(l_lo, a_lo, lb_lo);
             l_hi = fmaf(l_hi, a_hi, lb_hi);
-            if (!first_tile) {
+            if (__any_sync(0xffffffffu, upd_lo)) {
 #pragma unroll
                 for (int dt = 0; dt < 16; ++dt) {
                     o[dt][0] *= a_lo; o[dt][1] *= a_lo;
+                }
+            }
+            if (__any_sync(0xffffffffu, upd_hi)) {
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
                     o[dt][2] *= a_hi; o[dt][3] *= a_hi;
                 }
             }

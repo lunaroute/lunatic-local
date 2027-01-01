@@ -1354,6 +1354,8 @@ impl Module {
             || name.starts_with("vit_fa_hmma_")
             || name.starts_with("nd_seg_fa_hmma_")
             || name.starts_with("pplx_seg_fa_hmma_")
+            || name.starts_with("pplx_gemm_imma32_w8a8_")
+            || name.starts_with("pplx_gemm_hmma_bf16_")
             || name.starts_with("vi_gemm_tf32_")
             || name.starts_with("c2_bf16_gemm_")
             || name == "fl_attn_prefill_tc"

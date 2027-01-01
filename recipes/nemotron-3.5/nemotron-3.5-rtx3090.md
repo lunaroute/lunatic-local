@@ -41,19 +41,18 @@
 
 ### 2. Nemotron-3.5-Decision-8B (`Q4_K_M`, Live `lunatic-local serve` `/v1/decisions` & `/v1/systemone`)
 
-- **VRAM / Load:** `4.61 GiB` (`2.98 s` cold load)
-- **CPU F32 Oracle Parity:** `logits[0..16] cos = 0.999986`, `max_err = 0.0566`, exact top choice match.
-- **Live HTTP `/v1/decisions` Scaling & Bit-Exact BAT Invariance (`1×` RTX 3090):**
+- **Ampere Lossless `BF16` `HMMA.16816` (`sm_86`/`sm_89`):** When VRAM headroom permits (`bf16_bytes + 2 GiB < free_vram`; `LUNATIC_NO_ND_BF16=1` / `LUNATIC_NO_DECIDER_BF16=1` opts out to `QscLinear` `Q4_K_M` at `4.61 GiB`), `NemotronDecisionCuda` dequantizes weights once at load into lossless `BF16` (`14.06 GiB` VRAM, `7.2 s` load) and dispatches 3-stage XOR-swizzled `cp.async` `pplx_gemm_hmma_bf16_{64x128,128x128_gm2,128x128}` (`2 CTAs/SM`, `0` spills, `split_k = 1`, zero `qsc_splitk_reduce_f32` overhead) with fused `pplx_res_add_rmsnorm_bf16` and final-layer `prune_last`.
+- **CPU F32 Oracle Parity (`real_nemotron_decision_8b_cuda_vs_cpu_and_bat_invariance`):** `logits[0..16] cos = 0.999996`, `max_err = 0.0246` (vs `0.999960` / `0.0566` on `Q4_K_M` `IMMA32`), exact top choice match, and **`BAT = 0.00000000`** across `Q = 1..N`.
+- **Opt-in `LUNATIC_ND_W8A8=1` (`7.2 GiB` VRAM):** Folded-norm `W8A8` `IMMA.16832` (`BAT = 0.00000000`) runs `1Q 30.2 ms`, `3Q 61.5 ms`, `Q=8 709.7 ms` (`2.74×` vs baseline), `Q=4 1,957.2 ms` (`2.43×`), `state_sees_no_questions` `Q=8 161.6 ms`, with `cos = 0.9974` vs CPU FP32 oracle (kept opt-in so the default stays lossless `cos = 0.999996`).
+- **Live HTTP `/v1/systemone` & `/v1/decisions` Medians (`1×` RTX 3090, `BF16 HMMA` vs `Q4_K_M` `IMMA32`):**
 
-| Batch Size (`Q`) | Total Tokens | Wall Latency | Latency / Query | Throughput (Q/s) | Token Rate | `p(refund)` | `BAT_diff` vs `Q=1` |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Q = 1` | 150 | **57.60 ms** | 57.60 ms/Q | 17.4 Q/s | 2,604 tok/s | `0.998651` | **`0.0000000`** |
-| `Q = 2` | 300 | **89.89 ms** | 44.95 ms/Q | 22.2 Q/s | 3,337 tok/s | `0.998651` | **`0.0000000`** |
-| `Q = 4` | 600 | **154.15 ms** | 38.54 ms/Q | 25.9 Q/s | 3,892 tok/s | `0.998651` | **`0.0000000`** |
-| `Q = 8` | 1,200 | **297.12 ms** | 37.14 ms/Q | 26.9 Q/s | 4,039 tok/s | `0.998651` | **`0.0000000`** |
-| `Q = 16` | 2,400 | **577.27 ms** | **36.08 ms/Q** | **27.7 Q/s** | **4,158 tok/s** | `0.998651` | **`0.0000000`** |
-
-- **Live HTTP `/v1/systemone` (2 questions, `choice` + `noul`, 283 tok):** **`86.3 ms`** (`capital="Paris"` `p=0.999266`, `in_europe` `p=0.999394`).
+| Workload | `Q4_K_M` `IMMA32` (`LUNATIC_NO_ND_BF16=1`) | **Lossless `BF16 HMMA`** | `state_sees_no_questions` (`BF16 HMMA`) | `BAT` vs `Q=1` |
+|---|---:|---:|---:|---:|
+| `1Q` short `noul` | `58.73 ms` | **`54.36 ms`** | `55.34 ms` | **`0.00000000`** |
+| `3Q` ticket (`noul`+`choice`+`score`) | `136.46 ms` | **`102.20 ms`** (`1.34×`) | **`90.20 ms`** | **`0.00000000`** |
+| `/v1/decisions` 2Q PR check | `92.97 ms` | **`90.12 ms`** | **`87.33 ms`** | **`0.00000000`** |
+| `Q=8` `noul` (~570-tok ticket, ~5.3K tok) | `1,946.18 ms` | **`1,304.56 ms`** (`1.49×`) | **`283.41 ms`** | **`0.00000000`** |
+| `Q=4` `noul` (long state, ~13K tok) | `4,763.47 ms` | **`3,343.30 ms`** (`1.42×`) | **`880.11 ms`** | **`0.00000000`** |
 
 ### 3. Live End-to-End HTTP Serving Summary (`lunatic-local serve`, `1×` RTX 3090)
 
