@@ -25,8 +25,8 @@ use crate::params::{AsrOpArgs, FlintElemArgs, Q4GdnArgs, QscLinearArgs, QscQuant
 use crate::qsc_cuda::QscLinear;
 use crate::runtime::{copy_dtod_async, Context, Device, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream};
 
-/// Dynamic shared memory of `pplx_seg_fa_hmma_d256`: `(BQ + 4 * BK) * 264 * 2` bytes.
-pub const FA_SMEM: u32 = (64 + 4 * 32) * 264 * 2;
+/// Dynamic shared memory of `pplx_seg_fa_hmma_d256`: `(BQ 128 + 4 * BK 16) * 264 * 2` bytes = 101,376 B.
+pub const FA_SMEM: u32 = (128 + 4 * 16) * 264 * 2;
 /// `d_state` flag (`0x10000`): the GDN kernels read a split operand (`ba` or `z`).
 const GDN_FLAG_SPLIT: i32 = 0x10000;
 /// Minimum token batch `m` at which Blackwell `Q8_0` weights switch from `IMMA32` to `MXFP8`
@@ -97,37 +97,426 @@ fn dequant_gguf_2d_bf16(g: &Gguf, name: &str) -> Result<Vec<u8>> {
     Ok(bytemuck::cast_slice(&out).to_vec())
 }
 
+/// Per-channel `int8` weight matrix `[rows, cols]` + `[rows]` `f32` scales for Ampere (`sm_86`/`sm_89`)
+/// `IMMA.16832` W8A8 decision-encoder inference (3-stage XOR-swizzled `cp.async`, 2 CTAs/SM, 0 spills).
+pub(crate) struct W8A8Linear {
+    pub codes: DeviceBuffer,
+    pub scales: DeviceBuffer,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl W8A8Linear {
+    pub(crate) fn upload_merged_from_gguf(
+        ctx: &Context,
+        g: &Gguf,
+        names: &[&str],
+        fold_norm: Option<&[f32]>,
+    ) -> Result<Self> {
+        ensure!(!names.is_empty(), "empty tensor list for W8A8Linear");
+        let mut total_rows = 0usize;
+        let mut cols = 0usize;
+        let mut parts: Vec<(&[u8], Canonical, usize, usize, f32)> = Vec::with_capacity(names.len());
+        for &name in names {
+            let t = g
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .with_context(|| format!("missing GGUF tensor {name}"))?;
+            let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+            let c = t.dims[0] as usize;
+            let r = t.dims.get(1).copied().unwrap_or(1) as usize;
+            if cols == 0 {
+                cols = c;
+            } else {
+                ensure!(cols == c, "W8A8Linear merged cols mismatch: {cols} vs {c} for {name}");
+            }
+            let raw = g.tensor_bytes(name)?;
+            let scale = model::flint::read_weight_scale_scalar(g, name)?;
+            parts.push((raw, canon, r, c, scale));
+            total_rows += r;
+        }
+        ensure!(cols % 64 == 0, "W8A8Linear cols {cols} must be a multiple of 64");
+        if let Some(nw) = fold_norm {
+            ensure!(nw.len() == cols, "fold_norm len {} != cols {cols}", nw.len());
+        }
+        let mut codes_host = vec![0i8; total_rows * cols];
+        let mut scales_host = vec![0.0f32; total_rows];
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+        let mut row_off = 0usize;
+        for (raw, canon, rows, c, tensor_scale) in parts {
+            let row_bytes = (c / canon.block_elems() as usize) * canon.block_bytes() as usize;
+            let dst_codes = &mut codes_host[row_off * c..(row_off + rows) * c];
+            let dst_scales = &mut scales_host[row_off..row_off + rows];
+            let chunk = rows.div_ceil(n_threads).max(1);
+            std::thread::scope(|s| {
+                for (ti, (c_chunk, sc_chunk)) in dst_codes
+                    .chunks_mut(chunk * c)
+                    .zip(dst_scales.chunks_mut(chunk))
+                    .enumerate()
+                {
+                    let r0 = ti * chunk;
+                    let r_cnt = sc_chunk.len();
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; c];
+                        for i in 0..r_cnt {
+                            let r = r0 + i;
+                            dequant_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], &mut f32_row);
+                            let mut amax = 0.0f32;
+                            match (tensor_scale != 1.0, fold_norm) {
+                                (true, Some(nw)) => {
+                                    for j in 0..c {
+                                        f32_row[j] *= tensor_scale * nw[j];
+                                        amax = amax.max(f32_row[j].abs());
+                                    }
+                                }
+                                (false, Some(nw)) => {
+                                    for j in 0..c {
+                                        f32_row[j] *= nw[j];
+                                        amax = amax.max(f32_row[j].abs());
+                                    }
+                                }
+                                (true, None) => {
+                                    for v in &mut f32_row {
+                                        *v *= tensor_scale;
+                                        amax = amax.max(v.abs());
+                                    }
+                                }
+                                (false, None) => {
+                                    for &v in &f32_row {
+                                        amax = amax.max(v.abs());
+                                    }
+                                }
+                            }
+                            let d = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                            sc_chunk[i] = d;
+                            let out_r = &mut c_chunk[i * c..(i + 1) * c];
+                            for j in 0..c {
+                                out_r[j] = (f32_row[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                            }
+                        }
+                    });
+                }
+            });
+            row_off += rows;
+        }
+        let codes = DeviceBuffer::alloc(ctx, (codes_host.len()).max(64).next_multiple_of(256))?;
+        codes.write(0, bytemuck::cast_slice(&codes_host))?;
+        let scales = DeviceBuffer::alloc(ctx, (scales_host.len() * 4).max(64).next_multiple_of(256))?;
+        scales.write(0, bytemuck::cast_slice(&scales_host))?;
+        Ok(Self { codes, scales, rows: total_rows, cols })
+    }
+
+    pub(crate) fn upload_from_gguf(ctx: &Context, g: &Gguf, name: &str, fold_norm: Option<&[f32]>) -> Result<Self> {
+        Self::upload_merged_from_gguf(ctx, g, &[name], fold_norm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_i8: u64,
+        x_scale: u64,
+        out: u64,
+        m: usize,
+        mode: i32,
+        splitk_buf: Option<(u64, usize)>,
+    ) -> Result<()> {
+        if m == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let gn = (self.rows as u32).div_ceil(128);
+        let gm128 = (m as u32).div_ceil(128);
+        let use_bm64 = m <= 128 || (m <= 256 && gn.saturating_mul(gm128) < kernels.sm_count);
+        let bm = if use_bm64 { 64usize } else { 128usize };
+        let gm = (m as u32).div_ceil(bm as u32);
+        let kname = if use_bm64 {
+            "pplx_gemm_imma32_w8a8_64x128"
+        } else if gm >= 4 {
+            "pplx_gemm_imma32_w8a8_128x128"
+        } else {
+            "pplx_gemm_imma32_w8a8_128x128_gm2"
+        };
+        let ctas = gm.saturating_mul(gn);
+        let wave = kernels.sm_count.saturating_mul(2);
+        let max_sk = ((self.cols / 64) / 2).clamp(1, 8) as u32;
+        let want_sk = if ctas < wave && max_sk > 1 {
+            wave.div_ceil(ctas.max(1)).clamp(2, max_sk)
+        } else {
+            1u32
+        };
+        let plane = m.saturating_mul(self.rows).saturating_mul(4);
+        let (sk, gemm_out) = if want_sk > 1 && plane > 0 {
+            if let Some((ptr, bytes)) = splitk_buf {
+                let fit = (bytes / plane).min(want_sk as usize) as u32;
+                if ptr != 0 && fit > 1 {
+                    (fit, ptr)
+                } else {
+                    (1u32, out)
+                }
+            } else {
+                (1u32, out)
+            }
+        } else {
+            (1u32, out)
+        };
+        let mut ga = AsrOpArgs {
+            b0: self.codes.ptr(),
+            b1: self.scales.ptr(),
+            b2: x_i8,
+            b3: x_scale,
+            b4: gemm_out,
+            a0: m as u32,
+            a1: self.rows as u32,
+            a2: self.cols as u32,
+            a3: ((mode as u32) & 0xFFu32) | (sk << 8),
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(kname, &LaunchConfig::new([gm, gn, sk], [256, 1, 1], stream), &mut ga)?;
+        }
+        if sk > 1 {
+            let total = (m * self.rows) as u32;
+            let mut ra = AsrOpArgs {
+                b0: gemm_out,
+                b1: self.scales.ptr(),
+                b2: x_scale,
+                b3: out,
+                a0: m as u32,
+                a1: self.rows as u32,
+                a2: sk,
+                a3: (mode as u32) & 1u32,
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(
+                    "pplx_w8a8_splitk_reduce_i32",
+                    &LaunchConfig::new([total.div_ceil(256), 1, 1], [256, 1, 1], stream),
+                    &mut ra,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lossless BF16 (`HMMA.16816.F32.BF16`) weight matrix `[rows, cols]` for Ampere (`sm_86`/`sm_89`)
+/// `NemotronDecisionCuda` (3-stage XOR-swizzled `cp.async`, 2 CTAs/SM, 0 spills, `cos = 0.999996`,
+/// `BAT = 0.00000000` at `split_k = 1`).
+pub(crate) struct Bf16Linear {
+    pub data: DeviceBuffer,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl Bf16Linear {
+    pub(crate) fn upload_merged_from_gguf(ctx: &Context, g: &Gguf, names: &[&str]) -> Result<Self> {
+        ensure!(!names.is_empty(), "empty tensor list for Bf16Linear");
+        let mut total_rows = 0usize;
+        let mut cols = 0usize;
+        let mut parts: Vec<(&[u8], Canonical, usize, usize, f32)> = Vec::with_capacity(names.len());
+        for &name in names {
+            let t = g
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .with_context(|| format!("missing GGUF tensor {name}"))?;
+            let canon = Canonical::from_ggml(t.ty.context("unknown ggml type")?).context("unmapped type")?;
+            let c = t.dims[0] as usize;
+            let r = t.dims.get(1).copied().unwrap_or(1) as usize;
+            if cols == 0 {
+                cols = c;
+            } else {
+                ensure!(cols == c, "Bf16Linear merged cols mismatch: {cols} vs {c} for {name}");
+            }
+            let raw = g.tensor_bytes(name)?;
+            let scale = model::flint::read_weight_scale_scalar(g, name)?;
+            parts.push((raw, canon, r, c, scale));
+            total_rows += r;
+        }
+        ensure!(cols % 32 == 0, "Bf16Linear cols {cols} must be a multiple of 32");
+        let mut out = vec![0u16; total_rows * cols];
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+        let mut row_off = 0usize;
+        for (raw, canon, rows, c, tensor_scale) in parts {
+            let row_bytes = (c / canon.block_elems() as usize) * canon.block_bytes() as usize;
+            let dst_all = &mut out[row_off * c..(row_off + rows) * c];
+            let chunk = rows.div_ceil(n_threads).max(1);
+            std::thread::scope(|s| {
+                for (ti, dst_chunk) in dst_all.chunks_mut(chunk * c).enumerate() {
+                    let r0 = ti * chunk;
+                    let r_cnt = dst_chunk.len() / c;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; c];
+                        for i in 0..r_cnt {
+                            let r = r0 + i;
+                            dequant_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], &mut f32_row);
+                            let dst = &mut dst_chunk[i * c..(i + 1) * c];
+                            if tensor_scale != 1.0 {
+                                for j in 0..c {
+                                    dst[j] = half::bf16::from_f32(f32_row[j] * tensor_scale).to_bits();
+                                }
+                            } else {
+                                for j in 0..c {
+                                    dst[j] = half::bf16::from_f32(f32_row[j]).to_bits();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            row_off += rows;
+        }
+        let data = DeviceBuffer::alloc(ctx, (out.len() * 2).max(64).next_multiple_of(256))?;
+        data.write(0, bytemuck::cast_slice(&out))?;
+        Ok(Self { data, rows: total_rows, cols })
+    }
+
+    pub(crate) fn upload_from_gguf(ctx: &Context, g: &Gguf, name: &str) -> Result<Self> {
+        Self::upload_merged_from_gguf(ctx, g, &[name])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16: u64,
+        out: u64,
+        m: usize,
+        mode: i32,
+        splitk_buf: Option<(u64, usize)>,
+        allow_splitk: bool,
+    ) -> Result<()> {
+        if m == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let gn = (self.rows as u32).div_ceil(128);
+        let gm128 = (m as u32).div_ceil(128);
+        let use_bm64 = m <= 128 || (m <= 256 && gn.saturating_mul(gm128) < kernels.sm_count);
+        let bm = if use_bm64 { 64usize } else { 128usize };
+        let gm = (m as u32).div_ceil(bm as u32);
+        let kname = if use_bm64 {
+            "pplx_gemm_hmma_bf16_64x128"
+        } else if gm >= 4 {
+            "pplx_gemm_hmma_bf16_128x128"
+        } else {
+            "pplx_gemm_hmma_bf16_128x128_gm2"
+        };
+        let ctas = gm.saturating_mul(gn);
+        let wave = kernels.sm_count.saturating_mul(2);
+        let max_sk = ((self.cols / 32) / 4).clamp(1, 8) as u32;
+        let want_sk = if allow_splitk && ctas < wave && max_sk > 1 {
+            wave.div_ceil(ctas.max(1)).clamp(2, max_sk)
+        } else {
+            1u32
+        };
+        let plane = m.saturating_mul(self.rows).saturating_mul(4);
+        let (sk, gemm_out) = if want_sk > 1 && plane > 0 {
+            if let Some((ptr, bytes)) = splitk_buf {
+                let fit = (bytes / plane).min(want_sk as usize) as u32;
+                if ptr != 0 && fit > 1 {
+                    (fit, ptr)
+                } else {
+                    (1u32, out)
+                }
+            } else {
+                (1u32, out)
+            }
+        } else {
+            (1u32, out)
+        };
+        let mut ga = AsrOpArgs {
+            b0: self.data.ptr(),
+            b1: x_bf16,
+            b2: gemm_out,
+            a0: m as u32,
+            a1: self.rows as u32,
+            a2: self.cols as u32,
+            a3: ((mode as u32) & 0xFFu32) | (sk << 8),
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(kname, &LaunchConfig::new([gm, gn, sk], [256, 1, 1], stream), &mut ga)?;
+        }
+        if sk > 1 {
+            let total = (m * self.rows) as i32;
+            let mut ra = QscSplitKReduceArgs {
+                partials: gemm_out,
+                out,
+                total_elems: total,
+                split_k: sk as i32,
+                mode,
+                unpadded_n: 0,
+                n: self.rows as i32,
+                softcap: 0.0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                    &mut ra,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum DeciderLinear {
+    Qsc(QscLinear),
+    W8A8(W8A8Linear),
+    Bf16(Bf16Linear),
+}
+
+impl DeciderLinear {
+    pub(crate) fn as_qsc(&self) -> Option<&QscLinear> {
+        match self {
+            Self::Qsc(w) => Some(w),
+            _ => None,
+        }
+    }
+    pub(crate) fn as_qsc_mut(&mut self) -> Option<&mut QscLinear> {
+        match self {
+            Self::Qsc(w) => Some(w),
+            _ => None,
+        }
+    }
+}
+
 /// `ssm_beta` + `ssm_alpha`: merged `[2 * nv, e]` or two `[nv, e]` projections.
 enum Ba {
-    Fused(QscLinear),
-    Split(QscLinear, QscLinear),
+    Fused(DeciderLinear),
+    Split(DeciderLinear, DeciderLinear),
 }
 
 /// `ffn_gate` + `ffn_up`: merged `[2 * n_ff, e]` (when formats/scales match) or two `[n_ff, e]`.
 enum FfnGateUp {
-    Fused(QscLinear),
-    Split(QscLinear, QscLinear),
+    Fused(DeciderLinear),
+    Split(DeciderLinear, DeciderLinear),
 }
 
 enum Mixer {
     Gdn {
         gdn_idx: usize,
-        w_qkv: QscLinear,
-        w_gate: Option<QscLinear>,
+        w_qkv: DeciderLinear,
+        w_gate: Option<DeciderLinear>,
         ba: Ba,
         conv_w: DeviceBuffer,
         ssm_dt: DeviceBuffer,
         ssm_a: DeviceBuffer,
         ssm_norm: DeviceBuffer,
-        w_out: QscLinear,
+        w_out: DeciderLinear,
     },
     Attn {
-        w_q: QscLinear,
-        w_k: QscLinear,
-        w_v: QscLinear,
+        w_q: DeciderLinear,
+        w_k: DeciderLinear,
+        w_v: DeciderLinear,
         q_norm: DeviceBuffer,
         k_norm: DeviceBuffer,
-        w_out: QscLinear,
+        w_out: DeciderLinear,
     },
 }
 
@@ -136,61 +525,68 @@ struct Layer {
     post_norm: DeviceBuffer,
     mixer: Mixer,
     w_gate_up: FfnGateUp,
-    w_down: QscLinear,
+    w_down: DeciderLinear,
 }
 
 impl Layer {
-    fn for_each_linear_mut(&mut self, mut f: impl FnMut(&mut QscLinear) -> Result<()>) -> Result<()> {
+    fn for_each_qsc_mut(&mut self, mut f: impl FnMut(&mut QscLinear) -> Result<()>) -> Result<()> {
+        let mut g = |w: &mut DeciderLinear| -> Result<()> {
+            if let Some(q) = w.as_qsc_mut() {
+                f(q)?;
+            }
+            Ok(())
+        };
         match &mut self.mixer {
             Mixer::Gdn { w_qkv, w_gate, ba, w_out, .. } => {
-                f(w_qkv)?;
+                g(w_qkv)?;
                 if let Some(wg) = w_gate {
-                    f(wg)?;
+                    g(wg)?;
                 }
                 match ba {
-                    Ba::Fused(w) => f(w)?,
+                    Ba::Fused(w) => g(w)?,
                     Ba::Split(wb, wa) => {
-                        f(wb)?;
-                        f(wa)?;
+                        g(wb)?;
+                        g(wa)?;
                     }
                 }
-                f(w_out)?;
+                g(w_out)?;
             }
             Mixer::Attn { w_q, w_k, w_v, w_out, .. } => {
-                f(w_q)?;
-                f(w_k)?;
-                f(w_v)?;
-                f(w_out)?;
+                g(w_q)?;
+                g(w_k)?;
+                g(w_v)?;
+                g(w_out)?;
             }
         }
         match &mut self.w_gate_up {
-            FfnGateUp::Fused(w) => f(w)?,
+            FfnGateUp::Fused(w) => g(w)?,
             FfnGateUp::Split(wg, wu) => {
-                f(wg)?;
-                f(wu)?;
+                g(wg)?;
+                g(wu)?;
             }
         }
-        f(&mut self.w_down)
+        g(&mut self.w_down)
     }
 
-    fn all_linears(&self, mut p: impl FnMut(&QscLinear) -> bool) -> bool {
+    fn all_qsc(&self, mut p: impl FnMut(&QscLinear) -> bool) -> bool {
+        let mut g = |w: &DeciderLinear| w.as_qsc().map_or(false, &mut p);
         let mix_ok = match &self.mixer {
             Mixer::Gdn { w_qkv, w_gate, ba, w_out, .. } => {
-                p(w_qkv)
-                    && w_gate.as_ref().map_or(true, &mut p)
+                g(w_qkv)
+                    && w_gate.as_ref().map_or(true, &mut g)
                     && match ba {
-                        Ba::Fused(w) => p(w),
-                        Ba::Split(wb, wa) => p(wb) && p(wa),
+                        Ba::Fused(w) => g(w),
+                        Ba::Split(wb, wa) => g(wb) && g(wa),
                     }
-                    && p(w_out)
+                    && g(w_out)
             }
-            Mixer::Attn { w_q, w_k, w_v, w_out, .. } => p(w_q) && p(w_k) && p(w_v) && p(w_out),
+            Mixer::Attn { w_q, w_k, w_v, w_out, .. } => g(w_q) && g(w_k) && g(w_v) && g(w_out),
         };
         let gu_ok = match &self.w_gate_up {
-            FfnGateUp::Fused(w) => p(w),
-            FfnGateUp::Split(wg, wu) => p(wg) && p(wu),
+            FfnGateUp::Fused(w) => g(w),
+            FfnGateUp::Split(wg, wu) => g(wg) && g(wu),
         };
-        mix_ok && gu_ok && p(&self.w_down)
+        mix_ok && gu_ok && g(&self.w_down)
     }
 }
 
@@ -261,6 +657,7 @@ pub struct PplxDeciderCuda {
     all_scalar: bool,
     has_mxfp8: bool,
     all_mxfp8: bool,
+    all_w8a8: bool,
     mxfp8_min_m: usize,
     out_norm: DeviceBuffer,
     /// State slot 0 for every GDN layer: zeroed once at load; untouched by `Separate` mode,
@@ -326,47 +723,131 @@ impl PplxDeciderCuda {
         ensure!(e % 32 == 0 && n_ff % 32 == 0, "n_embd and n_ff must be multiples of 32");
         let conv_dim = q.conv_dim() as usize;
 
+        // On Ampere / Ada (`sm_86`/`sm_89`), pack quantized checkpoints into per-channel `int8`
+        // (`W8A8` `IMMA.16832` 3-stage XOR-swizzled `cp.async`, 2 CTAs/SM, 0 spills) when VRAM
+        // headroom permits (`LUNATIC_NO_PPLX_W8A8=1` / `LUNATIC_NO_DECIDER_W8A8=1` opts out;
+        // lossless BF16/F16/F32 checkpoints stay on `QscLinear` unless `LUNATIC_DECIDER_W8A8=1`).
+        let free_mem_start = ctx
+            .memory_for_slots()
+            .ok()
+            .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
+        let all_w8a8 = if sm.has_imma_s8()
+            && !sm.has_nvfp4_hw()
+            && !crate::runner::env_flag("LUNATIC_NO_PPLX_W8A8")
+            && !crate::runner::env_flag("LUNATIC_NO_DECIDER_W8A8")
+        {
+            let mut w8_bytes = 0usize;
+            let mut all_k64 = true;
+            let mut any_quant = false;
+            let mut inspect = |name: &str| {
+                if let Some(t) = g.tensors.iter().find(|t| t.name == name) {
+                    let c = t.dims[0] as usize;
+                    let r = t.dims.get(1).copied().unwrap_or(1) as usize;
+                    if (c & 63) != 0 {
+                        all_k64 = false;
+                    }
+                    w8_bytes += r * c + r * 4;
+                    if let Some(canon) = t.ty.and_then(Canonical::from_ggml) {
+                        if !matches!(canon, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
+                            any_quant = true;
+                        }
+                    }
+                }
+            };
+            for il in 0..q.n_layer() as usize {
+                let pfx = |s: &str| format!("blk.{il}.{s}");
+                if q.is_recr[il] {
+                    if sc.tensor(&pfx("attn_qkv_gate.weight")).is_some() {
+                        inspect(&pfx("attn_qkv_gate.weight"));
+                    } else {
+                        inspect(&pfx("attn_qkv.weight"));
+                        inspect(&pfx("attn_gate.weight"));
+                    }
+                    if sc.tensor(&pfx("ssm_beta_alpha.weight")).is_some() {
+                        inspect(&pfx("ssm_beta_alpha.weight"));
+                    } else {
+                        inspect(&pfx("ssm_beta.weight"));
+                        inspect(&pfx("ssm_alpha.weight"));
+                    }
+                    inspect(&pfx("ssm_out.weight"));
+                } else {
+                    inspect(&pfx("attn_q.weight"));
+                    inspect(&pfx("attn_k.weight"));
+                    inspect(&pfx("attn_v.weight"));
+                    inspect(&pfx("attn_output.weight"));
+                }
+                inspect(&pfx("ffn_gate.weight"));
+                inspect(&pfx("ffn_up.weight"));
+                inspect(&pfx("ffn_down.weight"));
+            }
+            let force_w8 = crate::runner::env_flag("LUNATIC_DECIDER_W8A8");
+            all_k64 && (any_quant || force_w8) && w8_bytes > 0 && free_mem_start > w8_bytes + (2usize << 30)
+        } else {
+            false
+        };
+
+        let load_lin = |name: &str, fold_norm: Option<&[f32]>| -> Result<DeciderLinear> {
+            if all_w8a8 {
+                Ok(DeciderLinear::W8A8(W8A8Linear::upload_from_gguf(&ctx, g, name, fold_norm)?))
+            } else {
+                Ok(DeciderLinear::Qsc(upload_qsc(&ctx, g, sc, name)?))
+            }
+        };
+
         let out_norm = upload_f32_dev(&ctx, &dequant_gguf_f32(g, "output_norm.weight")?)?;
         let mut layers = Vec::with_capacity(q.n_layer() as usize);
         let mut n_gdn = 0usize;
         for il in 0..q.n_layer() as usize {
             let pfx = |s: &str| format!("blk.{il}.{s}");
-            let attn_norm = upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("attn_norm.weight"))?)?;
-            let post_norm = upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("post_attention_norm.weight"))?)?;
+            let attn_norm_v = dequant_gguf_f32(g, &pfx("attn_norm.weight"))?;
+            let post_norm_v = dequant_gguf_f32(g, &pfx("post_attention_norm.weight"))?;
+            let an_fold = if all_w8a8 { Some(attn_norm_v.as_slice()) } else { None };
+            let pn_fold = if all_w8a8 { Some(post_norm_v.as_slice()) } else { None };
+            let attn_norm = upload_f32_dev(&ctx, &attn_norm_v)?;
+            let post_norm = upload_f32_dev(&ctx, &post_norm_v)?;
             let mixer = if q.is_recr[il] {
                 let gdn_idx = n_gdn;
                 n_gdn += 1;
                 let (w_qkv, w_gate) = if sc.tensor(&pfx("attn_qkv_gate.weight")).is_some() {
-                    (upload_qsc(&ctx, g, sc, &pfx("attn_qkv_gate.weight"))?, None)
+                    (load_lin(&pfx("attn_qkv_gate.weight"), an_fold)?, None)
                 } else {
                     (
-                        upload_qsc(&ctx, g, sc, &pfx("attn_qkv.weight"))?,
-                        Some(upload_qsc(&ctx, g, sc, &pfx("attn_gate.weight"))?),
+                        load_lin(&pfx("attn_qkv.weight"), an_fold)?,
+                        Some(load_lin(&pfx("attn_gate.weight"), an_fold)?),
                     )
                 };
                 let ba = if sc.tensor(&pfx("ssm_beta_alpha.weight")).is_some() {
-                    Ba::Fused(upload_qsc(&ctx, g, sc, &pfx("ssm_beta_alpha.weight"))?)
+                    Ba::Fused(load_lin(&pfx("ssm_beta_alpha.weight"), an_fold)?)
                 } else {
                     let beta_name = pfx("ssm_beta.weight");
                     let alpha_name = pfx("ssm_alpha.weight");
-                    let beta_sc = model::flint::read_weight_scale_scalar(g, &beta_name)?;
-                    let alpha_sc = model::flint::read_weight_scale_scalar(g, &alpha_name)?;
-                    let nv = q.dt_rank as usize;
-                    let merged = if (beta_sc - alpha_sc).abs() <= 1e-7 {
-                        QscLinear::upload_merged_row_ranges(
+                    if all_w8a8 {
+                        Ba::Fused(DeciderLinear::W8A8(W8A8Linear::upload_merged_from_gguf(
                             &ctx,
-                            sc,
-                            &[(&beta_name, &[(0, nv)]), (&alpha_name, &[(0, nv)])],
-                            e,
-                            if (beta_sc - 1.0).abs() > 1e-7 { Some(beta_sc) } else { None },
-                            true,
-                        )?
+                            g,
+                            &[&beta_name, &alpha_name],
+                            an_fold,
+                        )?))
                     } else {
-                        None
-                    };
-                    match merged {
-                        Some(w) => Ba::Fused(w),
-                        None => Ba::Split(upload_qsc(&ctx, g, sc, &beta_name)?, upload_qsc(&ctx, g, sc, &alpha_name)?),
+                        let beta_sc = model::flint::read_weight_scale_scalar(g, &beta_name)?;
+                        let alpha_sc = model::flint::read_weight_scale_scalar(g, &alpha_name)?;
+                        let nv = q.dt_rank as usize;
+                        let merged = if (beta_sc - alpha_sc).abs() <= 1e-7 {
+                            QscLinear::upload_merged_row_ranges(
+                                &ctx,
+                                sc,
+                                &[(&beta_name, &[(0, nv)]), (&alpha_name, &[(0, nv)])],
+                                e,
+                                if (beta_sc - 1.0).abs() > 1e-7 { Some(beta_sc) } else { None },
+                                true,
+                            )?
+                        } else {
+                            None
+                        };
+                        match merged {
+                            Some(w) => Ba::Fused(DeciderLinear::Qsc(w)),
+                            None => Ba::Split(load_lin(&beta_name, None)?, load_lin(&alpha_name, None)?),
+                        }
                     }
                 };
                 Mixer::Gdn {
@@ -378,43 +859,52 @@ impl PplxDeciderCuda {
                     ssm_dt: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("ssm_dt.bias"))?)?,
                     ssm_a: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("ssm_a"))?)?,
                     ssm_norm: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("ssm_norm.weight"))?)?,
-                    w_out: upload_qsc(&ctx, g, sc, &pfx("ssm_out.weight"))?,
+                    w_out: load_lin(&pfx("ssm_out.weight"), None)?,
                 }
             } else {
                 Mixer::Attn {
-                    w_q: upload_qsc(&ctx, g, sc, &pfx("attn_q.weight"))?,
-                    w_k: upload_qsc(&ctx, g, sc, &pfx("attn_k.weight"))?,
-                    w_v: upload_qsc(&ctx, g, sc, &pfx("attn_v.weight"))?,
+                    w_q: load_lin(&pfx("attn_q.weight"), an_fold)?,
+                    w_k: load_lin(&pfx("attn_k.weight"), an_fold)?,
+                    w_v: load_lin(&pfx("attn_v.weight"), an_fold)?,
                     q_norm: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("attn_q_norm.weight"))?)?,
                     k_norm: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("attn_k_norm.weight"))?)?,
-                    w_out: upload_qsc(&ctx, g, sc, &pfx("attn_output.weight"))?,
+                    w_out: load_lin(&pfx("attn_output.weight"), None)?,
                 }
             };
             let gate_name = pfx("ffn_gate.weight");
             let up_name = pfx("ffn_up.weight");
-            let gate_sc = model::flint::read_weight_scale_scalar(g, &gate_name)?;
-            let up_sc = model::flint::read_weight_scale_scalar(g, &up_name)?;
-            let w_gate_up = if (gate_sc - up_sc).abs() <= 1e-7 {
-                match QscLinear::upload_merged_row_ranges(
+            let w_gate_up = if all_w8a8 {
+                FfnGateUp::Fused(DeciderLinear::W8A8(W8A8Linear::upload_merged_from_gguf(
                     &ctx,
-                    sc,
-                    &[(&gate_name, &[(0, n_ff)]), (&up_name, &[(0, n_ff)])],
-                    e,
-                    if (gate_sc - 1.0).abs() > 1e-7 { Some(gate_sc) } else { None },
-                    true,
-                )? {
-                    Some(w) => FfnGateUp::Fused(w),
-                    None => FfnGateUp::Split(upload_qsc(&ctx, g, sc, &gate_name)?, upload_qsc(&ctx, g, sc, &up_name)?),
-                }
+                    g,
+                    &[&gate_name, &up_name],
+                    pn_fold,
+                )?))
             } else {
-                FfnGateUp::Split(upload_qsc(&ctx, g, sc, &gate_name)?, upload_qsc(&ctx, g, sc, &up_name)?)
+                let gate_sc = model::flint::read_weight_scale_scalar(g, &gate_name)?;
+                let up_sc = model::flint::read_weight_scale_scalar(g, &up_name)?;
+                if (gate_sc - up_sc).abs() <= 1e-7 {
+                    match QscLinear::upload_merged_row_ranges(
+                        &ctx,
+                        sc,
+                        &[(&gate_name, &[(0, n_ff)]), (&up_name, &[(0, n_ff)])],
+                        e,
+                        if (gate_sc - 1.0).abs() > 1e-7 { Some(gate_sc) } else { None },
+                        true,
+                    )? {
+                        Some(w) => FfnGateUp::Fused(DeciderLinear::Qsc(w)),
+                        None => FfnGateUp::Split(load_lin(&gate_name, None)?, load_lin(&up_name, None)?),
+                    }
+                } else {
+                    FfnGateUp::Split(load_lin(&gate_name, None)?, load_lin(&up_name, None)?)
+                }
             };
             layers.push(Layer {
                 attn_norm,
                 post_norm,
                 mixer,
                 w_gate_up,
-                w_down: upload_qsc(&ctx, g, sc, &pfx("ffn_down.weight"))?,
+                w_down: load_lin(&pfx("ffn_down.weight"), None)?,
             });
         }
 
@@ -424,21 +914,24 @@ impl PplxDeciderCuda {
         let mut q8_shadow_bytes = 0usize;
         let mut n_q8_lin = 0usize;
         let mut n_tot_lin = 0usize;
-        for lyr in &mut layers {
-            lyr.for_each_linear_mut(|w| {
-                n_tot_lin += 1;
-                if w.canonical == Canonical::Q8 && (w.rows & 15) == 0 && (w.cols & 63) == 0 {
-                    n_q8_lin += 1;
-                    q8_shadow_bytes += w.rows * w.cols + (w.rows / 16) * (w.cols / 64) * 64;
-                }
-                Ok(())
-            })?;
+        if !all_w8a8 {
+            for lyr in &mut layers {
+                lyr.for_each_qsc_mut(|w| {
+                    n_tot_lin += 1;
+                    if w.canonical == Canonical::Q8 && (w.rows & 15) == 0 && (w.cols & 63) == 0 {
+                        n_q8_lin += 1;
+                        q8_shadow_bytes += w.rows * w.cols + (w.rows / 16) * (w.cols / 64) * 64;
+                    }
+                    Ok(())
+                })?;
+            }
         }
         let free_mem = ctx
             .memory_for_slots()
             .ok()
             .unwrap_or_else(|| ctx.mem_info().map(|(f, _)| f).unwrap_or(0));
-        let want_mxfp8 = sm.has_nvfp4_hw()
+        let want_mxfp8 = !all_w8a8
+            && sm.has_nvfp4_hw()
             && q8_shadow_bytes > 0
             && n_q8_lin * 2 >= n_tot_lin
             && !crate::runner::env_flag("LUNATIC_NO_PPLX_MXFP8")
@@ -446,7 +939,7 @@ impl PplxDeciderCuda {
         let mut n_mxfp8 = 0usize;
         if want_mxfp8 {
             for lyr in &mut layers {
-                lyr.for_each_linear_mut(|w| {
+                lyr.for_each_qsc_mut(|w| {
                     if w.enable_mxfp8_q8_sm120(&ctx, &kernels, &stream)? {
                         n_mxfp8 += 1;
                     }
@@ -455,10 +948,11 @@ impl PplxDeciderCuda {
             }
         }
         let has_mxfp8 = n_mxfp8 > 0;
-        let all_mxfp8 = has_mxfp8 && layers.iter().all(|l| l.all_linears(|w| w.mxfp8_q8_sm120.is_some()));
-        let all_scalar = layers.iter().all(|l| {
-            l.all_linears(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32))
-        });
+        let all_mxfp8 = has_mxfp8 && layers.iter().all(|l| l.all_qsc(|w| w.mxfp8_q8_sm120.is_some()));
+        let all_scalar = !all_w8a8
+            && layers.iter().all(|l| {
+                l.all_qsc(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32))
+            });
         let mxfp8_min_m = std::env::var("LUNATIC_PPLX_MXFP8_MIN_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -490,7 +984,9 @@ impl PplxDeciderCuda {
             q.head_dim,
             n_gdn,
             cfg.codes.len(),
-            if all_mxfp8 {
+            if all_w8a8 {
+                ", W8A8 IMMA32".to_string()
+            } else if all_mxfp8 {
                 format!(", MXFP8 m>={mxfp8_min_m}")
             } else if has_mxfp8 {
                 format!(", partial MXFP8 ({n_mxfp8}) m>={mxfp8_min_m}")
@@ -514,6 +1010,7 @@ impl PplxDeciderCuda {
             all_scalar,
             has_mxfp8,
             all_mxfp8,
+            all_w8a8,
             mxfp8_min_m,
             out_norm,
             conv_state,
@@ -536,7 +1033,9 @@ impl PplxDeciderCuda {
     }
 
     pub fn backend_summary(&self) -> String {
-        if self.all_mxfp8 {
+        if self.all_w8a8 {
+            format!("cuda TP=1 ({}), pplx-decider-v4 (W8A8)", self.device_name)
+        } else if self.all_mxfp8 {
             format!("cuda TP=1 ({}), pplx-decider-v4 (MXFP8)", self.device_name)
         } else {
             format!("cuda TP=1 ({}), pplx-decider-v4", self.device_name)
@@ -589,10 +1088,39 @@ impl PplxDeciderCuda {
         Ok((fp8, ue8))
     }
 
-    /// Launch one dense projection: Blackwell `MXFP8` (`QMMA.SF.16832`) when active and pre-repacked,
-    /// otherwise wave-aware `QscLinear::launch_prequant_ex`.
-    fn launch_lin(&self, w: &QscLinear, x: Inputs, out: u64, m: usize, mode: i32) -> Result<()> {
+    fn quant_w8a8(&self, x_bf16: u64, out_i8: u64, out_scale: u64, m: usize, cols: usize) -> Result<()> {
+        let tpb: u32 = if cols >= 2048 { 512 } else { 256 };
+        let mut qa = AsrOpArgs {
+            b0: x_bf16,
+            b1: out_i8,
+            b2: out_scale,
+            a0: m as u32,
+            a1: cols as u32,
+            ..Default::default()
+        };
+        unsafe {
+            self.kernels.launch(
+                "pplx_quant_bf16_to_w8a8",
+                &LaunchConfig::new([m as u32, 1, 1], [tpb, 1, 1], &self.stream),
+                &mut qa,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Launch one dense projection: Ampere `W8A8` (`IMMA.16832`), Blackwell `MXFP8`
+    /// (`QMMA.SF.16832`), or wave-aware `QscLinear::launch_prequant_ex`.
+    fn launch_lin(&self, w_lin: &DeciderLinear, x: Inputs, out: u64, m: usize, mode: i32) -> Result<()> {
         let sk_buf = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
+        let w = match w_lin {
+            DeciderLinear::W8A8(w8) => {
+                return w8.launch(&self.kernels, &self.stream, x.q8, x.ds, out, m, mode, sk_buf);
+            }
+            DeciderLinear::Bf16(bf) => {
+                return bf.launch(&self.kernels, &self.stream, x.bf16, out, m, mode, sk_buf, true);
+            }
+            DeciderLinear::Qsc(q) => q,
+        };
         if x.fp8 != 0 && m >= self.mxfp8_min_m {
             if let Some((w_fp8, ws_ue8)) = &w.mxfp8_q8_sm120 {
                 let gn = (w.rows as u32).div_ceil(128);
@@ -815,10 +1343,9 @@ impl PplxDeciderCuda {
         let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         let last_is_attn = matches!(self.layers.last().map(|l| &l.mixer), Some(Mixer::Attn { .. }));
         let prune_last = last_is_attn && n_ro < n && !crate::runner::env_flag("LUNATIC_NO_PPLX_PRUNE_LAST");
-        // Keep the intra-forward residual stream `d_h` in BF16 on the Blackwell `all_mxfp8` path
-        // (cuts `pplx_res_add_rmsnorm_mxfp8` LPDDR5x traffic by 36%; `LUNATIC_NO_BF16_H=1` opts out).
-        let bf16_h = self.all_mxfp8
-            && n >= self.mxfp8_min_m
+        // Keep the intra-forward residual stream `d_h` in BF16 on the Blackwell `all_mxfp8` or
+        // Ampere `all_w8a8` paths (`LUNATIC_NO_BF16_H=1` opts out).
+        let bf16_h = (self.all_w8a8 || (self.all_mxfp8 && n >= self.mxfp8_min_m))
             && (e & 63) == 0
             && !crate::runner::env_flag("LUNATIC_NO_BF16_H");
 
@@ -943,6 +1470,42 @@ impl PplxDeciderCuda {
         }
 
         let res_norm = |h: u64, sub_in: u64, norm_w: u64, m: usize, flags: i32, write_out: bool, h_is_bf16: bool| -> Result<Inputs> {
+            // Fast fused path on Ampere `all_w8a8`: update `h` + RMSNorm -> per-token `(i8, scale)`.
+            if self.all_w8a8 {
+                let (i8_ptr, sc_ptr) = if write_out {
+                    (self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr())
+                } else {
+                    (0, 0)
+                };
+                let tpb: u32 = if e >= 2048 { 512 } else { 256 };
+                let mut fbits = flags as u32;
+                if h_is_bf16 {
+                    fbits |= 4;
+                }
+                if !write_out {
+                    fbits |= 8;
+                }
+                let mut ra = AsrOpArgs {
+                    b0: h,
+                    b1: sub_in,
+                    b2: 0, // `attn_norm` / `post_attention_norm` folded into W8A8 weights!
+                    b3: i8_ptr,
+                    b4: sc_ptr,
+                    a0: m as u32,
+                    a1: e as u32,
+                    a2: fbits,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "pplx_res_add_rmsnorm_w8a8",
+                        &LaunchConfig::new([m as u32, 1, 1], [tpb, 1, 1], &self.stream),
+                        &mut ra,
+                    )?;
+                }
+                return Ok(Inputs { bf16: 0, q8: i8_ptr, ds: sc_ptr, fp8: 0, ue8: 0 });
+            }
             // Fast fused path on Blackwell `all_mxfp8`: write `(x_fp8, x_ue8)` directly from
             // `h += bf16(sub)` + RMSNorm (or update BF16 `h` with `skip_out` on the final layer).
             if (h_is_bf16 || (write_out && self.all_mxfp8 && m >= self.mxfp8_min_m)) && (e & 63) == 0 {
@@ -1032,7 +1595,7 @@ impl PplxDeciderCuda {
             .map(|sg| sg.q_end.saturating_sub(sg.q_start))
             .max()
             .unwrap_or(0);
-        let max_q_tiles = (max_attn_seg_q as usize).div_ceil(64).max(1) as u32;
+        let max_q_tiles = (max_attn_seg_q as usize).div_ceil(128).max(1) as u32;
         let sw_gx = ((n_ff / 32) as u32).div_ceil(8).min(64);
         let n_layers = self.layers.len();
         let mut debug_capture: Option<Vec<Vec<f32>>> = None;
@@ -1107,10 +1670,40 @@ impl PplxDeciderCuda {
                         self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame_seg), &self.stream)?;
                         self.launch_gdn_scan(&ga, n, n_gdn_segs as u32, max_gdn_seg, split_ba, split_qkvz, true)?;
                     }
-                    let gdn_mxfp8 = use_mxfp8_for(n) && w_out.mxfp8_q8_sm120.is_some();
-                    let gdn_need_q8 = !gdn_mxfp8 && !matches!(w_out.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+                    let gdn_mxfp8 = use_mxfp8_for(n) && w_out.as_qsc().is_some_and(|w| w.mxfp8_q8_sm120.is_some());
+                    let gdn_need_q8 = !self.all_w8a8
+                        && !gdn_mxfp8
+                        && !w_out.as_qsc().is_some_and(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32));
                     let vd = q.d_inner as usize;
-                    let gdn_x = if gdn_mxfp8 {
+                    let gdn_x = if self.all_w8a8 {
+                        let mut ng = AsrOpArgs {
+                            b0: self.scratch.d_delta_out.ptr(),
+                            b1: if split_qkvz { self.scratch.d_z.ptr() } else { self.scratch.d_qkv.ptr() },
+                            b2: ssm_norm.ptr(),
+                            b3: self.scratch.d_gdn_q8.ptr(),
+                            b4: self.scratch.d_gdn_ds.ptr(),
+                            a0: n as u32,
+                            a1: nv as u32,
+                            a2: (if split_qkvz { vd } else { cd + vd }) as u32,
+                            a3: (if split_qkvz { 0 } else { cd }) as u32,
+                            f0: eps,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "pplx_gdn_norm_gate_w8a8",
+                                &LaunchConfig::new([n as u32, 1, 1], [512, 1, 1], &self.stream),
+                                &mut ng,
+                            )?;
+                        }
+                        Inputs {
+                            bf16: 0,
+                            q8: self.scratch.d_gdn_q8.ptr(),
+                            ds: self.scratch.d_gdn_ds.ptr(),
+                            fp8: 0,
+                            ue8: 0,
+                        }
+                    } else if gdn_mxfp8 {
                         let fp8 = self.scratch.d_x_fp8.as_ref().context("missing d_x_fp8")?.ptr();
                         let ue8 = self.scratch.d_x_ue8.as_ref().context("missing d_x_ue8")?.ptr();
                         let m_pad8 = (n + 7) & !7;
@@ -1279,8 +1872,9 @@ impl PplxDeciderCuda {
                             &mut qp,
                         )?;
                     }
-                    let out_needs_q8 = !matches!(w_out.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32)
-                        && !(use_mxfp8_for(eff_m) && w_out.mxfp8_q8_sm120.is_some());
+                    let out_needs_q8 = !self.all_w8a8
+                        && !w_out.as_qsc().is_some_and(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32))
+                        && !(use_mxfp8_for(eff_m) && w_out.as_qsc().is_some_and(|w| w.mxfp8_q8_sm120.is_some()));
                     let fa_bf16 = !out_needs_q8;
                     let (fa_segs_ptr, fa_n_segs, fa_q_tiles) = if is_pruned {
                         (self.scratch.d_segs_last.ptr(), n_ro as u32, 1u32)
@@ -1308,12 +1902,27 @@ impl PplxDeciderCuda {
                             "pplx_seg_fa_hmma_d256",
                             &LaunchConfig {
                                 smem: FA_SMEM,
-                                ..LaunchConfig::new([fa_q_tiles, nh as u32, fa_n_segs], [128, 1, 1], &self.stream)
+                                ..LaunchConfig::new([fa_q_tiles, nh as u32, fa_n_segs], [256, 1, 1], &self.stream)
                             },
                             &mut fa,
                         )?;
                     }
-                    let o_x = if out_needs_q8 {
+                    let o_x = if self.all_w8a8 {
+                        self.quant_w8a8(
+                            self.scratch.d_xn_bf16.ptr(),
+                            self.scratch.d_xn_q8.ptr(),
+                            self.scratch.d_xn_ds.ptr(),
+                            eff_m,
+                            qd,
+                        )?;
+                        Inputs {
+                            bf16: 0,
+                            q8: self.scratch.d_xn_q8.ptr(),
+                            ds: self.scratch.d_xn_ds.ptr(),
+                            fp8: 0,
+                            ue8: 0,
+                        }
+                    } else if out_needs_q8 {
                         let mut q8 = AsrOpArgs {
                             b0: self.scratch.d_attn_f32.ptr(),
                             b1: self.scratch.d_xn_bf16.ptr(),
@@ -1337,7 +1946,7 @@ impl PplxDeciderCuda {
                             ue8: 0,
                         }
                     } else {
-                        let (fp8, ue8) = if use_mxfp8_for(eff_m) && w_out.mxfp8_q8_sm120.is_some() {
+                        let (fp8, ue8) = if use_mxfp8_for(eff_m) && w_out.as_qsc().is_some_and(|w| w.mxfp8_q8_sm120.is_some()) {
                             self.quant_mxfp8(self.scratch.d_xn_bf16.ptr(), eff_m, qd)?
                         } else {
                             (0, 0)
@@ -1362,8 +1971,34 @@ impl PplxDeciderCuda {
                     up
                 }
             };
-            let down_mxfp8 = use_mxfp8_for(eff_m) && lyr.w_down.mxfp8_q8_sm120.is_some() && (n_ff & 63) == 0;
-            let sw_x = if down_mxfp8 {
+            let down_mxfp8 = use_mxfp8_for(eff_m)
+                && lyr.w_down.as_qsc().is_some_and(|w| w.mxfp8_q8_sm120.is_some())
+                && (n_ff & 63) == 0;
+            let sw_x = if self.all_w8a8 {
+                let mut swa = AsrOpArgs {
+                    b0: self.scratch.d_gate_up.ptr(),
+                    b1: up_ptr,
+                    b2: self.scratch.d_sw_q8.ptr(),
+                    b3: self.scratch.d_sw_ds.ptr(),
+                    a0: eff_m as u32,
+                    a1: n_ff as u32,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "pplx_swiglu_bf16_w8a8",
+                        &LaunchConfig::new([eff_m as u32, 1, 1], [512, 1, 1], &self.stream),
+                        &mut swa,
+                    )?;
+                }
+                Inputs {
+                    bf16: 0,
+                    q8: self.scratch.d_sw_q8.ptr(),
+                    ds: self.scratch.d_sw_ds.ptr(),
+                    fp8: 0,
+                    ue8: 0,
+                }
+            } else if down_mxfp8 {
                 let fp8 = self.scratch.d_x_fp8.as_ref().context("missing d_x_fp8")?.ptr();
                 let ue8 = self.scratch.d_x_ue8.as_ref().context("missing d_x_ue8")?.ptr();
                 let m_pad8 = (eff_m + 7) & !7;
@@ -1386,7 +2021,10 @@ impl PplxDeciderCuda {
                 }
                 Inputs { bf16: 0, q8: 0, ds: 0, fp8, ue8 }
             } else {
-                let down_needs_q8 = !matches!(lyr.w_down.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+                let down_needs_q8 = !lyr
+                    .w_down
+                    .as_qsc()
+                    .is_some_and(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32));
                 let mut swa = AsrOpArgs {
                     b0: self.scratch.d_gate_up.ptr(),
                     b1: up_ptr,
@@ -1623,8 +2261,8 @@ fn alloc_scratch(
         d_sw_bf16: a(cap_tok * n_ff * 2)?,
         d_sw_q8: a(cap_tok * n_ff)?,
         d_sw_ds: a(cap_tok * (n_ff / 16) * 8)?,
-        // BF16 `qkv` and `z` (halves GDN projection write + conv/gate read traffic).
-        d_qkv: a(cap_tok * cd * 2)?,
+        // BF16 `qkv` (holds `[cd + vd]` when `attn_qkv_gate.weight` is fused) and `z`.
+        d_qkv: a(cap_tok * (cd + vd) * 2)?,
         d_z: a(cap_tok * vd * 2)?,
         d_qkv_silu: a(cap_tok * cd * 4)?,
         d_ba: a(cap_tok * 2 * nv * 4)?,

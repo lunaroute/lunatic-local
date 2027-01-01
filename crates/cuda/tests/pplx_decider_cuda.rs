@@ -242,7 +242,7 @@ fn pplx_seg_fa_d256_matches_naive_cpu() -> Result<()> {
         .map(|s| (s[1] - s[0]) as usize)
         .max()
         .unwrap()
-        .div_ceil(64)
+        .div_ceil(128)
         .max(1) as u32;
     unsafe {
         kernels.launch(
@@ -251,7 +251,7 @@ fn pplx_seg_fa_d256_matches_naive_cpu() -> Result<()> {
                 smem: FA_SMEM,
                 ..LaunchConfig::new(
                     [max_q_tiles, nh as u32, segs.len() as u32],
-                    [128, 1, 1],
+                    [256, 1, 1],
                     &stream,
                 )
             },
@@ -836,5 +836,205 @@ fn pplx_q4_1_imma32_and_fused_mxfp8_match_reference() -> Result<()> {
         assert!(exact_bytes * 100 >= checked_bytes * 95, "E4M3 exact rate too low: {exact_bytes}/{checked_bytes}");
     }
     eprintln!("Q4_1 IMMA32 (all M regimes + BF16 Split-K) & fused MXFP8 parity PASS");
+    Ok(())
+}
+
+/// Verify Ampere W8A8 `IMMA.16832` (`PplxDeciderCuda`) AND lossless BF16 `HMMA.16816`
+/// (`NemotronDecisionCuda`) decision-encoder kernels: exact CPU parity + bit-exact invariance
+/// across `BM = 64 vs 128` and exact `int32` Split-K (`BAT = 0.0`).
+#[test]
+fn pplx_ampere_w8a8_and_bf16_kernels_match_reference_and_are_bit_invariant() -> Result<()> {
+    use cuda::params::{AsrOpArgs, QscSplitKReduceArgs};
+    use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+    let dev = match Device::get(0) {
+        Ok(d) => d,
+        Err(_) => {
+            eprintln!("skipping pplx_ampere_w8a8_and_bf16_kernels_match_reference_and_are_bit_invariant: no CUDA GPU");
+            return Ok(());
+        }
+    };
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_imma_s8() {
+        eprintln!("skipping Ampere decision kernel test on {}", sm.arch_name());
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let mut seed = 0x55AA_3090_u64;
+    let mut next_u32 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 32) as u32
+    };
+
+    // 1. W8A8 IMMA32 GEMM (128x128, 128x128_gm2, 64x128) + exact int32 Split-K bit-invariance
+    let m = 193usize;
+    let n = 136usize;
+    let k = 256usize;
+    let w_i8: Vec<i8> = (0..n * k).map(|_| ((next_u32() % 255) as i32 - 127) as i8).collect();
+    let x_i8: Vec<i8> = (0..m * k).map(|_| ((next_u32() % 255) as i32 - 127) as i8).collect();
+    let w_sc: Vec<f32> = (0..n).map(|_| 0.002 + (next_u32() as f32 / u32::MAX as f32) * 0.02).collect();
+    let x_sc: Vec<f32> = (0..m).map(|_| 0.003 + (next_u32() as f32 / u32::MAX as f32) * 0.03).collect();
+
+    let mut ref_w8 = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0i32;
+            for j in 0..k {
+                acc += (w_i8[c * k + j] as i32) * (x_i8[r * k + j] as i32);
+            }
+            ref_w8[r * n + c] = (acc as f32) * w_sc[c] * x_sc[r];
+        }
+    }
+    let ref_w8_bf: Vec<u16> = ref_w8.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+
+    let d_w = DeviceBuffer::alloc(&ctx, w_i8.len())?;
+    d_w.write(0, bytemuck::cast_slice(&w_i8))?;
+    let d_ws = DeviceBuffer::alloc(&ctx, n * 4)?;
+    d_ws.write(0, bytemuck::cast_slice(&w_sc))?;
+    let d_x = DeviceBuffer::alloc(&ctx, x_i8.len())?;
+    d_x.write(0, bytemuck::cast_slice(&x_i8))?;
+    let d_xs = DeviceBuffer::alloc(&ctx, m * 4)?;
+    d_xs.write(0, bytemuck::cast_slice(&x_sc))?;
+    let d_out = DeviceBuffer::alloc(&ctx, m * n * 4)?;
+    let d_sk = DeviceBuffer::alloc(&ctx, m * n * 4 * 4)?;
+
+    for &(kname, bm, sk) in &[
+        ("pplx_gemm_imma32_w8a8_128x128", 128u32, 1u32),
+        ("pplx_gemm_imma32_w8a8_128x128_gm2", 128u32, 1u32),
+        ("pplx_gemm_imma32_w8a8_64x128", 64u32, 1u32),
+        ("pplx_gemm_imma32_w8a8_128x128", 128u32, 2u32),
+        ("pplx_gemm_imma32_w8a8_64x128", 64u32, 4u32),
+    ] {
+        for out_f32 in [0u32, 1u32] {
+            let gm = (m as u32).div_ceil(bm);
+            let gn = (n as u32).div_ceil(128);
+            let mut ga = AsrOpArgs {
+                b0: d_w.ptr(),
+                b1: d_ws.ptr(),
+                b2: d_x.ptr(),
+                b3: d_xs.ptr(),
+                b4: if sk > 1 { d_sk.ptr() } else { d_out.ptr() },
+                a0: m as u32,
+                a1: n as u32,
+                a2: k as u32,
+                a3: out_f32 | (sk << 8),
+                ..Default::default()
+            };
+            unsafe {
+                kernels.launch(kname, &LaunchConfig::new([gm, gn, sk], [256, 1, 1], &stream), &mut ga)?;
+                if sk > 1 {
+                    let mut ra = AsrOpArgs {
+                        b0: d_sk.ptr(),
+                        b1: d_ws.ptr(),
+                        b2: d_xs.ptr(),
+                        b3: d_out.ptr(),
+                        a0: m as u32,
+                        a1: n as u32,
+                        a2: sk,
+                        a3: out_f32,
+                        ..Default::default()
+                    };
+                    kernels.launch(
+                        "pplx_w8a8_splitk_reduce_i32",
+                        &LaunchConfig::new([((m * n) as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                        &mut ra,
+                    )?;
+                }
+            }
+            stream.synchronize()?;
+            if out_f32 == 1 {
+                let mut got = vec![0.0f32; m * n];
+                d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+                for i in 0..m * n {
+                    assert_eq!(got[i].to_bits(), ref_w8[i].to_bits(), "{kname} sk={sk} f32 mismatch at {i}");
+                }
+            } else {
+                let mut got = vec![0u16; m * n];
+                d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+                assert_eq!(got, ref_w8_bf, "{kname} sk={sk} bf16 mismatch");
+            }
+        }
+    }
+
+    // 2. Lossless BF16 HMMA GEMM (128x128, 128x128_gm2, 64x128) + BM=64 vs BM=128 bit-exactness
+    let w_bf: Vec<u16> = (0..n * k)
+        .map(|_| half::bf16::from_f32((next_u32() as f32 / u32::MAX as f32) - 0.5).to_bits())
+        .collect();
+    let x_bf: Vec<u16> = (0..m * k)
+        .map(|_| half::bf16::from_f32((next_u32() as f32 / u32::MAX as f32) - 0.5).to_bits())
+        .collect();
+    let mut ref_bf = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f32;
+            for j in 0..k {
+                acc += half::bf16::from_bits(w_bf[c * k + j]).to_f32()
+                    * half::bf16::from_bits(x_bf[r * k + j]).to_f32();
+            }
+            ref_bf[r * n + c] = acc;
+        }
+    }
+    let d_wbf = DeviceBuffer::alloc(&ctx, w_bf.len() * 2)?;
+    d_wbf.write(0, bytemuck::cast_slice(&w_bf))?;
+    let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+    let mut first_f32: Option<Vec<u32>> = None;
+    for &(kname, bm, sk) in &[
+        ("pplx_gemm_hmma_bf16_128x128", 128u32, 1u32),
+        ("pplx_gemm_hmma_bf16_128x128_gm2", 128u32, 1u32),
+        ("pplx_gemm_hmma_bf16_64x128", 64u32, 1u32),
+        ("pplx_gemm_hmma_bf16_64x128", 64u32, 4u32),
+    ] {
+        let gm = (m as u32).div_ceil(bm);
+        let gn = (n as u32).div_ceil(128);
+        let mut ga = AsrOpArgs {
+            b0: d_wbf.ptr(),
+            b1: d_xbf.ptr(),
+            b2: if sk > 1 { d_sk.ptr() } else { d_out.ptr() },
+            a0: m as u32,
+            a1: n as u32,
+            a2: k as u32,
+            a3: 1 | (sk << 8),
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch(kname, &LaunchConfig::new([gm, gn, sk], [256, 1, 1], &stream), &mut ga)?;
+            if sk > 1 {
+                let mut ra = QscSplitKReduceArgs {
+                    partials: d_sk.ptr(),
+                    out: d_out.ptr(),
+                    total_elems: (m * n) as i32,
+                    split_k: sk as i32,
+                    mode: 1,
+                    unpadded_n: 0,
+                    n: n as i32,
+                    softcap: 0.0,
+                };
+                kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([((m * n) as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                    &mut ra,
+                )?;
+            }
+        }
+        stream.synchronize()?;
+        let mut got = vec![0.0f32; m * n];
+        d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+        for i in 0..m * n {
+            assert!((got[i] - ref_bf[i]).abs() < 1e-4, "{kname} sk={sk} err at {i}");
+        }
+        if sk == 1 {
+            let bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+            if let Some(ref base) = first_f32 {
+                assert_eq!(&bits, base, "{kname} sk=1 not bit-identical to 128x128");
+            } else {
+                first_f32 = Some(bits);
+            }
+        }
+    }
+
+    eprintln!("Ampere W8A8 IMMA32 & lossless BF16 HMMA (128x128/gm2/64x128 + Split-K) PASS");
     Ok(())
 }
