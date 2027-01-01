@@ -11508,6 +11508,13 @@ impl Qwen4Cuda {
         Ok(())
     }
 
+    /// Report the actual screened head, including any fallback at load time (tests).
+    #[doc(hidden)]
+    pub fn screened_lm_head(&self) -> Option<Canonical> {
+        let w = &self.weights.head.as_ref()?.w_output;
+        (w.is_q6kp() || w.is_q8p()).then_some(w.canonical)
+    }
+
     /// Full-vocabulary logits of the last `m` rows computed by the plain (non-screened) head path (tests).
     #[doc(hidden)]
     pub fn read_rows_logits(&self, m: usize) -> Result<Vec<Vec<f32>>> {
@@ -12041,6 +12048,7 @@ impl Qwen4Cuda {
         self.mrope_delta = 0;
         let mut pos = hist_len + reuse;
         let mut off = reuse;
+        let sample = sample.filter(|(c, _)| c.temp > 0.0);
         let mut last_pred = 0u32;
         let res = (|| -> Result<()> {
             while off < ids.len() {
@@ -12049,13 +12057,23 @@ impl Qwen4Cuda {
                 let slice = &ids[off..off + take];
                 let is_last = off + take == ids.len();
                 self.stage_trunk_inputs_ex(slice, pos, false, false)?;
-                self.launch_trunk_body_dflash(take, usize::from(is_last), false, false, false, false, false, None)?;
+                let greedy_tail = usize::from(is_last && sample.is_none());
+                self.launch_trunk_body_dflash(take, greedy_tail, false, false, false, false, false, None)?;
                 // Later chunks' PLE rows need the tokens of earlier chunks in the slot history.
                 self.batch.as_mut().unwrap().slots[slot].tok_hist.extend_from_slice(slice);
                 pos += take;
                 off += take;
                 if is_last {
-                    self.stream.synchronize()?;
+                    if let Some(draw) = sample {
+                        // Screened greedy heads can leave bounds in d_logits. Project the final row
+                        // once and keep its full logits for any duplicates in this wave.
+                        let tail = self.scratch.d_res_hc.ptr() + ((take - 1) * self.full_cfg.hc_dim() as usize * 4) as u64;
+                        self.launch_output_logits(tail)?;
+                        // The per-row sampler synchronizes this stream before returning.
+                        self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[draw], self.scratch.d_argmax.ptr())?;
+                    } else {
+                        self.stream.synchronize()?;
+                    }
                     self.stage_dma_pending = false;
                     let mut id_bytes = [0u8; 4];
                     self.scratch.d_argmax.read(0, &mut id_bytes)?;
@@ -12081,15 +12099,6 @@ impl Qwen4Cuda {
             if hist_len == 0 {
                 b.save_prefix_snap(slot, ids, &self.stream)?;
             }
-        }
-        if let Some((cfg, seed)) = sample.filter(|(c, _)| c.temp > 0.0) {
-            // The greedy head left the last row's mixed hidden in `d_cur_*`; project it and sample.
-            let head = self.weights.head.as_ref().context("output head missing")?;
-            head.w_output.launch_prequant(&self.kernels, &self.stream, self.scratch.d_cur_bf16.ptr(), self.scratch.d_cur_q8.ptr(), self.scratch.d_cur_ds.ptr(), self.scratch.d_logits.ptr(), 1, 1, 0.0, 0)?;
-            self.sample_rows_per_row_into(self.scratch.d_logits.ptr(), 1, &[(cfg, seed)], self.scratch.d_argmax.ptr())?;
-            let mut id_bytes = [0u8; 4];
-            self.scratch.d_argmax.read(0, &mut id_bytes)?;
-            last_pred = i32::from_le_bytes(id_bytes) as u32;
         }
         Ok(last_pred)
     }
