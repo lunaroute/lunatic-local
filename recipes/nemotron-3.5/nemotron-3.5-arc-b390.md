@@ -45,6 +45,20 @@ Mean HTTP wall ms across four fresh processes (same code path). Each served `/v1
 | `/v1/decisions` | 503 | 1,421 | 1,512 | 444 | 1,543 |
 | `/v1/systemone` | 401 | 1,336 | 1,337 | 397 | 1,324 |
 
+**Intel Xe `SWAP_GRID` (#430 follow-up, 2027-01-01):** the `qwen4_mm` dense projections now
+dispatch token-tile-major on `coop_mat_i8_xmx` (`LUNATIC_DECIDER_SWAP=0` opts out; bit-identical
+answers): 3-question warm `959–1,290 → 822–974 ms`, 628-token 1-question `1,827–2,352 → 1,606–1,646 ms`.
+**HF safetensors dir:** `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`model.safetensors` 7.09 GB +
+`config.json` + `tokenizer.json`) imports once into `.lunatic-nemotron-decision-v1-native.{gguf,qsc}`
+(2.15 + 5.05 GB) and serves on `vulkan (nemotron-decision)`: `info --ctx 4096` → `34 layers, hidden 4096,
+ff 14336, heads 32/8 hd 128, ctx_limit 131072, vocab 131072, quant=native weights=4.71 GiB`; 3-question
+warm `920 ms` (`1,292 ms` with `LUNATIC_DECIDER_SWAP=0`), 628-token `1,748 ms`, answers match the GGUF
+Q4_K_M within quantization noise (`dup 0.99913` vs `0.99907`, `billing 0.9988` vs `0.9987`, `urgency 1.94`
+vs `1.92`). Real 8B GPU-vs-CPU parity on Arc (`NEMOTRON_DECISION_GGUF=<gguf> cargo test --release --locked
+--features vulkan -p model --test nemotron_decision nemotron_decision_real_8b_gpu_vs_cpu_parity -- --ignored`):
+`cos=1.000000 mad=0.029469`. The Perplexity `pplx-decider-v4` models on the same Vulkan stack are
+covered in [`recipes/pplx-decider/pplx-decider-arc-b390.md`](../pplx-decider/pplx-decider-arc-b390.md).
+
 ## Nemotron-3.5-Lightning-30B-A3B (IQ4_XS, inline MTP)
 
 `nemotron_h_moe`: 52 trunk blocks + inline `blk.52.nextn.*` MTP (53 blocks in the file), 128 experts top-6, hidden 2688, expert FF 1856; `bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf` (`17.62 GiB`; experts `IQ4_NL`/`Q4_0`, dense `IQ4_XS`/`IQ4_NL`/`Q5_K`/`Q8_0`). Runs on the same Vulkan `nemotron_h` engine on Intel XMX with **no kernel change**; `Q4_K_M` (`23.5 GiB`) does not fit this 23.16 GiB heap, the `IQ4_XS` quant does.

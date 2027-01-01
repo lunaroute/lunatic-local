@@ -12,7 +12,7 @@ use kernels::nemotron_decision::{
     attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
     ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
-use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc, PcQ4Mm};
+use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, PcQ4Mm};
 use kernels::tables_u32;
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
@@ -112,7 +112,7 @@ impl NdDenseW {
         pipes: &mut Vec<Pipe>,
         x_buf: &Buf,
         y_buf: &Buf,
-    ) -> Result<(usize, u32, u32)> {
+    ) -> Result<(usize, u32, u32, bool)> {
         let fmt = canonical_mm_fmt(self.canon);
         let aux = if self.canon == Canonical::Nvfp4 {
             &keep[self.i_ws]
@@ -121,14 +121,19 @@ impl NdDenseW {
         };
         let dummy = &keep[i_dummy];
         // Lock a single consistent (64x64) tile across all batch sizes so Q=1 and Q=N
-        // share identical FP16 accumulation trees (0.000000 JevBench BAT invariance).
+        // share identical FP16 accumulation trees (0.000000 JevBench BAT invariance). Intel Xe
+        // may dispatch the grid token-tile-major (`SWAP_GRID`), which only reorders workgroups
+        // and keeps each output's accumulation tree unchanged.
         let (bm, bn) = (64u32, 64u32);
-        let p = pipe_q4_mm_acc(
-            gpu, fmt, true, 0, bm, bn, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf,
+        let swap = !cfg!(target_os = "macos")
+            && gpu.coop_mat_i8_xmx
+            && std::env::var("LUNATIC_DECIDER_SWAP").map(|v| v != "0").unwrap_or(true);
+        let p = pipe_q4_mm_acc_grid(
+            gpu, fmt, true, 0, bm, bn, false, swap, &keep[self.ci], &keep[self.pi], x_buf, y_buf,
             aux, dummy,
         )?;
         pipes.push(p);
-        Ok((pipes.len() - 1, bm, bn))
+        Ok((pipes.len() - 1, bm, bn, swap))
     }
 }
 
@@ -152,6 +157,7 @@ enum OpTemplate {
         m: u32,
         k: u32,
         bar: bool,
+        swap: bool,
     },
     Op {
         pi: usize,
@@ -267,7 +273,7 @@ impl NdWorkspace {
                        y_buf: &Buf,
                        bar: bool|
          -> Result<()> {
-            let (pi, bm, bn) = w.pipe(gpu, keep, i_tab, i_dummy, pipes, x_buf, y_buf)?;
+            let (pi, bm, bn, swap) = w.pipe(gpu, keep, i_tab, i_dummy, pipes, x_buf, y_buf)?;
             steps.push(OpTemplate::Mm {
                 pi,
                 bm,
@@ -275,6 +281,7 @@ impl NdWorkspace {
                 m: w.rows,
                 k: w.k,
                 bar,
+                swap,
             });
             Ok(())
         };
@@ -471,7 +478,7 @@ impl NdWorkspace {
 
             for st in &self.steps {
                 match st {
-                    OpTemplate::Mm { pi, bm, bn, m, k, bar } => {
+                    OpTemplate::Mm { pi, bm, bn, m, k, bar, swap } => {
                         let pc = PcQ4Mm {
                             m: *m,
                             n: n_tok,
@@ -480,7 +487,8 @@ impl NdWorkspace {
                             hc: 1,
                         };
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                        meta.push((*pi, m.div_ceil(*bm), n_tok.div_ceil(*bn), 1u32, *bar));
+                        let (gx, gy) = if *swap { (n_tok.div_ceil(*bn), m.div_ceil(*bm)) } else { (m.div_ceil(*bm), n_tok.div_ceil(*bn)) };
+                        meta.push((*pi, gx, gy, 1u32, *bar));
                     }
                     OpTemplate::Op {
                         pi,

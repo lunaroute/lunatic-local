@@ -771,6 +771,56 @@ fn main() -> Result<()> {
                 }
             }
             let g = gguf::Gguf::open(model)?;
+            if model::pplx_decider::is_pplx_decider_v4_gguf(&g) {
+                let ctx = flag("--ctx", 32768) as usize;
+                let slots = flag("--slots", 1) as usize;
+                anyhow::ensure!(slots == 1, "pplx-decider-v4 supports only 1 slot (got --slots {slots})");
+                let cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
+                let q = &cfg.qwen35;
+                let n_ff = match q.ffn {
+                    model::qwen35::Qwen35Ffn::Dense { n_ff } => n_ff,
+                    _ => 0,
+                };
+                let mut gpu_weights = 0u64;
+                for t in &g.tensors {
+                    if t.name == "token_embd.weight" || t.name == "output.weight" || t.name == "readout.weight" {
+                        continue;
+                    }
+                    gpu_weights += t.nbytes;
+                }
+                let scratch_gib = 0.375;
+                let w_gib = gpu_weights as f64 / (1u64 << 30) as f64;
+                let dir = Path::new(model).parent().unwrap_or(Path::new("."));
+                let has_mmproj = std::fs::read_dir(dir)
+                    .map(|it| {
+                        it.filter_map(|e| e.ok()).any(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            n.starts_with("mmproj") && n.ends_with(".gguf")
+                        })
+                    })
+                    .unwrap_or(false);
+                println!(
+                    "pplx-decider-v4 (GGUF): {}\n  layers={} hidden={} ff={} heads={}/{} hd={} ctx_limit={} codes={} temp={:.6} readout={}\n  vision={} (sibling mmproj; max_pixels={})\n  weights={:.2} GiB kv=0.00 GiB scratch={:.2} GiB total={:.2} GiB (at --ctx {})",
+                    model.display(),
+                    q.n_layer(),
+                    q.n_embd,
+                    n_ff,
+                    q.head_count,
+                    q.head_count_kv,
+                    q.head_dim,
+                    q.ctx_len,
+                    cfg.n_codes(),
+                    cfg.temperature,
+                    if cfg.has_compact_readout { "readout.weight" } else { "output.weight rows" },
+                    has_mmproj,
+                    cfg.max_pixels,
+                    w_gib,
+                    scratch_gib,
+                    w_gib + scratch_gib,
+                    ctx.min(q.ctx_len as usize),
+                );
+                return Ok(());
+            }
             if model::dory2::is_dory2_gguf(&g) {
                 let ctx = flag("--ctx", 8192) as usize;
                 let slots = flag("--slots", 1) as usize;

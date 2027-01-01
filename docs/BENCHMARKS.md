@@ -2117,6 +2117,22 @@ Four split-K slices were slower (296.9 ms) because LayerNorm's partial-sum add g
 
 **AMD kernels:** `diar_attn_wmma.comp` is a Wave32 16×16×16 WMMA FlashAttention (two 32-lane waves per workgroup, 32 queries per workgroup, query tiles hoisted out of the key loop, skipped accumulator rescale when the softmax peak is unchanged, and `a3` key-count masking for the padded last frame); `nemotron3_diar_ops.comp` covers RoPE, GELU, head, upsampler and a register-cached LayerNorm. `qwen4_mm` gains four specializations (with matching XMX variants covered by `nemotron3_diar_ops`): `DIAR_GELU` (FC1 fused bias+GELU after F16 rounding, stored through `float16_t` so it stays bit-identical to the separate bias/GELU dispatch on RADV, whose `packHalf2x16` truncates), `DIAR_RESIDUAL` (F32 `o_proj`/`fc2` epilogue adds the previous residual and bias so LayerNorm reads only `h`), `DIAR_QKV_ROPE` (shared-memory head exchange; applies RoPE to Q/K and writes Q/K/V directly in `[head, token, 64]`, bit-identical to the plain GEMM plus `DIAR_OP_QKV_ROPE_SPLIT`), and the `SWAP_GRID` layout switch. Metal dispatches are unchanged.
 
+### Pure decision models on Arc B390 (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+[Perplexity Decider v1.3 / Flash v1.3 and Nemotron-3.5-Decision-8B on Intel Arc B390](../recipes/pplx-decider/pplx-decider-arc-b390.md),
+verified 2027-01-01 on the same Core Ultra X7 358H / Arc B390 (ANV Vulkan, 23.16 GiB heap). Both Vulkan
+decision engines now honour `qwen4_mm` `SWAP_GRID` on Xe (`LUNATIC_DECIDER_SWAP=0` opts out; answers
+bit-identical): `pplx-decider-flash-v1.3` GGUF (`vblanco` Q8_0 5.16 GB + `mmproj` BF16; the Perplexity
+HF repos are private) 3-question warm `336–365 → 226–229 ms` (~1.5×), 628-token 1-question `529–576 →
+397–400 ms`, `isolated` mode `144 ms`, 1.59 MP vision `5.15 s` (640×488 `0.83 s`), 6,226 input tokens
+across 3 separate sequences `7.8 s`; plain IQ4_XS (`strangelab` 2.91 GB) `391–393 → 382–384 ms`.
+`Nemotron-3.5-Decision-8B`: GGUF `Q4_K_M` 3-question `959–1,290 → 822–974 ms`, 628-token `1,827–2,352 →
+1,606–1,646 ms`; HF `nvidia/...-NVFP4` dir (`--quant native`) `920 ms` / `1,748 ms`, answers match the
+GGUF within quantization noise, real 8B GPU-vs-CPU parity `cos 1.000000 mad 0.029469`. All `pplx_decider`,
+`pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
+are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on
+this 97 %-full disk).
+
 ### Nemotron on Arc B390
 
 [Nano and Decision protocol, checkpoints and raw measurements](../recipes/nemotron-3.5/nemotron-3.5-arc-b390.md). At 32K capacity, Nemotron-3-Nano-4B Q4_K_M Responses decode improved from 32.80 to 35.36 tok/s for sampled coding and 31.53 to 34.81 for sampled prose. Each short case matched text, token counts and prefix reuse across four processes. The greedy control was noisy; no greedy or long-context speed claim. Decision-8B Q4_K_M used the unchanged bidirectional scoring path: warm `/v1/decisions` averaged 444 ms for one question and 1,543 ms for four. All per-question probabilities matched after reversal.

@@ -32,7 +32,7 @@ use kernels::nemotron_decision::{
 };
 use kernels::qwen4::{
     canonical_mm_fmt, gdn_nax_scratch, mm_prefill_int8_nax_supported, mm_prefill_nax_supported,
-    pipe_q4_gdn_chunk_opt, pipe_q4_gdn_nax_fast, pipe_q4_mm_acc, pipe_q4_mm_prefill_nax_opt,
+    pipe_q4_gdn_chunk_opt, pipe_q4_gdn_nax_fast, pipe_q4_mm_acc, pipe_q4_mm_acc_grid, pipe_q4_mm_prefill_nax_opt,
     pipe_q4_op, pipe_q4_pf_gdn_conv_nax, pipe_q4_pf_int8_matmul, pipe_q4_pf_int8_quant_x,
     pipe_q4_pf_int8_repack_q4_0, pipe_q4_pf_int8_repack_q4_1, pipe_q4_pf_int8_repack_q8,
     pipe_q4_pf_op, prefill_nax_ok, q4_op_push, verify_nax_ok, PcQ4GdnChunk, PcQ4Mm, PcQ4PfInt8,
@@ -142,6 +142,15 @@ struct MmPipes {
     bm_lg: u32,
     bn_lg: u32,
     int8: Option<Int8NaxMm>,
+    /// Intel Xe `qwen4_mm` SWAP_GRID: dispatch as `(token tiles, row tiles)` so one weight tile's
+    /// token tiles reuse it from L2 (bit-identical output; `LUNATIC_DECIDER_SWAP=0` opts out).
+    swap: bool,
+}
+
+fn decider_swap(gpu: &Gpu) -> bool {
+    !cfg!(target_os = "macos")
+        && gpu.coop_mat_i8_xmx
+        && std::env::var("LUNATIC_DECIDER_SWAP").map(|v| v != "0").unwrap_or(true)
 }
 
 impl DenseW {
@@ -326,26 +335,27 @@ impl DenseW {
             pipes.push(p);
             let pi = pipes.len() - 1;
             let (bm, bn) = (sgs * 32, PREFILL_NAX_TOKENS);
-            return Ok(MmPipes { pi_n8, pi_n16, pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8 });
+            return Ok(MmPipes { pi_n8, pi_n16, pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8, swap: false });
         }
 
         // M1–M4 Metal 4 keeps 64×64 (WG=128) for ALL N so `USE_DIRECT_MPP` stays active on long/vision prompts;
         // Linux Vulkan uses 64×128 for N > 512.
         let fmt = canonical_mm_fmt(self.canon);
-        let p_sm = pipe_q4_mm_acc(
-            gpu, fmt, true, om, 64, 64, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
+        let swap = decider_swap(gpu);
+        let p_sm = pipe_q4_mm_acc_grid(
+            gpu, fmt, true, om, 64, 64, false, swap, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
         )?;
         pipes.push(p_sm);
         let pi_sm = pipes.len() - 1;
         if cfg!(target_os = "macos") {
-            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8 })
+            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8, swap: false })
         } else {
-            let p_lg = pipe_q4_mm_acc(
-                gpu, fmt, true, om, 64, 128, false, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
+            let p_lg = pipe_q4_mm_acc_grid(
+                gpu, fmt, true, om, 64, 128, false, swap, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
             )?;
             pipes.push(p_lg);
             let pi_lg = pipes.len() - 1;
-            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8 })
+            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8, swap })
         }
     }
 }
@@ -1222,14 +1232,8 @@ impl PplxDeciderGpu {
                 (p.pi_sm, p.bm_sm, p.bn_sm)
             };
             let pc = PcQ4Mm { m, n: n_eff, k, split_k: 1, hc: 1 };
-            steps.push(Step::Dispatch(
-                pi,
-                bytemuck::bytes_of(&pc).to_vec(),
-                m.div_ceil(bm),
-                n_eff.div_ceil(bn),
-                1,
-                bar,
-            ));
+            let (gx, gy) = if p.swap { (n_eff.div_ceil(bn), m.div_ceil(bm)) } else { (m.div_ceil(bm), n_eff.div_ceil(bn)) };
+            steps.push(Step::Dispatch(pi, bytemuck::bytes_of(&pc).to_vec(), gx, gy, 1, bar));
         };
 
         let p_norm_first = nd_op_push(ND_OP_RMSNORM_F16, e32, 0, 0, 0, 0, eps, 0.0);
@@ -1675,7 +1679,8 @@ impl PplxDeciderGpu {
                 (p.pi_sm, p.bm_sm, p.bn_sm)
             };
             let pc = PcQ4Mm { m, n: n_eff, k, split_k: 1, hc: 1 };
-            steps.push(LStep::WsPipe(pi, bytemuck::bytes_of(&pc).to_vec(), m.div_ceil(bm), n_eff.div_ceil(bn), 1, bar));
+            let (gx, gy) = if p.swap { (n_eff.div_ceil(bn), m.div_ceil(bm)) } else { (m.div_ceil(bm), n_eff.div_ceil(bn)) };
+            steps.push(LStep::WsPipe(pi, bytemuck::bytes_of(&pc).to_vec(), gx, gy, 1, bar));
         };
         let push_lora_a = |steps: &mut Vec<LStep>, ap: LoraAPipes, m: u32, k: u32, bar: bool| {
             let (pi, bm, bn) = if n32 <= 8 {
