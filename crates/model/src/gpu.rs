@@ -92,7 +92,12 @@ pub struct GpuDecode {
 /// enables it (the two values measured; the value sizes arrays in the shader), anything
 /// else keeps the plain loop.
 fn attend_stage() -> u32 {
-    stage_from(std::env::var("LUNATIC_ATTN_STAGE").ok().and_then(|v| v.parse::<u32>().ok()))
+    stage_from_text(std::env::var("LUNATIC_ATTN_STAGE").ok().as_deref())
+}
+
+/// The variable's text: a measured batch size, or anything else for the plain loop.
+fn stage_from_text(text: Option<&str>) -> u32 {
+    stage_from(text.and_then(|v| v.parse::<u32>().ok()))
 }
 
 /// The measured batch sizes only; any other value means the plain loop.
@@ -377,6 +382,8 @@ impl GpuDecode {
         let mut kv_idx: Vec<(usize, usize)> = Vec::new();
 
 
+        // Read once per graph: the staged loop of the fused decode attention (Metal, 256-wide heads).
+        let attn_stage = if cfg!(target_os = "macos") { attend_stage() } else { 0 };
         for il in 0..cfg.n_layer() {
             // rms norm pipe: A=h, W=attn_norm, O=xn
             let w = dequant_full(g, &format!("blk.{il}.attn_norm.weight"))?;
@@ -541,12 +548,12 @@ impl GpuDecode {
                         // the matrix prefill scratch and gated attention branches.
                         // Stage eight KV rows per SIMD group without changing reduction order.
                         let specs = [(0, cfg.head_dim), (1, 6), (2, 8)];
-                        let staged = [(0u32, cfg.head_dim), (1, 3), (2, attend_stage())];
+                        let staged = [(0u32, cfg.head_dim), (1, 3), (2, attn_stage)];
                         let p_af = gpu.new_pipe(kernels::ATTN_SPV, &[
                             b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
                         ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan {
                             &specs
-                        } else if cfg!(target_os = "macos") && attend_stage() > 1 {
+                        } else if attn_stage > 1 {
                             &staged
                         } else {
                             &[]
@@ -3728,6 +3735,12 @@ mod op_class_tests {
         assert_eq!(super::stage_from(Some(8)), 8);
         assert_eq!(super::stage_from(Some(16)), 0);
         assert_eq!(super::stage_from(Some(u32::MAX)), 0);
+        assert_eq!(super::stage_from_text(None), 0);
+        assert_eq!(super::stage_from_text(Some("")), 0);
+        assert_eq!(super::stage_from_text(Some("oops")), 0);
+        assert_eq!(super::stage_from_text(Some("-4")), 0);
+        assert_eq!(super::stage_from_text(Some("4")), 4);
+        assert_eq!(super::stage_from_text(Some("8")), 8);
     }
     use super::*;
 
