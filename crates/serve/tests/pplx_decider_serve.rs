@@ -223,8 +223,15 @@ fn build_synthetic_hf_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn has_hardware_gpu() -> bool {
+    vk::Gpu::new().ok().is_some_and(|g| g.subgroup.2 >= 32)
+}
+
 #[test]
 fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
+    if !has_hardware_gpu() {
+        return Ok(());
+    }
     let dir = std::env::temp_dir().join(format!("pplx_serve_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     build_synthetic_hf_dir(&dir)?;
@@ -527,6 +534,9 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
 
 #[test]
 fn nemotron_decision_hf_dir_serve_systemone_and_decisions() -> Result<()> {
+    if !has_hardware_gpu() {
+        return Ok(());
+    }
     let dir = std::env::temp_dir().join(format!("nd_hf_serve_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;

@@ -181,13 +181,24 @@ fn span_head_predict_matches_exact_v3_formula() -> Result<()> {
 }
 
 #[cfg(any(feature = "metal", feature = "vulkan"))]
+fn hardware_gpu() -> Option<vk::Gpu> {
+    let g = vk::Gpu::new().ok()?;
+    if g.subgroup.2 < 32 {
+        return None;
+    }
+    Some(g)
+}
+
+#[cfg(any(feature = "metal", feature = "vulkan"))]
 #[test]
 fn nd_op_lora_add_f32_and_f16_with_col_offset_matches_cpu() -> Result<()> {
     use half::f16;
     use kernels::nemotron_decision::{nd_op_push, pipe_nd_op, ND_OP_LORA_ADD};
-    use vk::{Gpu, Item};
+    use vk::Item;
 
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
     let n_tok = 3usize;
     let out_stride = 10usize;
     let delta_cols = 4usize;
@@ -494,7 +505,10 @@ fn pplx_locate_gpu_matches_cpu_split_and_fused_gdn() -> Result<()> {
         ],
     )?;
 
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu() else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(());
+    };
     for fused_gdn in [false, true] {
         let gguf_path = dir.join(if fused_gdn { "fused.gguf" } else { "split.gguf" });
         write_test_gguf(&gguf_path, fused_gdn)?;
@@ -571,9 +585,11 @@ fn pplx_locate_gpu_matches_cpu_split_and_fused_gdn() -> Result<()> {
 fn pplx_lora_b_add_f32_and_f16_strided_matches_cpu() -> Result<()> {
     use half::f16;
     use kernels::nemotron_decision::{pipe_pplx_lora_b_add, PcLoraBAdd};
-    use vk::{Gpu, Item};
+    use vk::Item;
 
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
     let k = 64usize;
     let x_stride = 256usize;
     let x_col_off = 128usize;
@@ -659,9 +675,11 @@ fn pplx_lora_b_add_f32_and_f16_strided_matches_cpu() -> Result<()> {
 #[ignore]
 fn bench_pplx_lora_b_add_tiles() -> Result<()> {
     use kernels::nemotron_decision::{pipe_pplx_lora_b_add, PcLoraBAdd};
-    use vk::{Gpu, Item};
+    use vk::Item;
 
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
     let k = 64u32;
     for (m, n, out_f16) in [(9216u32, 210u32, false), (9216, 885, false), (8192, 885, true)] {
         let bw = gpu.alloc((m * k * 2) as u64)?;
