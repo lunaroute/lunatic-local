@@ -1904,6 +1904,7 @@ fn pplx_decider_hf_gdn_vhead_perm_custom_codes_and_mmproj_invalidation() -> Resu
     Ok(())
 }
 
+#[cfg(feature = "vulkan")]
 #[test]
 fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()> {
     use model::pplx_decider_gpu::PplxDeciderGpu;
