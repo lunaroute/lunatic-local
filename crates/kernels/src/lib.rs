@@ -194,12 +194,26 @@ pub struct Resident {
 /// Zero-copy import a `.qsc` sidecar stream (`codes` or `params`) on Metal UMA when 4-byte aligned,
 /// falling back to device allocation + upload when unaligned or on discrete GPUs.
 pub fn upload_sidecar_stream(gpu: &Gpu, sc: &Sidecar, off: u64, bytes: &[u8]) -> Result<Buf> {
+    upload_sidecar_stream_window(gpu, sc, 0..sc.raw_bytes().len() as u64, off, bytes)
+}
+
+/// Like `upload_sidecar_stream`, but bound the Metal parent to an existing
+/// page-aligned byte range of the sidecar. `off` is absolute.
+pub fn upload_sidecar_stream_window(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    window: std::ops::Range<u64>,
+    off: u64,
+    bytes: &[u8],
+) -> Result<Buf> {
     let raw_len = bytes.len() as u64;
     let padded_len = raw_len.next_multiple_of(4).max(4);
-    if raw_len > 0 && (off & 15) == 0 && (off + padded_len) <= sc.raw_bytes().len() as u64 {
-        if let Ok(buf) = gpu.import_from_mmap(sc.raw_bytes(), off, padded_len) {
-            sc.mark_zero_copy_pinned();
-            return Ok(buf);
+    if raw_len > 0 && (off & 15) == 0 && off >= window.start && off + padded_len <= window.end {
+        if let Some(image) = sc.raw_bytes().get(window.start as usize..window.end as usize) {
+            if let Ok(buf) = gpu.import_from_mmap(image, off - window.start, padded_len) {
+                sc.mark_zero_copy_pinned();
+                return Ok(buf);
+            }
         }
     }
     let b = gpu.alloc(padded_len)?;

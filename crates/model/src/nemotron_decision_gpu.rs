@@ -18,6 +18,7 @@ use kernels::tables_u32;
 use kernels::vision::{pipe_vit_op, VIT_OP_QUANT_Q8};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
+use std::ops::Range;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 fn alloc_bytes(bufs: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
@@ -55,28 +56,75 @@ fn dequant_gguf_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn upload_sidecar_tensor(
-    gpu: &Gpu,
-    sc: &Sidecar,
-    keep: &mut Vec<Buf>,
-    i_dummy: usize,
-    name: &str,
-) -> Result<(usize, usize, Canonical, Vec<u64>)> {
-    let e = sc
-        .tensor(name)
-        .with_context(|| format!("missing sidecar tensor {name}"))?;
-    let cb = kernels::upload_sidecar_stream(gpu, sc, e.codes_off, sc.codes(e))?;
-    keep.push(cb);
-    let ci = keep.len() - 1;
-    let pi = if e.params_len > 0 {
-        let pb = kernels::upload_sidecar_stream(gpu, sc, e.params_off, sc.params(e))?;
-        keep.push(pb);
-        keep.len() - 1
-    } else {
-        i_dummy
-    };
-    sc.advise_dontneed(e);
-    Ok((ci, pi, e.canonical, e.dims.clone()))
+fn projection_windows(
+    mut streams: Vec<(u64, u64)>,
+    page: u64,
+    limit: u64,
+    file_len: u64,
+) -> Vec<Range<u64>> {
+    streams.sort_unstable_by_key(|&(off, _)| off);
+    let mut windows: Vec<Range<u64>> = Vec::new();
+    for (off, len) in streams {
+        let start = off / page * page;
+        let end = (off + len.next_multiple_of(4)).next_multiple_of(page).min(file_len);
+        if let Some(last) = windows.last_mut() {
+            let joined_end = last.end.max(end);
+            // Include at most one page of padding to avoid one parent per tensor.
+            if start <= last.end.saturating_add(page) && joined_end - last.start <= limit {
+                last.end = joined_end;
+                continue;
+            }
+        }
+        windows.push(start..end);
+    }
+    windows
+}
+
+struct ProjectionSidecar<'a> {
+    sc: &'a Sidecar,
+    windows: Vec<Range<u64>>,
+}
+
+impl<'a> ProjectionSidecar<'a> {
+    fn new(gpu: &Gpu, sc: &'a Sidecar, layers: u32) -> Self {
+        let windows = if cfg!(target_os = "macos") {
+            let streams = sc.tensors().iter().filter(|e| {
+                let Some((layer, suffix)) = e.name.strip_prefix("blk.").and_then(|s| s.split_once('.')) else {
+                    return false;
+                };
+                layer.parse::<u32>().is_ok_and(|n| n < layers)
+                    && matches!(suffix, "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
+                        | "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight")
+            }).flat_map(|e| [(e.codes_off, e.codes_len), (e.params_off, e.params_len)])
+                .filter(|&(_, len)| len != 0).collect();
+            let page = gpu.min_import_align();
+            let limit = gpu.max_mem_alloc_size.min(4_u64 << 30) / page * page;
+            projection_windows(streams, page, limit, sc.raw_bytes().len() as u64)
+        } else {
+            Vec::new()
+        };
+        Self { sc, windows }
+    }
+
+    fn upload(&self, gpu: &Gpu, off: u64, bytes: &[u8]) -> Result<Buf> {
+        let i = self.windows.partition_point(|r| r.end <= off);
+        if let Some(r) = self.windows.get(i).filter(|r| r.start <= off && off + bytes.len() as u64 <= r.end) {
+            kernels::upload_sidecar_stream_window(gpu, self.sc, r.clone(), off, bytes)
+        } else {
+            kernels::upload_sidecar_stream(gpu, self.sc, off, bytes)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn projection_imports_cover_streams_without_covering_host_tables() {
+    let streams = vec![(832, 32), (64, 80), (896, 32), (144, 96), (256, 128), (802, 14)];
+    let windows = projection_windows(streams.clone(), 16, 192, 928);
+    assert_eq!(windows, [64..240, 256..384, 800..864, 896..928]);
+    for (off, len) in streams {
+        assert!(windows.iter().any(|w| w.start <= off && w.end >= off + len.next_multiple_of(4)));
+    }
 }
 
 /// Intel Xe int8 XMX dense-GEMM path (`gemm_kq_xmx` t64 with per-32-block Q8 activations,
@@ -113,17 +161,28 @@ impl NdDenseW {
     fn upload(
         gpu: &Gpu,
         g: &Gguf,
-        sc: &Sidecar,
+        weights: &ProjectionSidecar<'_>,
         keep: &mut Vec<Buf>,
         i_dummy: usize,
         name: &str,
     ) -> Result<Self> {
-        let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
-        let k = dims[0] as u32;
-        let rows = dims.get(1).copied().unwrap_or(1) as u32;
+        let sc = weights.sc;
+        let entry = sc.tensor(name).with_context(|| format!("missing sidecar tensor {name}"))?;
+        let ci = keep.len();
+        keep.push(weights.upload(gpu, entry.codes_off, sc.codes(entry))?);
+        let pi = if entry.params_len > 0 {
+            let i = keep.len();
+            keep.push(weights.upload(gpu, entry.params_off, sc.params(entry))?);
+            i
+        } else {
+            i_dummy
+        };
+        sc.advise_dontneed(entry);
+        let k = entry.dims[0] as u32;
+        let rows = entry.dims.get(1).copied().unwrap_or(1) as u32;
         let scale = read_weight_scale_scalar(g, name)?;
         let i_ws = upload_f32(keep, gpu, &[scale])?;
-        Ok(Self { ci, pi, i_ws, canon, k, rows })
+        Ok(Self { ci, pi, i_ws, canon: entry.canonical, k, rows })
     }
 
     fn pipe(
@@ -656,6 +715,7 @@ impl NemotronDecisionGpu {
         let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
         let emb_scale = read_weight_scale_scalar(g, "token_embd.weight")?;
 
+        let weights = ProjectionSidecar::new(gpu, sc, cfg.n_layer);
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
         for il in 0..cfg.n_layer {
             let attn_norm = dequant_gguf_f32(g, &format!("blk.{il}.attn_norm.weight"))?;
@@ -665,13 +725,13 @@ impl NemotronDecisionGpu {
             layers.push(NdLayerW {
                 i_attn_norm,
                 i_ffn_norm,
-                w_q: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_q.weight"))?,
-                w_k: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_k.weight"))?,
-                w_v: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_v.weight"))?,
-                w_o: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.attn_output.weight"))?,
-                w_gate: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.ffn_gate.weight"))?,
-                w_up: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.ffn_up.weight"))?,
-                w_down: NdDenseW::upload(gpu, g, sc, &mut keep, i_dummy, &format!("blk.{il}.ffn_down.weight"))?,
+                w_q: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_q.weight"))?,
+                w_k: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_k.weight"))?,
+                w_v: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_v.weight"))?,
+                w_o: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.attn_output.weight"))?,
+                w_gate: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_gate.weight"))?,
+                w_up: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_up.weight"))?,
+                w_down: NdDenseW::upload(gpu, g, &weights, &mut keep, i_dummy, &format!("blk.{il}.ffn_down.weight"))?,
             });
         }
 
