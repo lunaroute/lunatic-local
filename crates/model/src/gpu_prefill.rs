@@ -809,11 +809,13 @@ impl GpuPrefill {
                         || (cfg.n_embd == 2560
                             && cfg.head_count == 16
                             && cfg.head_count_kv == 4);
+                    let nax_capable = cfg!(target_os = "macos") && gpu.apple_family() >= 10;
                     let nax_default = nax_shape
-                        && gpu.apple_family() >= 10
+                        && nax_capable
                         && gpu.device_name() == "Apple M5 Ultra";
                     let p_attend_nax = if !cfg.hunyuan
                         && cfg.head_dim == 256
+                        && nax_capable
                         && nax_env.as_deref() != Some("0")
                         && (nax_default || nax_env.as_deref() == Some("1"))
                     {
@@ -1178,14 +1180,19 @@ impl GpuPrefill {
                         };
                         let use_nax = relocated == 0 && p_attend_nax.is_some();
                         let att_gx = if use_nax {
-                            n_tok.div_ceil(16) * nh
+                            n_tok.div_ceil(32) * nh
                         } else if hd == 256 || cfg.hunyuan {
                             n_tok.div_ceil(32) * nh
                         } else {
                             n_tok * nh
                         };
+                        let att_pi = if use_nax {
+                            (*p_attend_nax).unwrap()
+                        } else {
+                            *p_attend
+                        };
                         add_pf(
-                            if use_nax { (*p_attend_nax).unwrap() } else { *p_attend },
+                            att_pi,
                             bytemuck::bytes_of(&ap).to_vec(),
                             att_gx,
                             1,

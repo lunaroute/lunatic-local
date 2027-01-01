@@ -16,8 +16,10 @@ use vk::Gpu;
 
 fn engine(g: &Gguf, sc: &Sidecar, cfg: &Config, gpu: &Gpu, nax: &str) -> Result<(GpuDecode, GpuPrefill)> {
     let dec = GpuDecode::new(g, cfg, sc, gpu, 131072)?;
-    // SAFETY: single-threaded test; the NAX pipe is selected when GpuPrefill builds its pipes.
-    unsafe { std::env::set_var("LUNATIC_ATTN_NAX", nax) };
+    // SAFETY: single-threaded test; the NAX pipes are selected when GpuPrefill builds its pipes.
+    unsafe {
+        std::env::set_var("LUNATIC_ATTN_NAX", nax);
+    }
     let pf = GpuPrefill::new(&dec, g, sc, gpu, 512)?;
     Ok((dec, pf))
 }
