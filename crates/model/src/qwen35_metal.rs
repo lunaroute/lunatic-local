@@ -64,6 +64,20 @@ fn history_bank_budget(free_est: usize) -> usize {
     (free_est / 3).min(HISTORY_BANK_BUDGET_MAX)
 }
 
+/// The engine's bank budget: `LUNATIC_BANK_BUDGET_MB` sets it in MiB (for A/B runs), otherwise
+/// [history_bank_budget] of the free working set. A budget of 0 leaves every request working
+/// and saves nothing: `sync_bank_anchor` refuses a growth it cannot pay for.
+fn bank_budget(free_est: usize) -> usize {
+    bank_budget_of(free_est, std::env::var("LUNATIC_BANK_BUDGET_MB").ok().as_deref())
+}
+
+fn bank_budget_of(free_est: usize, override_mb: Option<&str>) -> usize {
+    match override_mb.and_then(|v| v.parse::<usize>().ok()) {
+        Some(mb) => mb << 20,
+        None => history_bank_budget(free_est),
+    }
+}
+
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
@@ -442,7 +456,7 @@ impl Qwen35MetalEngine {
         let heap = gpu.device_local_heap_bytes() as usize;
         let model_est = sc.raw_bytes().len();
         let free_est = heap.saturating_sub(model_est);
-        let max_budget = history_bank_budget(free_est);
+        let max_budget = bank_budget(free_est);
 
         let this = Self {
             cfg,
@@ -2426,7 +2440,7 @@ impl Qwen35MetalEngine {
 
 #[cfg(test)]
 mod history_cache_tests {
-    use super::{history_bank_budget, GpuHistoryBank, GpuHistoryCache};
+    use super::{bank_budget_of, history_bank_budget, GpuHistoryBank, GpuHistoryCache};
 
     #[test]
     fn bank_budget_follows_the_free_working_set() {
@@ -2449,6 +2463,33 @@ mod history_cache_tests {
         // A tight heap never gives more than its one-third share, even below four recurrent states.
         assert_eq!(history_bank_budget(450 * mib), 150 * mib);
         assert_eq!(history_bank_budget(0), 0);
+    }
+
+    #[test]
+    fn zero_budget_evicts_down_to_the_pinned_bank_and_never_panics() {
+        let mut cache = GpuHistoryCache::new(4, 4, 0);
+        for id in 1..=3u32 {
+            cache.banks.push(GpuHistoryBank {
+                tokens: vec![id],
+                cap_rows: 1,
+                kv_bufs: Vec::new(),
+                df_kv_bufs: Vec::new(),
+                anchors: Vec::new(),
+                kv_bytes: 1,
+                last_used_tick: u64::from(id),
+            });
+        }
+        cache.recompute_bytes();
+        // Growth that no budget can pay for: the other banks go, the pinned one stays.
+        assert_eq!(cache.make_room(1, false, 2), 0);
+        assert_eq!(cache.banks.len(), 1);
+        assert_eq!(cache.banks[0].tokens, [3]);
+        assert_eq!(cache.make_room(1, false, 0), 0);
+        assert_eq!(cache.banks.len(), 1);
+        assert_eq!(cache.make_room(0, true, 0), 0);
+        assert_eq!(cache.banks.len(), 1);
+        assert_eq!(bank_budget_of(0, Some("0")), 0);
+        assert_eq!(bank_budget_of((15 * 1024 + 200) * 1024 * 1024, Some("1024")), 1024 << 20);
     }
 
     #[test]
