@@ -90,9 +90,6 @@ pub struct InklingPhase {
     pub(crate) id_invoke: Option<u32>,
     pub(crate) id_end: Option<u32>,
     pub(crate) id_eos: Option<u32>,
-    /// The closing think marker of a ChatML model whose think tokens are ordinary vocabulary
-    /// tokens (Nemotron-H); Inkling has none, so its state machine never matches this ID.
-    pub(crate) id_think_close: Option<u32>,
     state: InklingBlock,
 }
 
@@ -105,7 +102,6 @@ impl InklingPhase {
             id_invoke: tok.special_id(CONTENT_INVOKE_TOOL_JSON),
             id_end: tok.special_id(END_MESSAGE),
             id_eos: tok.special_id(CONTENT_MODEL_END_SAMPLING),
-            id_think_close: crate::nemotron_chat::marker_id(tok, crate::qwen4_chat::THINK_C),
             state: if thinking_open {
                 InklingBlock::Reasoning
             } else {
@@ -125,10 +121,7 @@ impl InklingPhase {
         use InklingBlock::*;
         match self.state {
             Reasoning => {
-                if Some(t) == self.id_think_close {
-                    self.state = Content;
-                    InklingStep::ReasoningEnd
-                } else if Some(t) == self.id_end {
+                if Some(t) == self.id_end {
                     self.state = Between;
                     InklingStep::ReasoningEnd
                 } else if Some(t) == self.id_model {

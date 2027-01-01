@@ -2189,6 +2189,8 @@ pub fn prepare_prompt(
             effort.map(str::trim),
             Some("low" | "medium" | "high" | "xhigh" | "max")
         );
+    let nemotron_off = dialect == ModelDialect::NemotronH
+        && crate::nemotron_chat::thinking_off(effort, enable_thinking);
     let prompt = match dialect {
         ModelDialect::Inkling | ModelDialect::Mistral | ModelDialect::Dory2 | ModelDialect::Glimmer => unreachable!(),
         ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => {
@@ -2202,7 +2204,7 @@ pub fn prepare_prompt(
         ModelDialect::NemotronH => crate::nemotron_chat::render_string(
             req.system.as_deref(),
             &req.messages,
-            crate::nemotron_chat::thinking_off(effort, None),
+            nemotron_off,
         ),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Glm5 => {
@@ -2266,7 +2268,6 @@ pub fn prepare_prompt(
             crate::glm5_chat::render_chat_prompt(&msgs, tools_slice, effort, true)
         }
     };
-    let nemotron_off = dialect == ModelDialect::NemotronH && crate::nemotron_chat::thinking_off(effort, None);
     let (ids, mm) = if images.is_empty() {
         let ids = if dialect == ModelDialect::NemotronH {
             crate::nemotron_chat::render_tokens(tok, req.system.as_deref(), &req.messages, nemotron_off)

@@ -829,6 +829,8 @@ pub enum ModelDialect {
 pub(crate) fn tokenizer_family_dialect(tok: &Tokenizer) -> Option<ModelDialect> {
     if tok.is_dory2() {
         Some(ModelDialect::Dory2)
+    } else if tok.is_nemotron_h() {
+        Some(ModelDialect::NemotronH)
     } else if tok.is_tekken() {
         Some(ModelDialect::Mistral)
     } else {
