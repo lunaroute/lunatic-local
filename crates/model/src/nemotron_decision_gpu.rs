@@ -93,6 +93,123 @@ fn int8_xmx_canon(c: Canonical) -> bool {
     matches!(c, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K | Canonical::Q8 | Canonical::Iq4Xs)
 }
 
+/// Initial `NdWorkspace` token capacity. Short Q=1 Decision requests fit here; larger inputs grow
+/// to the exact 64-token tile multiple instead of the next power of two.
+pub const WORKSPACE_INITIAL_CAP_N: usize = 256;
+/// Fixed segment and readout capacities used by [`NdWorkspace`].
+pub const WORKSPACE_CAP_SEGS: usize = 32;
+pub const WORKSPACE_CAP_B: usize = 32;
+/// Growth granularity once a request exceeds the initial capacity. 512 is a multiple of the
+/// 64-token GEMM tile; the headroom avoids consecutive workspace rebuilds for nearby Q=1/Q=8
+/// sizes while adding <1% over-allocation at long context.
+pub const WORKSPACE_GROWTH_QUANTUM: usize = 512;
+/// Keep workspace growth within this fraction of the device's reported working set.
+const WORKSPACE_HEAP_MARGIN_PCT: u64 = 95;
+
+/// Token capacity for a request: floor at the initial capacity, then round up to the 64-token
+/// GEMM tile multiple so partial tails do not force a power-of-two-sized workspace.
+pub fn workspace_cap_for_tokens(n_tok: usize) -> usize {
+    n_tok.div_ceil(64).saturating_mul(64).max(WORKSPACE_INITIAL_CAP_N)
+}
+
+/// Capacity to grow to for a request that exceeds `current_cap`: a 512-token tile multiple with
+/// the initial floor, never shrinking below the current capacity.
+pub fn workspace_growth_cap(n_tok: usize, current_cap: usize) -> usize {
+    n_tok
+        .div_ceil(WORKSPACE_GROWTH_QUANTUM)
+        .saturating_mul(WORKSPACE_GROWTH_QUANTUM)
+        .max(WORKSPACE_INITIAL_CAP_N)
+        .max(current_cap)
+}
+
+fn ws_alloc_bytes(n: u64) -> u64 {
+    n.max(4)
+}
+
+fn ws_f32_bytes(len: usize) -> u64 {
+    ws_alloc_bytes((len.max(1) as u64).saturating_mul(4))
+}
+
+fn ws_u32_bytes(len: usize) -> u64 {
+    ws_f32_bytes(len)
+}
+
+/// Whether the Vulkan backend will add its int8 XMX workspace scratch buffers on this device.
+pub fn workspace_uses_int8(gpu: &Gpu) -> bool {
+    decider_int8(gpu)
+}
+
+/// Exact sum of every GPU buffer [`NdWorkspace::build`] allocates for these caps, including the
+/// 4-byte allocation floor and the optional int8 XMX scratch buffers. The pre-allocation fit guard
+/// uses this bound; `bufs.iter().map(|b| b.size)` must match it at build time.
+pub fn estimate_workspace_bytes_for_dims(
+    cap_n: usize,
+    cap_segs: usize,
+    cap_b: usize,
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    n_ff: usize,
+    use_i8: bool,
+) -> u64 {
+    let n = |x: usize, y: usize| x.saturating_mul(y);
+    let mut total = 0u64;
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, n_embd))); // i_h
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, n_embd))); // i_sub
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, n_embd / 2))); // i_xn
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, q_dim))); // i_q32
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, kv_dim))); // i_k32
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, kv_dim))); // i_v32
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, q_dim / 2))); // i_q16
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, kv_dim / 2))); // i_k16
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, kv_dim / 2))); // i_v16
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, q_dim / 2))); // i_attn16
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, n_ff))); // i_ff0
+    total = total.saturating_add(ws_f32_bytes(n(cap_n, n_ff))); // i_ff1
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, n_ff / 2))); // i_ff16
+    total = total.saturating_add(ws_u32_bytes(cap_n)); // i_pos
+    total = total.saturating_add(ws_alloc_bytes(
+        (cap_segs.saturating_mul(std::mem::size_of::<DecisionSegment>())) as u64,
+    )); // i_segs
+    total = total.saturating_add(ws_u32_bytes(cap_b)); // i_ro_pos
+    total = total.saturating_add(ws_u32_bytes(n(cap_b, n_embd / 2))); // i_ro_f16
+    total = total.saturating_add(ws_f32_bytes(n(cap_b, n_embd))); // i_ro_f32
+    if use_i8 {
+        total = total.saturating_add(ws_alloc_bytes((n(cap_n, n_embd) as u64).max(4))); // i_q8_xn
+        total = total.saturating_add(ws_f32_bytes(n(cap_n, (n_embd / 32).max(1)))); // i_sa_xn
+        total = total.saturating_add(ws_alloc_bytes((n(cap_n, q_dim) as u64).max(4))); // i_q8_at
+        total = total.saturating_add(ws_f32_bytes(n(cap_n, (q_dim / 32).max(1)))); // i_sa_at
+        total = total.saturating_add(ws_alloc_bytes((n(cap_n, n_ff) as u64).max(4))); // i_q8_ff
+        total = total.saturating_add(ws_f32_bytes(n(cap_n, (n_ff / 32).max(1)))); // i_sa_ff
+    } else {
+        total = total.saturating_add(4 * 3); // i_q8_xn/i_q8_at/i_q8_ff
+        total = total.saturating_add(ws_f32_bytes(1) * 3); // i_sa_*
+    }
+    total
+}
+
+/// Exact workspace bound for a parsed Decision config on `gpu` (includes the device's int8 XMX
+/// scratch when that path is active). The CLI fit guard also uses the dimension-only helper for
+/// HF summaries before a cached GGUF exists.
+pub fn estimate_workspace_bytes(
+    gpu: &Gpu,
+    cfg: &NemotronDecisionConfig,
+    cap_n: usize,
+    cap_segs: usize,
+    cap_b: usize,
+) -> u64 {
+    estimate_workspace_bytes_for_dims(
+        cap_n,
+        cap_segs,
+        cap_b,
+        cfg.n_embd as usize,
+        cfg.q_dim() as usize,
+        cfg.kv_dim() as usize,
+        cfg.n_ff as usize,
+        decider_int8(gpu),
+    )
+}
+
 struct NdMmPipe {
     pi: usize,
     bm: u32,
@@ -237,6 +354,25 @@ struct NdWorkspace {
 }
 
 impl NdWorkspace {
+    /// Sum of the sizes of every live GPU buffer owned by this workspace.
+    fn bytes(&self) -> u64 {
+        self.bufs.iter().map(|b| b.size).sum()
+    }
+
+    /// Drop the old workspace's buffers and command cache before allocating a larger workspace.
+    /// The caller rebuilds immediately; keeping the old buffers alive during a growth doubles peak
+    /// device memory.
+    fn release(&mut self) {
+        self.cached_cmd = None;
+        self.cached_key = None;
+        self.steps.clear();
+        self.pipes.clear();
+        self.bufs.clear();
+        self.cap_n = 0;
+        self.cap_segs = 0;
+        self.cap_b = 0;
+    }
+
     fn build(
         gpu: &Gpu,
         cfg: &NemotronDecisionConfig,
@@ -511,7 +647,7 @@ impl NdWorkspace {
             });
         }
 
-        Ok(Self {
+        let ws = Self {
             cap_n,
             cap_segs,
             cap_b,
@@ -525,7 +661,9 @@ impl NdWorkspace {
             steps,
             cached_key: None,
             cached_cmd: None,
-        })
+        };
+        debug_assert_eq!(ws.bytes(), estimate_workspace_bytes(gpu, cfg, cap_n, cap_segs, cap_b));
+        Ok(ws)
     }
 
     fn submit(
@@ -627,6 +765,9 @@ pub struct NemotronDecisionGpu {
     emb_canon: Canonical,
     emb_row_bytes: usize,
     emb_scale: f32,
+    /// Actual `gpu.allocated` bytes at construction excluding the initial workspace (includes
+    /// imported sidecar windows; `gpu.allocated` is cumulative and never decremented on drop).
+    base_gpu_bytes: u64,
     ws: NdWorkspace,
 }
 
@@ -679,13 +820,9 @@ impl NemotronDecisionGpu {
             });
         }
 
-        let cap_n = if cfg.n_layer <= 4 {
-            256usize
-        } else {
-            (cfg.ctx_len as usize).min(2048).max(64)
-        };
-        let cap_segs = 32usize;
-        let cap_b = 32usize;
+        let cap_n = WORKSPACE_INITIAL_CAP_N;
+        let cap_segs = WORKSPACE_CAP_SEGS;
+        let cap_b = WORKSPACE_CAP_B;
         let ws = NdWorkspace::build(
             gpu,
             cfg,
@@ -701,6 +838,10 @@ impl NemotronDecisionGpu {
             cap_b,
         )?;
 
+        let base_gpu_bytes = gpu
+            .allocated
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(ws.bytes());
         Ok(Self {
             cfg: cfg.clone(),
             keep,
@@ -714,6 +855,7 @@ impl NemotronDecisionGpu {
             emb_canon,
             emb_row_bytes,
             emb_scale,
+            base_gpu_bytes,
             ws,
         })
     }
@@ -737,10 +879,29 @@ impl NemotronDecisionGpu {
         anyhow::ensure!(n_ro > 0, "readout_positions must not be empty");
 
         if n_tok > self.ws.cap_n || n_segs > self.ws.cap_segs || n_ro > self.ws.cap_b {
-            let new_n = n_tok.next_power_of_two().max(self.ws.cap_n);
-            let new_segs = n_segs.next_power_of_two().max(self.ws.cap_segs);
-            let new_b = n_ro.next_power_of_two().max(self.ws.cap_b);
-            self.ws = NdWorkspace::build(
+            let old_n = self.ws.cap_n;
+            let old_segs = self.ws.cap_segs;
+            let old_b = self.ws.cap_b;
+            let new_n = workspace_growth_cap(n_tok, old_n);
+            let new_segs = n_segs.next_power_of_two().max(old_segs);
+            let new_b = n_ro.next_power_of_two().max(old_b);
+            let new_ws_bytes = estimate_workspace_bytes(gpu, &self.cfg, new_n, new_segs, new_b);
+            let heap = gpu.device_local_heap_bytes();
+            if heap > 0 {
+                let limit = heap.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
+                let projected = self.base_gpu_bytes.saturating_add(new_ws_bytes);
+                if projected > limit {
+                    bail!(
+                        "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
+                        new_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        projected as f64 / (1024.0 * 1024.0 * 1024.0),
+                        limit as f64 / (1024.0 * 1024.0 * 1024.0),
+                        self.base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    );
+                }
+            }
+            self.ws.release();
+            match NdWorkspace::build(
                 gpu,
                 &self.cfg,
                 &self.keep,
@@ -753,7 +914,33 @@ impl NemotronDecisionGpu {
                 new_n,
                 new_segs,
                 new_b,
-            )?;
+            ) {
+                Ok(ws) => self.ws = ws,
+                Err(err) => {
+                    match NdWorkspace::build(
+                        gpu,
+                        &self.cfg,
+                        &self.keep,
+                        &self.layers,
+                        self.i_dummy,
+                        self.i_tab,
+                        self.i_inv_freq,
+                        self.i_out_norm,
+                        self.yarn_attn_factor,
+                        old_n,
+                        old_segs,
+                        old_b,
+                    ) {
+                        Ok(old_ws) => self.ws = old_ws,
+                        Err(restore_err) => {
+                            return Err(err.context(format!(
+                                "also failed to restore previous NdWorkspace: {restore_err:#}"
+                            )));
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         let n_embd = self.cfg.n_embd as usize;

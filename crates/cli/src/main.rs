@@ -28,6 +28,136 @@ fn open_or_build(g: &gguf::Gguf, align: u64) -> Result<sidecar::Sidecar> {
     sidecar::Sidecar::open(&sc)
 }
 
+/// Conservative fixed allowance for sidecar alignment, label rows, command/readout scratch, and
+/// driver reservations when resolving a decision model's default context before loading it.
+const DECISION_FIT_RESERVE_BYTES: u64 = 384 * 1024 * 1024;
+/// Keep estimated (base + workspace) below this percentage of the device working set.
+const DECISION_FIT_MARGIN_PCT: u64 = 95;
+
+/// Measured working set of the device that would run the Decision engine, plus whether that
+/// backend adds int8 XMX workspace scratch. Returns `None` when no Vulkan/Metal device is present
+/// or when CUDA would take the model (the Decision CUDA engine has its own workspace layout).
+/// The CLI default fit uses GGUF/HF weight bytes plus a fixed import/alignment reserve; the hot
+/// pre-allocation guard in `NemotronDecisionGpu` instead uses the measured `gpu.allocated` base
+/// (which includes imported `.qsc` ranges) plus the exact workspace estimate.
+fn decision_device_working_set() -> Option<(u64, bool)> {
+    #[cfg(feature = "cuda")]
+    if let Ok(dev) = cuda::runtime::Device::get(0) {
+        if cuda::runtime::Context::primary(&dev).is_ok() {
+            return None;
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    if let Ok(gpu) = vk::Gpu::new() {
+        let heap = gpu.device_local_heap_bytes();
+        if heap > (1u64 << 30) {
+            return Some((heap, model::nemotron_decision_gpu::workspace_uses_int8(&gpu)));
+        }
+    }
+    None
+}
+
+/// Default `--ctx` for a decision-only model when the caller did not specify one. Returns `None`
+/// for every non-decision path so the historical 2048/32768 defaults stay untouched. The chosen
+/// context is the largest 64-token-multiple that fits the measured working set using the exact
+/// `NdWorkspace` buffer bound for that context; if nothing fits, fall back to the old default.
+fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
+    let (model_max, weights_bytes, n_embd, q_dim, kv_dim, n_ff) = if model.is_dir() {
+        if !model::nemotron_decision_hf::is_nemotron_decision_hf_dir(model) {
+            return Ok(None);
+        }
+        let sum = model::nemotron_decision_hf::summarize_nemotron_decision_hf(model)?;
+        let quant = match std::env::var("LUNATIC_NEMOTRON_DECISION_QUANT") {
+            Ok(v) if !v.trim().is_empty() => model::nemotron_decision_hf::NemotronDecisionQuant::parse(&v)?,
+            _ if bf16 => model::nemotron_decision_hf::NemotronDecisionQuant::Bf16,
+            _ => model::nemotron_decision_hf::NemotronDecisionQuant::Native,
+        };
+        (
+            sum.ctx_len as usize,
+            sum.estimated_weight_bytes(quant),
+            sum.n_embd as usize,
+            (sum.n_head as usize).saturating_mul(sum.head_dim as usize),
+            (sum.n_kv as usize).saturating_mul(sum.head_dim as usize),
+            sum.n_ff as usize,
+        )
+    } else {
+        let Ok(g) = gguf::Gguf::open(model) else {
+            return Ok(None);
+        };
+        if !model::nemotron_decision::is_nemotron_decision_gguf(&g) {
+            return Ok(None);
+        }
+        let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
+        let weights_bytes: u64 = g
+            .tensors
+            .iter()
+            .filter(|t| !matches!(t.name.as_str(), "token_embd.weight" | "output.weight" | "readout.weight"))
+            .map(|t| t.nbytes)
+            .sum();
+        (
+            cfg.ctx_len as usize,
+            weights_bytes,
+            cfg.n_embd as usize,
+            cfg.q_dim() as usize,
+            cfg.kv_dim() as usize,
+            cfg.n_ff as usize,
+        )
+    };
+    if model_max == 0 {
+        return Ok(None);
+    }
+    let Some((heap, use_i8)) = decision_device_working_set() else {
+        return Ok(None);
+    };
+    let limit = heap.saturating_mul(DECISION_FIT_MARGIN_PCT) / 100;
+    let fits = |ctx: usize| -> bool {
+        let cap_n = model::nemotron_decision_gpu::workspace_growth_cap(ctx, 0);
+        let workspace = model::nemotron_decision_gpu::estimate_workspace_bytes_for_dims(
+            cap_n,
+            model::nemotron_decision_gpu::WORKSPACE_CAP_SEGS,
+            model::nemotron_decision_gpu::WORKSPACE_CAP_B,
+            n_embd,
+            q_dim,
+            kv_dim,
+            n_ff,
+            use_i8,
+        );
+        weights_bytes
+            .saturating_add(workspace)
+            .saturating_add(DECISION_FIT_RESERVE_BYTES)
+            <= limit
+    };
+    let chosen = if fits(model_max) {
+        model_max
+    } else {
+        // Search 64-token tiles for the largest context whose workspace fits.
+        let max_tile = model_max / 64;
+        let (mut lo, mut hi, mut best) = (1usize, max_tile, 0usize);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let ctx = mid.saturating_mul(64);
+            if fits(ctx) {
+                best = ctx;
+                lo = mid + 1;
+            } else {
+                hi = mid.saturating_sub(1);
+            }
+        }
+        if best > 0 {
+            best
+        } else {
+            model_max.min(2048)
+        }
+    };
+    eprintln!(
+        "lunatic-local: decision-only default --ctx {chosen} (model max {model_max}; working set {:.2} GiB, weights {:.2} GiB, {DECISION_FIT_MARGIN_PCT}% margin, reserve {:.2} GiB); pass --ctx to override",
+        heap as f64 / (1024.0 * 1024.0 * 1024.0),
+        weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        DECISION_FIT_RESERVE_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    Ok(Some(chosen as u64))
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage:
@@ -1328,7 +1458,13 @@ fn main() -> Result<()> {
             } else {
                 serve::http::DEFAULT_TEMPERATURE
             };
-            let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
+            let ctx_explicit = flag_opt("--ctx").is_some();
+            let default_ctx = if ctx_explicit {
+                if model_path.is_dir() { 32_768 } else { 2048 }
+            } else {
+                decision_default_ctx(model_path, bf16)?
+                    .unwrap_or(if model_path.is_dir() { 32_768 } else { 2048 })
+            };
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
             if let Some(pp) = flag_opt("--pp") {

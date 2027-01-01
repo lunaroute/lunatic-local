@@ -10,7 +10,10 @@ use model::nemotron_decision::{
     pack_decision_batch, DecisionAttnLayoutKind, DecisionSegment, NemotronDecisionConfig,
     NemotronDecisionCpu,
 };
-use model::nemotron_decision_gpu::{read_decision_output_rows, NemotronDecisionGpu};
+use model::nemotron_decision_gpu::{
+    estimate_workspace_bytes, read_decision_output_rows, workspace_growth_cap, NemotronDecisionGpu,
+    WORKSPACE_CAP_B, WORKSPACE_CAP_SEGS,
+};
 use quant::Canonical;
 use sidecar::Sidecar;
 use std::path::Path;
@@ -486,6 +489,38 @@ fn nemotron_decision_single_vs_batched_exact_invariance() -> Result<()> {
     let diff = max_abs_diff(&single[0], &batched[0]);
     eprintln!("Q=1 (n_tok={}) vs Q=3 (n_tok={}) max_abs_diff={diff:.7}", is1.len(), is3.len());
     assert!(diff <= 1e-6, "Q=1 vs Q=3 should match to float epsilon, got {diff}");
+    Ok(())
+}
+
+
+#[test]
+fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ws_estimate.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+
+    // `gpu.allocated` is cumulative: `release` frees the old buffers, then the growth build
+    // allocates the new workspace, so the delta equals the new workspace's exact size.
+    let before = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let ids: Vec<u32> = (0..301).map(|i| (i % 50) as u32 + 1).collect();
+    let pos: Vec<u32> = (0..301).collect();
+    let segs = vec![DecisionSegment::new(0, 301, 0, 301, 0, 0)];
+    let ro = vec![300u32];
+    let _ = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ro)?;
+    let after = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let expected_cap = workspace_growth_cap(301, 256);
+    assert_eq!(expected_cap, 512);
+    let expected = estimate_workspace_bytes(&gpu, &cfg, expected_cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B);
+    assert_eq!(after - before, expected, "workspace estimate must match gpu.allocated delta");
     Ok(())
 }
 

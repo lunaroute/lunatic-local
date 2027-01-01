@@ -261,7 +261,7 @@ GLOBAL OPTIONS:
 KEY `serve` OPTIONS:
   --host <IP>                     Bind IP address [default: 127.0.0.1]
   --port <PORT>                   Listen TCP port [default: 8080]
-  --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
+  --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF (decision-only: fit-checked up to model max), 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 decodes N concurrent
                                   greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
                                   on Metal Qwen4, retains N prompt history banks + branch/turn anchors (and on Apple M5+,
@@ -413,7 +413,7 @@ DESCRIPTION:
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
   --port <PORT>                   TCP port [default: 8080]
-  --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
+  --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF (decision-only: fit-checked up to model max), 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 decodes N concurrent
                                   greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
                                   on Metal Qwen4, retains N prompt history banks + branch/turn anchors (and on Apple M5+,
