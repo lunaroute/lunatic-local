@@ -180,12 +180,17 @@ fn push_quant_weight(
 }
 
 fn build_synth_decision_gguf(path: &Path, quant: Canonical, attn_temp_scale: f32) -> Result<()> {
+    build_synth_decision_gguf_with(path, quant, attn_temp_scale, 64)
+}
+
+/// As [`build_synth_decision_gguf`], with the attention head size chosen: 64, or 128, the head
+/// size the Decision engine's accelerator path is written for.
+fn build_synth_decision_gguf_with(path: &Path, quant: Canonical, attn_temp_scale: f32, head_dim: u32) -> Result<()> {
     let n_layer = 2u32;
     let d = 256u64;
     let n_ff = 512u64;
     let n_head = 4u32;
     let n_kv = 2u32;
-    let head_dim = 64u32;
     let vocab = 64u32;
 
     let mut kvs = Vec::new();
@@ -509,6 +514,97 @@ fn nemotron_decision_single_vs_batched_exact_invariance() -> Result<()> {
     Ok(())
 }
 
+
+/// The accelerator path of the attention (shader specialization 2, `LUNATIC_DEC_ATTN=1`) on a
+/// request whose segments are short, adjacent and of unequal length on the same head: its
+/// readout logits must agree with the tile path's within the order-of-sums difference. The
+/// flag is inherited at startup in a child process, so no test changes the environment.
+#[test]
+fn nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path() -> Result<()> {
+    const CHILD: &str = "LUNATIC_TEST_DEC_ATTN_FLAG_CHILD";
+    let flag = std::env::var_os(CHILD);
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    // The accelerator path exists only on a device with the accelerators; elsewhere this
+    // test would compare the tile path with itself.
+    if !gpu.has_nax() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("adj_segs.gguf");
+    build_synth_decision_gguf_with(&path, Canonical::Q8, 0.1, 128)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let wants_accel = flag.as_deref() == Some(std::ffi::OsStr::new("1"));
+    if flag.is_some() {
+        assert_eq!(
+            kernels::nemotron_decision::attn_long_context(&gpu, cfg.head_dim),
+            wants_accel,
+            "the child did not get the attention path it was started for"
+        );
+    }
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+
+    // A 16-token state with a 5-token and a 13-token question: two adjacent segments of
+    // unequal length, neither a multiple of the 32-row tile.
+    let state: Vec<u32> = (0..16).map(|i| (i % 50) as u32 + 1).collect();
+    let qa: Vec<u32> = vec![10, 11, 12, 13, 14];
+    let qb: Vec<u32> = (0..13).map(|i| (i % 40) as u32 + 2).collect();
+    let (ids, pos, segs, ro) = pack_decision_batch(DecisionAttnLayoutKind::StateSeesOwnQuestion, &state, &[&qa, &qb]);
+    assert!(ids.len() <= 64, "the packed request should stay short");
+    let run = |engine: &mut NemotronDecisionGpu| -> Result<Vec<Vec<f32>>> {
+        Ok(engine.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &ro)?.into_iter().map(|r| r.to_vec()).collect())
+    };
+
+    if flag.is_none() {
+        let child = |on: bool| -> Result<Vec<Vec<f32>>> {
+            let out = tempfile::NamedTempFile::new()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path"])
+                .env("LUNATIC_DEC_ATTN", if on { "1" } else { "0" })
+                // The length limit is fixed for the child, so an inherited lower limit cannot make
+                // the "on" child take the tile path and the comparison pass vacuously.
+                .env("LUNATIC_DEC_ATTN_MAX_TOKENS", "32768")
+                .env(CHILD, if on { "1" } else { "0" })
+                .env("LUNATIC_TEST_DEC_ATTN_OUT", out.path())
+                .status()?;
+            assert!(status.success(), "the child run with the path {} failed", if on { "on" } else { "off" });
+            let bytes = std::fs::read(out.path())?;
+            let words: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let per = words.len() / 2;
+            assert!(per > 0 && words.len() == 2 * per, "the child wrote {} floats, not two equal readouts", words.len());
+            Ok(vec![words[..per].to_vec(), words[per..].to_vec()])
+        };
+        let tile = child(false)?;
+        let accel = child(true)?;
+        assert_eq!(tile.len(), 2);
+        assert!(tile.iter().all(|r| !r.is_empty()));
+        let mut max_diff = 0.0f32;
+        for (a, b) in tile.iter().zip(&accel) {
+            max_diff = max_diff.max(max_abs_diff(a, b));
+            assert!(cosine(a, b) > 0.999_9, "accelerator and tile readouts disagree: cosine {}", cosine(a, b));
+        }
+        eprintln!("adjacent short segments: accelerator against tile readout max_abs_diff={max_diff:.6}");
+        assert!(max_diff <= 0.05, "accelerator against tile readout max_abs_diff={max_diff}");
+        return Ok(());
+    }
+
+    let logits = run(&mut engine)?;
+    let mut bytes = Vec::new();
+    for row in &logits {
+        for &v in row {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    if let Some(out) = std::env::var_os("LUNATIC_TEST_DEC_ATTN_OUT") {
+        std::fs::write(out, &bytes)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> {

@@ -12,9 +12,8 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16,
-    ND_OP_SWIGLU_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_with, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
+    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
 use kernels::tables_u32;
@@ -555,7 +554,7 @@ impl<'a> NdItem<'a> {
 
 impl OpTemplate {
     fn bind_shape(
-        &self, n_tok: u32, max_q_tiles: u32, n_ro: u32, attention: PcNdAttn, ordered: bool,
+        &self, n_tok: u32, max_q_tiles: u32, n_ro: u32, attention: PcNdAttn, attn_override: Option<usize>, ordered: bool,
     ) -> NdItem<'_> {
         match self {
             Self::Mm { pi, bm, bn, m, k, bar, swap, i8, b256 } => {
@@ -597,7 +596,7 @@ impl OpTemplate {
                 }
             }
             Self::Attn { pi, bar } => NdItem::Dispatch {
-                pipe: *pi, push: NdPush::Attention(attention), x: max_q_tiles.max(1),
+                pipe: attn_override.unwrap_or(*pi), push: NdPush::Attention(attention), x: max_q_tiles.max(1),
                 y: attention.n_head, z: attention.n_segs, barrier: *bar || ordered,
             },
         }
@@ -621,9 +620,11 @@ struct NdWorkspace {
     i_ro_pos: usize,
     i_ro_f32: usize,
     pipes: Vec<Pipe>,
+    /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
+    attn_long: Option<usize>,
     steps: Vec<OpTemplate>,
     schedule: Vec<NdLayerSchedule>,
-    cached_key: Option<(u32, u32, u32, u32)>,
+    cached_key: Option<(u32, u32, u32, u32, u32)>,
     /// Bound command size for tiled Metal and preserve watchdog splitting on Vulkan.
     cached_cmd: Option<RecordedChain>,
 }
@@ -708,6 +709,24 @@ impl NdWorkspace {
         let nkv = cfg.n_kv;
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
+        // One shared Neural-Accelerator attention pipe across all layers (binds only workspace buffers),
+        // used for states within the measured length when LUNATIC_DEC_ATTN=1 selects it.
+        let attn_long = if attn_long_context(gpu, hd) {
+            let p = pipe_nd_attn_with(
+                gpu,
+                hd,
+                &bufs[q.full],
+                &bufs[k.full],
+                &bufs[v.full],
+                &bufs[attn.full],
+                &bufs[i_segs],
+                true,
+            )?;
+            pipes.push(p);
+            Some(pipes.len() - 1)
+        } else {
+            None
+        };
 
         // Initial layer 0 RMSNorm
         {
@@ -811,7 +830,9 @@ impl NdWorkspace {
 
             let attention_step = steps.len();
             {
-                let p = pipe_nd_attn(
+                // The tile pipe, whatever LUNATIC_DEC_ATTN says: it is the default and it serves
+                // every state longer than the measured length.
+                let p = pipe_nd_attn_with(
                     gpu,
                     hd,
                     &bufs[q.full],
@@ -819,6 +840,7 @@ impl NdWorkspace {
                     &bufs[v.full],
                     &bufs[attn.full],
                     &bufs[i_segs],
+                    false,
                 )?;
                 pipes.push(p);
                 steps.push(OpTemplate::Attn {
@@ -983,6 +1005,7 @@ impl NdWorkspace {
             i_ro_pos,
             i_ro_f32,
             pipes,
+            attn_long,
             steps,
             schedule,
             cached_key: None,
@@ -1000,18 +1023,25 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_segs: u32,
         n_ro: u32,
+        max_keys: u32,
     ) -> Result<()> {
-        let key = (n_tok, max_q_tiles, n_segs, n_ro);
+        let key = (n_tok, max_q_tiles, n_segs, n_ro, max_keys);
         if self.cached_key != Some(key) {
             let attention = PcNdAttn {
-                n_head: cfg.n_head, n_kv: cfg.n_kv, n_segs, pad: 0,
+                n_head: cfg.n_head, n_kv: cfg.n_kv, n_segs, pad: n_tok,
                 scale: 1.0 / (cfg.head_dim as f32).sqrt(),
             };
+            let attn_override = self
+                .attn_long
+                .filter(|_| max_keys <= kernels::nemotron_decision::attention_long_context_max_tokens());
             let tiled = self.tile_n < self.cap_n;
             let ops = if tiled {
-                self.tile_items(n_tok as usize, max_q_tiles, n_ro, attention)
+                self.tile_items(n_tok as usize, max_q_tiles, n_ro, attention, attn_override)
             } else {
-                self.steps.iter().map(|op| op.bind_shape(n_tok, max_q_tiles, n_ro, attention, false)).collect()
+                self.steps
+                    .iter()
+                    .map(|op| op.bind_shape(n_tok, max_q_tiles, n_ro, attention, attn_override, false))
+                    .collect()
             };
             let items: Vec<_> = ops.iter().map(|op| op.bind(&self.bufs, &self.pipes)).collect();
             let batch = if tiled {
@@ -1030,14 +1060,14 @@ impl NdWorkspace {
     }
 
     fn tile_items<'a>(
-        &'a self, n_tok: usize, max_q_tiles: u32, n_ro: u32, attention: PcNdAttn,
+        &'a self, n_tok: usize, max_q_tiles: u32, n_ro: u32, attention: PcNdAttn, attn_override: Option<usize>,
     ) -> Vec<NdItem<'a>> {
         let n_tiles = n_tok.div_ceil(self.tile_n);
         let tiles = || (0..n_tok).step_by(self.tile_n).map(|off| (off, self.tile_n.min(n_tok - off)));
         let mut items = Vec::with_capacity(n_tiles * (self.steps.len() + self.schedule.len() * 9));
         let emit = |items: &mut Vec<NdItem<'a>>, ops: &'a [OpTemplate], count: usize| {
             items.extend(ops.iter().enumerate().map(|(i, op)| {
-                op.bind_shape(count as u32, max_q_tiles, n_ro, attention, i == 0)
+                op.bind_shape(count as u32, max_q_tiles, n_ro, attention, attn_override, i == 0)
             }));
         };
 
@@ -1389,9 +1419,17 @@ impl NemotronDecisionGpu {
             .max()
             .unwrap_or(1)
             .max(1);
+        // The longest run of keys any one segment attends: the state plus that segment's own
+        // rows under the default layout, however many segments the request packs. This is the
+        // length the attention path is chosen for.
+        let max_keys = segments
+            .iter()
+            .map(|s| s.k0_end.saturating_sub(s.k0_start).saturating_add(s.k1_end.saturating_sub(s.k1_start)))
+            .max()
+            .unwrap_or(0);
 
         self.ws
-            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32)?;
+            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32, max_keys)?;
 
         let mut ro_f32 = vec![0.0f32; n_ro * n_embd];
         gpu.read_buf(&self.ws.bufs[self.ws.i_ro_f32], bytemuck::cast_slice_mut(&mut ro_f32))?;

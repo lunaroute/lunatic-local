@@ -13,7 +13,7 @@ pub use header::{
 };
 pub use memory::build_in_memory;
 pub use open::{open_or_build, Room, SidecarMode, FREE_RAM};
-pub use read::{moe_sidecar_path, Sidecar};
+pub use read::{moe_sidecar_path, RowReader, Sidecar};
 pub use write::{build, build_moe_streaming, image_bytes, plan_moe_streaming, MoeBundleOpts, MoeLayout};
 
 /// Canonical id <-> enum, exposed so binary formats stay self-describing.

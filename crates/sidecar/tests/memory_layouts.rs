@@ -95,6 +95,43 @@ fn a_changed_second_shard_makes_the_file_stale() {
     assert!(Sidecar::open(&p1.with_extension("qsc")).unwrap().needs_rebuild(&g));
 }
 
+/// Every canonical block layout rebuilds the same F32 row from the sidecar's split streams as
+/// the GGUF block decoder produces from the original contiguous blocks.
+#[test]
+fn row_reader_matches_gguf_for_every_format() {
+    for &(ty, elems, len) in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("m.gguf");
+        let cols = 256u64;
+        let rows = 5u64;
+        let nblocks = cols * rows / elems;
+        let data = bytes(ty as u64 * 7 + 1, (nblocks * len) as usize);
+        make_gguf(&path, &[("token_embd.weight", &[cols, rows], ty, data)]);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let sc = sidecar::build_in_memory(&g, 16_384).unwrap();
+        let reader = sc.row_reader("token_embd.weight").unwrap();
+        // F8_E4M3 (43) is converted to canonical Q8 while building the image; the other
+        // formats are faithful relayouts and must decode identically to their GGUF blocks.
+        let Some(canon) = quant::Canonical::from_ggml(gguf::GgufType::from_u32(ty).unwrap()) else { continue };
+        let src = g.tensor_bytes("token_embd.weight").unwrap();
+        let be = canon.block_elems() as usize;
+        let bb = canon.block_bytes() as usize;
+        let mut want = vec![0f32; cols as usize];
+        let mut got = vec![0f32; cols as usize];
+        for row in 0..rows as usize {
+            for (i, blk) in src[row * cols as usize / be * bb..(row + 1) * cols as usize / be * bb].chunks_exact(bb).enumerate() {
+                quant::dequant_block(canon, blk, &mut want[i * be..(i + 1) * be]);
+            }
+            reader.dequant_row(row, &mut got).unwrap();
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "type {ty} row {row}"
+            );
+        }
+    }
+}
+
 /// `LUNATIC_TEST_GGUF=/path/model.gguf`; the file image goes to a temporary directory.
 #[test]
 #[ignore = "needs a real GGUF"]
