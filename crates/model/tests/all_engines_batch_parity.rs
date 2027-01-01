@@ -417,6 +417,74 @@ fn qwen35_dense_eval_logits_batch_parity_order_and_interleave() -> Result<()> {
     Ok(())
 }
 
+/// The wide token tile of the trunk matrix multiplies (`GpuPrefill::with_wide_bn(.., WIDE_BN)`, used for
+/// chunks of `WIDE_BN` tokens or more) must leave the logits of a prefill unchanged wherever it runs:
+/// on chunks of 128 and more tokens, through the fused gate and up projection, and on both sides of
+/// a segmented call. A dispatch grid that skips part of a tile changes these logits, and comparing
+/// the greedy text of a separate short prompt does not show it.
+#[cfg(target_os = "macos")]
+#[test]
+fn qwen35_dense_wide_token_tile_matches_the_64_token_tile() -> Result<()> {
+    use anyhow::Context;
+    use model::gpu::GpuDecode;
+    use model::gpu_prefill::{GpuPrefill, WIDE_BN};
+
+    let Some(gpu) = hardware_gpu() else { return Ok(()) };
+    if !gpu.coopmat.supported {
+        return Ok(());
+    }
+    let (_tmp, g, sc, vocab) = build_synth_qwen35_dense(4096)?;
+
+    // The gate and up projection take the fused pipe only when the two tensors are adjacent in
+    // both sidecar streams; a model that does not meet that would leave the fused pipe untested.
+    let n_layer = model::Config::from_gguf(&g)?.n_layer() as usize;
+    for il in 0..n_layer {
+        let gate = sc.tensor(&format!("blk.{il}.ffn_gate.weight")).context("ffn_gate")?;
+        let up = sc.tensor(&format!("blk.{il}.ffn_up.weight")).context("ffn_up")?;
+        assert!(
+            gate.canonical == up.canonical
+                && up.codes_off == gate.codes_off + gate.codes_len
+                && up.params_off == gate.params_off + gate.params_len,
+            "block {il}: ffn_gate and ffn_up are not adjacent in the sidecar"
+        );
+    }
+
+    let cfg = model::Config::from_gguf(&g)?;
+    let dec = GpuDecode::new(&g, &cfg, &sc, &gpu, 4096)?;
+    let tokens: Vec<u32> = (0..2000usize).map(|i| ((i * 7919 + 13) % vocab) as u32).collect();
+    let same = |a: &[f32], b: &[f32], what: &str| {
+        assert_eq!(a.len(), b.len(), "{what}: logit counts differ");
+        let differing = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert_eq!(differing, 0, "{what}: {differing} of {} logits differ", a.len());
+    };
+
+    for max_batch in [128usize, 256, 512] {
+        let narrow = GpuPrefill::with_wide_bn(&dec, &g, &sc, &gpu, max_batch, 64)?;
+        let wide = GpuPrefill::with_wide_bn(&dec, &g, &sc, &gpu, max_batch, WIDE_BN)?;
+
+        // 2,000 tokens in chunks of `max_batch`: every chunk but the last uses the wide tile
+        dec.reset_state(&gpu)?;
+        let (expected, _) = narrow.run_logits(&dec, &gpu, &g, &tokens, 0)?;
+        dec.reset_state(&gpu)?;
+        let (actual, _) = wide.run_logits(&dec, &gpu, &g, &tokens, 0)?;
+        same(&expected, &actual, &format!("prefill of 2,000 tokens in chunks of {max_batch}"));
+
+        // A segment of 200 tokens uses the wide tile and one of 47 keeps the stock tile; a
+        // call packs at most `max_batch` tokens, so the 128-token chunk size cannot hold both.
+        if max_batch >= 247 {
+            // A segment of 200 tokens uses the wide tile and one of 47 keeps the stock tile
+            let segs: Vec<&[u32]> = vec![&tokens[..200], &tokens[200..247]];
+            let (expected, _) = narrow.run_segmented(&dec, &gpu, &g, &segs, 0)?;
+            let (actual, _) = wide.run_segmented(&dec, &gpu, &g, &segs, 0)?;
+            assert_eq!(expected.len(), segs.len());
+            for (i, (e, a)) in expected.iter().zip(&actual).enumerate() {
+                same(e, a, &format!("segment {i} of {} tokens", segs[i].len()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The engine builds its batched prefill only for `hd == 256`. `expert_gain` scales the expert weights: at 1 the experts
 /// hardly move the logits.
 fn build_synth_qwen35_moe(ctx: u32, hd: usize, expert_gain: f32) -> Result<(tempfile::TempDir, Gguf, Sidecar, usize)> {

@@ -27,7 +27,7 @@ struct MmOp {
 
 /// Fewest tokens a chunk must have to use the wide token tile; shorter chunks keep the 64-token tile,
 /// which does less work on a partly empty tile.
-const WIDE_BN: u32 = 128;
+pub const WIDE_BN: u32 = 128;
 
 impl MmOp {
     /// The pipe for a chunk of `n_tok` tokens and the token tile its `n` grid divides by.
@@ -205,8 +205,30 @@ fn mm_fmt(c: Canonical) -> Result<u32> {
     Ok(kernels::qwen4::canonical_mm_fmt(c))
 }
 
+/// Token tile of the trunk matrix multiplies for long chunks: `WIDE_BN` when
+/// `LUNATIC_PF_TRUNK_BN` is `128`, otherwise the stock 64.
+fn wide_bn_from_env() -> u32 {
+    match std::env::var("LUNATIC_PF_TRUNK_BN").ok().and_then(|v| v.parse::<u32>().ok()) {
+        Some(v) if v == WIDE_BN => WIDE_BN,
+        _ => 64,
+    }
+}
+
 impl GpuPrefill {
     pub fn new(dec: &GpuDecode, g: &Gguf, sc: &Sidecar, gpu: &Gpu, max_batch: usize) -> Result<Self> {
+        Self::with_wide_bn(dec, g, sc, gpu, max_batch, wide_bn_from_env())
+    }
+
+    /// `wide_bn` is the token tile of the trunk matrix multiplies for chunks of at least `WIDE_BN`
+    /// tokens: `WIDE_BN` to use it, anything else to keep the 64-token tile on every chunk.
+    pub fn with_wide_bn(
+        dec: &GpuDecode,
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        max_batch: usize,
+        wide_bn: u32,
+    ) -> Result<Self> {
         let cfg = &dec.cfg;
         let max_spec = MAX_SPEC_ROWS;
         let bmax = max_batch.max(max_spec);
@@ -279,13 +301,8 @@ impl GpuPrefill {
         // every trunk matrix of Qwen3.5-4B and 9B at 512 and 4,096 tokens ran 6 to 24 percent
         // faster with 128 and the whole prefill 4 to 9 percent faster. A chunk shorter than the
         // tile pays for the empty part (16 tokens: 1.4 to 2.3 times slower drained), so those
-        // keep the 64-token tile, as do newer chips, whose own paths are built around it.
-        // `LUNATIC_PF_TRUNK_BN=64` keeps the 64-token tile everywhere.
-        let wide_bn = match std::env::var("LUNATIC_PF_TRUNK_BN").ok().and_then(|v| v.parse::<u32>().ok()) {
-            Some(64) => 64,
-            _ if cfg!(target_os = "macos") && gpu.apple_family() <= 8 => WIDE_BN,
-            _ => 64,
-        };
+        // keep the 64-token tile.
+        let wide_bn = if wide_bn == WIDE_BN { WIDE_BN } else { 64 };
 
         let make_mm_bn = |pipes: &mut Vec<Pipe>, keep: &[Buf], name: &str, x_idx: usize, y_idx: usize, out_f16: bool, bn: u32| -> Result<MmOp> {
             let plan = Resident::plan(sc, name)?;
