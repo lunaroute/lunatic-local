@@ -459,8 +459,11 @@ fn qwen35_dense_wide_token_tile_matches_the_64_token_tile() -> Result<()> {
     };
 
     for max_batch in [128usize, 256, 512] {
-        let narrow = GpuPrefill::with_wide_bn(&dec, &g, &sc, &gpu, max_batch, 64)?;
-        let wide = GpuPrefill::with_wide_bn(&dec, &g, &sc, &gpu, max_batch, WIDE_BN)?;
+        // Copies off: with them on, a device that reads copies by default sends every chunk of
+        // 128 tokens or more through the 64-token copy pipe on both sides, and the wide tile
+        // would never run.
+        let narrow = GpuPrefill::with_wide_bn_and_copies(&dec, &g, &sc, &gpu, max_batch, 64, Some(false))?;
+        let wide = GpuPrefill::with_wide_bn_and_copies(&dec, &g, &sc, &gpu, max_batch, WIDE_BN, Some(false))?;
 
         // 2,000 tokens in chunks of `max_batch`: every chunk but the last uses the wide tile
         dec.reset_state(&gpu)?;

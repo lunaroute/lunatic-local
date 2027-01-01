@@ -1051,7 +1051,7 @@ kernel void main0(
         device half* w16 = reinterpret_cast<device half*>(y_raw);
         uint n_blk32 = pc.K >> 5u;
         uint total = pc.M * n_blk32 * 4u;
-        uint stride = grid_size.x * WG_SIZE;
+        uint stride = grid_size.x;  // threads per grid: the stride is in threads
         for (uint t = tgid.x * WG_SIZE + tid; t < total; t += stride) {
             uint sub = t & 3u;
             uint blk = t >> 2u;

@@ -41,7 +41,8 @@ struct MmOp {
 /// 40 to 96 tokens on the M1 and 6 to 8 percent slower at 32 tokens on the M5 Ultra. Measured on
 /// Qwen3.5-0.8B and 4B (hidden size at most 2560); the 9B model loses on the M5 Ultra because its
 /// 16-bit weights are re-read by every token tile. `LUNATIC_PF_F16=0` disables and `=1` forces
-/// the copies on any Metal device.
+/// the copies on any Metal device, for a model in that scope (Hy-MT3 and models with a hidden
+/// size above 2560 never read copies).
 fn f16_weight_copies(gpu: &Gpu, cfg: &crate::Config) -> bool {
     // Measured on dense Qwen3.5 models only (hidden size at most 2560).
     if !cfg!(target_os = "macos") || cfg.hunyuan || cfg.n_embd > 2560 {
@@ -266,6 +267,22 @@ impl GpuPrefill {
         max_batch: usize,
         wide_bn: u32,
     ) -> Result<Self> {
+        Self::with_wide_bn_and_copies(dec, g, sc, gpu, max_batch, wide_bn, None)
+    }
+
+    /// As [`Self::with_wide_bn`], with the 16-bit weight copies chosen explicitly instead of by
+    /// device and `LUNATIC_PF_F16` (`f16_weight_copies`); tests use this to exercise the
+    /// quantized pipes on a device that would read copies by default.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_wide_bn_and_copies(
+        dec: &GpuDecode,
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        max_batch: usize,
+        wide_bn: u32,
+        f16_copies: Option<bool>,
+    ) -> Result<Self> {
         let cfg = &dec.cfg;
         let max_spec = MAX_SPEC_ROWS;
         let bmax = max_batch.max(max_spec);
@@ -341,7 +358,7 @@ impl GpuPrefill {
         // keep the 64-token tile.
         let wide_bn = if wide_bn == WIDE_BN { WIDE_BN } else { 64 };
 
-        let f16_copies = f16_weight_copies(gpu, cfg);
+        let f16_copies = f16_copies.unwrap_or_else(|| f16_weight_copies(gpu, cfg));
         let mut f16_keep: Vec<Buf> = Vec::new();
         // (index into `f16_keep`, bytes) of the shared 16-bit weight scratch.
         let mut f16_scratch: Option<(usize, u64)> = None;
