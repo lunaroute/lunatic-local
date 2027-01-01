@@ -90,11 +90,19 @@ pub struct GpuDecode {
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
 /// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
-/// of the online-softmax updates, on Metal. Off by default; `LUNATIC_ATTN_STAGE=4` or `=8`
-/// enables it (the two values measured; the value sizes arrays in the shader), anything
-/// else keeps the plain loop.
-fn attend_stage() -> u32 {
-    stage_from_text(std::env::var("LUNATIC_ATTN_STAGE").ok().as_deref())
+/// of the online-softmax updates, on Metal. On Apple M4 it defaults to the measured 4-row
+/// stage when `LUNATIC_ATTN_STAGE` is unset; `=0` keeps the plain loop, `=4` or `=8`
+/// overrides the stage, and any malformed or other value keeps the plain loop too.
+fn attend_stage(gpu: &Gpu) -> u32 {
+    let requested = std::env::var("LUNATIC_ATTN_STAGE").ok();
+    attend_stage_for(&gpu.device_name(), requested.as_deref())
+}
+
+fn attend_stage_for(device_name: &str, requested: Option<&str>) -> u32 {
+    if requested.is_some() {
+        return stage_from_text(requested);
+    }
+    if cfg!(target_os = "macos") && device_name.starts_with("Apple M4") { 4 } else { 0 }
 }
 
 /// The variable's text: a measured batch size, or anything else for the plain loop.
@@ -385,7 +393,7 @@ impl GpuDecode {
 
 
         // Read once per graph: the staged loop of the fused decode attention (Metal, 256-wide heads).
-        let attn_stage = if cfg!(target_os = "macos") { attend_stage() } else { 0 };
+        let attn_stage = if cfg!(target_os = "macos") { attend_stage(gpu) } else { 0 };
         for il in 0..cfg.n_layer() {
             // rms norm pipe: A=h, W=attn_norm, O=xn
             let w = dequant_full(g, &format!("blk.{il}.attn_norm.weight"))?;
@@ -3666,6 +3674,22 @@ mod op_class_tests {
         assert_eq!(super::stage_from_text(Some("-4")), 0);
         assert_eq!(super::stage_from_text(Some("4")), 4);
         assert_eq!(super::stage_from_text(Some("8")), 8);
+    }
+
+    #[test]
+    fn m4_defaults_to_stage4_while_explicit_values_win() {
+        assert_eq!(super::attend_stage_for("Apple M4 Max", None), if cfg!(target_os = "macos") { 4 } else { 0 });
+        assert_eq!(super::attend_stage_for("Apple M4", None), if cfg!(target_os = "macos") { 4 } else { 0 });
+        assert_eq!(super::attend_stage_for("Apple M2 Ultra", None), 0);
+        assert_eq!(super::attend_stage_for("Apple M5 Ultra", None), 0);
+        assert_eq!(super::attend_stage_for("Apple M4 Max", Some("0")), 0);
+        assert_eq!(super::attend_stage_for("Apple M4 Max", Some("oops")), 0);
+        assert_eq!(super::attend_stage_for("Apple M4 Max", Some("")), 0);
+        assert_eq!(super::attend_stage_for("Apple M4 Max", Some("-4")), 0);
+        assert_eq!(super::attend_stage_for("Apple M4 Max", Some("16")), 0);
+        assert_eq!(super::attend_stage_for("Apple M4 Max", Some("4")), 4);
+        assert_eq!(super::attend_stage_for("Apple M2 Ultra", Some("4")), 4);
+        assert_eq!(super::attend_stage_for("Apple M2 Ultra", Some("8")), 8);
     }
     use super::*;
 
