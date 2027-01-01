@@ -1840,6 +1840,8 @@ impl Qwen35MetalEngine {
         // The prompt-lookup drafter of the plain-decode path runs unless the request carries a
         // presence penalty, which it cannot apply exactly, or `LUNATIC_NO_BURST=1` turns it off.
         let no_burst = std::env::var("LUNATIC_NO_BURST").ok().as_deref() == Some("1");
+        // `LUNATIC_SPEC_GOVERNOR=1` keeps the time-based governor of the prompt-lookup drafter.
+        let use_governor = std::env::var("LUNATIC_SPEC_GOVERNOR").ok().as_deref() == Some("1");
         let mut rng = Rng::new(seed);
         let mut presence = sample::PresencePenalty::new(scfg.presence_penalty, self.dec.vocab as usize);
         self.governor.reset_for_request();
@@ -2303,15 +2305,16 @@ impl Qwen35MetalEngine {
 
                 let prop = if !has_pp && !no_burst && wide_max_d >= 2 {
                     let proposed = burst.propose(pending, wide_max_d);
-                    if greedy {
+                    if use_governor {
                         // The governor pauses speculation that loses time and probes again later.
                         proposed.filter(|p| self.governor.allow_spec(p))
                     } else {
-                        // A sampled request admits every proposal. The governor decides from
-                        // measured step times, and a speculative step samples from the
-                        // half-precision rows of the verification where a plain step samples from
-                        // the full logits, so a sampled token would otherwise depend on how fast
-                        // the earlier steps ran, and the same seed would not give the same reply.
+                        // Every proposal is admitted, so which way a token takes depends only on
+                        // the tokens. The governor decides from measured step times, and a
+                        // speculative step takes its token from the half-precision rows of the
+                        // verification where a plain step takes it from the full logits, so a
+                        // token would otherwise depend on how fast the earlier steps ran, and the
+                        // same request would not give the same reply.
                         proposed
                     }
                 } else {

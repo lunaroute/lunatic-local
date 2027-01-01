@@ -42,24 +42,30 @@ fn seeded_reply_is_the_same_in_fresh_engines_and_repeated_runs() -> anyhow::Resu
     let sc = model::weight_image::open(&g, &gpu, 16384, 0)?;
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
     let ids = prompt(&tok)?;
-    let cfg = SampleCfg { temp: 0.6, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 };
-    let mut runs: Vec<Vec<u32>> = Vec::new();
-    for _ in 0..2 {
-        let mut e = Qwen35MetalEngine::open(&g, &sc, &gpu, 4096, None, false)?;
-        for _ in 0..4 {
-            // The live state of the previous run must not be reused: same prompt, same seed,
-            // from the saved conversation or from a cold prefill, the tokens are the same.
-            runs.push(generate(&mut e, &gpu, &g, &ids, &cfg, 7)?);
-            e.invalidate_live();
+    // A sampled request and a greedy one: both ways of choosing a token must give the same
+    // tokens every time.
+    for cfg in [
+        SampleCfg { temp: 0.6, top_k: 40, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+        SampleCfg::greedy(),
+    ] {
+        let mut runs: Vec<Vec<u32>> = Vec::new();
+        for _ in 0..2 {
+            let mut e = Qwen35MetalEngine::open(&g, &sc, &gpu, 4096, None, false)?;
+            for _ in 0..4 {
+                // The live state of the previous run is not reused between runs; inside one
+                // engine it is, and the tokens are still the same.
+                runs.push(generate(&mut e, &gpu, &g, &ids, &cfg, 7)?);
+                e.invalidate_live();
+            }
         }
-    }
-    let first = &runs[0];
-    for (i, r) in runs.iter().enumerate().skip(1) {
-        if r != first {
-            let at = r.iter().zip(first).position(|(a, b)| a != b).unwrap_or(r.len().min(first.len()));
-            anyhow::bail!("run {i} differs from run 0 at token {at}: {:?} vs {:?} ({} vs {} tokens)", r.get(at), first.get(at), r.len(), first.len());
+        let first = &runs[0];
+        for (i, r) in runs.iter().enumerate().skip(1) {
+            if r != first {
+                let at = r.iter().zip(first).position(|(a, b)| a != b).unwrap_or(r.len().min(first.len()));
+                anyhow::bail!("temperature {}: run {i} differs from run 0 at token {at}: {:?} vs {:?} ({} vs {} tokens)", cfg.temp, r.get(at), first.get(at), r.len(), first.len());
+            }
         }
+        println!("temperature {}: {} runs of {} tokens, identical", cfg.temp, runs.len(), first.len());
     }
-    println!("{} runs of {} tokens, identical", runs.len(), first.len());
     Ok(())
 }
