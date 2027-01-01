@@ -4,7 +4,8 @@
 // for Nemotron 3.5 Decision 8B (`HD=128, BR=32`) and Perplexity `pplx-decider-v4` (`HD=256, BR=16`).
 // - M1–M4 (Apple7..9): `simdgroup_matrix<half/float, 8, 8>`
 // - M5+   (Apple10+):  Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator (NAX) path
-// Grid: (max_q_tiles, n_head / HEAD_GROUP, n_segs), WG = 8 * HEAD_GROUP simdgroups of 32 lanes, BC=32.
+// Grid: (max_q_tiles, n_head / HEAD_GROUP, n_segs), WG = N_SG_M * N_SG_D * HEAD_GROUP simdgroups of 32
+// lanes (256 threads for the stock tiles, 384 for the paired tile), BC=32.
 // SPEC_0 (id=0): HD (multiple of 16, default 128).
 // SPEC_1 (id=1): BR, query rows of one head a threadgroup covers (32 for HD<=128, 16 for HD==256;
 //                keeps threadgroup memory < 32 KiB).

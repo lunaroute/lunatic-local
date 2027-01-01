@@ -1,7 +1,7 @@
 //! The paired-head tile of the decision attention kernel against the stock tile: every packed
 //! output word equal, on one full segment and on the multi-segment, partial-tile case.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "vulkan", target_os = "macos"))]
 
 use anyhow::{ensure, Context, Result};
 use half::f16;
@@ -44,6 +44,8 @@ fn decision_paired_head_tile_matches_the_stock_tile() -> Result<()> {
     ensure!(paired_head_geometry(HD, HEADS, KV));
     ensure!(paired_head_geometry(HD, HEADS, 16), "two heads to one key-value head pair inside it");
     ensure!(!paired_head_geometry(HD, 24, 8), "three heads to one key-value head would pair across two");
+    ensure!(!paired_head_geometry(HD, 18, 4), "heads that do not divide evenly into key-value heads");
+    ensure!(!paired_head_geometry(HD, 0, KV), "a model without query heads");
     ensure!(!paired_head_geometry(256, HEADS, KV), "the 16-row tile of head size 256 is not paired");
 
     let q_words = MAX * (HEADS * HD / 2) as usize;

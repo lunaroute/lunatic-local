@@ -485,7 +485,7 @@ pub fn decision_paired_attention(gpu: &vk::Gpu, cfg: &NemotronDecisionConfig) ->
 /// The heads a paired-head tile needs: the stock 32-row tile (`head_dim == 128`) and an even number
 /// of query heads per key-value head, so that heads `2k` and `2k + 1` read the same key-value head.
 pub fn paired_head_geometry(head_dim: u32, n_head: u32, n_kv: u32) -> bool {
-    head_dim == 128 && n_kv > 0 && n_head % 2 == 0 && (n_head / n_kv) % 2 == 0
+    head_dim == 128 && n_kv > 0 && n_head > 0 && n_head % n_kv == 0 && (n_head / n_kv) % 2 == 0
 }
 
 struct NdWorkspace {
