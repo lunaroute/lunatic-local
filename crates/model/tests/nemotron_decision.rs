@@ -542,6 +542,55 @@ fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> 
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn nemotron_decision_tiled_workspace_preserves_cross_tile_attention() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tiled.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 16_384)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    let layout = DecisionAttnLayoutKind::StateSeesOwnQuestion;
+    let state: Vec<_> = (0..1022).map(|i| (i % 60) + 1).collect();
+    let qa = [3, 5, 7, 11, 13];
+    let qb = [4, 9, 16, 25, 1, 2];
+    let mut eval = |suffixes: &[&[u32]]| {
+        let (ids, mut pos, segs, readouts) = pack_decision_batch(layout, &state, suffixes);
+        for p in &mut pos {
+            *p += cfg.rope_orig_ctx.saturating_sub(850);
+        }
+        engine.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &readouts)
+    };
+
+    // Each segment crosses the 1,024-row tile inside a packed request,
+    // but evaluating each question alone uses the flat workspace.
+    let a = eval(&[&qa])?;
+    let b = eval(&[&qb])?;
+    let before = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let packed = eval(&[&qa, &qb])?;
+    let after = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = model::nemotron_decision_gpu::workspace_growth_cap(state.len() * 2 + qa.len() + qb.len(), 0);
+    let expected = model::nemotron_decision_gpu::estimate_workspace_bytes(
+        &gpu, &cfg, cap, model::nemotron_decision_gpu::WORKSPACE_CAP_SEGS, model::nemotron_decision_gpu::WORKSPACE_CAP_B,
+    );
+    assert_eq!(after - before, expected, "fit guard must count the actual tiled workspace");
+    assert_eq!(packed[0], a[0]);
+    assert_eq!(packed[1], b[0]);
+    // Same graph shape, but changed token/position/segment contents on replay.
+    let reversed = eval(&[&qb, &qa])?;
+    assert_eq!(reversed[0], b[0]);
+    assert_eq!(reversed[1], a[0]);
+    assert_eq!(eval(&[&qa])?, a);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires real NVIDIA-Nemotron-3.5-Decision-8B-Q8_0.gguf weight file"]
 fn nemotron_decision_real_8b_gpu_vs_cpu_parity() -> Result<()> {
     let Some(gpu) = hardware_gpu() else {

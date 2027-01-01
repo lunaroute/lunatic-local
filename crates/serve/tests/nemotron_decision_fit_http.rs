@@ -4,6 +4,10 @@
 //! allocating the workspace, and subsequent short requests must stay identical/usable.
 
 use anyhow::Result;
+use model::nemotron_decision_gpu::{
+    estimate_workspace_bytes, workspace_fits_in_heap, workspace_growth_cap, WORKSPACE_CAP_B,
+    WORKSPACE_CAP_SEGS, WORKSPACE_INITIAL_CAP_N,
+};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -59,6 +63,29 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
         true,
         None,
     )?;
+    let serve::Backend::Vulkan {
+        gpu,
+        graph: serve::ModelGraph::NemotronDecision { engine, .. },
+        ..
+    } = &eng.backend else {
+        return Ok(());
+    };
+    let estimate = |cap| {
+        estimate_workspace_bytes(gpu, &engine.cfg, cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B)
+    };
+    let base_bytes = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(estimate(WORKSPACE_INITIAL_CAP_N));
+    // Tiling or a larger heap can make the old 120K rejection fixture fit.
+    // Only send it if even the lower 115K bound exceeds this engine's budget.
+    if workspace_fits_in_heap(
+        base_bytes,
+        estimate(workspace_growth_cap(115_000, WORKSPACE_INITIAL_CAP_N)),
+        gpu.device_local_heap_bytes(),
+    ) {
+        eprintln!("skipping fit rejection fixture: 115K token workspace fits");
+        return Ok(());
+    }
+    let tok = eng.tok.clone();
     let shared = Arc::new(Mutex::new(eng));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -101,8 +128,7 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
             tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", decisions_body(base))).await??;
         assert_eq!(before_dec, 200, "short /v1/decisions failed: {dec_before}");
 
-        // Calibrate the per-repeat token count so the over-fit body is deterministically ~120K
-        // tokens (above the M4-class working-set fit, below the model max).
+        // Calibrate to about 120K tokens, below the model max.
         let cal_state = format!("{base} ").repeat(17);
         let (cal_status, cal) =
             tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", systemone_body(&cal_state))).await??;
@@ -112,6 +138,8 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
         let per_rep = ((n17 - n1) / 16.0).max(1.0);
         let reps = (((120_000.0 - n1) / per_rep).ceil() as usize).max(1);
         let long_state = format!("{base} ").repeat(reps);
+        let state_tokens = tok.encode_no_special(long_state.trim())?.len();
+        assert!((116_000..125_000).contains(&state_tokens), "unexpected state size: {state_tokens}");
 
         let long_sys = long_state.clone();
         let (rej_sys, sys_rej) =
