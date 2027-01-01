@@ -478,7 +478,7 @@ struct NdWorkspace {
     /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
     attn_long: Option<usize>,
     steps: Vec<OpTemplate>,
-    cached_key: Option<(u32, u32, u32, u32)>,
+    cached_key: Option<(u32, u32, u32, u32, u32)>,
     /// Chained (watchdog-sized) submissions rather than one giant command buffer: a single queue
     /// submit longer than the Xe (~5 s) or amdgpu (~2 s) job watchdog resets the device.
     cached_cmd: Option<RecordedChain>,
@@ -860,8 +860,9 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_segs: u32,
         n_ro: u32,
+        max_keys: u32,
     ) -> Result<()> {
-        let key = (n_tok, max_q_tiles, n_segs, n_ro);
+        let key = (n_tok, max_q_tiles, n_segs, n_ro, max_keys);
         if self.cached_key != Some(key) {
             let mut pushes = Vec::with_capacity(self.steps.len());
             let mut meta = Vec::with_capacity(self.steps.len());
@@ -935,18 +936,20 @@ impl NdWorkspace {
                         };
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
                         // The Neural-Accelerator pipe serves states within the measured length; the
-                        // tile pipe serves everything longer, whatever the variable says. The test
-                        // is on the request's whole state: today every request packs every state
-                        // token, so `n_tok` is the state's length. A state cache that prefills only
-                        // a suffix must not reuse this test as it stands: the key span the
-                        // attention reads is still the whole state, so the choice has to be made on
-                        // cached plus new tokens (one attention mode for a hit and its capture), or
-                        // the combination has to be refused until an exact mixed test qualifies it.
-                        // The path is shader specialization 2 of `nemotron_decision_attn.metal`;
-                        // another change that needs a specialization of that shader takes a
-                        // different id or an explicitly exclusive mode.
+                        // tile pipe serves everything longer, whatever the variable says. The
+                        // length is the longest run of keys one segment attends (`max_keys`): the
+                        // numerical exposure of the accelerator path grows with that span, not with
+                        // how many segments the layout packs. The earlier test on the packed row
+                        // count (`n_tok`) sent every three-question request above about 10,900 state
+                        // tokens to the tile pipe while the ruling names 32,768 state tokens. A
+                        // state cache that prefills only a suffix must still choose on cached plus
+                        // new keys (one attention mode for a hit and its capture), or refuse the
+                        // combination until an exact mixed test qualifies it. The path is shader
+                        // specialization 2 of `nemotron_decision_attn.metal`; another change that
+                        // needs a specialization of that shader takes a different id or an
+                        // explicitly exclusive mode.
                         let pi_use = match attn_long {
-                            Some(p) if n_tok <= kernels::nemotron_decision::attention_long_context_max_tokens() => p,
+                            Some(p) if max_keys <= kernels::nemotron_decision::attention_long_context_max_tokens() => p,
                             _ => *pi,
                         };
                         meta.push((pi_use, max_q_tiles.max(1), cfg.n_head, n_segs, *bar));
@@ -1226,9 +1229,17 @@ impl NemotronDecisionGpu {
             .max()
             .unwrap_or(1)
             .max(1);
+        // The longest run of keys any one segment attends: the state plus that segment's own
+        // rows under the default layout, however many segments the request packs. This is the
+        // length the attention path is chosen for.
+        let max_keys = segments
+            .iter()
+            .map(|s| s.k0_end.saturating_sub(s.k0_start).saturating_add(s.k1_end.saturating_sub(s.k1_start)))
+            .max()
+            .unwrap_or(0);
 
         self.ws
-            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32)?;
+            .submit(gpu, &self.cfg, n_tok as u32, max_q_tiles, n_segs as u32, n_ro as u32, max_keys)?;
 
         let mut ro_f32 = vec![0.0f32; n_ro * n_embd];
         gpu.read_buf(&self.ws.bufs[self.ws.i_ro_f32], bytemuck::cast_slice_mut(&mut ro_f32))?;
