@@ -260,7 +260,7 @@ pub fn estimate_workspace_bytes_for_dims(
         total = total.saturating_add(4 * 3); // i_q8_xn/i_q8_at/i_q8_ff
         total = total.saturating_add(ws_f32_bytes(1) * 3); // i_sa_*
     }
-    if f16_copies {
+    if f16_copies && cap_n >= DECISION_F16_MIN_TOKENS as usize {
         total = total.saturating_add((n(n_ff.max(q_dim), n_embd) * 2) as u64); // i_f16
     }
     total
@@ -639,8 +639,10 @@ impl NdWorkspace {
         let i_q8_ff = alloc_bytes(&mut bufs, gpu, if use_i8 { (cap_n * ff) as u64 } else { 4 })?;
         let i_sa_ff = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (ff / 32).max(1) } else { 1 })?;
         // One projection's 16-bit copy at a time; the gate projection (n_ff by n_embd) is the
-        // largest whose copy the engine reads (the down projection keeps its quantized pipe).
-        let i_f16 = if decision_f16_copies(gpu) {
+        // largest whose copy the engine reads (the down projection keeps its quantized pipe). A
+        // workspace capped below the copy floor never dispatches a copy, so it reserves nothing;
+        // a longer request grows the workspace first.
+        let i_f16 = if decision_f16_copies(gpu) && cap_n as u64 >= u64::from(DECISION_F16_MIN_TOKENS) {
             alloc_bytes(&mut bufs, gpu, (ff.max(qd) * e * 2) as u64)?
         } else {
             usize::MAX
