@@ -800,12 +800,15 @@ impl GpuPrefill {
                         },
                     );
                     let nax_env = std::env::var("LUNATIC_ATTN_NAX").ok();
-                    // Quality and timing were measured on Qwen3.5-4B / M5 Ultra.
-                    // Keep the no-env default on that shape; other head_dim=256
+                    // Quality and timing were measured on Qwen3.5-0.8B and 4B / M5 Ultra.
+                    // Keep the no-env default on those shapes; other head_dim=256
                     // Qwen3.5 shapes use the same kernel but need their own rows.
-                    let nax_shape = cfg.n_embd == 2560
-                        && cfg.head_count == 16
-                        && cfg.head_count_kv == 4;
+                    let nax_shape = (cfg.n_embd == 1024
+                        && cfg.head_count == 8
+                        && cfg.head_count_kv == 2)
+                        || (cfg.n_embd == 2560
+                            && cfg.head_count == 16
+                            && cfg.head_count_kv == 4);
                     let nax_default = nax_shape
                         && gpu.apple_family() >= 10
                         && gpu.device_name() == "Apple M5 Ultra";
