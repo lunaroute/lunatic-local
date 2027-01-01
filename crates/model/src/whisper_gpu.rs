@@ -135,6 +135,9 @@ pub struct WhisperGpu {
     enc_cmds: HashMap<usize, (RecordedCmd, Vec<Pipe>)>,
     dec_prompt_cmd: RecordedCmd,
     dec_batch_cmd: RecordedCmd,
+    // Metal buffers borrow this mapping. Drop it after the buffers and commands.
+    #[cfg(target_os = "macos")]
+    _packed_weights: Option<memmap2::Mmap>,
 }
 
 fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
@@ -178,15 +181,24 @@ fn upload_w_cached(
     load_f32: impl FnOnce() -> Result<Vec<f32>>,
 ) -> Result<EncW> {
     let (ca, cb) = packed_sizes(fmt, rows, k);
-    if let Some((a, b)) = cache.get(key.as_bytes(), ca, cb) {
-        let ci = alloc_bytes(keep, gpu, a.len() as u64)?;
-        gpu.write_buf(&keep[ci], a)?;
+    if let Some((map, a, b)) = cache.get_mapped(key.as_bytes(), ca, cb) {
+        let mut upload = |bytes: &[u8]| -> Result<usize> {
+            if cfg!(target_os = "macos") {
+                let offset = bytes.as_ptr() as usize - map.as_ptr() as usize;
+                if let Ok(buf) = gpu.import_from_mmap(map, offset as u64, bytes.len() as u64) {
+                    keep.push(buf);
+                    return Ok(keep.len() - 1);
+                }
+            }
+            let i = alloc_bytes(keep, gpu, bytes.len() as u64)?;
+            gpu.write_buf(&keep[i], bytes)?;
+            Ok(i)
+        };
+        let ci = upload(a)?;
         let pi = if b.is_empty() {
             i_dummy
         } else {
-            let p = alloc_bytes(keep, gpu, b.len() as u64)?;
-            gpu.write_buf(&keep[p], b)?;
-            p
+            upload(b)?
         };
         return Ok(EncW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 });
     }
@@ -288,6 +300,9 @@ impl WhisperGpu {
         let st = Safetensors::open_dir(dir)?;
         let mel = WhisperMelFrontend::new(cfg.num_mel_bins);
         let variant = format!("whisper-{:?}-{:?}", quant.enc, quant.dec);
+        #[cfg(target_os = "macos")]
+        let mut cache = Cache::open_metal(dir, &st, &variant);
+        #[cfg(not(target_os = "macos"))]
         let mut cache = Cache::open(dir, &st, &variant);
 
         let d_m = cfg.d_model;
@@ -447,8 +462,6 @@ impl WhisperGpu {
                 || st.read_f32("model.decoder.embed_tokens.weight"),
             )?)
         };
-        cache.finish();
-
         // 4. Scratch buffers (with lifetime aliasing between stem conv and encoder!)
         let i_mel_in = alloc_bytes(&mut keep, gpu, (t_mel * cfg.num_mel_bins * 4) as u64)?;
         let big_enc_bytes = (t_enc * cfg.enc_ffn_dim * 2)
@@ -639,6 +652,8 @@ impl WhisperGpu {
         };
         let dec_prompt_cmd = record(&prompt_meta)?;
         let dec_batch_cmd = record(&batch_meta)?;
+        #[cfg(target_os = "macos")]
+        gpu.ensure_imports_resident("Whisper weights")?;
 
         let gpu_mem_bytes: u64 = keep.iter().map(|b| b.size).sum();
         eprintln!(
@@ -647,12 +662,19 @@ impl WhisperGpu {
             gpu_mem_bytes as f64 / (1024.0 * 1024.0), t0.elapsed().as_secs_f64() * 1e3
         );
 
+        #[cfg(target_os = "macos")]
+        let packed_weights = cache.finish_mapped();
+        #[cfg(not(target_os = "macos"))]
+        cache.finish();
+
         Ok(Self {
             cfg, tok, mel, quant, gpu_mem_bytes, keep, i_dummy,
             conv1_w, i_conv1_b, conv2_w, i_conv2_b, i_enc_pos, enc_layers, i_enc_ln_w, i_enc_ln_b, dec_layers,
             i_mel_in, i_enc_big1, i_enc_big2, i_enc_h, i_enc_norm, i_enc_q, i_enc_k, i_enc_v, i_enc_attn_o,
             i_state, i_prompt_buf, i_out_toks,
             _dec_pipes: pipes, enc_cmds: HashMap::new(), dec_prompt_cmd, dec_batch_cmd,
+            #[cfg(target_os = "macos")]
+            _packed_weights: packed_weights,
         })
     }
 
