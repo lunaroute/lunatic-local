@@ -1185,7 +1185,7 @@ fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
         // Dory 2.0's template opens with the same ChatML system and user blocks.
-        ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 | ModelDialect::Dory2 => format!(
+        ModelDialect::Qwen | ModelDialect::NemotronH | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 | ModelDialect::Dory2 => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
@@ -1213,6 +1213,9 @@ fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static st
         ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
+        // Nemotron-H's thinking-off generation prompt; its markers are ordinary vocabulary
+        // tokens, so `format_question_suffix` adds them and `encode_decision_text` keeps them whole.
+        ModelDialect::NemotronH => "",
         ModelDialect::Mistral => "[/INST]",
         // Dory 2.0's thinking-off generation prompt.
         ModelDialect::Dory2 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
@@ -1330,7 +1333,22 @@ fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQue
     }
     let mut s = crate::escape_literal_sentinels(&s);
     s.push_str(format_assistant_anchor(dialect, is_qwen4));
+    if dialect == ModelDialect::NemotronH {
+        s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        s.push_str(crate::qwen4_chat::THINK_O);
+        s.push_str(crate::qwen4_chat::THINK_C);
+    }
     (s, label_variants)
+}
+
+/// Decision prompts keep Nemotron-H's think markers (`nemotron_chat`) as single tokens; every
+/// other dialect keeps plain `encode`.
+fn encode_decision_text(tok: &Tokenizer, dialect: ModelDialect, text: &str) -> anyhow::Result<Vec<u32>> {
+    if dialect == ModelDialect::NemotronH {
+        tok.tokenize_protocol_segment(text)
+    } else {
+        tok.encode(text)
+    }
 }
 
 /// Parse normalized `(top, bottom, left, right)` coordinates in `[0.0, 1.0]` from VLM JSON or array output.
@@ -2657,9 +2675,7 @@ pub fn evaluate_decisions(
     let mut answers: Vec<Option<DecisionAnswer>> = vec![None; questions.len()];
 
     if !has_images {
-        let shared_prefix_ids = eng
-            .tok
-            .encode(&shared_prefix_str)
+        let shared_prefix_ids = encode_decision_text(&eng.tok, dialect, &shared_prefix_str)
             .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
 
         let mut eval_items: Vec<(usize, Vec<Vec<String>>, Vec<u32>)> = Vec::with_capacity(questions.len());
@@ -2675,9 +2691,7 @@ pub fn evaluate_decisions(
                 ));
             }
             let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
-            let suffix_ids = eng
-                .tok
-                .encode(&q_suffix)
+            let suffix_ids = encode_decision_text(&eng.tok, dialect, &q_suffix)
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
             eval_items.push((orig_idx, label_groups, suffix_ids));
         }

@@ -19,6 +19,7 @@ pub mod interleave;
 mod lanes;
 mod logprobs;
 pub mod mistral_chat;
+pub mod nemotron_chat;
 pub mod qwen4_chat;
 pub mod qwen35_chat;
 pub mod responses;
@@ -817,6 +818,9 @@ pub enum ModelDialect {
     Dory2,
     /// Zhipu / NVIDIA GLM-5.3-Flash (`glm5_next`): `[gMASK]<sop><|system|>...<|user|>...<|assistant|>`.
     Glm5,
+    /// NVIDIA Nemotron-H (`nemotron_h` / `nemotron_h_moe`): ChatML whose generation prompt opens a
+    /// thinking block (`nemotron_chat`).
+    NemotronH,
 }
 
 /// Dialect implied by the tokenizer family once no engine graph has claimed one. The
@@ -985,6 +989,7 @@ fn split_prompt_with_images_tokens(
             }
             ModelDialect::Flint
             | ModelDialect::Hunyuan
+            | ModelDialect::NemotronH
             | ModelDialect::NemotronDecision
             | ModelDialect::PplxDeciderV4
             | ModelDialect::Dory2 => {}
@@ -4539,6 +4544,14 @@ impl Engine {
         if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::Glimmer(_), .. }) {
             return ModelDialect::Glimmer;
         }
+        #[cfg(feature = "vulkan")]
+        if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::NemotronH(..), .. }) {
+            return ModelDialect::NemotronH;
+        }
+        #[cfg(feature = "cuda")]
+        if matches!(self.backend, Backend::Cuda { graph: CudaGraph::NemotronH { .. } }) {
+            return ModelDialect::NemotronH;
+        }
         if self.is_nemotron_decision() {
             ModelDialect::NemotronDecision
         } else if self.is_pplx_decider() {
@@ -5509,6 +5522,8 @@ impl Engine {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
             Self::render_chat_flint_effort(system, messages, reasoning_effort)
+        } else if self.model_dialect() == ModelDialect::NemotronH {
+            nemotron_chat::render_string(system, messages, nemotron_chat::thinking_off(reasoning_effort, None))
         } else {
             Self::render_chat_effort(system, messages, reasoning_effort)
         }
