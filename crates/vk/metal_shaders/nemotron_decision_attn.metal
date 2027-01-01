@@ -143,8 +143,14 @@ kernel void main0(
         threadgroup half* q_s = reinterpret_cast<threadgroup half*>(sh_kv);      // [32][HD] Q, 8 KiB
         for (uint idx = tid; idx < BR * HD; idx += 128u) {
             uint r = idx / HD, c = idx % HD;
-            uint at = (q_start + r) * qrw + h * HD + c;
-            q_s[idx] = (r < q_len) ? half(float(q_rows[at]) * pc.scale) : 0.0h;
+            // A branch, not a select: the address of a row past the segment's end may lie past the
+            // workspace (the output buffers carry no slack), and that load must not execute.
+            if (r < q_len) {
+                uint at = (q_start + r) * qrw + h * HD + c;
+                q_s[idx] = half(float(q_rows[at]) * pc.scale);
+            } else {
+                q_s[idx] = 0.0h;
+            }
         }
         threadgroup float* score = reinterpret_cast<threadgroup float*>(sh_q);   // [32][64] scores, 8 KiB
         threadgroup half* prob = reinterpret_cast<threadgroup half*>(sh_s);       // [32][64] P, 4 KiB
