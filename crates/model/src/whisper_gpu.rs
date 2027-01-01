@@ -181,25 +181,8 @@ fn upload_w_cached(
     load_f32: impl FnOnce() -> Result<Vec<f32>>,
 ) -> Result<EncW> {
     let (ca, cb) = packed_sizes(fmt, rows, k);
-    if let Some((map, a, b)) = cache.get_mapped(key.as_bytes(), ca, cb) {
-        let mut upload = |bytes: &[u8]| -> Result<usize> {
-            if cfg!(target_os = "macos") {
-                let offset = bytes.as_ptr() as usize - map.as_ptr() as usize;
-                if let Ok(buf) = gpu.import_from_mmap(map, offset as u64, bytes.len() as u64) {
-                    keep.push(buf);
-                    return Ok(keep.len() - 1);
-                }
-            }
-            let i = alloc_bytes(keep, gpu, bytes.len() as u64)?;
-            gpu.write_buf(&keep[i], bytes)?;
-            Ok(i)
-        };
-        let ci = upload(a)?;
-        let pi = if b.is_empty() {
-            i_dummy
-        } else {
-            upload(b)?
-        };
+    if let Some(result) = cache.get_gpu(key.as_bytes(), ca, cb, gpu, keep, i_dummy) {
+        let (ci, pi) = result?;
         return Ok(EncW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 });
     }
     let data = load_f32()?;
@@ -300,10 +283,7 @@ impl WhisperGpu {
         let st = Safetensors::open_dir(dir)?;
         let mel = WhisperMelFrontend::new(cfg.num_mel_bins);
         let variant = format!("whisper-{:?}-{:?}", quant.enc, quant.dec);
-        #[cfg(target_os = "macos")]
-        let mut cache = Cache::open_metal(dir, &st, &variant);
-        #[cfg(not(target_os = "macos"))]
-        let mut cache = Cache::open(dir, &st, &variant);
+        let mut cache = Cache::open_gpu(dir, &st, &variant);
 
         let d_m = cfg.d_model;
         let t_enc = cfg.max_source_positions; // 1500

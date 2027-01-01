@@ -82,9 +82,13 @@ impl Cache {
         Self::open_impl(dir, st, variant, 0)
     }
 
-    #[cfg(all(feature = "vulkan", target_os = "macos"))]
-    pub(crate) fn open_metal(dir: &Path, st: &Safetensors, variant: &str) -> Self {
-        Self::open_impl(dir, st, &format!("{variant}-metal"), METAL_ALIGN - 1)
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn open_gpu(dir: &Path, st: &Safetensors, variant: &str) -> Self {
+        if cfg!(target_os = "macos") {
+            Self::open_impl(dir, st, &format!("{variant}-metal"), METAL_ALIGN - 1)
+        } else {
+            Self::open(dir, st, variant)
+        }
     }
 
     fn open_impl(dir: &Path, st: &Safetensors, variant: &str, align_mask: usize) -> Self {
@@ -156,7 +160,7 @@ impl Cache {
         self.get_mapped(key, a, b).map(|(_, a, b)| (a, b))
     }
 
-    pub(crate) fn get_mapped(&mut self, key: &[u8], a: usize, b: usize) -> Option<(&Mmap, &[u8], &[u8])> {
+    fn get_mapped(&mut self, key: &[u8], a: usize, b: usize) -> Option<(&Mmap, &[u8], &[u8])> {
         if self.damaged {
             return None;
         }
@@ -173,6 +177,44 @@ impl Cache {
         }
         self.offset = r.params.end;
         Some((map, &map[r.codes], &map[r.params]))
+    }
+
+    /// Imported buffers borrow the mapping returned by `finish_mapped`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn get_gpu(
+        &mut self,
+        key: &[u8],
+        a: usize,
+        b: usize,
+        gpu: &vk::Gpu,
+        keep: &mut Vec<vk::Buf>,
+        dummy: usize,
+    ) -> Option<anyhow::Result<(usize, usize)>> {
+        let use_mmap = cfg!(target_os = "macos") && self.align_mask != 0;
+        let (map, codes, params) = self.get_mapped(key, a, b)?;
+        let mut upload = |bytes: &[u8]| -> anyhow::Result<usize> {
+            let imported = if use_mmap {
+                let offset = bytes.as_ptr() as usize - map.as_ptr() as usize;
+                gpu.import_from_mmap(map, offset as u64, bytes.len() as u64).ok()
+            } else {
+                None
+            };
+            let buf = if let Some(buf) = imported {
+                buf
+            } else {
+                let buf = gpu.alloc(((bytes.len() as u64).max(16)).next_multiple_of(16))?;
+                gpu.write_buf(&buf, bytes)?;
+                buf
+            };
+            let i = keep.len();
+            keep.push(buf);
+            Ok(i)
+        };
+        Some((|| {
+            let ci = upload(codes)?;
+            let pi = if params.is_empty() { dummy } else { upload(params)? };
+            Ok((ci, pi))
+        })())
     }
 
     pub fn put(&mut self, key: &[u8], a: &[u8], b: &[u8]) {
