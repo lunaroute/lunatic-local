@@ -1465,6 +1465,15 @@ fn main() -> Result<()> {
             } else {
                 serve::http::DEFAULT_TEMPERATURE
             };
+            if let Some(q) = flag_str("--quant") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
+                unsafe { std::env::set_var("LUNATIC_PPLX_QUANT", &q) };
+                unsafe { std::env::set_var("LUNATIC_NEMOTRON_DECISION_QUANT", &q) };
+                if q.eq_ignore_ascii_case("q8") || q.eq_ignore_ascii_case("q8_0") {
+                    unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
+                }
+            }
             let ctx_explicit = flag_opt("--ctx").is_some();
             let default_ctx = if ctx_explicit {
                 if model_path.is_dir() { 32_768 } else { 2048 }
@@ -1486,15 +1495,6 @@ fn main() -> Result<()> {
             if let Some(sm) = flag_str("--spec-margin") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
                 unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
-            }
-            if let Some(q) = flag_str("--quant") {
-                // FIXME: Audit that the environment access only happens in single-threaded code.
-                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
-                unsafe { std::env::set_var("LUNATIC_PPLX_QUANT", &q) };
-                unsafe { std::env::set_var("LUNATIC_NEMOTRON_DECISION_QUANT", &q) };
-                if q.eq_ignore_ascii_case("q8") || q.eq_ignore_ascii_case("q8_0") {
-                    unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
-                }
             }
             if let Some(mp) = flag_opt("--max-pixels") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
