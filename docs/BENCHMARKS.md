@@ -2128,7 +2128,14 @@ HF repos are private) 3-question warm `336–365 → 226–229 ms` (~1.5×), 628
 across 3 separate sequences `7.8 s`; plain IQ4_XS (`strangelab` 2.91 GB) `391–393 → 382–384 ms`.
 `Nemotron-3.5-Decision-8B`: GGUF `Q4_K_M` 3-question `959–1,290 → 822–974 ms`, 628-token `1,827–2,352 →
 1,606–1,646 ms`; HF `nvidia/...-NVFP4` dir (`--quant native`) `920 ms` / `1,748 ms`, answers match the
-GGUF within quantization noise, real 8B GPU-vs-CPU parity `cos 1.000000 mad 0.029469`. All `pplx_decider`,
+GGUF within quantization noise, real 8B GPU-vs-CPU parity `cos 1.000000 mad 0.029469` (`LUNATIC_DECIDER_INT8=0`).
+Both engines' dense `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` projections then move onto int8 XMX `gemm_kq_xmx`
+(t64, token-tile-major grid, per-32-block Q8 activations; `LUNATIC_DECIDER_INT8=0` opts out), verified
+with paired A–B–A–B `/v1/systemone` medians: pplx flash `Q8_0` 3-question `220 → 188 ms` / 628-tok
+`352 → 313 ms`, `IQ4_XS` `376 → 192 ms` / `553 → 311 ms` (tiny 1-question `151 → 73 ms`), Nemotron
+Decision 8B `Q4_K_M` 3-question `877 → 681 ms` / 506-tok `1,253 → 1,019 ms`; W8A8 shifts probabilities
+≤2 points (same top answers; real 8B parity `cos 0.999999 mad 0.074`, Q=1 vs Q=3 invariance kept).
+All `pplx_decider`,
 `pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
 are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on
 this 97 %-full disk).

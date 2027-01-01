@@ -71,6 +71,30 @@ fn synth_bf16_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
     out
 }
 
+/// Deterministic Q8_0 GGUF tensor bytes (per 32-block: f16 scale + 32 int8 codes).
+fn synth_q8_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut vals = Vec::with_capacity(n_elems);
+    for _ in 0..n_elems {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s >> 40) as u32) as f32 / ((1u32 << 24) as f32) - 0.5;
+        vals.push(u * scale);
+    }
+    let mut out = Vec::with_capacity(n_elems / 32 * 34);
+    for chunk in vals.chunks(32) {
+        let amax = chunk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let d = amax / 127.0;
+        out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        for &v in chunk {
+            out.push((v * inv).round().clamp(-127.0, 127.0) as i8 as u8);
+        }
+    }
+    out
+}
+
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     bytemuck::cast_slice(vals).to_vec()
 }
@@ -131,6 +155,15 @@ fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Resu
 /// Build a tiny 4-layer `pplx-decider-v4` GGUF (3 GDN layers + 1 noncausal full-attention layer)
 /// using real `d_state = 128`, `head_dim = 256`, `rope_dims = 64`, `n_embd = 256`, `n_ff = 256`.
 fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout: bool) -> Result<()> {
+    build_synthetic_pplx_v4_gguf_quant(path, is_decision, compact_readout, false)
+}
+
+fn build_synthetic_pplx_v4_gguf_quant(
+    path: &Path,
+    is_decision: bool,
+    compact_readout: bool,
+    q8_weights: bool,
+) -> Result<()> {
     let e = 256usize;
     let ff = 256usize;
     let n_layer = 4usize;
@@ -184,6 +217,10 @@ fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout:
 
     let bf16_ty = ggml_type_id(Canonical::Bf16);
     let f32_ty = ggml_type_id(Canonical::F32);
+    let wty = if q8_weights { ggml_type_id(Canonical::Q8) } else { bf16_ty };
+    let wb = |n: usize, seed: u64, scale: f32| -> Vec<u8> {
+        if q8_weights { synth_q8_bytes(n, seed, scale) } else { synth_bf16_bytes(n, seed, scale) }
+    };
     let mut tensors = Vec::new();
     let mut seed = 100u64;
     let mut next_seed = || {
@@ -211,26 +248,26 @@ fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout:
             tensors.push(TensorDef {
                 name: p("attn_qkv.weight"),
                 dims: vec![e as u64, cd as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * cd, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * cd, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("attn_gate.weight"),
                 dims: vec![e as u64, vd as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * vd, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * vd, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("ssm_beta.weight"),
                 dims: vec![e as u64, nv as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * nv, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * nv, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("ssm_alpha.weight"),
                 dims: vec![e as u64, nv as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * nv, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * nv, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("ssm_dt.bias"),
@@ -259,27 +296,27 @@ fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout:
             tensors.push(TensorDef {
                 name: p("ssm_out.weight"),
                 dims: vec![vd as u64, e as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(vd * e, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(vd * e, next_seed(), 0.08),
             });
         } else {
             tensors.push(TensorDef {
                 name: p("attn_q.weight"),
                 dims: vec![e as u64, (2 * n_head * hd) as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * 2 * n_head * hd, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * 2 * n_head * hd, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("attn_k.weight"),
                 dims: vec![e as u64, (n_kv * hd) as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * n_kv * hd, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * n_kv * hd, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("attn_v.weight"),
                 dims: vec![e as u64, (n_kv * hd) as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(e * n_kv * hd, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(e * n_kv * hd, next_seed(), 0.08),
             });
             tensors.push(TensorDef {
                 name: p("attn_q_norm.weight"),
@@ -296,8 +333,8 @@ fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout:
             tensors.push(TensorDef {
                 name: p("attn_output.weight"),
                 dims: vec![(n_head * hd) as u64, e as u64],
-                ty: bf16_ty,
-                bytes: synth_bf16_bytes(n_head * hd * e, next_seed(), 0.08),
+                ty: wty,
+                bytes: wb(n_head * hd * e, next_seed(), 0.08),
             });
         }
         tensors.push(TensorDef {
@@ -309,20 +346,20 @@ fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout:
         tensors.push(TensorDef {
             name: p("ffn_gate.weight"),
             dims: vec![e as u64, ff as u64],
-            ty: bf16_ty,
-            bytes: synth_bf16_bytes(e * ff, next_seed(), 0.08),
+            ty: wty,
+            bytes: wb(e * ff, next_seed(), 0.08),
         });
         tensors.push(TensorDef {
             name: p("ffn_up.weight"),
             dims: vec![e as u64, ff as u64],
-            ty: bf16_ty,
-            bytes: synth_bf16_bytes(e * ff, next_seed(), 0.08),
+            ty: wty,
+            bytes: wb(e * ff, next_seed(), 0.08),
         });
         tensors.push(TensorDef {
             name: p("ffn_down.weight"),
             dims: vec![ff as u64, e as u64],
-            ty: bf16_ty,
-            bytes: synth_bf16_bytes(ff * e, next_seed(), 0.08),
+            ty: wty,
+            bytes: wb(ff * e, next_seed(), 0.08),
         });
     }
 
@@ -343,8 +380,8 @@ fn build_synthetic_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout:
         tensors.push(TensorDef {
             name: "output.weight".into(),
             dims: vec![e as u64, vocab as u64],
-            ty: bf16_ty,
-            bytes: synth_bf16_bytes(e * vocab, next_seed(), 0.15),
+            ty: wty,
+            bytes: wb(e * vocab, next_seed(), 0.15),
         });
     }
 
@@ -1457,5 +1494,86 @@ fn pplx_decider_hf_gdn_vhead_perm_custom_codes_and_mmproj_invalidation() -> Resu
     assert_eq!(vcfg2.max_pixels, 262_144, "stale mmproj was not rebuilt after decision_config change");
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()> {
+    use model::pplx_decider_gpu::PplxDeciderGpu;
+    use sidecar::Sidecar;
+
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = std::env::temp_dir().join(format!("pplx_decider_int8_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let dec_path = dir.join("dec_q8.gguf");
+    let sc_path = dir.join("dec_q8.qsc");
+    build_synthetic_pplx_v4_gguf_quant(&dec_path, true, true, true)?;
+    let g = Gguf::open(&dec_path)?;
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = Sidecar::open(&sc_path)?;
+    let cfg = PplxDeciderConfig::from_gguf(&g)?;
+    let e = cfg.qwen35.n_embd as usize;
+    let readout = read_pplx_readout_weights_f32(&g, &cfg, &[])?;
+    let cpu = PplxDeciderCpu::new(cfg.clone());
+    let mut eng = PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+
+    // Context + two separate-question sequences long enough that the packed batch has n_tok >= 64
+    // (the threshold at which the Intel Xe int8 XMX GEMM path takes over).
+    let ctx: Vec<u32> = (0..30).map(|i| (i % 20) as u32 + 1).collect();
+    let s0: Vec<u32> = (0..25).map(|i| (i % 17) as u32 + 21).collect();
+    let s1: Vec<u32> = (0..21).map(|i| (i % 13) as u32 + 5).collect();
+    let ctx_mrope: Vec<[u32; 3]> = (0..ctx.len() as u32).map(|p| [p, p, p]).collect();
+    let mut all_ids = ctx.clone();
+    all_ids.extend_from_slice(&s0);
+    all_ids.extend_from_slice(&s1);
+    let src = eng.embed_tokens(&g, &all_ids)?;
+
+    let batch = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s0.len(), s1.len()]);
+    assert!(batch.n_tokens() >= 64, "batch n_tok={} must reach the int8 GEMM threshold", batch.n_tokens());
+    let packed: Vec<f32> = batch
+        .token_indices
+        .iter()
+        .flat_map(|&idx| src[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let cpu_out = cpu.eval_readouts(&g, &packed, &batch, &readout)?;
+    let gpu_out = eng.eval_readouts(&gpu, &packed, &batch, &readout)?;
+
+    let int8_on = gpu.coop_mat_i8_xmx
+        && !cfg!(target_os = "macos")
+        && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true);
+    if int8_on {
+        assert!(eng.xe_int8_active(), "int8 XMX path should be active on Xe with Q8_0 weights");
+    }
+    let mut max_err = 0.0f32;
+    for qi in 0..2 {
+        for c in 0..8 {
+            max_err = max_err.max((cpu_out[qi][c] - gpu_out[qi][c]).abs());
+        }
+    }
+    eprintln!("pplx int8_xmx_active={} gpu-vs-cpu max_err={max_err:.5}", eng.xe_int8_active());
+    // Per-32-block int8 activations add ~1e-2 logit noise vs the F32 CPU oracle.
+    assert!(max_err < 5e-2, "GPU vs CPU max_err={max_err}");
+
+    // Reversed question order reuses the same per-token arithmetic: identical outputs.
+    let mut rev_ids = ctx.clone();
+    rev_ids.extend_from_slice(&s1);
+    rev_ids.extend_from_slice(&s0);
+    let rev_src = eng.embed_tokens(&g, &rev_ids)?;
+    let b_rev = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s1.len(), s0.len()]);
+    let packed_rev: Vec<f32> = b_rev
+        .token_indices
+        .iter()
+        .flat_map(|&idx| rev_src[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let gpu_rev = eng.eval_readouts(&gpu, &packed_rev, &b_rev, &readout)?;
+    for qi in 0..2 {
+        let rqi = 1 - qi;
+        for c in 0..8 {
+            let d = (gpu_out[qi][c] - gpu_rev[rqi][c]).abs();
+            assert!(d < 1e-4, "order invariance drifted at q={qi} c={c}: {d}");
+        }
+    }
     Ok(())
 }
