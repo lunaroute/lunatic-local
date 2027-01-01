@@ -89,6 +89,27 @@ pub struct GpuDecode {
 
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
+/// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
+/// of the online-softmax updates, on Metal. Off by default; `LUNATIC_ATTN_STAGE=4` or `=8`
+/// enables it (the two values measured; the value sizes arrays in the shader), anything
+/// else keeps the plain loop.
+fn attend_stage() -> u32 {
+    stage_from_text(std::env::var("LUNATIC_ATTN_STAGE").ok().as_deref())
+}
+
+/// The variable's text: a measured batch size, or anything else for the plain loop.
+fn stage_from_text(text: Option<&str>) -> u32 {
+    stage_from(text.and_then(|v| v.parse::<u32>().ok()))
+}
+
+/// The measured batch sizes only; any other value means the plain loop.
+fn stage_from(requested: Option<u32>) -> u32 {
+    match requested {
+        Some(4) => 4,
+        Some(8) => 8,
+        _ => 0,
+    }
+}
 pub const OP_DELTA: u32 = 1000;
 pub const OP_ATTEND_FUSED: u32 = 1001;
 pub const OP_ARGMAX_STAGE1: u32 = 1002;
@@ -363,6 +384,8 @@ impl GpuDecode {
         let mut kv_idx: Vec<(usize, usize)> = Vec::new();
 
 
+        // Read once per graph: the staged loop of the fused decode attention (Metal, 256-wide heads).
+        let attn_stage = if cfg!(target_os = "macos") { attend_stage() } else { 0 };
         for il in 0..cfg.n_layer() {
             // rms norm pipe: A=h, W=attn_norm, O=xn
             let w = dequant_full(g, &format!("blk.{il}.attn_norm.weight"))?;
@@ -527,9 +550,16 @@ impl GpuDecode {
                         // the matrix prefill scratch and gated attention branches.
                         // Stage eight KV rows per SIMD group without changing reduction order.
                         let specs = [(0, cfg.head_dim), (1, 6), (2, 8)];
+                        let staged = [(0u32, cfg.head_dim), (1, 3), (2, attn_stage)];
                         let p_af = gpu.new_pipe(kernels::ATTN_SPV, &[
                             b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
-                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan { &specs } else { &[] })?;
+                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan {
+                            &specs
+                        } else if attn_stage > 1 {
+                            &staged
+                        } else {
+                            &[]
+                        })?;
                         attend_fused_idx.insert(il, push_pipe(&mut pipes, p_af));
                     }
                 }
@@ -3619,6 +3649,24 @@ impl GpuDecode {
 
 #[cfg(test)]
 mod op_class_tests {
+
+    #[test]
+    fn attention_stage_accepts_the_measured_batches_only() {
+        assert_eq!(super::stage_from(None), 0);
+        assert_eq!(super::stage_from(Some(0)), 0);
+        assert_eq!(super::stage_from(Some(1)), 0);
+        assert_eq!(super::stage_from(Some(2)), 0);
+        assert_eq!(super::stage_from(Some(4)), 4);
+        assert_eq!(super::stage_from(Some(8)), 8);
+        assert_eq!(super::stage_from(Some(16)), 0);
+        assert_eq!(super::stage_from(Some(u32::MAX)), 0);
+        assert_eq!(super::stage_from_text(None), 0);
+        assert_eq!(super::stage_from_text(Some("")), 0);
+        assert_eq!(super::stage_from_text(Some("oops")), 0);
+        assert_eq!(super::stage_from_text(Some("-4")), 0);
+        assert_eq!(super::stage_from_text(Some("4")), 4);
+        assert_eq!(super::stage_from_text(Some("8")), 8);
+    }
     use super::*;
 
     #[test]
