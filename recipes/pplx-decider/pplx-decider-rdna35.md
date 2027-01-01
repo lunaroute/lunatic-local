@@ -15,17 +15,16 @@ Intel Xe uses `gemm_kq_xmx` (token-tile-major), AMD RDNA 3/3.5 uses `gemm_kq_wmm
 non-swap path keeps the GRP=2 L2 swizzle), with per-32-block Q8 activations (`VIT_OP_QUANT_Q8`) and
 `LUNATIC_DECIDER_INT8=0` to opt out.
 
-On AMD RDNA 3/3.5 the engines additionally repack eligible dense weights at load into per-128-block
-int8 codes + f32 scales for `gemm_decider_i8_128.comp` (4 k32 sub-blocks accumulated in int32 WMMA
-and scaled once per 128; activations quantized per 128 by `ND_OP_QUANT_Q8_128`; directions with
-unconverted weights keep the original GEMM). Q8_0 weights repack at the same 1 byte/weight and are
-always eligible; Q4_K/Q5_K/Q6_K/IQ4_XS expand to 1 byte/weight and are converted only for
-`k <= 12,288` (Nemotron-3.5-Decision-8B FFN-down `k = 14,336` keeps the packed on-the-fly kernel,
-where the expansion would cost more than the epilogue saves). The path is automatic on RDNA when the
-repacked `blk.*` weights fit the GPU heap with 1 GiB headroom (`LUNATIC_DECIDER_B256=0` opts out;
-`LUNATIC_DECIDER_INT8=0` still disables all int8 paths). It adds ~0.8–1.7 s to `serve` startup and
-~1.7 GiB extra GPU memory for sub-8-bit checkpoints on these models. F16 fallbacks use `qwen4_mm`
-with `SWAP_GRID` on both vendors (`LUNATIC_DECIDER_SWAP=0` opts out).
+On AMD RDNA 3/3.5 the engines additionally repack all int8-canonical dense weights at load into
+tile-packed per-128-block int8 codes (`[row_tile_64][b][s2][r_in][64B]`) + f32 scales for
+`gemm_decider_i8_128.comp` (64×128 tile, `BK=64`, 256 threads / 8 Wave32s, single-buffered 21 KB LDS
+with register prefetch → 2 WGs/CU and ~14.5 TF/s out of the 20.8 TF/s pure-WMMA roof; activations
+quantized per 128 into coalesced `[b][s2][tok][64B]` by `ND_OP_QUANT_Q8_128`). The path is automatic
+on RDNA when the repacked `blk.*` weights fit the GPU heap with 1 GiB headroom
+(`LUNATIC_DECIDER_B256=0` opts out; `LUNATIC_DECIDER_INT8=0` still disables all int8 paths). It adds
+~0.8–2.6 s to `serve` startup (not cached on disk yet) and expands sub-8-bit checkpoints to 1
+byte/weight. F16 fallbacks use `qwen4_mm` with `SWAP_GRID` on both vendors (`LUNATIC_DECIDER_SWAP=0`
+opts out).
 
 ## 1. Checkpoints
 
@@ -107,20 +106,20 @@ on Radeon 890M.
 
 | Request | Input tokens | Default (`b256` int8 + `SWAP_GRID`) | `LUNATIC_DECIDER_INT8=0` (F16 + `SWAP_GRID`) | Speedup |
 |---|---:|---:|---:|---:|
-| 4 questions (`duplicate` / `owner` / `outage` / `urgency`) | 587 | **1,096 ms** | 1,981 ms | 1.81× |
-| `long536` single `noul` | 446 | **837 ms** | 1,146 ms | 1.37× |
-| 1,146-token state, single `noul` | 1,146 | **2,553 ms** | 5,139 ms | 2.01× |
+| 4 questions (`duplicate` / `owner` / `outage` / `urgency`) | 587 | **787 ms** | 1,981 ms | 2.52× |
+| `long536` single `noul` | 446 | **837 ms** (pre-packed-64×128) | 1,146 ms | 1.37× |
+| 1,231-token state, single `noul` | 1,231 | **2,104 ms** | 5,139 ms (1,146 tok) | ~2.6× |
 | HF `NVFP4` dir (`--quant native`), 4 questions | 599 | **1,889 ms** | (no int8 format; stays F16 `qwen4_mm`) | — |
 
-- `serve` load time on the cached Q4_K_M `.qsc`: **1.17 s** with `LUNATIC_DECIDER_B256=0` → **2.89 s**
-  with the default (in-memory per-128 repack of the eligible tensors; +~1.7 GiB GPU memory). The
+- `serve` load time on the cached Q4_K_M `.qsc`: **1.17 s** with `LUNATIC_DECIDER_B256=0` → **3.82 s**
+  with the default (in-memory tile-packed per-128 repack of all dense layers incl. FFN-down). The
   conversion is not cached on disk yet.
 - Answers track the Intel non-int8 reference within ~1 probability point: default `duplicate 0.998804`,
   `owner billing 0.998641`, `outage 0.999115`, `urgency high ~0.973` (same winners); HF NVFP4:
   `duplicate 0.998891`, `outage 0.999203`, `owner billing 0.998179`.
 - Real-checkpoint GPU-vs-CPU parity test (Q4_K_M file re-quantised to Q8_0 in memory):
   `NEMOTRON_DECISION_GGUF=<gguf> cargo test --release --locked --features vulkan -p model --test nemotron_decision nemotron_decision_real_8b_gpu_vs_cpu_parity -- --ignored --nocapture`
-  gives **`cos=0.999991 mad=0.077622`** with the default `b256` path (vs `cos=1.000000 mad=0.029489`
+  gives **`cos=0.999980 mad=0.095572`** with the default `b256` path (vs `cos=1.000000 mad=0.029489`
   with `LUNATIC_DECIDER_INT8=0`), same argmax; Q=1 vs Q=3 exact batch invariance (`<= 1e-6`) is kept.
 - HF NVFP4 vs GGUF Q4_K_M on the same questions agree within quantization noise.
 
@@ -131,9 +130,9 @@ on Radeon 890M.
 
 | Checkpoint | Mode | Short 3-question | 1,151-token state, 1 question |
 |---|---|---:|---:|
-| `Q8_0` (5.16 GB) | default (`b256` int8 + `SWAP_GRID`) | **287.9 ms** | **1,140.7 ms** |
+| `Q8_0` (5.16 GB) | default (`b256` int8 + `SWAP_GRID`) | **249.7 ms** | **904.3 ms** |
 | `Q8_0` | `LUNATIC_DECIDER_INT8=0` (F16 + `SWAP_GRID`) | 430.7 ms | 1,578.4 ms |
-| `IQ4_XS` (2.91 GB) | default (`b256` int8 + `SWAP_GRID`) | **289.5 ms** | **1,138.4 ms** |
+| `IQ4_XS` (2.91 GB) | default (`b256` int8 + `SWAP_GRID`) | **248.2 ms** | **913.4 ms** |
 | `IQ4_XS` | `LUNATIC_DECIDER_INT8=0` (F16 + `SWAP_GRID`) | 385.3 ms | 1,516.9 ms |
 | `IQ4_XS` | `LUNATIC_DECIDER_INT8=0 LUNATIC_DECIDER_SWAP=0` (pre-`SWAP_GRID` baseline) | 715.9 ms | 1,600.1 ms |
 
@@ -144,7 +143,7 @@ on Radeon 890M.
   `LUNATIC_DECIDER_SWAP` only affects the F16 `qwen4_mm` path on RDNA; `gemm_kq_wmma` /
   `gemm_decider_i8_128` stay row-major by default (faster than their swap grids on this GPU).
 - `isolated` mode (Q8_0, 3 questions, 173 input tokens): **221 ms**.
-- Long state: Q8_0 3,013 tokens takes **3,297 ms** (was 4,304 ms); no device reset.
+- Long state: Q8_0 3,307 tokens takes **2,909 ms** (was 4,304 ms at 3,013 tok); no device reset.
 - Vision (`mmproj-pplx-decider-flash-v1.3-BF16.gguf`, 1448×1100 = 1.59 MP, one `noul` question over
   `state: "Describe this image."`): Q8_0 cold **3,223 ms** (incl. lazy ViT load), warm **1,682 ms**,
   `input_tokens: 1605`, same answer (`is_newspaper 0.001930`).

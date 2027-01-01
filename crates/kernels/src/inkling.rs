@@ -379,7 +379,7 @@ pub fn pipe_gemm_decider_i8_128(
         GEMM_DECIDER_I8_128_SPV,
         &[codes, wscale, q8, ascale, out],
         16,
-        128,
+        256,
         &[],
         Some(32),
     )

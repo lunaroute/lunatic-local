@@ -2156,27 +2156,26 @@ verified 2026-12-31 on AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1, Mesa 26
 their F16 fallbacks (`LUNATIC_DECIDER_SWAP=0` opts out) and int8 cooperative-matrix dense GEMMs with
 per-32-block Q8 activations (`LUNATIC_DECIDER_INT8=0` opts out): Intel Xe `gemm_kq_xmx` and AMD RDNA
 3/3.5 `gemm_kq_wmma` (row-major — its non-swap path keeps the GRP=2 L2 swizzle). On RDNA the engines
-also repack eligible dense weights at load into per-128-block int8 codes + f32 scales for
-`gemm_decider_i8_128.comp` (4 k32 sub-blocks accumulated in int32 WMMA, scaled once per 128;
-`ND_OP_QUANT_Q8_128` activations; Q8_0 same 1 byte/weight, 4-bit K-quants/IQ4_XS only when
-`k <= 12,288`, so Nemotron FFN-down `k = 14,336` stays on the packed kernel; automatic when heap
-headroom >= 1 GiB, `LUNATIC_DECIDER_B256=0` opts out; adds ~0.8–1.7 s load and ~1.7 GiB GPU memory
-for sub-8-bit checkpoints). Both engines also split their per-request dispatch list into token-scaled
+also repack all int8-canonical dense weights at load into tile-packed per-128-block int8 codes + f32
+scales for `gemm_decider_i8_128.comp` (64×128 tile, `BK=64`, 256 threads, single-buffered 21 KB LDS
+with register prefetch → 2 WGs/CU and ~14.5 TF/s out of the 20.8 TF/s pure-WMMA roof; coalesced
+`ND_OP_QUANT_Q8_128` activations; automatic when heap headroom >= 1 GiB, `LUNATIC_DECIDER_B256=0`
+opts out; adds ~0.8–2.6 s load). Both engines also split their per-request dispatch list into token-scaled
 `record_chain` submissions (`batch = clamp(32*1024/n_tok, 16, 128)`) so an AMD Strix forward no longer
 exceeds amdgpu's 2 s compute ring timeout — before this, >256 tokens per request returned a stale/zero
 answer and wedged the next request with `ring comp_1.0.1 timeout` (Intel's 5 s job timeout had hidden
 it). `pplx_decider`/`pipe_nd_op`/`pipe_nd_attn` also use RDNA's native Wave64 subgroup instead of
 forcing Wave32 (the kernels' 32-lane `warp_sum` stays valid). `pplx-decider-flash-v1.3` (public GGUF
-conversions): Q8_0 3-question warm **288 ms** (`342 ms` with `LUNATIC_DECIDER_B256=0`, `431 ms` with
-`LUNATIC_DECIDER_INT8=0`), 1,151-token state `1,141 ms` (`1,273 ms` / `1,578 ms`), 3,013-token state
-`3,297 ms` (was `4,304 ms`), 1.59 MP vision `1.68 s` warm / `3.22 s` cold, `isolated` `221 ms`;
-IQ4_XS 3-question `290 ms` (`366 ms` / `385 ms`; pre-`SWAP_GRID` baseline `716 ms`), 1,151-token state
-`1,138 ms` (`1,309 ms` / `1,517 ms`). `Nemotron-3.5-Decision-8B` Q4_K_M (`b256` on attn Q8_0 + FFN
-gate/up Q4K): 4-question 587-token request **1,096 ms** (`1,163 ms` with `B256=0`, `1,981 ms` with
-`INT8=0`; Intel Xe non-int8 `877 ms`), 446-token `837 ms` (`884 ms`), 1,146-token `2,553 ms`
-(`2,633 ms`; `5,139 ms` with `INT8=0`), 2,896-token `10.9 s`; HF NVFP4 directory (`--quant native`,
+conversions): Q8_0 3-question warm **250 ms** (`342 ms` with `LUNATIC_DECIDER_B256=0`, `431 ms` with
+`LUNATIC_DECIDER_INT8=0`), 1,151-token state **904 ms** (`1,273 ms` / `1,578 ms`), 3,307-token state
+**2,909 ms** (was `4,304 ms` at 3,013 tok), 1.59 MP vision `1.68 s` warm / `3.22 s` cold, `isolated` `221 ms`;
+IQ4_XS 3-question **248 ms** (`366 ms` / `385 ms`; pre-`SWAP_GRID` baseline `716 ms`), 1,151-token state
+**913 ms** (`1,309 ms` / `1,517 ms`). `Nemotron-3.5-Decision-8B` Q4_K_M (`b256` on all dense layers):
+4-question 587-token request **787 ms** (`1,163 ms` with `B256=0`, `1,981 ms` with
+`INT8=0`; Intel Xe non-int8 `877 ms`), 1,231-token **2,104 ms** (`5,139 ms` for 1,146 tok with `INT8=0`),
+2,896-token `10.9 s` (pre-packed-64×128); HF NVFP4 directory (`--quant native`,
 imports once to `.lunatic-nemotron-decision-v1-native.{gguf,qsc}`) 599-token 4-question `1,889 ms`.
-Real 8B GPU-vs-CPU parity `cos 0.999991 mad 0.077622` with `b256` (`cos 1.000000 mad 0.029489` with
+Real 8B GPU-vs-CPU parity `cos 0.999980 mad 0.095572` with `b256` (`cos 1.000000 mad 0.029489` with
 `LUNATIC_DECIDER_INT8=0`), same argmax; probabilities track the Intel non-int8 reference within ~1
 point (`duplicate 0.998804`, `outage 0.999115`, `owner billing 0.998641`, `urgency high ~0.973`),
 Q=1 vs Q=3 exact invariance kept. Kernel A/B (`decider_dense_gemm_bench`): F16 `qwen4_mm` swap vs

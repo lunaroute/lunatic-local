@@ -374,7 +374,7 @@ impl NdDenseW {
             return Ok(NdMmPipe {
                 pi: pipes.len() - 1,
                 bm: 64,
-                bn: 64,
+                bn: 128,
                 swap: false,
                 i8: true,
                 b256: true,
@@ -549,12 +549,6 @@ impl NdWorkspace {
         let i_q8_ff = alloc_bytes(&mut bufs, gpu, if use_i8 { (cap_n * ff) as u64 } else { 4 })?;
         let i_sa_ff = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (ff / 32).max(1) } else { 1 })?;
         let use_b = use_i8 && use_b256;
-        let i_q8_xn_b = alloc_bytes(&mut bufs, gpu, if use_b { (cap_n * e) as u64 } else { 4 })?;
-        let i_sa_xn_b = alloc_f32(&mut bufs, gpu, if use_b { cap_n * (e / 128).max(1) } else { 1 })?;
-        let i_q8_at_b = alloc_bytes(&mut bufs, gpu, if use_b { (cap_n * qd) as u64 } else { 4 })?;
-        let i_sa_at_b = alloc_f32(&mut bufs, gpu, if use_b { cap_n * (qd / 128).max(1) } else { 1 })?;
-        let i_q8_ff_b = alloc_bytes(&mut bufs, gpu, if use_b { (cap_n * ff) as u64 } else { 4 })?;
-        let i_sa_ff_b = alloc_f32(&mut bufs, gpu, if use_b { cap_n * (ff / 128).max(1) } else { 1 })?;
 
         let mut pipes = Vec::with_capacity(layers.len() * 20 + 8);
         let mut steps = Vec::with_capacity(layers.len() * 14 + 4);
@@ -591,9 +585,9 @@ impl NdWorkspace {
         let q_xn_o = use_i8.then(|| (&bufs[i_q8_xn], &bufs[i_sa_xn]));
         let q_at_o = use_i8.then(|| (&bufs[i_q8_at], &bufs[i_sa_at]));
         let q_ff_o = use_i8.then(|| (&bufs[i_q8_ff], &bufs[i_sa_ff]));
-        let q_xn_b = use_b.then(|| (&bufs[i_q8_xn_b], &bufs[i_sa_xn_b]));
-        let q_at_b = use_b.then(|| (&bufs[i_q8_at_b], &bufs[i_sa_at_b]));
-        let q_ff_b = use_b.then(|| (&bufs[i_q8_ff_b], &bufs[i_sa_ff_b]));
+        let q_xn_b = use_b.then(|| (&bufs[i_q8_xn], &bufs[i_sa_xn]));
+        let q_at_b = use_b.then(|| (&bufs[i_q8_at], &bufs[i_sa_at]));
+        let q_ff_b = use_b.then(|| (&bufs[i_q8_ff], &bufs[i_sa_ff]));
         let (mut p_q_xn_o, mut p_q_at_o, mut p_q_ff_o) = (0usize, 0usize, 0usize);
         if use_i8 {
             let mut mk_old = |pipes: &mut Vec<Pipe>, inp: &Buf, q8: &Buf, sa: &Buf| -> Result<usize> {
@@ -610,9 +604,9 @@ impl NdWorkspace {
                 pipes.push(pipe_nd_op(gpu, ND_OP_QUANT_Q8_128, inp, q8, sa, d, d, d, d, d)?);
                 Ok(pipes.len() - 1)
             };
-            p_q_xn_b = mk_b(&mut pipes, &bufs[i_xn], &bufs[i_q8_xn_b], &bufs[i_sa_xn_b])?;
-            p_q_at_b = mk_b(&mut pipes, &bufs[i_attn16], &bufs[i_q8_at_b], &bufs[i_sa_at_b])?;
-            p_q_ff_b = mk_b(&mut pipes, &bufs[i_ff16], &bufs[i_q8_ff_b], &bufs[i_sa_ff_b])?;
+            p_q_xn_b = mk_b(&mut pipes, &bufs[i_xn], &bufs[i_q8_xn], &bufs[i_sa_xn])?;
+            p_q_at_b = mk_b(&mut pipes, &bufs[i_attn16], &bufs[i_q8_at], &bufs[i_sa_at])?;
+            p_q_ff_b = mk_b(&mut pipes, &bufs[i_ff16], &bufs[i_q8_ff], &bufs[i_sa_ff])?;
         }
 
         for (il, lyr) in layers.iter().enumerate() {

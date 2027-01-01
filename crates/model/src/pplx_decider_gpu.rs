@@ -1429,7 +1429,7 @@ impl PplxDeciderGpu {
         let push_mm = |steps: &mut Vec<Step>, p: MmPipes, m: u32, n_eff: u32, k: u32, bar: bool| {
             if let Some(x) = p.b256 {
                 let pc = PcGemm { n_rows: m, n_blocks: k / 128, n_tok: n_eff, pad: 0 };
-                let (nr, nt) = (m.div_ceil(64), n_eff.div_ceil(64));
+                let (nr, nt) = (m.div_ceil(64), n_eff.div_ceil(128));
                 let mbar = bar || x.pack.is_some();
                 steps.push(Step::Dispatch(x.pi, bytemuck::bytes_of(&pc).to_vec(), nr, nt, 1, mbar));
                 if let Some(pk) = x.pack {

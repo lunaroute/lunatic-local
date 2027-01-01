@@ -17,17 +17,16 @@ use quant::{dequant_row, Canonical};
 use vk::{Buf, Gpu};
 
 pub(crate) const BLOCK: usize = 128;
+const ROW_TILE: usize = 64;
 
 pub(crate) fn is_int8_canon(c: Canonical) -> bool {
     matches!(c, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K | Canonical::Q8 | Canonical::Iq4Xs)
 }
 
-/// Per-tensor eligibility: Q8_0 repacks at the same memory size; other int8-canon formats
-/// expand to 1 byte/weight, so only convert them when K is small enough that the weight traffic
-/// stays out of the large-matrix regime (Nemotron/Perplexity FFN down 14K+ K keeps the packed
-/// on-the-fly kernel).
-pub(crate) fn eligible(c: Canonical, k: usize) -> bool {
-    is_int8_canon(c) && (c == Canonical::Q8 || k <= 12_288)
+/// Per-tensor eligibility: all int8-canon dense weights with `k % 128 == 0` benefit from the
+/// packed 64x128 BK=64 kernel (including Nemotron FFN-down `k = 14,336`).
+pub(crate) fn eligible(c: Canonical, _k: usize) -> bool {
+    is_int8_canon(c)
 }
 
 /// True when every dense `blk.*` int8-canon tensor is eligible (used by pplx to keep one
@@ -72,7 +71,8 @@ pub(crate) fn enabled(gpu: &Gpu, g: &Gguf) -> bool {
         if k % BLOCK != 0 || !eligible(canon, k) {
             continue;
         }
-        total += (rows * k) as u64 + (rows * (k / BLOCK) * 4) as u64;
+        let padded_rows = rows.div_ceil(ROW_TILE) * ROW_TILE;
+        total += (padded_rows * k) as u64 + (padded_rows * (k / BLOCK) * 4) as u64;
     }
     total > 0 && total.saturating_add(1u64 << 30) <= gpu.device_local_heap_bytes()
 }
@@ -120,73 +120,94 @@ pub(crate) fn try_upload(
         rows * row_bytes
     );
     let tensor_scale = read_weight_scale_scalar(g, name)?;
-    let mut codes = vec![0u8; rows * k];
-    let mut scales = vec![0f32; rows * (k / BLOCK)];
+    let nb = k / BLOCK;
+    let ntiles = rows.div_ceil(ROW_TILE);
+    let padded_rows = ntiles * ROW_TILE;
+    // Tile-packed layout for `gemm_decider_i8_128`:
+    //   codes:  [row_tile_64][b][s2][r_in][64B]  (coalesced 256 ivec4s per 64-K half-block)
+    //   scales: [row_tile_64][b][r_in]
+    let mut codes = vec![0u8; padded_rows * k];
+    let mut scales = vec![0f32; padded_rows * nb];
     let nthreads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 24);
-    let rows_per = rows.div_ceil(nthreads).max(1);
+    let tiles_per = ntiles.div_ceil(nthreads).max(1);
+    let tile_code_bytes = ROW_TILE * k;
+    let tile_scale_elems = ROW_TILE * nb;
     std::thread::scope(|scope| {
         for (ci, (cchunk, schunk)) in codes
-            .chunks_mut(rows_per * k)
-            .zip(scales.chunks_mut(rows_per * (k / BLOCK)))
+            .chunks_mut(tiles_per * tile_code_bytes)
+            .zip(scales.chunks_mut(tiles_per * tile_scale_elems))
             .enumerate()
         {
-            let r0 = ci * rows_per;
-            let nr = cchunk.len() / k;
+            let rt0 = ci * tiles_per;
+            let nt = cchunk.len() / tile_code_bytes;
             scope.spawn(move || {
                 if canon == Canonical::Q8 {
-                    // Q8_0: each 32-block is an F16 scale + 32 int8 codes; fold four blocks into
-                    // one 128-block scale D = max(d_b), re-rounding codes by d_b / D without a
-                    // float dequant pass.
-                    for lr in 0..nr {
-                        let r = r0 + lr;
-                        let rb = &raw[r * row_bytes..(r + 1) * row_bytes];
-                        for blk in 0..k / BLOCK {
-                            let b0 = blk * 4;
-                            let mut dmax = 0f32;
-                            let mut ds = [0f32; 4];
-                            for j in 0..4 {
-                                let off = (b0 + j) * 34;
-                                let d = f16::from_bits(u16::from_le_bytes([rb[off], rb[off + 1]])).to_f32();
-                                ds[j] = d;
-                                dmax = dmax.max(d);
-                            }
-                            let dnew = dmax * tensor_scale;
-                            schunk[lr * (k / BLOCK) + blk] = dnew;
-                            let inv = if dmax > 0.0 { 1.0 / dmax } else { 0.0 };
-                            for j in 0..4 {
-                                let off = (b0 + j) * 34;
-                                let ratio = ds[j] * inv;
-                                let dst = lr * k + blk * BLOCK + j * 32;
-                                for q in 0..32 {
-                                    let c = rb[off + 2 + q] as i8 as f32;
-                                    cchunk[dst + q] =
-                                        (c * ratio).round().clamp(-127.0, 127.0) as i8 as u8;
+                    // Q8_0: fold four 32-blocks into one 128-block scale without a float dequant.
+                    for lt in 0..nt {
+                        let rt = rt0 + lt;
+                        let r_base = rt * ROW_TILE;
+                        let r_lim = ROW_TILE.min(rows.saturating_sub(r_base));
+                        for r_in in 0..r_lim {
+                            let r = r_base + r_in;
+                            let rb = &raw[r * row_bytes..(r + 1) * row_bytes];
+                            for blk in 0..nb {
+                                let b0 = blk * 4;
+                                let mut dmax = 0f32;
+                                let mut ds = [0f32; 4];
+                                for j in 0..4 {
+                                    let off = (b0 + j) * 34;
+                                    let d = f16::from_bits(u16::from_le_bytes([rb[off], rb[off + 1]])).to_f32();
+                                    ds[j] = d;
+                                    dmax = dmax.max(d);
+                                }
+                                schunk[(lt * nb + blk) * ROW_TILE + r_in] = dmax * tensor_scale;
+                                let inv = if dmax > 0.0 { 1.0 / dmax } else { 0.0 };
+                                for j in 0..4 {
+                                    let off = (b0 + j) * 34;
+                                    let ratio = ds[j] * inv;
+                                    let s2 = j >> 1;
+                                    let sub = (j & 1) * 32;
+                                    let dst = (((lt * nb + blk) * 2 + s2) * ROW_TILE + r_in) * 64 + sub;
+                                    for q in 0..32 {
+                                        let c = rb[off + 2 + q] as i8 as f32;
+                                        cchunk[dst + q] =
+                                            (c * ratio).round().clamp(-127.0, 127.0) as i8 as u8;
+                                    }
                                 }
                             }
                         }
                     }
                 } else {
                     let mut w = vec![0f32; k];
-                    for lr in 0..nr {
-                        let r = r0 + lr;
-                        dequant_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], &mut w);
-                        if (tensor_scale - 1.0).abs() > f32::EPSILON {
-                            for v in &mut w {
-                                *v *= tensor_scale;
+                    for lt in 0..nt {
+                        let rt = rt0 + lt;
+                        let r_base = rt * ROW_TILE;
+                        let r_lim = ROW_TILE.min(rows.saturating_sub(r_base));
+                        for r_in in 0..r_lim {
+                            let r = r_base + r_in;
+                            dequant_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], &mut w);
+                            if (tensor_scale - 1.0).abs() > f32::EPSILON {
+                                for v in &mut w {
+                                    *v *= tensor_scale;
+                                }
                             }
-                        }
-                        for blk in 0..k / BLOCK {
-                            let sl = &mut w[blk * BLOCK..(blk + 1) * BLOCK];
-                            let amax = sl.iter().fold(0f32, |a, &v| a.max(v.abs()));
-                            let d = amax / 127.0;
-                            schunk[lr * (k / BLOCK) + blk] = d;
-                            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
-                            for (j, &v) in sl.iter().enumerate() {
-                                cchunk[lr * k + blk * BLOCK + j] =
-                                    ((v * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+                            for blk in 0..nb {
+                                let sl = &w[blk * BLOCK..(blk + 1) * BLOCK];
+                                let amax = sl.iter().fold(0f32, |a, &v| a.max(v.abs()));
+                                let d = amax / 127.0;
+                                schunk[(lt * nb + blk) * ROW_TILE + r_in] = d;
+                                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                                for s2 in 0..2 {
+                                    let dst = (((lt * nb + blk) * 2 + s2) * ROW_TILE + r_in) * 64;
+                                    let src = &sl[s2 * 64..(s2 + 1) * 64];
+                                    for (q, &v) in src.iter().enumerate() {
+                                        cchunk[dst + q] =
+                                            ((v * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+                                    }
+                                }
                             }
                         }
                     }

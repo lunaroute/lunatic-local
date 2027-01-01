@@ -286,9 +286,10 @@ void main() {
 
     if (op == ND_OP_QUANT_Q8_128) {
         uint K = pc.a0;
+        uint n_tok = pc.a1;
         uint nb = K >> 7u;
         uint gid = gl_WorkGroupID.x * 256u + t;
-        if (gid >= pc.a1 * nb * 2u) { return; }
+        if (gid >= n_tok * nb * 2u) { return; }
         uint blk_id = gid >> 1u;
         uint half_sel = gid & 1u;
         uint m = blk_id / nb;
@@ -303,7 +304,7 @@ void main() {
         }
         amax = max(amax, subgroupShuffleXor(amax, 1u));
         float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
-        uint cbase = blk_id * 32u + half_sel * 16u;
+        uint cbase = ((blk * 2u + half_sel) * n_tok + m) * 16u;
         for (uint w = 0u; w < 16u; ++w) {
             vec2 h0 = unpackHalf2x16(r[w * 2u]);
             vec2 h1 = unpackHalf2x16(r[w * 2u + 1u]);
@@ -314,7 +315,7 @@ void main() {
             packed |= (uint(clamp(int(round(h1.y * inv)), -127, 127)) & 0xFFu) << 24u;
             b1u.u[cbase + w] = packed;
         }
-        if (half_sel == 0u) { b2f.f[m * nb + blk] = amax / 127.0; }
+        if (half_sel == 0u) { b2f.f[blk * n_tok + m] = amax / 127.0; }
         return;
     }
 
