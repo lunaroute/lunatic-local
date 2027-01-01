@@ -1907,14 +1907,13 @@ impl NemotronDecisionGpu {
         if state_len == 0 || suffix_len == 0 {
             return Ok(None);
         }
-        let key = StateCacheKey {
-            fingerprint: self.state_cache_fingerprint,
-            kernel_version: STATE_CACHE_KERNEL_VERSION,
-            layout: STATE_CACHE_LAYOUT_SHARED,
-            state_ids: input_ids[..state_len].to_vec(),
-            state_positions: position_ids[..state_len].to_vec(),
-        };
-        if self.state_cache.matches(&key) {
+        if self.state_cache.matches_parts(
+            self.state_cache_fingerprint,
+            STATE_CACHE_KERNEL_VERSION,
+            STATE_CACHE_LAYOUT_SHARED,
+            &input_ids[..state_len],
+            &position_ids[..state_len],
+        ) {
             if !self.ensure_suffix_workspace(gpu, plan)? {
                 self.clear_state_cache();
                 return Ok(None);
@@ -1940,6 +1939,13 @@ impl NemotronDecisionGpu {
 
         // Single-entry cache: a different state evicts the old entry before the fit check.
         self.clear_state_cache();
+        let key = StateCacheKey {
+            fingerprint: self.state_cache_fingerprint,
+            kernel_version: STATE_CACHE_KERNEL_VERSION,
+            layout: STATE_CACHE_LAYOUT_SHARED,
+            state_ids: input_ids[..state_len].to_vec(),
+            state_positions: position_ids[..state_len].to_vec(),
+        };
         let cache_bytes = DecisionStateKvCache::cache_bytes(&self.cfg, state_len);
         let capture_cap = workspace_growth_cap(state_len, self.ws.cap_n);
         let capture_ws_bytes =
@@ -2174,16 +2180,21 @@ mod state_cache_real_tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(24);
+        let q1_ids: Vec<u32> = (0..q_tokens)
+            .map(|i| ((i * 17 + 3) % (vocab - 100) + 1) as u32)
+            .collect();
+        let q1: Vec<Vec<u32>> = vec![q1_ids.clone()];
         let q8: Vec<Vec<u32>> = (0..8)
             .map(|qi| {
-                (0..q_tokens)
-                    .map(|i| ((qi * 97 + i * 13 + 5) % (vocab - 100) + 1) as u32)
-                    .collect()
+                if qi == 0 {
+                    q1_ids.clone()
+                } else {
+                    (0..q_tokens)
+                        .map(|i| ((qi * 97 + i * 13 + 5) % (vocab - 100) + 1) as u32)
+                        .collect()
+                }
             })
             .collect();
-        let q1: Vec<Vec<u32>> = vec![(0..q_tokens)
-            .map(|i| ((i * 17 + 3) % (vocab - 100) + 1) as u32)
-            .collect()];
         let q8_refs: Vec<&[u32]> = q8.iter().map(Vec::as_slice).collect();
         let q1_refs: Vec<&[u32]> = q1.iter().map(Vec::as_slice).collect();
         let (ids8, pos8, segs8, ros8) =
@@ -2249,21 +2260,35 @@ mod state_cache_real_tests {
             full_cache = None;
         }
 
-        // Fresh Q1 full pass (uncached path).
-        let fresh_q1 = NemotronDecisionGpu::eval_in_workspace(
-            &gpu,
-            &engine.cfg,
-            &engine.emb_bytes,
-            engine.emb_canon,
-            engine.emb_row_bytes,
-            engine.emb_scale,
-            &mut engine.ws,
-            &ids1,
-            &pos1,
-            &segs1,
-            &ros1,
-            None,
-        )?;
+        let skip_q1 = std::env::var("LUNATIC_DECISION_STATE_TEST_SKIP_Q1")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        // Fresh Q1 full pass (uncached path). For large states the Q1 segment is the first
+        // question of the fresh Q8 pass, so its readout is already fresh; assert they are
+        // bit-identical at smaller sizes and allow reusing it for the 100K run.
+        let fresh_q1 = if skip_q1 {
+            fresh_q8[..n_embd].to_vec()
+        } else {
+            let fresh_q1 = NemotronDecisionGpu::eval_in_workspace(
+                &gpu,
+                &engine.cfg,
+                &engine.emb_bytes,
+                engine.emb_canon,
+                engine.emb_row_bytes,
+                engine.emb_scale,
+                &mut engine.ws,
+                &ids1,
+                &pos1,
+                &segs1,
+                &ros1,
+                None,
+            )?;
+            assert!(
+                bits_eq(&fresh_q1, &fresh_q8[..n_embd]),
+                "Q1 standalone fresh readout differs from first Q8 readout"
+            );
+            fresh_q1
+        };
         let fresh_q1_logits = dot_logits(&fresh_q1, &cand_w, ros1.len(), cand_ids.len(), n_embd);
 
         // Cached build (miss) then hit for the same Q8 packing, followed by a Q1 hit.
@@ -2325,7 +2350,7 @@ mod state_cache_real_tests {
             "state-only captured K/V differs from full-pass K/V in {mismatched_layers} layers"
         );
         println!(
-            "real state cache bit parity ok: state_len={state_len} q8_tokens={} q1_tokens={} layers={} elapsed={:.1}s cache_bytes={:.2}GiB spool={spool}",
+            "real state cache bit parity ok: state_len={state_len} q8_tokens={} q1_tokens={} layers={} elapsed={:.1}s cache_bytes={:.2}GiB spool={spool} skip_q1={skip_q1}",
             ids8.len(),
             ids1.len(),
             cfg.n_layer,

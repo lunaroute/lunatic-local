@@ -71,8 +71,24 @@ impl DecisionStateKvCache {
         self.bytes
     }
 
-    pub(crate) fn matches(&self, key: &StateCacheKey) -> bool {
-        self.key.as_ref() == Some(key)
+    pub(crate) fn matches_parts(
+        &self,
+        fingerprint: u64,
+        kernel_version: u32,
+        layout: u8,
+        state_ids: &[u32],
+        state_positions: &[u32],
+    ) -> bool {
+        match &self.key {
+            Some(key) => {
+                key.fingerprint == fingerprint
+                    && key.kernel_version == kernel_version
+                    && key.layout == layout
+                    && key.state_ids == state_ids
+                    && key.state_positions == state_positions
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn layer_k(&self, layer: usize) -> &Buf {

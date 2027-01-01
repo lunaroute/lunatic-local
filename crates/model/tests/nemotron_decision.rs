@@ -576,6 +576,41 @@ fn nemotron_decision_shared_state_cache_is_bit_identical_and_evicts() -> Result<
     Ok(())
 }
 
+
+#[test]
+fn nemotron_decision_shared_state_cache_tiled_paths_are_bit_identical() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cache_tiled.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    // >2048 tokens force tiled capture and combined-KV suffix workspaces on macOS.
+    let state: Vec<u32> = (0..2200).map(|i| (i % 19) as u32 + 1).collect();
+    let qa: Vec<u32> = (0..1100).map(|i| 5 + (i % 17) as u32).collect();
+    let qb: Vec<u32> = (0..1300).map(|i| 25 + (i % 23) as u32).collect();
+    let (ids, pos, segs, ros) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesNoQuestions, &state, &[&qa, &qb]);
+    let bits_eq = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    engine.set_state_cache_enabled(false);
+    let fresh = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    engine.set_state_cache_enabled(true);
+    let first = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    let hit = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    assert!(bits_eq(&fresh, &first), "tiled cache build differs from fresh");
+    assert!(bits_eq(&fresh, &hit), "tiled cache hit differs from fresh");
+    assert_eq!(engine.state_cache_stats(), (1, 1));
+    Ok(())
+}
+
 #[test]
 fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> {
     let Some(gpu) = hardware_gpu() else {
