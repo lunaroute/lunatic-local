@@ -935,7 +935,16 @@ impl NdWorkspace {
                         };
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
                         // The Neural-Accelerator pipe serves states within the measured length; the
-                        // tile pipe serves everything longer, whatever the variable says.
+                        // tile pipe serves everything longer, whatever the variable says. The test
+                        // is on the request's whole state: today every request packs every state
+                        // token, so `n_tok` is the state's length. A state cache that prefills only
+                        // a suffix must not reuse this test as it stands: the key span the
+                        // attention reads is still the whole state, so the choice has to be made on
+                        // cached plus new tokens (one attention mode for a hit and its capture), or
+                        // the combination has to be refused until an exact mixed test qualifies it.
+                        // The path is shader specialization 2 of `nemotron_decision_attn.metal`;
+                        // another change that needs a specialization of that shader takes a
+                        // different id or an explicitly exclusive mode.
                         let pi_use = match attn_long {
                             Some(p) if n_tok <= kernels::nemotron_decision::attention_long_context_max_tokens() => p,
                             _ => *pi,
