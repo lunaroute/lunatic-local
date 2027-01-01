@@ -232,6 +232,21 @@ pub fn workspace_fits_in_heap(base_gpu_bytes: u64, workspace_bytes: u64, heap_by
     base_gpu_bytes.saturating_add(workspace_bytes) <= limit
 }
 
+/// Conservative build-time fit predicate for the state cache: cache bytes + capture workspace +
+/// suffix workspace/combined-KV extra must all fit the 95% working-set bound together.
+fn state_cache_build_fits(
+    base_gpu_bytes: u64,
+    cache_bytes: u64,
+    capture_ws_bytes: u64,
+    suffix_ws_bytes: u64,
+    heap_bytes: u64,
+) -> bool {
+    let total = cache_bytes
+        .saturating_add(capture_ws_bytes)
+        .saturating_add(suffix_ws_bytes);
+    workspace_fits_in_heap(base_gpu_bytes, total, heap_bytes)
+}
+
 /// Typed pre-allocation fit-guard rejection. Kept as its own error so the HTTP decision surface
 /// can return a client error (400) rather than a generic 500 while keeping the actionable detail.
 #[derive(Debug, Clone)]
@@ -1951,10 +1966,13 @@ impl NemotronDecisionGpu {
         let capture_ws_bytes =
             estimate_workspace_bytes(gpu, &self.cfg, capture_cap, self.ws.cap_segs, self.ws.cap_b);
         let (_, _, _, _, suffix_ws_bytes) = Self::suffix_workspace_spec(gpu, &self.cfg, plan);
-        let total = cache_bytes
-            .saturating_add(capture_ws_bytes)
-            .saturating_add(suffix_ws_bytes);
-        if !workspace_fits_in_heap(self.base_gpu_bytes, total, gpu.device_local_heap_bytes()) {
+        if !state_cache_build_fits(
+            self.base_gpu_bytes,
+            cache_bytes,
+            capture_ws_bytes,
+            suffix_ws_bytes,
+            gpu.device_local_heap_bytes(),
+        ) {
             return Ok(None);
         }
 
@@ -2378,6 +2396,22 @@ mod fit_tests {
         assert!(!workspace_fits_in_heap(limit + 1, 0, heap));
         // Unknown heap skips the guard rather than rejecting valid loads.
         assert!(workspace_fits_in_heap(u64::MAX, u64::MAX, 0));
+    }
+
+    #[test]
+    fn state_cache_build_fit_counts_cache_capture_and_suffix_together() {
+        use super::state_cache_build_fits;
+
+        let heap = 100u64 * 1024 * 1024 * 1024;
+        let limit = heap * WORKSPACE_HEAP_MARGIN_PCT / 100;
+        let cache = 1_000_000u64;
+        let capture = 2_000_000u64;
+        let suffix = 3_000_000u64;
+        let base = limit - cache - capture - suffix;
+        assert!(state_cache_build_fits(base, cache, capture, suffix, heap));
+        assert!(!state_cache_build_fits(base + 1, cache, capture, suffix, heap));
+        assert!(!state_cache_build_fits(base, cache, capture, suffix + 1, heap));
+        assert!(state_cache_build_fits(base, cache, capture, suffix, 0));
     }
 
     #[test]
