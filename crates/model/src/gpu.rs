@@ -88,9 +88,8 @@ pub struct GpuDecode {
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
 /// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
-/// of the online-softmax updates. Off by default; `LUNATIC_ATTN_STAGE=4` enables it, and `0`
-/// or `1` keeps the plain loop.
-#[cfg(target_os = "macos")]
+/// of the online-softmax updates, on Metal. Off by default; `LUNATIC_ATTN_STAGE=4` enables
+/// it, and `0` or `1` keeps the plain loop.
 fn attend_stage() -> u32 {
     std::env::var("LUNATIC_ATTN_STAGE")
         .ok()
@@ -540,7 +539,7 @@ impl GpuDecode {
                             b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
                         ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan {
                             &specs
-                        } else if attend_stage() > 1 {
+                        } else if cfg!(target_os = "macos") && attend_stage() > 1 {
                             &staged
                         } else {
                             &[]
