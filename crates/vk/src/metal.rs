@@ -1891,3 +1891,68 @@ impl GpuExpertIo {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{alloc, dealloc, Layout};
+
+    struct Aligned {
+        ptr: *mut u8,
+        layout: Layout,
+    }
+
+    impl Aligned {
+        fn new(size: usize, align: usize) -> Self {
+            let layout = Layout::from_size_align(size, align).expect("valid alignment");
+            let ptr = unsafe { alloc(layout) };
+            assert!(!ptr.is_null());
+            Self { ptr, layout }
+        }
+    }
+
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
+    }
+
+    impl std::ops::Deref for Aligned {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+        }
+    }
+
+    impl std::ops::DerefMut for Aligned {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+        }
+    }
+
+    #[test]
+    fn import_from_mmap_span_maps_only_page_span() -> Result<()> {
+        let Ok(gpu) = Gpu::new() else { return Ok(()) };
+        let ps = gpu.min_import_align() as usize;
+        assert!(ps.is_power_of_two());
+        let off = ps - 7; // unaligned, and the request crosses the first page boundary
+        // The >= 4 MiB span takes the zero-copy import path rather than the small-tensor copy path.
+        let len = (4usize << 20) + 57;
+        let mut mem = Aligned::new(len + off + 2 * ps, ps);
+        for (i, b) in mem.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let before = gpu.allocated.load(Ordering::Relaxed);
+        let buf = gpu.import_from_mmap_span(&mem, off as u64, len as u64)?;
+        let after = gpu.allocated.load(Ordering::Relaxed);
+        assert_eq!(buf.size, len as u64);
+        let mut got = vec![0u8; len];
+        gpu.read_buf(&buf, &mut got)?;
+        assert_eq!(got, &mem[off..off + len]);
+        let expected = (off + len).next_multiple_of(ps) - (off & !(ps - 1));
+        assert_eq!(after - before, expected as u64);
+        assert!(after - before < mem.len() as u64);
+        assert!(gpu.import_from_mmap_span(&mem, mem.len() as u64 - 4, 16).is_err());
+        Ok(())
+    }
+}
