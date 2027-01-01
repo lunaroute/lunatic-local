@@ -942,6 +942,17 @@ impl Gpu {
         })
     }
 
+    /// Import only the page-aligned span of one mmap range (not the whole shared window around it).
+    pub fn import_from_mmap_span(&self, mmap_bytes: &[u8], sub_off: u64, sub_len: u64) -> Result<Buf> {
+        if sub_len == 0 || sub_off.saturating_add(sub_len) > mmap_bytes.len() as u64 {
+            return self.import_from_mmap(mmap_bytes, sub_off, sub_len);
+        }
+        let ps = self.min_import_align();
+        let start = (sub_off & !(ps - 1)) as usize;
+        let end = (sub_off + sub_len) as usize;
+        self.import_from_mmap(&mmap_bytes[start..end], sub_off - start as u64, sub_len)
+    }
+
     /// Check after allocating scratch: pinned allocations reduce the import budget.
     pub fn nonresident_import_bytes(&self) -> u64 {
         unsafe { lmtl_nonresident_import_bytes(self.dev.raw) }
