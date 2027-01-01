@@ -4,9 +4,14 @@
 // for Nemotron 3.5 Decision 8B (`HD=128, BR=32`) and Perplexity `pplx-decider-v4` (`HD=256, BR=16`).
 // - M1–M4 (Apple7..9): `simdgroup_matrix<half/float, 8, 8>`
 // - M5+   (Apple10+):  Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator (NAX) path
-// Grid: (max_q_tiles, n_head, n_segs), WG=256 (8 simdgroups of 32 lanes, BC=32).
+// Grid: (max_q_tiles, n_head / HEAD_GROUP, n_segs), WG = 8 * HEAD_GROUP simdgroups of 32 lanes, BC=32.
 // SPEC_0 (id=0): HD (multiple of 16, default 128).
-// SPEC_1 (id=1): BR (32 for HD<=128, 16 for HD==256; keeps threadgroup memory < 32 KiB).
+// SPEC_1 (id=1): BR, query rows of one head a threadgroup covers (32 for HD<=128, 16 for HD==256;
+//                keeps threadgroup memory < 32 KiB).
+// SPEC_4 (id=4): HEAD_GROUP, heads a threadgroup covers (default 1). 2 pairs two heads that share a
+//                key-value head: the keys and values are staged once for both, and with BR=24 and
+//                384 threads the threadgroup memory is 31,680 bytes (the stock 32-row tile with two
+//                heads would need 39,424, over the 32 KiB limit of Apple7 to Apple9).
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 #if (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
@@ -29,9 +34,14 @@ using namespace metal;
 #ifndef SPEC_1
 #define SPEC_1 32u
 #endif
+#ifndef SPEC_4
+#define SPEC_4 1u
+#endif
 
 constexpr constant uint HD   = SPEC_0;
 constexpr constant uint BR   = SPEC_1;
+constexpr constant uint HEAD_GROUP = SPEC_4;
+constexpr constant uint ROWS = BR * HEAD_GROUP;
 constexpr constant uint HD2  = HD >> 1u;
 constexpr constant uint SD   = HD2 + 2u;
 constexpr constant uint SDH  = SD * 2u;
@@ -41,10 +51,11 @@ constexpr constant uint SCF  = 34u;
 constexpr constant uint KS_Q = HD >> 3u;
 constexpr constant uint N_SG_M = BR >> 3u;
 constexpr constant uint N_SG_D = 8u / N_SG_M;
+constexpr constant uint SGS = N_SG_M * N_SG_D * HEAD_GROUP; // 8 simdgroups a head
 constexpr constant uint D_SLICE = HD / N_SG_D;
 constexpr constant uint D_TILES = D_SLICE >> 3u;
 constexpr constant uint C_TILES = 4u / N_SG_D;
-constexpr constant uint RR_PER_SG = BR >> 3u;
+constexpr constant uint RR_PER_SG = ROWS / SGS;
 constexpr constant uint SH_KV_SZ = (32u * SD > 512u) ? (32u * SD) : 512u;
 
 struct Pc {
@@ -67,20 +78,20 @@ kernel void main0(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup half2 sh_q[BR * SD];
+    threadgroup half2 sh_q[ROWS * SD];
     threadgroup half2 sh_kv[SH_KV_SZ];
-    threadgroup float sh_s[BR * SCF];
-    threadgroup half2 sh_p[BR * SC];
-    threadgroup float sh_m[BR];
-    threadgroup float sh_l[BR];
-    threadgroup float sh_alpha[BR];
+    threadgroup float sh_s[ROWS * SCF];
+    threadgroup half2 sh_p[ROWS * SC];
+    threadgroup float sh_m[ROWS];
+    threadgroup float sh_l[ROWS];
+    threadgroup float sh_alpha[ROWS];
 
     threadgroup half* sh_qh  = reinterpret_cast<threadgroup half*>(sh_q);
     threadgroup half* sh_kvh = reinterpret_cast<threadgroup half*>(sh_kv);
     threadgroup half* sh_ph  = reinterpret_cast<threadgroup half*>(sh_p);
 
     uint q_blk   = tgid.x;
-    uint h       = tgid.y;
+    uint h       = tgid.y * HEAD_GROUP;
     uint seg_idx = tgid.z;
     if (seg_idx >= pc.n_segs || h >= pc.n_head) { return; }
 
@@ -92,10 +103,11 @@ kernel void main0(
     uint q_len = min(BR, seg_q_end - q_start);
     uint kvh = h / (pc.n_head / pc.n_kv);
 
-    for (uint r = sg; r < BR; r += 8u) {
+    for (uint r = sg; r < ROWS; r += SGS) {
         uint dst = r * SD;
-        if (r < q_len) {
-            uint base = ((q_start + r) * pc.n_head + h) * HD2;
+        uint row = r % BR;
+        if (row < q_len) {
+            uint base = ((q_start + row) * pc.n_head + h + r / BR) * HD2;
             for (uint col2 = lane; col2 < HD2; col2 += 32u) {
                 half2 qv = as_type<half2>(b0u[base + col2]);
                 sh_q[dst + col2] = half2(float2(qv) * pc.scale);
@@ -106,7 +118,7 @@ kernel void main0(
             }
         }
     }
-    if (tid < BR) {
+    if (tid < ROWS) {
         sh_m[tid] = -3.4e38f;
         sh_l[tid] = 0.0f;
         sh_alpha[tid] = 1.0f;
@@ -259,9 +271,10 @@ kernel void main0(
     return;
 #endif
 
-    uint sg_m = sg & (N_SG_M - 1u);
-    uint sg_d = sg / N_SG_M;
-    uint r0 = sg_m * 8u;
+    uint sg_m = sg % N_SG_M;
+    uint sg_d = (sg / N_SG_M) % N_SG_D;
+    uint h_slot = sg / (N_SG_M * N_SG_D);
+    uint r0 = h_slot * BR + sg_m * 8u;
     uint d0 = sg_d * D_SLICE;
 
     simdgroup_float8x8 o_reg[D_TILES];
@@ -276,7 +289,7 @@ kernel void main0(
         for (uint k_start = ks_beg; k_start < ks_end; k_start += 32u) {
             uint k_len = min(32u, ks_end - k_start);
 
-            for (uint c = sg; c < 32u; c += 8u) {
+            for (uint c = sg; c < 32u; c += SGS) {
                 uint dst = c * SD;
                 if (c < k_len) {
                     uint k_base = ((k_start + c) * pc.n_kv + kvh) * HD2;
@@ -319,7 +332,7 @@ kernel void main0(
             #pragma unroll
             for (uint rr = 0u; rr < RR_PER_SG; ++rr) {
                 uint r = sg * RR_PER_SG + rr;
-                bool keep = (r < q_len) && (lane < k_len);
+                bool keep = (r % BR < q_len) && (lane < k_len);
                 uint sb = r * SCF;
                 float s = keep ? sh_s[sb + lane] : -3.4e38f;
                 float m_blk = simd_max(s);
@@ -342,7 +355,7 @@ kernel void main0(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            for (uint c = sg; c < 32u; c += 8u) {
+            for (uint c = sg; c < 32u; c += SGS) {
                 uint dst = c * SD;
                 if (c < k_len) {
                     uint v_base = ((k_start + c) * pc.n_kv + kvh) * HD2;
@@ -355,7 +368,7 @@ kernel void main0(
                     }
                 }
             }
-            if (tid < N_SG_M * 64u) {
+            if (tid < ROWS * 8u) {
                 uint blk_m = tid >> 6u;
                 uint sub64 = tid & 63u;
                 uint dr = sub64 >> 3u, dc = sub64 & 7u;
@@ -364,7 +377,7 @@ kernel void main0(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             simdgroup_float8x8 dmat;
-            simdgroup_load(dmat, sh_s + sg_m * 64u, 8u, ulong2(0, 0), false);
+            simdgroup_load(dmat, sh_s + (r0 / 8u) * 64u, 8u, ulong2(0, 0), false);
             #pragma unroll
             for (uint j = 0u; j < D_TILES; ++j) {
                 simdgroup_multiply(o_reg[j], dmat, o_reg[j]);
@@ -392,13 +405,13 @@ kernel void main0(
         uint r_sub = lane >> 2u;
         uint p2    = lane & 3u;
         uint r     = r0 + r_sub;
-        if (r < q_len) {
-            uint tok = q_start + r;
+        if (r % BR < q_len) {
+            uint tok = q_start + r % BR;
             float inv_l = (sh_l[r] > 0.0f) ? (1.0f / sh_l[r]) : 0.0f;
             float v0 = sg_stg[r_sub * 8u + p2 * 2u + 0u] * inv_l;
             float v1 = sg_stg[r_sub * 8u + p2 * 2u + 1u] * inv_l;
             uint col2 = (d0 + j * 8u + p2 * 2u) >> 1u;
-            b3u[(tok * pc.n_head + h) * HD2 + col2] = as_type<uint>(half2(half(v0), half(v1)));
+            b3u[(tok * pc.n_head + h + h_slot) * HD2 + col2] = as_type<uint>(half2(half(v0), half(v1)));
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }

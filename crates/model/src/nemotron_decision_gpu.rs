@@ -12,9 +12,9 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16,
-    ND_OP_SWIGLU_F16,
+    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_attn_paired, pipe_nd_op, PcNdAttn,
+    ND_ATTN_PAIRED_BR, ND_OP_GATHER_NORM_F16, ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16,
+    ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
 use kernels::tables_u32;
@@ -464,6 +464,30 @@ enum GyMode {
     Readouts,
 }
 
+/// Whether the decision attention runs the paired-head tile: opt-in with `LUNATIC_DECISION_PAIRED=1`
+/// on a Metal device without the M5 matrix path, for a model whose head dimension is 128 (the
+/// 32-row stock tile) and whose heads pair up inside a key-value head (an even number of query
+/// heads per key-value head). One threadgroup then covers two heads that share a key-value head
+/// and stages the keys and values once for both: 24 rows of each head, 384 threads, 31,680 bytes
+/// of threadgroup memory. Measured on an M2 Ultra: 21 percent less kernel time at 4,096 tokens,
+/// 8 percent of a 9,507-token forward with one question and 20 percent of a 28,197-token request
+/// with eight, with identical outputs.
+pub fn decision_paired_attention(gpu: &vk::Gpu, cfg: &NemotronDecisionConfig) -> bool {
+    if !cfg!(target_os = "macos")
+        || std::env::var("LUNATIC_DECISION_PAIRED").as_deref() != Ok("1")
+        || gpu.has_nax()
+    {
+        return false;
+    }
+    paired_head_geometry(cfg.head_dim, cfg.n_head, cfg.n_kv)
+}
+
+/// The heads a paired-head tile needs: the stock 32-row tile (`head_dim == 128`) and an even number
+/// of query heads per key-value head, so that heads `2k` and `2k + 1` read the same key-value head.
+pub fn paired_head_geometry(head_dim: u32, n_head: u32, n_kv: u32) -> bool {
+    head_dim == 128 && n_kv > 0 && n_head % 2 == 0 && (n_head / n_kv) % 2 == 0
+}
+
 struct NdWorkspace {
     cap_n: usize,
     cap_segs: usize,
@@ -476,6 +500,8 @@ struct NdWorkspace {
     i_ro_f32: usize,
     pipes: Vec<Pipe>,
     steps: Vec<OpTemplate>,
+    /// The attention pipe covers two heads a threadgroup (see [`decision_paired_attention`]).
+    pair_attn: bool,
     cached_key: Option<(u32, u32, u32, u32)>,
     /// Chained (watchdog-sized) submissions rather than one giant command buffer: a single queue
     /// submit longer than the Xe (~5 s) or amdgpu (~2 s) job watchdog resets the device.
@@ -557,7 +583,7 @@ impl NdWorkspace {
         let nkv = cfg.n_kv;
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
-
+        let pair_attn = decision_paired_attention(gpu, cfg);
         // Initial layer 0 RMSNorm
         {
             let p = pipe_nd_op(
@@ -658,15 +684,16 @@ impl NdWorkspace {
             }
 
             {
-                let p = pipe_nd_attn(
-                    gpu,
-                    hd,
-                    &bufs[i_q16],
-                    &bufs[i_k16],
-                    &bufs[i_v16],
-                    &bufs[i_attn16],
-                    &bufs[i_segs],
-                )?;
+                let p = if pair_attn {
+                    pipe_nd_attn_paired(
+                        gpu, &bufs[i_q16], &bufs[i_k16], &bufs[i_v16], &bufs[i_attn16], &bufs[i_segs],
+                    )?
+                } else {
+                    pipe_nd_attn(
+                        gpu, hd, &bufs[i_q16], &bufs[i_k16], &bufs[i_v16], &bufs[i_attn16],
+                        &bufs[i_segs],
+                    )?
+                };
                 pipes.push(p);
                 steps.push(OpTemplate::Attn {
                     pi: pipes.len() - 1,
@@ -818,6 +845,7 @@ impl NdWorkspace {
             i_ro_f32,
             pipes,
             steps,
+            pair_attn,
             cached_key: None,
             cached_cmd: None,
         };
@@ -906,7 +934,8 @@ impl NdWorkspace {
                             scale: attn_scale,
                         };
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                        meta.push((*pi, max_q_tiles.max(1), cfg.n_head, n_segs, *bar));
+                        let heads = if self.pair_attn { cfg.n_head / 2 } else { cfg.n_head };
+                        meta.push((*pi, max_q_tiles.max(1), heads, n_segs, *bar));
                     }
                 }
             }
@@ -1243,7 +1272,7 @@ impl NemotronDecisionGpu {
         gpu.write_buf(&self.ws.bufs[self.ws.i_segs], bytemuck::cast_slice(segments))?;
         gpu.write_buf(&self.ws.bufs[self.ws.i_ro_pos], bytemuck::cast_slice(readout_positions))?;
 
-        let br = attn_br();
+        let br = if self.ws.pair_attn { ND_ATTN_PAIRED_BR } else { attn_br() };
         let max_q_tiles = segments
             .iter()
             .map(|s| s.q_end.saturating_sub(s.q_start).div_ceil(br))

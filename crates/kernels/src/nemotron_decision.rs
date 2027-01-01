@@ -99,6 +99,34 @@ pub fn pipe_nd_attn(
     }
 }
 
+/// Query rows of one head that a threadgroup covers in the paired-head tile.
+pub const ND_ATTN_PAIRED_BR: u32 = 24;
+/// The attention shader's specialization constant that selects the paired-head tile (two heads
+/// that share a key-value head in one threadgroup of 384 threads); the stock tile leaves it at 1.
+const ND_ATTN_HEAD_GROUP_SPEC: u32 = 4;
+/// The specialization layout the paired-head tile compiles with: 24 rows of each of two heads.
+pub const ND_ATTN_PAIRED_SPECS: [(u32, u32); 3] = [(0, 128), (1, ND_ATTN_PAIRED_BR), (ND_ATTN_HEAD_GROUP_SPEC, 2)];
+
+/// The decision attention pipe over the paired-head tile: one threadgroup covers two heads that
+/// share a key-value head, so the keys and values are staged once for both. Only for
+/// `head_dim == 128` with the stock 32-row tile; the pipe is bound like `pipe_nd_attn`.
+pub fn pipe_nd_attn_paired(
+    gpu: &Gpu,
+    q_f16: &Buf,
+    k_f16: &Buf,
+    v_f16: &Buf,
+    out_f16: &Buf,
+    seg_table: &Buf,
+) -> Result<Pipe> {
+    let bufs = &[q_f16, k_f16, v_f16, out_f16, seg_table];
+    let specs: &[(u32, u32)] = &ND_ATTN_PAIRED_SPECS;
+    if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(ND_ATTN_SPV, bufs, 20, 384, specs, 32)
+    } else {
+        gpu.new_pipe(ND_ATTN_SPV, bufs, 20, 384, specs)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PcLoraBAdd {
