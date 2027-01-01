@@ -802,7 +802,7 @@ impl DenseW {
     /// The other formats take only the latter: a tile rounds weights and activations to half (0.3% of the output
     /// RMS, against 0.001% for the GEMV that M=1 also runs), which is worth it where it halves the time.
     fn verify_tile_rows(&self, gpu: &Gpu, m: u32, qctx: QuantCtx, default_mm: bool) -> Option<u32> {
-        if !cfg!(target_os = "macos") || qctx.exact || !matches!(m, 4 | 8) || self.k < 256 {
+        if !cfg!(target_os = "macos") || qctx.exact || !(4..=8).contains(&m) || self.k < 256 {
             return None;
         }
         if !gpu.has_nax() {
@@ -870,7 +870,7 @@ impl DenseW {
                     && !qctx.exact
                     && self.rows >= if gpu.has_nax() { 8192 } else { 1024 }
                     && self.k >= 1024
-                    && m == 8;
+                    && (4..=8).contains(&m);
                 if use_mma {
                     let p = pipe_q8_m_mma(gpu, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                     let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
@@ -1854,6 +1854,9 @@ pub struct Qwen4Gpu {
     cmd_m4_short: Option<RecordedCmd>,
     cmd_m8: Option<RecordedCmd>,
     cmd_m8_short: Option<RecordedCmd>,
+    /// Opt-in exact-width verify graphs for 5..=7 rows on Apple9 (M4), avoiding padded M=8 work.
+    cmd_verify_exact: Vec<Option<RecordedCmd>>,
+    cmd_verify_exact_short: Vec<Option<RecordedCmd>>,
     cmd_verify_l0_split: Vec<Option<(RecordedCmd, RecordedCmd)>>,
     cmd_verify_l0_split_short: Vec<Option<(RecordedCmd, RecordedCmd)>>,
     cmd_replay_ssm: Option<RecordedCmd>,
@@ -3286,7 +3289,7 @@ impl Qwen4Gpu {
         let i_frame = upload_f32(&mut keep, gpu, &[0.0f32; 32])?;
         let i_res_hc = alloc_f32(&mut keep, gpu, row_cap * hc_dim)?;
         let dbg_layers = if std::env::var("QWEN4_DEBUG_LAYER_DUMP").as_deref() == Ok("1") {
-            Some(alloc_f32(&mut keep, gpu, 3 * n_layer * hc_dim)?)
+            Some(alloc_f32(&mut keep, gpu, 32 * n_layer * hc_dim)?)
         } else {
             None
         };
@@ -3624,6 +3627,9 @@ impl Qwen4Gpu {
         }
 
         // ---- Helper: append one block (GDN or QSA + MoE + ShExp + optional DFlash2 tap capture) ----
+        // Set while recording the opt-in exact-width (5..=7 row) graphs so width-sensitive ops can use the
+        // padded M=8 kernel specialization wherever its float codegen differs from BATCH_M=5..7.
+        let exact_width_build = std::cell::Cell::new(false);
         #[allow(clippy::too_many_arguments)]
         let append_block = |steps: &mut Vec<Q4Step>,
                             pipes: &mut Vec<Pipe>,
@@ -3678,9 +3684,10 @@ impl Qwen4Gpu {
                     );
                     steps.push(q4_step(p_pg, q4_op_push(Q4_OP_PLE_GATE_NORM, e as u32, hc as u32, 0, 0, 0, eps, 0.0), hc as u32, m, true));
 
+                    let conv_m = if exact_width_build.get() && (5..=7).contains(&m) { 8 } else { m };
                     match cuts.as_deref_mut() {
                         Some(c) => c.push(steps.len()),
-                        None => ple_conv_step(steps, pipes, gpu, &shape, m, &state, &keep[ple.i_conv_w], true)?,
+                        None => ple_conv_step(steps, pipes, gpu, &shape, conv_m, &state, &keep[ple.i_conv_w], true)?,
                     }
                     next_bar = true;
                 }
@@ -3888,7 +3895,7 @@ impl Qwen4Gpu {
                     .iter()
                     .all(|w| kernels::qwen4::moe_verify_nax_supported(gpu, canonical_moe_fmt(w.canon), w.rows, w.k));
             // Two tokens fill a quarter of a `qwen4_moe_mm` tile, but only the M5+ tiles need no filling.
-            let use_mm_moe = (matches!(m, 4 | 8) || nax_moe)
+            let use_mm_moe = ((4..=8).contains(&m) || nax_moe)
                 && e >= 512
                 && !stream_split
                 && !qctx.exact
@@ -4105,9 +4112,14 @@ impl Qwen4Gpu {
                         pipes,
                         pipe_q4_pf_op(gpu, PF_OP_MOE_SORT_TILES, &keep[i_exp_ids], &keep[i_sslots], &keep[i_dedup], &keep[i_ttab], ind_target, d)?,
                     );
+                    // Col-GEMV verify tiles (`qwen4_moe_mm` BN=8) are bit-identical per token only when every
+                    // expert tile has at most `MAX_COL = 2` tokens: larger tiles take the SIMD-group matrix path
+                    // whose rounding depends on the tile's token count (padding rows move tokens across that
+                    // threshold). Split sort tiles to 2 so the kernel path is independent of batch padding.
+                    let sort_bn = if bn == 8 && !nax_moe { 2 } else { bn };
                     steps.push(q4_step(
                         p_msort,
-                        q4_op_push(PF_OP_MOE_SORT_TILES, total_slots, n_exp as u32, bn, 0, ind_arg, 0.0, 0.0),
+                        q4_op_push(PF_OP_MOE_SORT_TILES, total_slots, n_exp as u32, sort_bn, 0, ind_arg, 0.0, 0.0),
                         1,
                         1,
                         true,
@@ -4431,7 +4443,7 @@ impl Qwen4Gpu {
             } else if cfg!(target_os = "macos")
                 && !full_logits
                 && !matches!(w_output.canon, Canonical::Q8 | Canonical::F32 | Canonical::Nvfp4)
-                && (m == 4 || m == 8)
+                && (4..=8).contains(&m)
                 && !qctx.exact
                 && vocab >= 2048
                 && e >= 256
@@ -4632,7 +4644,16 @@ impl Qwen4Gpu {
         let record_dump = |m: u32, pipes: &mut Vec<Pipe>| -> Result<RecordedCmd> {
             let i_dbg = dbg_layers.context("layer dump not allocated")?;
             let row = (hc_dim * 4) as u64;
-            let base = if m == 1 { 0 } else { n_layer as u64 * row };
+            let slot_start: u64 = match m {
+                1 => 0,
+                2 => 1,
+                5 => 3,
+                6 => 8,
+                7 => 14,
+                8 => 21,
+                other => bail!("no debug layer-dump slot allocation for m={other}"),
+            };
+            let base = slot_start * n_layer as u64 * row;
             let mut steps = Vec::new();
             let mut ends = Vec::new();
             for (il, blk) in blocks.iter().enumerate() {
@@ -4668,7 +4689,11 @@ impl Qwen4Gpu {
             None
         };
         let cmd_batch = if let Some(ref sb) = steps_batch {
-            Some(if dump && m_cap == 2 { record_dump(2, &mut pipes)? } else { record_steps(sb, &pipes)? })
+            Some(if dump {
+                record_dump(m_cap as u32, &mut pipes)?
+            } else {
+                record_steps(sb, &pipes)?
+            })
         } else {
             None
         };
@@ -4709,6 +4734,36 @@ impl Qwen4Gpu {
         } else {
             None
         };
+        // M4's non-NAX verify tiles support arbitrary N, so 5..7-row rounds need not pay for a
+        // padded M=8 graph. Opt-in until measured; M5+ NAX already has its own width-tiled path.
+        let exact_width_graphs = cfg!(target_os = "macos")
+            && gpu.apple_family() == 9
+            && !qctx.exact
+            && m_cap >= 8
+            && !is_moe_streaming
+            && std::env::var("LUNATIC_QWEN4_EXACT_WIDTH").ok().as_deref() == Some("1");
+        let mut cmd_verify_exact: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
+        let mut cmd_verify_exact_short: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
+        if exact_width_graphs {
+            for m in 5..=7usize {
+                exact_width_build.set(true);
+                let full = if dump {
+                    record_dump(m as u32, &mut pipes)
+                } else {
+                    build_trunk_mode(m as u32, false, true, &mut pipes)
+                        .and_then(|s| record_steps(&s, &pipes))
+                };
+                exact_width_build.set(false);
+                cmd_verify_exact[m] = Some(full?);
+                if want_short_qsa {
+                    exact_width_build.set(true);
+                    let short = build_trunk_mode(m as u32, true, false, &mut pipes)
+                        .and_then(|s| record_steps(&s, &pipes));
+                    exact_width_build.set(false);
+                    cmd_verify_exact_short[m] = Some(short?);
+                }
+            }
+        }
 
         // Standalone M=1 output head (`output_hc_mix + lm_head + exact argmax`)
         let cmd_out_head = {
@@ -5451,6 +5506,8 @@ impl Qwen4Gpu {
             cmd_m4_short,
             cmd_m8,
             cmd_m8_short,
+            cmd_verify_exact,
+            cmd_verify_exact_short,
             cmd_verify_l0_split,
             cmd_verify_l0_split_short,
             cmd_replay_ssm,
@@ -8492,6 +8549,28 @@ impl Qwen4Gpu {
         Ok((all, m2))
     }
 
+    /// Debug (`QWEN4_DEBUG_LAYER_DUMP=1`): residual after every block for width `m` in
+    /// `{1, 2, 5, 6, 7, 8}`, flat `[layer][row<hc_dim>]`.
+    pub fn debug_layer_dump_m(&self, gpu: &Gpu, m: usize) -> Result<Vec<f32>> {
+        let i = self.dbg_layers.context("set QWEN4_DEBUG_LAYER_DUMP=1 before loading")?;
+        let slot_start: usize = match m {
+            1 => 0,
+            2 => 1,
+            5 => 3,
+            6 => 8,
+            7 => 14,
+            8 => 21,
+            other => bail!("no debug layer-dump slot allocation for m={other}"),
+        };
+        let n_layer = self.cfg.n_layer() as usize;
+        let row = self.cfg.hc_dim() as usize;
+        let start = slot_start * n_layer * row;
+        let len = m * n_layer * row;
+        let mut out = vec![0.0f32; len];
+        gpu.read_buf_at(&self.keep[i], (start * 4) as u64, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
     fn read_full_logits(&self, gpu: &Gpu, dst: &mut [f32]) -> Result<()> {
         if let Some(ref cmd) = self.cmd_lm_full_m1 {
             let _ = gpu.submit_recorded(cmd)?;
@@ -8599,6 +8678,11 @@ impl Qwen4Gpu {
             .collect();
         if self.batch_m >= 2 && !w.contains(&self.batch_m) {
             w.push(self.batch_m);
+        }
+        for m in 5..=7 {
+            if self.cmd_verify_exact.get(m).is_some_and(|c| c.is_some()) && !w.contains(&m) {
+                w.push(m);
+            }
         }
         w.sort_unstable();
         w
@@ -8717,7 +8801,12 @@ impl Qwen4Gpu {
             return Ok((vec![arg], secs));
         }
 
-        let b_m = if n <= 2 && (self.batch_m == 2 || self.cmd_m2.is_some()) {
+        let exact_width = matches!(logits_mode, VerifyLogits::Argmax)
+            && (5..=7).contains(&n)
+            && self.cmd_verify_exact.get(n).is_some_and(|c| c.is_some());
+        let b_m = if exact_width {
+            n
+        } else if n <= 2 && (self.batch_m == 2 || self.cmd_m2.is_some()) {
             2usize
         } else if n <= 4 && (self.batch_m == 4 || self.cmd_m4.is_some()) {
             4usize
@@ -8844,6 +8933,12 @@ impl Qwen4Gpu {
             } else {
                 let cmd = if let Some(k) = logits_key {
                     &self.cmd_verify_logits[&k].whole
+                } else if let Some(cmd) = self.cmd_verify_exact.get(b_m).and_then(|c| c.as_ref()) {
+                    if is_short {
+                        self.cmd_verify_exact_short.get(b_m).and_then(|c| c.as_ref()).unwrap_or(cmd)
+                    } else {
+                        cmd
+                    }
                 } else if b_m == 2 && self.cmd_m2.is_some() {
                     if is_short {
                         self.cmd_m2_short.as_ref().or(self.cmd_m2.as_ref()).unwrap()
@@ -11529,7 +11624,12 @@ impl Qwen4Gpu {
     ) -> Result<(crate::spec_gpu::SpecLaneOut, Option<u64>, f64, vk::GpuCmdTicket)> {
         let full_logits = !matches!(logits_mode, VerifyLogits::Argmax);
         let n = tokens.len();
-        let b_m = if n <= 2 && (self.batch_m == 2 || self.cmd_m2.is_some()) {
+        let exact_width = matches!(logits_mode, VerifyLogits::Argmax)
+            && (5..=7).contains(&n)
+            && self.cmd_verify_exact.get(n).is_some_and(|c| c.is_some());
+        let b_m = if exact_width {
+            n
+        } else if n <= 2 && (self.batch_m == 2 || self.cmd_m2.is_some()) {
             2usize
         } else if n <= 4 && (self.batch_m == 4 || self.cmd_m4.is_some()) {
             4usize
@@ -11680,6 +11780,12 @@ impl Qwen4Gpu {
             };
             let verify_cmd = if let Some(k) = logits_key {
                 &self.cmd_verify_logits[&k].whole
+            } else if let Some(cmd) = self.cmd_verify_exact.get(b_m).and_then(|c| c.as_ref()) {
+                if is_short {
+                    self.cmd_verify_exact_short.get(b_m).and_then(|c| c.as_ref()).unwrap_or(cmd)
+                } else {
+                    cmd
+                }
             } else if b_m == 2 && self.cmd_m2.is_some() {
                 if is_short {
                     self.cmd_m2_short.as_ref().or(self.cmd_m2.as_ref()).unwrap()

@@ -329,7 +329,9 @@ kernel void main0(
 
         // K-tiled 8 KiB `threadgroup float4 sh_x[512]` cache (`TILE_K4 * BATCH_M <= 512` across ALL M=1..8 and ALL K=256..8192!)
         // + 128-bit `uint4` weight loads (`2x` memory-level parallelism on all 78 BF16 matrices in Swift-Qwen4 GSQ-RCO!).
-        constexpr uint TILE_K4 = (BATCH_M <= 8u) ? ((512u / BATCH_M) & ~1u) : 0u;
+        // Widths 5..8 share a fixed 64-column K tile so exact-width verify graphs (5..7) use the
+        // same accumulation order as the padded M=8 graph; widths <=4 keep their stock tile.
+        constexpr uint TILE_K4 = (BATCH_M <= 4u) ? ((512u / BATCH_M) & ~1u) : ((BATCH_M <= 8u) ? 64u : 0u);
         if (TILE_K4 >= 64u) {
             for (uint k0 = 0u; k0 < k4; k0 += TILE_K4) {
                 uint tile_len = min(TILE_K4, k4 - k0);

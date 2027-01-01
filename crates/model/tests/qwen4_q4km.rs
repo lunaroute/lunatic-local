@@ -6746,3 +6746,121 @@ fn qwen4_deferred_prompt_end_does_not_drop_gen_end() -> Result<()> {
     );
     Ok(())
 }
+
+fn load_exact_width_dump_engine(
+    gpu: &Gpu,
+    g: &Gguf,
+    cfg: &Qwen4Config,
+    sc: &Sidecar,
+    exact: bool,
+) -> Result<Qwen4Gpu> {
+    let _env = EnvRestore::set(&[
+        ("QWEN4_DEBUG_LAYER_DUMP", Some("1")),
+        ("LUNATIC_QWEN4_EXACT_WIDTH", if exact { Some("1") } else { None }),
+    ]);
+    Qwen4Gpu::new_with_slots(g, cfg, sc, gpu, 256, 8, None, false, None, 1)
+}
+
+fn run_prefix_and_verify_dump(
+    gpu: &Gpu,
+    eng: &mut Qwen4Gpu,
+    prefix: &[u32],
+    verify: &[u32],
+    dump_m: usize,
+) -> Result<Vec<f32>> {
+    eng.reset_state(gpu)?;
+    for (i, &tok) in prefix.iter().enumerate() {
+        let _ = eng.step_logits(gpu, tok, i as u32)?;
+    }
+    let _ = eng.step_verify_slice(gpu, verify, prefix.len() as u32, None)?;
+    eng.debug_layer_dump_m(gpu, dump_m)
+}
+
+fn assert_layer_dump_bits_equal(a: &[f32], b: &[f32], n_layer: usize, hc_dim: usize, n_rows: usize, stride_b: usize, label: &str) {
+    assert_eq!(a.len(), n_rows * n_layer * hc_dim, "{label}: width a layout");
+    assert_eq!(b.len(), stride_b * n_layer * hc_dim, "{label}: width b layout");
+    for il in 0..n_layer {
+        for r in 0..n_rows {
+            for k in 0..hc_dim {
+                let x = a[(il * n_rows + r) * hc_dim + k];
+                let y = b[(il * stride_b + r) * hc_dim + k];
+                assert_eq!(
+                    x.to_bits(),
+                    y.to_bits(),
+                    "{label}: layer {il} row {r} col {k}: {x} vs {y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen4_exact_width_graphs_bit_parity_toy() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_qwen4_exact_width_parity")? else {
+        return Ok(());
+    };
+    if gpu.apple_family() != 9 {
+        return Ok(());
+    }
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let n_layer = cfg.n_layer() as usize;
+    let hc_dim = cfg.hc_dim() as usize;
+    let prefix: Vec<u32> = (0..32).map(|i| 100 + (i % 50)).collect();
+    let all_tokens: Vec<u32> = vec![11, 22, 33, 44, 55, 66, 77];
+    let mut exact = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, true)?;
+    let mut padded = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, false)?;
+    for n in 5..=7usize {
+        let de = run_prefix_and_verify_dump(&gpu, &mut exact, &prefix, &all_tokens[..n], n)?;
+        let dp = run_prefix_and_verify_dump(&gpu, &mut padded, &prefix, &all_tokens[..n], 8)?;
+        assert_layer_dump_bits_equal(
+            &de,
+            &dp,
+            n_layer,
+            hc_dim,
+            n,
+            8,
+            &format!("toy exact-width M={n} vs padded M=8"),
+        );
+    }
+    std::fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires QWEN4_REAL_GGUF pointing at the real Qwen4 GGUF"]
+fn qwen4_exact_width_graphs_bit_parity_real() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(path) = std::env::var("QWEN4_REAL_GGUF") else { return Ok(()) };
+    let g = Gguf::open(Path::new(&path))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let n_layer = cfg.n_layer() as usize;
+    let hc_dim = cfg.hc_dim() as usize;
+    let prefix: Vec<u32> = (0..48).map(|i| 100 + (i % 50)).collect();
+    let all_tokens: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70];
+    for n in 5..=7usize {
+        let de = {
+            let gpu = Gpu::new()?;
+            let sc = model::weight_image::open(&g, &gpu, 16_384, 256 * 16_384)?;
+            let mut eng = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, true)?;
+            run_prefix_and_verify_dump(&gpu, &mut eng, &prefix, &all_tokens[..n], n)?
+        };
+        let dp = {
+            let gpu = Gpu::new()?;
+            let sc = model::weight_image::open(&g, &gpu, 16_384, 256 * 16_384)?;
+            let mut eng = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, false)?;
+            run_prefix_and_verify_dump(&gpu, &mut eng, &prefix, &all_tokens[..n], 8)?
+        };
+        assert_layer_dump_bits_equal(
+            &de,
+            &dp,
+            n_layer,
+            hc_dim,
+            n,
+            8,
+            &format!("real exact-width M={n} vs padded M=8"),
+        );
+    }
+    Ok(())
+}
