@@ -480,16 +480,19 @@ struct NdLayerW {
 /// the copy saves grows with the request.
 pub const DECISION_F16_MIN_TOKENS: u32 = 1024;
 
-/// Whether the dense projections of the decision model read 16-bit weight copies: on the M5
-/// Ultra, the chip measured for this model so far; `LUNATIC_DEC_F16=0` disables and `=1` forces
-/// the copies on any Metal device. The quantized kernel dequantizes every weight tile once per
-/// token tile; one flat dequantizing dispatch into a shared scratch, then the stock pipe over the
-/// 16-bit weights, gives the same products and sums bit for bit. Drained at 8,192 tokens on the
-/// M5 Ultra the six projections take 23 to 33 percent less time each; through the server on that
-/// chip a 6,000-word state takes 10 percent less time with one question (6.33 against 5.70 s)
-/// and with eight (16.59 against 14.85 s), and a 24,000-word state 4 percent less (55.95 against
-/// 53.59 s). The down projection keeps the quantized kernel, because every token tile re-reads
-/// its long 16-bit rows and it is 38 percent slower from copies.
+/// Whether the dense projections of the decision model read 16-bit weight copies: on the
+/// M2 Ultra and the M5 Ultra, the chips measured for this model so far; `LUNATIC_DEC_F16=0`
+/// disables and `=1` forces the copies on any Metal device. The quantized kernel dequantizes
+/// every weight tile once per token tile; one flat dequantizing dispatch into a shared scratch,
+/// then the stock pipe over the 16-bit weights, gives the same products and sums bit for bit.
+/// Drained at 8,192 tokens on the M5 Ultra the six projections take 23 to 33 percent less time
+/// each. Through the server on that chip a 6,000-word state takes 10 percent less time with one
+/// question (6.33 against 5.70 s) and with eight (16.59 against 14.85 s), and a 24,000-word state
+/// 4 percent less (55.95 against 53.59 s). On the M2 Ultra a 9,507-token state takes 16.6 percent
+/// less with one question (21.49 against 17.92 s) and 16.3 percent less with eight (23.01 against
+/// 19.26 s), with 0.3 GB more peak memory for the scratch. The down projection keeps the
+/// quantized kernel, because every token tile re-reads its long 16-bit rows and it is 38 percent
+/// slower from copies.
 pub fn decision_f16_copies(gpu: &vk::Gpu) -> bool {
     if !cfg!(target_os = "macos") {
         return false;
@@ -497,7 +500,7 @@ pub fn decision_f16_copies(gpu: &vk::Gpu) -> bool {
     match std::env::var("LUNATIC_DEC_F16").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => gpu.device_name() == "Apple M5 Ultra",
+        _ => matches!(gpu.device_name().as_str(), "Apple M2 Ultra" | "Apple M5 Ultra"),
     }
 }
 
