@@ -328,6 +328,7 @@ fn nd_attn_matches_cpu(hd: usize) -> Result<()> {
         gpu_out[i * 2 + 1] = f16::from_bits((w >> 16) as u16).to_f32();
     }
 
+    assert!(gpu_out.iter().all(|v| v.is_finite()), "the attention produced a non-finite output");
     let gqa = n_head / n_kv;
     let mut max_err = 0.0f32;
     for seg in &segs {

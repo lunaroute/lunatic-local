@@ -566,6 +566,9 @@ fn nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path() 
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path"])
                 .env("LUNATIC_DEC_ATTN", if on { "1" } else { "0" })
+                // The length limit is fixed for the child, so an inherited lower limit cannot make
+                // the "on" child take the tile path and the comparison pass vacuously.
+                .env("LUNATIC_DEC_ATTN_MAX_TOKENS", "32768")
                 .env(CHILD, if on { "1" } else { "0" })
                 .env("LUNATIC_TEST_DEC_ATTN_OUT", out.path())
                 .status()?;
