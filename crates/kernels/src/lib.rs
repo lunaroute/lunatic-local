@@ -713,6 +713,32 @@ pub struct AttnPush {
 }
 
 /// Bindings: A, K cache, V cache, OUT, scores (+ optional dynamic pos_buf at slot 6 on Metal).
+/// Specialization 3 of the attention shader skips a row's accumulator rescale when its alpha is
+/// exactly 1, which changes no bit. On by default on the chips where it was measured in the
+/// engine with exact outputs: the M1 family (Apple family 7: a base M1 takes 5.8 percent off the
+/// first token of a 7,367-token prompt and 8.8 percent off a 663-token append through the
+/// server), the M2 Ultra (5.1 percent off a 16,384-token prefill, 7.3 percent off the first token
+/// of a 37,657-token prompt) and the M5 Ultra (36 percent off a 16,384-token prefill; through the
+/// server 36 percent off the first token of a 17,322-token prompt and 42 percent off a 43,313-token
+/// one). On the M5 Ultra the chip sustains about a ninth of this kernel's burst rate, and the
+/// rescale is the largest part of what it sustains: sixty back-to-back batches of eight dispatches
+/// take 342 ms without the skip and 180 ms with it, on the engine's own query, key and value
+/// buffers. On the M6 the same guard as a runtime branch cost 4 to 11 percent of a 512-token
+/// prefill, so that chip, and every chip not listed, keep the unguarded loop. A specialization
+/// constant, not a runtime flag: every build without it compiles the loop exactly as before.
+/// `LUNATIC_ATTN_RESCALE_SKIP=0` turns it off and `=1` requests it on any Metal device.
+fn attn_rescale_skip(gpu: &Gpu) -> &'static [(u32, u32)] {
+    if !cfg!(target_os = "macos") {
+        return &[];
+    }
+    let on = match std::env::var("LUNATIC_ATTN_RESCALE_SKIP").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => gpu.apple_family() == 7 || matches!(gpu.device_name().as_str(), "Apple M2 Ultra" | "Apple M5 Ultra"),
+    };
+    if on { &[(3, 1)] } else { &[] }
+}
+
 pub fn attn_pipe(
     gpu: &Gpu,
     a: &Buf,
@@ -722,7 +748,7 @@ pub fn attn_pipe(
     out: &Buf,
     scores: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], std::mem::size_of::<AttnPush>() as u32, 256, &[])
+    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores], std::mem::size_of::<AttnPush>() as u32, 256, attn_rescale_skip(gpu))
 }
 
 pub fn attn_pipe_pos(
@@ -735,7 +761,7 @@ pub fn attn_pipe_pos(
     scores: &Buf,
     pos_buf: &Buf,
 ) -> Result<Pipe> {
-    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores, pos_buf], std::mem::size_of::<AttnPush>() as u32, 256, &[])
+    gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores, pos_buf], std::mem::size_of::<AttnPush>() as u32, 256, attn_rescale_skip(gpu))
 }
 
 /// A generic-f32 GEMV bound to caller-owned input/output buffers: the decode

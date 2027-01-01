@@ -18,6 +18,9 @@ constexpr constant uint ATTEND_PLAIN_PREFILL = 5u; // packed Q, pos = full-width
 #define SPEC_0 256u
 #endif
 // Specialize the matrix tile at pipeline compilation; decode and DFlash keep the default.
+#ifndef SPEC_3
+#define SPEC_3 0u
+#endif
 constexpr constant uint FA_HD = SPEC_0;
 constexpr constant uint KV_WARPS = 8u;
 constexpr constant uint KV_STRIDE = (FA_HD == 128u) ? 64u : 128u;
@@ -235,10 +238,28 @@ kernel void main0(
 
             float a_r0 = sh_alpha[q0 + tr0];
             float a_r1 = sh_alpha[q0 + tr1];
+            // With specialization 3 a row's output is rescaled only when its alpha is not
+            // exactly 1: x * 1.0f is x for every x, so skipping it changes no bit, and the running
+            // maximum of a row rarely rises once a few key steps are in. The rescale is the
+            // largest part of what this kernel costs under sustained load on an M5 Ultra (sixty
+            // back-to-back batches of eight dispatches: 342 against 180 ms), where it takes 36 to
+            // 42 percent off a long prompt's first token through the server; a base M1 and an M2
+            // Ultra gain 5 to 9 percent. On an M6 the same guard as a runtime branch cost 4 to 11
+            // percent, so the specialization is requested only for the measured chips and every
+            // other build compiles this loop exactly as before.
             #pragma unroll
             for (uint d8 = 0u; d8 < tiles; ++d8) {
+                #if SPEC_3
+                if (a_r0 != 1.0f) {
+                    o_acc[d8].thread_elements()[0] *= a_r0;
+                }
+                if (a_r1 != 1.0f) {
+                    o_acc[d8].thread_elements()[1] *= a_r1;
+                }
+                #else
                 o_acc[d8].thread_elements()[0] *= a_r0;
                 o_acc[d8].thread_elements()[1] *= a_r1;
+                #endif
             }
 
             // 4. P @ V: each warp owns half of the head's output channels.
