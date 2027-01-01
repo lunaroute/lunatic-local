@@ -64,18 +64,20 @@ fn history_bank_budget(free_est: usize) -> usize {
     (free_est / 3).min(HISTORY_BANK_BUDGET_MAX)
 }
 
-/// The engine's bank budget: `LUNATIC_BANK_BUDGET_MB` sets it in MiB (for A/B runs), otherwise
-/// [history_bank_budget] of the free working set. A budget of 0 leaves every request working
-/// and saves nothing: `sync_bank_anchor` refuses a growth it cannot pay for.
+/// The engine's bank budget: `LUNATIC_BANK_BUDGET_MB` sets it in MiB (for A/B runs; a value that
+/// does not fit is ignored), otherwise [history_bank_budget] of the free working set. The budget
+/// is soft, as before: `sync_bank_anchor` checks a growth plus its anchors against it, so a bank
+/// grown in steps, or the pinned bank that `make_room` keeps, can end above it. A budget of 0
+/// leaves every request working and saves nothing.
 fn bank_budget(free_est: usize) -> usize {
     bank_budget_of(free_est, std::env::var("LUNATIC_BANK_BUDGET_MB").ok().as_deref())
 }
 
 fn bank_budget_of(free_est: usize, override_mb: Option<&str>) -> usize {
-    match override_mb.and_then(|v| v.parse::<usize>().ok()) {
-        Some(mb) => mb << 20,
-        None => history_bank_budget(free_est),
-    }
+    override_mb
+        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .unwrap_or_else(|| history_bank_budget(free_est))
 }
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
@@ -2490,6 +2492,11 @@ mod history_cache_tests {
         assert_eq!(cache.banks.len(), 1);
         assert_eq!(bank_budget_of(0, Some("0")), 0);
         assert_eq!(bank_budget_of((15 * 1024 + 200) * 1024 * 1024, Some("1024")), 1024 << 20);
+        // A value that does not fit, or is not a number, leaves the formula in charge.
+        assert_eq!(bank_budget_of(3 << 30, Some("18446744073709551616")), history_bank_budget(3 << 30));
+        assert_eq!(bank_budget_of(3 << 30, Some("huge")), history_bank_budget(3 << 30));
+        assert_eq!(bank_budget_of(3 << 30, Some("99999999999999999999")), history_bank_budget(3 << 30));
+        assert_eq!(bank_budget_of(3 << 30, Some("17592186044416")), history_bank_budget(3 << 30)); // 2^44 MiB overflows
     }
 
     #[test]
