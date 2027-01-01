@@ -52,7 +52,17 @@ answers): 3-question warm `959–1,290 → 822–974 ms`, 628-token 1-question `
 `gemm_kq_xmx` (t64, token-tile-major grid) with per-32-block Q8 activations (`VIT_OP_QUANT_Q8` after
 each RMSNorm and SwiGLU) for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` weights with `k % 256 == 0`
 (`LUNATIC_DECIDER_INT8=0` opts out; the HF `NVFP4` dir has no int8 XMX format and stays on `qwen4_mm`).
-The tile stays 64×64 for every batch size, so Q=1 vs Q=3 remains exact (`<= 1e-6`). Paired A–B–A–B
+The tile stays 64×64 for every batch size, so Q=1 vs Q=3 remains exact (`<= 1e-6`).
+**Watchdog-sized submissions (2027-01-01):** the Vulkan `mistral3` engine used to record the whole
+34-layer forward into one command buffer and submit it as a single job. On this `power_saving` iGPU
+the Xe job watchdog kills any submission over ~5 s with `The logical device has been lost`, so long
+contexts broke: a 1,628-token state (10,000 chars) returned HTTP 500 in 5.4 s, while 729 / 1,028 /
+1,329-token states were fine at 1.7 / 3.0 / 4.6 s (the same failure also hit `LUNATIC_DECIDER_INT8=0`
+and predates the int8 path). `NdWorkspace::submit` now records the forward with `record_chain` in
+32-dispatch chunks (`submit_chain`, one queue submit per chunk with a continuation barrier, 9→18
+chunks for 546 steps); 1,628-token and 2,228-token states now succeed at `6.5–6.7 s` and
+`11.3–11.7 s`, warm short requests are unchanged (`423–440 ms`), and the exact Q=1/Q=3 invariance test
+still passes. Paired A–B–A–B
 `/v1/systemone` medians (2 alternating server pairs, 4 requests per point): GGUF `Q4_K_M` tiny 127-tok
 `243 → 173 ms` (`1.40×`), short 3-question `877 → 681 ms` (`1.29×`), 628-token state (506 tok)
 `1,253 → 1,019 ms` (`1.23×`). W8A8 shifts probabilities ~1–2 points (`urgent 0.126 → 0.106`, `team

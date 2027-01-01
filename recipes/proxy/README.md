@@ -22,6 +22,19 @@ On high-memory CUDA hosts like NVIDIA DGX Spark (`GB10`, 128 GiB UMA), both HF d
 
 The proxy advertises `surfaces: ["decisions", "systemone"]` (and `vision: true` when a projector or HF `vision_config` is present) even before first load, rejects chat/generation calls pre-load with HTTP 400, and routes both `/v1/decisions` and `/v1/systemone` (including JSON-array batches `[req1, req2, ...]`).
 
+Tested on Arc B390 (Intel Xe3 Vulkan, 23.16 GiB heap) with one group per model in a shared
+`exclusive_pool` — `pplx-decider-flash-v1.3` IQ4_XS/Q8_0 GGUF, `Nemotron-3.5-Decision-8B` Q4_K_M GGUF
+and NVFP4 HF dir (`args: ["--quant", "native"]`), plus a chat model (`hy-mt3`, `ctx 4096`): `--check`
+accepts all entries as `decision`/`text`, `/v1/models` lists cold `surfaces`, `vision`, `locate: false`
+and `n_ctx_train` (262144 pplx, 131072 Nemotron), switching takes 0.1 s to stop the old child and
+1.0–2.9 s to load the next, warm `/v1/systemone` is ~190–205 ms (pplx Flash) / ~660–850 ms (Nemotron),
+pplx JSON-array batches and `TypeSafe-Danger-Zone-Images` vision (`"images": ["data:image/jpeg;base64,..."]`)
+pass through, and a live request drains before the switch. Set `default_model` when a harness should
+resolve an omitted selector and `/props` (otherwise omitted model is `400` for `/v1/systemone` with
+several decision models, and `/props` returns only `{"models_autoload":true}`). JSON-array batches on
+`/v1/systemone` are pplx-decider-only — Nemotron rejects the array body upstream with
+`{"detail":"request body must be a JSON object"}` (HTTP 400).
+
 ## KV cache across model switches
 
 Add `kv_cache_dir: kv-cache` (relative to the YAML file; created on demand) and `kv_cache: true` to the

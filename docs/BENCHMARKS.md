@@ -2135,6 +2135,13 @@ with paired A–B–A–B `/v1/systemone` medians: pplx flash `Q8_0` 3-question 
 `352 → 313 ms`, `IQ4_XS` `376 → 192 ms` / `553 → 311 ms` (tiny 1-question `151 → 73 ms`), Nemotron
 Decision 8B `Q4_K_M` 3-question `877 → 681 ms` / 506-tok `1,253 → 1,019 ms`; W8A8 shifts probabilities
 ≤2 points (same top answers; real 8B parity `cos 0.999999 mad 0.074`, Q=1 vs Q=3 invariance kept).
+The Vulkan `mistral3` engine's whole-forward single submission also exceeded the Xe ~5 s job watchdog
+on long contexts (1,628-token state: HTTP 500 `logical device was lost` at 5.4 s); it now records a
+`record_chain` of 32-dispatch chunks and serves 1,628 / 2,228-token states in 6.5 / 11.4 s with warm
+short requests unchanged (`~440 ms`). Proxy mode on Arc was verified with both decision families in an
+`exclusive_pool` (cold loads 1.0–2.9 s, stops 0.1 s, warm `/v1/systemone` 190–205 ms pplx / 660–850 ms
+Nemotron, pplx JSON-array batches, pplx vision via JSON base64, live-response drain on switch; Nemotron
+rejects array batches upstream with 400 — pplx-decider-only feature).
 All `pplx_decider`,
 `pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
 are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on

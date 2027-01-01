@@ -18,7 +18,7 @@ use kernels::tables_u32;
 use kernels::vision::{pipe_vit_op, VIT_OP_QUANT_Q8};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
-use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+use vk::{Buf, Gpu, Item, Pipe, RecordedChain};
 
 fn alloc_bytes(bufs: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
     let b = gpu.alloc(bytes.max(4))?;
@@ -229,7 +229,10 @@ struct NdWorkspace {
     pipes: Vec<Pipe>,
     steps: Vec<OpTemplate>,
     cached_key: Option<(u32, u32, u32, u32)>,
-    cached_cmd: Option<RecordedCmd>,
+    /// Chained (watchdog-sized) submissions rather than one giant command buffer: a single queue
+    /// submit longer than the Xe job watchdog (~5 s on the power_saving iGPU) resets the device
+    /// (a 1,628-token state takes ~6.4 s, a 2,228-token state ~11.4 s).
+    cached_cmd: Option<RecordedChain>,
 }
 
 impl NdWorkspace {
@@ -600,11 +603,11 @@ impl NdWorkspace {
                 .zip(pushes.iter())
                 .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
                 .collect();
-            self.cached_cmd = Some(gpu.record_items(&items)?);
+            self.cached_cmd = Some(gpu.record_chain(&items, 32)?);
             self.cached_key = Some(key);
         }
 
-        let _ = gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())?;
+        let _ = gpu.submit_chain(self.cached_cmd.as_ref().unwrap())?;
         Ok(())
     }
 }
