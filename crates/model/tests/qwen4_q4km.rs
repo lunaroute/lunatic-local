@@ -6810,10 +6810,11 @@ fn qwen4_exact_width_graphs_bit_parity_toy() -> Result<()> {
     let prefix: Vec<u32> = (0..32).map(|i| 100 + (i % 50)).collect();
     let all_tokens: Vec<u32> = vec![11, 22, 33, 44, 55, 66, 77];
     let mut exact = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, true)?;
-    let mut padded = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, false)?;
     for n in 5..=7usize {
+        let mut padded8 = all_tokens[..n].to_vec();
+        padded8.resize(8, all_tokens[0]);
         let de = run_prefix_and_verify_dump(&gpu, &mut exact, &prefix, &all_tokens[..n], n)?;
-        let dp = run_prefix_and_verify_dump(&gpu, &mut padded, &prefix, &all_tokens[..n], 8)?;
+        let dp = run_prefix_and_verify_dump(&gpu, &mut exact, &prefix, &padded8, 8)?;
         assert_layer_dump_bits_equal(
             &de,
             &dp,
@@ -6844,18 +6845,13 @@ fn qwen4_exact_width_graphs_bit_parity_real() -> Result<()> {
     let prefix: Vec<u32> = (0..48).map(|i| 100 + (i % 50)).collect();
     let all_tokens: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70];
     for n in 5..=7usize {
-        let de = {
-            let gpu = Gpu::new()?;
-            let sc = model::weight_image::open(&g, &gpu, 16_384, 256 * 16_384)?;
-            let mut eng = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, true)?;
-            run_prefix_and_verify_dump(&gpu, &mut eng, &prefix, &all_tokens[..n], n)?
-        };
-        let dp = {
-            let gpu = Gpu::new()?;
-            let sc = model::weight_image::open(&g, &gpu, 16_384, 256 * 16_384)?;
-            let mut eng = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, false)?;
-            run_prefix_and_verify_dump(&gpu, &mut eng, &prefix, &all_tokens[..n], 8)?
-        };
+        let mut padded8 = all_tokens[..n].to_vec();
+        padded8.resize(8, all_tokens[0]);
+        let gpu = Gpu::new()?;
+        let sc = model::weight_image::open(&g, &gpu, 16_384, 256 * 16_384)?;
+        let mut eng = load_exact_width_dump_engine(&gpu, &g, &cfg, &sc, true)?;
+        let de = run_prefix_and_verify_dump(&gpu, &mut eng, &prefix, &all_tokens[..n], n)?;
+        let dp = run_prefix_and_verify_dump(&gpu, &mut eng, &prefix, &padded8, 8)?;
         assert_layer_dump_bits_equal(
             &de,
             &dp,

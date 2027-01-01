@@ -870,7 +870,7 @@ impl DenseW {
                     && !qctx.exact
                     && self.rows >= if gpu.has_nax() { 8192 } else { 1024 }
                     && self.k >= 1024
-                    && (4..=8).contains(&m);
+                    && (5..=8).contains(&m);
                 if use_mma {
                     let p = pipe_q8_m_mma(gpu, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                     let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
@@ -3627,6 +3627,14 @@ impl Qwen4Gpu {
         }
 
         // ---- Helper: append one block (GDN or QSA + MoE + ShExp + optional DFlash2 tap capture) ----
+        // M4's non-NAX verify tiles support arbitrary N, so 5..7-row rounds need not pay for a
+        // padded M=8 graph. Opt-in until measured; M5+ NAX already has its own width-tiled path.
+        let exact_width_graphs = cfg!(target_os = "macos")
+            && gpu.apple_family() == 9
+            && !qctx.exact
+            && m_cap >= 8
+            && !is_moe_streaming
+            && std::env::var("LUNATIC_QWEN4_EXACT_WIDTH").ok().as_deref() == Some("1");
         // Set while recording the opt-in exact-width (5..=7 row) graphs so width-sensitive ops can use the
         // padded M=8 kernel specialization wherever its float codegen differs from BATCH_M=5..7.
         let exact_width_build = std::cell::Cell::new(false);
@@ -4115,8 +4123,9 @@ impl Qwen4Gpu {
                     // Col-GEMV verify tiles (`qwen4_moe_mm` BN=8) are bit-identical per token only when every
                     // expert tile has at most `MAX_COL = 2` tokens: larger tiles take the SIMD-group matrix path
                     // whose rounding depends on the tile's token count (padding rows move tokens across that
-                    // threshold). Split sort tiles to 2 so the kernel path is independent of batch padding.
-                    let sort_bn = if bn == 8 && !nax_moe { 2 } else { bn };
+                    // threshold). Split sort tiles to 2 only when opt-in exact-width graphs are active so the
+                    // default M=8 verify path keeps full BN=8 tiles.
+                    let sort_bn = if exact_width_graphs && bn == 8 && !nax_moe { 2 } else { bn };
                     steps.push(q4_step(
                         p_msort,
                         q4_op_push(PF_OP_MOE_SORT_TILES, total_slots, n_exp as u32, sort_bn, 0, ind_arg, 0.0, 0.0),
@@ -4689,7 +4698,7 @@ impl Qwen4Gpu {
             None
         };
         let cmd_batch = if let Some(ref sb) = steps_batch {
-            Some(if dump {
+            Some(if dump && matches!(m_cap, 2 | 5..=8) {
                 record_dump(m_cap as u32, &mut pipes)?
             } else {
                 record_steps(sb, &pipes)?
@@ -4734,14 +4743,6 @@ impl Qwen4Gpu {
         } else {
             None
         };
-        // M4's non-NAX verify tiles support arbitrary N, so 5..7-row rounds need not pay for a
-        // padded M=8 graph. Opt-in until measured; M5+ NAX already has its own width-tiled path.
-        let exact_width_graphs = cfg!(target_os = "macos")
-            && gpu.apple_family() == 9
-            && !qctx.exact
-            && m_cap >= 8
-            && !is_moe_streaming
-            && std::env::var("LUNATIC_QWEN4_EXACT_WIDTH").ok().as_deref() == Some("1");
         let mut cmd_verify_exact: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
         let mut cmd_verify_exact_short: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
         if exact_width_graphs {
