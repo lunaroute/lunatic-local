@@ -756,6 +756,11 @@ fn resolve_pplx_decider_tokens_and_readout(
     tok: &Tokenizer,
 ) -> Result<(u32, u32, Vec<String>, Vec<f32>)> {
     let single_tok = |s: &str| -> Result<u32> {
+        // HF marks the `<|fim_*|>` markers `"special": false` (so `encode` BPE-splits them);
+        // `special_id` falls back to the exact vocabulary entry.
+        if let Some(id) = tok.special_id(s) {
+            return Ok(id);
+        }
         let ids = tok.encode(s)?;
         if ids.len() != 1 {
             bail!("pplx-decider-v4 special token {s:?} tokenized to {} tokens (expected 1)", ids.len());
