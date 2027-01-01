@@ -1986,6 +1986,11 @@ pub fn pipe_q4_mm_acc_grid(
     }
     if cfg!(target_os = "macos") {
         let (wg, sg_m) = match (bm, bn) {
+            // On the base M1, use eight simdgroups for the Q4_1 encoder tile.
+            // Each simdgroup owns half as many output columns; the K loop,
+            // packed weights, and threadgroup-memory tile are unchanged.
+            (64, 64) if fmt == Q4_MM_Q4_1 && x_f16 && out_mode == 1 && !f16_acc
+                && gpu.apple_family() == 7 && gpu.device_name() == "Apple M1" => (256u32, 2u32),
             (128, 256) | (64, 256) => (1024u32, 4u32),
             (128, 128) => (512u32, 4u32),
             (64, 128) => (256u32, 2u32),
