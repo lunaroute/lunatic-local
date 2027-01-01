@@ -33,8 +33,10 @@ fn open_or_build(g: &gguf::Gguf, align: u64) -> Result<sidecar::Sidecar> {
 /// tensor (including token embeddings and the output head) so file-sidecar import windows and the
 /// in-memory sidecar image are both covered; shrinking this reserve requires a measured import
 /// base rather than the GGUF tensor sum.
+#[cfg(feature = "vulkan")]
 const DECISION_FIT_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
 /// Keep estimated (base + workspace) below this percentage of the device working set.
+#[cfg(feature = "vulkan")]
 const DECISION_FIT_MARGIN_PCT: u64 = 95;
 
 /// Measured working set of the device that would run the Decision engine, plus whether that
@@ -43,6 +45,7 @@ const DECISION_FIT_MARGIN_PCT: u64 = 95;
 /// The CLI default fit uses GGUF/HF weight bytes plus a fixed import/alignment reserve; the hot
 /// pre-allocation guard in `NemotronDecisionGpu` instead uses the measured `gpu.allocated` base
 /// (which includes imported `.qsc` ranges) plus the exact workspace estimate.
+#[cfg(feature = "vulkan")]
 fn decision_device_working_set() -> Option<(u64, bool)> {
     #[cfg(feature = "cuda")]
     if let Ok(dev) = cuda::runtime::Device::get(0) {
@@ -65,6 +68,7 @@ fn decision_device_working_set() -> Option<(u64, bool)> {
 /// monotone binary search could under-select on a tight heap; the 2048 fallback is only an
 /// advertised cap when nothing fits (every later workspace growth is still runtime-guarded and
 /// rejected with a client error before allocation), matching the historical default.
+#[cfg(feature = "vulkan")]
 fn choose_decision_ctx(model_max: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
     if fits(model_max) {
         return model_max;
@@ -85,6 +89,13 @@ fn choose_decision_ctx(model_max: usize, mut fits: impl FnMut(usize) -> bool) ->
 /// for every non-decision path so the historical 2048/32768 defaults stay untouched. The chosen
 /// context is the largest 64-token-multiple that fits the measured working set using the exact
 /// `NdWorkspace` buffer bound for that context; if nothing fits, fall back to the old default.
+#[cfg(not(feature = "vulkan"))]
+fn decision_default_ctx(_model: &Path, _bf16: bool) -> Result<Option<u64>> {
+    // CUDA has its own workspace layout; do not depend on the Vulkan estimator.
+    Ok(None)
+}
+
+#[cfg(feature = "vulkan")]
 fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
     let (model_max, weights_bytes, n_embd, q_dim, kv_dim, n_ff) = if model.is_dir() {
         if !model::nemotron_decision_hf::is_nemotron_decision_hf_dir(model) {
@@ -2231,7 +2242,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vulkan"))]
 mod decision_ctx_tests {
     use super::choose_decision_ctx;
 

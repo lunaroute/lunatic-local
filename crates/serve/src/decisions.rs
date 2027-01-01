@@ -2603,10 +2603,13 @@ pub fn evaluate_decisions(
             let (all_logits, n_toks, temp_choice, temp_score, temp_noul) = eng
                 .eval_nemotron_decision_batch(&state_ids, &suffix_refs)
                 .map_err(|e| {
-                    let status = if e
+                    #[cfg(feature = "vulkan")]
+                    let workspace_fit_error = e
                         .downcast_ref::<model::nemotron_decision_gpu::WorkspaceFitError>()
-                        .is_some()
-                    {
+                        .is_some();
+                    #[cfg(not(feature = "vulkan"))]
+                    let workspace_fit_error = false;
+                    let status = if workspace_fit_error {
                         StatusCode::BAD_REQUEST
                     } else {
                         StatusCode::INTERNAL_SERVER_ERROR
