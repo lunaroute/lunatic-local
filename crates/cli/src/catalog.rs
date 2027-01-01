@@ -381,6 +381,15 @@ const METAL_AND_VULKAN_HW: &[&str] = &[
     "intel-arc",
 ];
 
+/// `pplx-decider-v4` targets: Metal / Vulkan plus the native CUDA engine on DGX Spark (`GB10`).
+const PPLX_DECIDER_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+    "nvidia-dgx-spark",
+];
+
 // Qwen3.8-Flash-Next uses 512 experts / top-10 / n_ff 640, which `Qwen4Gpu` rejects on Linux
 // Vulkan (256 experts / top-8 / FFN multiple of 256). Apple Metal and CUDA load it, so AMD is
 // excluded until the Vulkan MoE kernels are widened.
@@ -1421,7 +1430,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 28.5,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: PPLX_DECIDER_HW,
                 notes: "closest to BF16 reference (~28.5 GiB via GGUF or HF --quant q8_0)",
             },
             QuantEntry {
@@ -1429,7 +1438,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 16.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: PPLX_DECIDER_HW,
                 notes: "fits 24–36 GiB Macs/APUs via GGUF or HF --quant q4_1",
             },
             QuantEntry {
@@ -1437,7 +1446,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 49.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: PPLX_DECIDER_HW,
                 notes: "lossless reference weights from HF directory (64+ GiB RAM)",
             },
         ],
@@ -1461,7 +1470,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 5.2,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: PPLX_DECIDER_HW,
                 notes: "recommended fast decision model (~5.2 GiB via GGUF or HF --quant q8_0)",
             },
             QuantEntry {
@@ -1469,7 +1478,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 2.9,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: PPLX_DECIDER_HW,
                 notes: "compact 4-bit (~2.9 GiB via GGUF or HF --quant q4_1)",
             },
             QuantEntry {
@@ -1477,7 +1486,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 9.7,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: PPLX_DECIDER_HW,
                 notes: "lossless reference weights from HF directory (16+ GiB RAM)",
             },
         ],
@@ -2604,13 +2613,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_pplx_decider_v13_and_flash_on_metal_and_vulkan() {
+    fn catalog_lists_pplx_decider_v13_and_flash_on_metal_vulkan_and_dgx_spark() {
         for id in ["pplx-decider-v1.3", "pplx-decider-flash-v1.3"] {
             let m = MODELS.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(m.arch, "pplx-decider-v4");
             assert_eq!(m.kv_bytes_per_tok, 0.0);
             assert!(m.supports_vision);
-            for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"] {
+            for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-dgx-spark"] {
                 assert!(
                     m.quants.iter().any(|q| q.hardware_ids.contains(&hw)),
                     "{id} missing quant for {hw}"
