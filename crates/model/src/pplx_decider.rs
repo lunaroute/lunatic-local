@@ -908,7 +908,8 @@ impl PplxDeciderCpu {
 }
 
 // --------------------------------------------------------------------------------------------
-// Synthetic tiny `pplx-decider-v4` checkpoint writer shared by the Metal/Vulkan and CUDA parity tests.
+// Synthetic tiny `pplx-decider-v4` checkpoint writer (and its byte/KV helpers) shared by the
+// Metal/Vulkan and CUDA parity tests.
 // --------------------------------------------------------------------------------------------
 
 fn put_u32(v: &mut Vec<u8>, x: u32) {
@@ -921,27 +922,27 @@ fn put_str(v: &mut Vec<u8>, s: &str) {
     put_u64(v, s.len() as u64);
     v.extend_from_slice(s.as_bytes());
 }
-fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
+pub fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
     put_str(v, k);
     put_u32(v, 8);
     put_str(v, val);
 }
-fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
+pub fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
     put_str(v, k);
     put_u32(v, 4);
     put_u32(v, val);
 }
-fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
+pub fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
     put_str(v, k);
     put_u32(v, 6);
     v.extend_from_slice(&val.to_le_bytes());
 }
-fn put_kv_bool(v: &mut Vec<u8>, k: &str, val: bool) {
+pub fn put_kv_bool(v: &mut Vec<u8>, k: &str, val: bool) {
     put_str(v, k);
     put_u32(v, 7);
     v.push(u8::from(val));
 }
-fn put_kv_i32_arr(v: &mut Vec<u8>, k: &str, vals: &[i32]) {
+pub fn put_kv_i32_arr(v: &mut Vec<u8>, k: &str, vals: &[i32]) {
     put_str(v, k);
     put_u32(v, 9); // GGUF_TYPE_ARRAY
     put_u32(v, 5); // GGUF_TYPE_INT32
@@ -951,14 +952,14 @@ fn put_kv_i32_arr(v: &mut Vec<u8>, k: &str, vals: &[i32]) {
     }
 }
 
-fn ggml_type_id(c: Canonical) -> u32 {
+pub fn ggml_type_id(c: Canonical) -> u32 {
     let want = c.ggml();
     (0..=50u32)
         .find(|&id| gguf::GgufType::from_u32(id) == Some(want))
         .expect("ggml type id")
 }
 
-fn synth_bf16_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
+pub fn synth_bf16_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
     let mut out = Vec::with_capacity(n_elems * 2);
     for _ in 0..n_elems {
@@ -971,11 +972,11 @@ fn synth_bf16_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
     out
 }
 
-fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     bytemuck::cast_slice(vals).to_vec()
 }
 
-fn gen_f32_vec(n: usize, seed: u64, base: f32, amp: f32) -> Vec<f32> {
+pub fn gen_f32_vec(n: usize, seed: u64, base: f32, amp: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0xD1B5_4A32_D192_ED03) | 1;
     (0..n)
         .map(|_| {
@@ -988,14 +989,14 @@ fn gen_f32_vec(n: usize, seed: u64, base: f32, amp: f32) -> Vec<f32> {
         .collect()
 }
 
-struct TensorDef {
+pub struct TensorDef {
     name: String,
     dims: Vec<u64>,
     ty: u32,
     bytes: Vec<u8>,
 }
 
-fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
+pub fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
     let mut buf = Vec::new();
     buf.extend_from_slice(b"GGUF");
     put_u32(&mut buf, 3);
