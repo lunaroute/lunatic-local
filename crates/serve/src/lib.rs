@@ -1222,6 +1222,7 @@ fn resolve_locate_slot(model_path: &Path) -> Result<Option<LocateSlot>> {
 struct PplxEval<'a> {
     e: usize,
     max_ctx: usize,
+    default_pack_cap: usize,
     temperature: f32,
     eval: &'a mut dyn FnMut(&[f32], &model::pplx_decider::PackedPplxBatch) -> Result<Vec<Vec<f32>>>,
 }
@@ -1235,12 +1236,11 @@ fn pplx_run_multi_units(
     units: &[(usize, &[[u32; 3]])],
 ) -> Result<(Vec<Vec<f32>>, usize, f32)> {
     let e = run.e;
-    let default_cap = if e >= 4096 { 1024usize } else { 2048usize };
     let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(default_cap)
+        .unwrap_or(run.default_pack_cap)
         .min(run.max_ctx);
     let mut all_logits = Vec::with_capacity(units.len());
     let mut total_toks = 0usize;
@@ -1322,12 +1322,11 @@ fn pplx_run_decision_batch(
     let e = run.e;
     let mode = model::pplx_decider::PplxDeciderMode::from_env();
     if mode == model::pplx_decider::PplxDeciderMode::Separate && suf_lens.len() > 1 {
-        let default_cap = if e >= 4096 { 512usize } else { 1024usize };
         let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(default_cap)
+            .unwrap_or(run.default_pack_cap)
             .min(run.max_ctx);
         let mut all_logits = Vec::with_capacity(suf_lens.len());
         let mut total_toks = 0usize;
@@ -4933,6 +4932,71 @@ impl Engine {
         bail!("embed_pplx_tokens called on non-PplxDecider engine")
     }
 
+    /// True when this `pplx-decider-v4` engine can look up token IDs directly on the GPU
+    /// (avoiding host CPU dequantization and `O(N * E)` host-to-device copies on text batches).
+    pub fn supports_pplx_gpu_embed(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::PplxDecider { engine, .. }, .. } = &self.backend {
+            return engine.has_gpu_embed();
+        }
+        false
+    }
+
+    /// Text-only variant of [`Self::eval_pplx_decision_multi_units`] that packs raw token IDs
+    /// instead of host-dequantized F32 embeddings.
+    #[allow(unused_variables)]
+    pub fn eval_pplx_decision_multi_units_ids(
+        &mut self,
+        all_ids: &[u32],
+        units: &[(usize, &[[u32; 3]])],
+    ) -> Result<(Vec<Vec<f32>>, usize, f32)> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda {
+            graph: CudaGraph::PplxDecider { engine, readout_weights_f32, .. },
+            ..
+        } = &mut self.backend
+        {
+            let e = engine.cfg.qwen35.n_embd as usize;
+            let default_cap = if e >= 4096 { 4096usize } else { 8192usize };
+            let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default_cap)
+                .min(engine.max_ctx);
+            let mut all_logits = Vec::with_capacity(units.len());
+            let mut total_toks = 0usize;
+            let mut ui = 0usize;
+            while ui < units.len() {
+                let first_len = units[ui].1.len();
+                anyhow::ensure!(
+                    first_len <= engine.max_ctx,
+                    "pplx-decider sequence length {first_len} exceeds --ctx {}",
+                    engine.max_ctx
+                );
+                let mut end_u = ui + 1;
+                let mut sub_toks = first_len;
+                while end_u < units.len() {
+                    let next_len = units[end_u].1.len();
+                    if sub_toks + next_len <= pack_cap && (end_u - ui) < 256 {
+                        sub_toks += next_len;
+                        end_u += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let batch = model::pplx_decider::pack_pplx_multi_units(&units[ui..end_u]);
+                let packed_ids: Vec<u32> = batch.token_indices.iter().map(|&idx| all_ids[idx]).collect();
+                let sub_out = engine.eval_readouts_ids(&packed_ids, &batch, readout_weights_f32)?;
+                all_logits.extend(sub_out);
+                total_toks += batch.n_tokens();
+                ui = end_u;
+            }
+            return Ok((all_logits, total_toks, engine.cfg.temperature));
+        }
+        bail!("eval_pplx_decision_multi_units_ids called on engine without GPU embed lookup")
+    }
+
     /// Evaluate multiple completely independent `(ctx + question)` units from one or more HTTP
     /// requests in bounded packed GPU passes (`pack_cap` tokens per pass, zero cross-unit leakage).
     #[allow(unused_variables)]
@@ -4948,9 +5012,11 @@ impl Engine {
             ..
         } = &mut self.backend
         {
+            let e = engine.cfg.qwen35.n_embd as usize;
             let mut run = PplxEval {
-                e: engine.cfg.qwen35.n_embd as usize,
+                e,
                 max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 1024 } else { 2048 },
                 temperature: engine.cfg.temperature,
                 eval: &mut |packed, batch| engine.eval_readouts(gpu, packed, batch, readout_weights_f32),
             };
@@ -4962,9 +5028,11 @@ impl Engine {
             ..
         } = &mut self.backend
         {
+            let e = engine.cfg.qwen35.n_embd as usize;
             let mut run = PplxEval {
-                e: engine.cfg.qwen35.n_embd as usize,
+                e,
                 max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 4096 } else { 8192 },
                 temperature: engine.cfg.temperature,
                 eval: &mut |packed, batch| engine.eval_readouts(packed, batch, readout_weights_f32),
             };
@@ -5027,6 +5095,7 @@ impl Engine {
             let mut run = PplxEval {
                 e,
                 max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 512 } else { 1024 },
                 temperature: engine.cfg.temperature,
                 eval: &mut |packed, batch| engine.eval_readouts(gpu, packed, batch, readout_weights_f32),
             };
@@ -5039,11 +5108,82 @@ impl Engine {
         } = &mut self.backend
         {
             let e = engine.cfg.qwen35.n_embd as usize;
+            let all_text = engine.has_gpu_embed()
+                && ctx_segs.iter().all(|s| matches!(s, model::vision::InputSegment::Text(_)));
+            if all_text {
+                let mut src_ids: Vec<u32> = Vec::new();
+                for seg in ctx_segs {
+                    if let model::vision::InputSegment::Text(ids) = seg {
+                        src_ids.extend_from_slice(ids);
+                    }
+                }
+                let ctx_len = src_ids.len();
+                let suf_lens: Vec<usize> = suffixes.iter().map(|s| s.len()).collect();
+                for s in suffixes {
+                    src_ids.extend_from_slice(s);
+                }
+                let mode = model::pplx_decider::PplxDeciderMode::from_env();
+                if mode == model::pplx_decider::PplxDeciderMode::Separate && suf_lens.len() > 1 {
+                    let default_cap = if e >= 4096 { 4096usize } else { 8192usize };
+                    let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&v| v > 0)
+                        .unwrap_or(default_cap)
+                        .min(engine.max_ctx);
+                    let mut all_logits = Vec::with_capacity(suf_lens.len());
+                    let mut total_toks = 0usize;
+                    let mut qi = 0usize;
+                    let mut suf_offsets: Vec<usize> = Vec::with_capacity(suf_lens.len());
+                    let mut cur_off = ctx_len;
+                    for &slen in &suf_lens {
+                        suf_offsets.push(cur_off);
+                        cur_off += slen;
+                    }
+                    while qi < suf_lens.len() {
+                        let first_len = ctx_len + suf_lens[qi];
+                        anyhow::ensure!(
+                            first_len <= engine.max_ctx,
+                            "pplx-decider sequence length {first_len} exceeds --ctx {}",
+                            engine.max_ctx
+                        );
+                        let mut end_q = qi + 1;
+                        let mut sub_toks = first_len;
+                        while end_q < suf_lens.len() {
+                            let next_len = ctx_len + suf_lens[end_q];
+                            if sub_toks + next_len <= pack_cap && (end_q - qi) < 256 {
+                                sub_toks += next_len;
+                                end_q += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let sub_lens = &suf_lens[qi..end_q];
+                        let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, sub_lens);
+                        let mut packed_ids = Vec::with_capacity(batch.n_tokens());
+                        for (local_q, &slen) in sub_lens.iter().enumerate() {
+                            let off = suf_offsets[qi + local_q];
+                            packed_ids.extend_from_slice(&src_ids[..ctx_len]);
+                            packed_ids.extend_from_slice(&src_ids[off..off + slen]);
+                        }
+                        let sub_out = engine.eval_readouts_ids(&packed_ids, &batch, readout_weights_f32)?;
+                        all_logits.extend(sub_out);
+                        total_toks += batch.n_tokens();
+                        qi = end_q;
+                    }
+                    return Ok((all_logits, total_toks, engine.cfg.temperature));
+                }
+                let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &suf_lens);
+                let packed_ids: Vec<u32> = batch.token_indices.iter().map(|&idx| src_ids[idx]).collect();
+                let logits = engine.eval_readouts_ids(&packed_ids, &batch, readout_weights_f32)?;
+                return Ok((logits, batch.n_tokens(), engine.cfg.temperature));
+            }
             let (src_embeds, ctx_len) = pplx_collect_batch_embeds(&|ids| engine.embed_tokens(ids), ctx_segs, suffixes, e)?;
             let suf_lens: Vec<usize> = suffixes.iter().map(|s| s.len()).collect();
             let mut run = PplxEval {
                 e,
                 max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 4096 } else { 8192 },
                 temperature: engine.cfg.temperature,
                 eval: &mut |packed, batch| engine.eval_readouts(packed, batch, readout_weights_f32),
             };

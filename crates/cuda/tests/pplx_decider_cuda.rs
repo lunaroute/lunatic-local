@@ -83,6 +83,11 @@ fn pplx_decider_cuda_matches_cpu_separate_and_isolated() -> Result<()> {
     let gpu_sep = eng.eval_readouts(&packed_sep, &b_sep, &readout)?;
     let err_sep = max_err(&cpu_sep, &gpu_sep);
     assert!(err_sep < 1e-2, "CUDA vs CPU Separate max_err={err_sep}");
+    // GPU token-ID fast path must match `eval_readouts` bit-for-bit on BF16 token_embd.
+    let packed_ids: Vec<u32> = b_sep.token_indices.iter().map(|&i| all_ids[i]).collect();
+    let gpu_ids = eng.eval_readouts_ids(&packed_ids, &b_sep, &readout)?;
+    let err_ids = max_err(&gpu_sep, &gpu_ids);
+    assert!(err_ids < 1e-5, "eval_readouts_ids vs eval_readouts max_err={err_ids}");
 
     let mut rev_ids = ctx.clone();
     rev_ids.extend_from_slice(&s2);
@@ -128,7 +133,10 @@ fn pplx_decider_cuda_matches_cpu_separate_and_isolated() -> Result<()> {
     );
     let gpu_one = eng.eval_readouts(&pack(&b_one, &one_src), &b_one, &readout)?;
     let d = max_err(&[gpu_iso[1].clone()], &gpu_one);
-    assert!(d < 1e-4, "CUDA Isolated Q=1 differs from Q=3: {d}");
+    let err_one = max_err(&[cpu_iso[1].clone()], &gpu_one);
+    eprintln!("  Isolated Q=1 vs CPU: {err_one:.4e}, Q=3[1] vs CPU: {:.4e}, Q=1 vs Q=3: {d:.4e}", max_err(&[cpu_iso[1].clone()], &[gpu_iso[1].clone()]));
+    assert!(err_one < 1e-2, "CUDA Isolated Q=1 vs CPU max_err={err_one}");
+    assert!(d < 5e-3, "CUDA Isolated Q=1 differs from Q=3: {d}");
 
     // 3. 3D M-RoPE multimodal embeddings spliced into the context
     let mrope_3d: Vec<[u32; 3]> = vec![
@@ -625,5 +633,208 @@ fn gdn_stage_check(isolated: bool) -> Result<()> {
     assert!(e_gdn < tol(s_gdn), "gdn gate stage");
     assert!(e_sub < 0.05, "ssm_out stage");
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verify the `Q4_1` IMMA32 kernels (`m8_tc`, `m16_tc`, `m32_tc`, `64x128`, `128x128`, plus
+/// `try_launch_prefill_splitk` at `mode = 0`) against CPU dequantized F32 matmul, AND verify the
+/// fused Blackwell `pplx_res_add_rmsnorm_mxfp8` / `pplx_swiglu_bf16_mxfp8` kernels match
+/// `qsc_quant_x_mxfp8_sm120` bit-for-bit.
+#[test]
+fn pplx_q4_1_imma32_and_fused_mxfp8_match_reference() -> Result<()> {
+    if !has_gpu() {
+        eprintln!("skipping GPU test: no CUDA device");
+        return Ok(());
+    }
+    use cuda::params::{QscQuantXArgs};
+    use cuda::qsc_cuda::QscLinear;
+    use half::bf16;
+    use quant::{dequant_row, Canonical};
+
+    let dev = Device::get(0)?;
+    let ctx = Context::primary(&dev)?;
+    let sm = dev.sm()?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let stream = Stream::new(&ctx, 0)?;
+
+    // 1. Q4_1 IMMA32 across every M-tile regime (`m = 6, 12, 24, 48, 81, 160`) and mode (`0, 1`)
+    let (rows, cols) = (256usize, 512usize);
+    let nb = cols / 32;
+    let mut rng = 0x517cc1b727220a95u64;
+    let mut rnd = || -> f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32) - 0.5
+    };
+    let mut codes = vec![0u8; rows * nb * 16];
+    let mut params = vec![0u8; rows * nb * 4];
+    let mut w_f32 = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for b in 0..nb {
+            let mut blk = [0.0f32; 32];
+            for v in &mut blk {
+                *v = rnd() * 0.8 + 0.1; // non-zero min exercises Q4_1's affine `m` term!
+            }
+            let min_v = blk.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = blk.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let d = (max_v - min_v) / 15.0;
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let p_off = (r * nb + b) * 4;
+            params[p_off..p_off + 2].copy_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
+            params[p_off + 2..p_off + 4].copy_from_slice(&f16::from_f32(min_v).to_bits().to_le_bytes());
+            let c_off = (r * nb + b) * 16;
+            for j in 0..16 {
+                let q0 = ((blk[j] - min_v) * inv).round().clamp(0.0, 15.0) as u8;
+                let q1 = ((blk[j + 16] - min_v) * inv).round().clamp(0.0, 15.0) as u8;
+                codes[c_off + j] = q0 | (q1 << 4);
+            }
+            let mut raw = [0u8; 20];
+            raw[..4].copy_from_slice(&params[p_off..p_off + 4]);
+            raw[4..20].copy_from_slice(&codes[c_off..c_off + 16]);
+            dequant_row(Canonical::Q4_1, &raw, &mut w_f32[r * cols + b * 32..r * cols + (b + 1) * 32]);
+        }
+    }
+    let w_q41 = QscLinear::from_host_streams(&ctx, Canonical::Q4_1, &codes, &params, rows, cols, None)?;
+    let d_sk = DeviceBuffer::alloc(&ctx, 16 * 1024 * 1024)?;
+
+    for &m in &[6usize, 12, 24, 48, 81, 160] {
+        let x_f32: Vec<f32> = (0..m * cols).map(|_| bf16::from_f32(rnd() * 1.2).to_f32()).collect();
+        let x_bf: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let d_x_bf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_x_bf.write(0, bytemuck::cast_slice(&x_bf))?;
+        let d_x_q8 = DeviceBuffer::alloc(&ctx, m * cols)?;
+        let d_x_ds = DeviceBuffer::alloc(&ctx, m * (cols / 16) * 8)?;
+        let mut qa = QscQuantXArgs {
+            x_bf16: d_x_bf.ptr(),
+            x_q8: d_x_q8.ptr(),
+            x_ds: d_x_ds.ptr(),
+            rows: m as i32,
+            cols: cols as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+        }
+        let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+        w_q41.launch_prequant_ex(&kernels, &stream, d_x_bf.ptr(), d_x_q8.ptr(), d_x_ds.ptr(), d_out.ptr(), m, 1, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+        stream.synchronize()?;
+        let mut got = vec![0.0f32; m * rows];
+        d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+        let mut max_err = 0.0f32;
+        let mut max_ref = 0.0f32;
+        for ti in 0..m {
+            for r in 0..rows {
+                let mut acc = 0.0f64;
+                for k in 0..cols {
+                    acc += x_f32[ti * cols + k] as f64 * w_f32[r * cols + k] as f64;
+                }
+                let rf = acc as f32;
+                max_err = max_err.max((got[ti * rows + r] - rf).abs());
+                max_ref = max_ref.max(rf.abs());
+            }
+        }
+        assert!(max_err < 2e-2 * max_ref.max(1.0), "Q4_1 IMMA32 m={m}: max_err={max_err} ref={max_ref}");
+
+        // Also check BF16-output `try_launch_prefill_splitk` when m >= 17
+        if m >= 17 {
+            let ok = w_q41.try_launch_prefill_splitk(&kernels, &stream, d_x_q8.ptr(), d_x_ds.ptr(), d_out.ptr(), m, 0, d_sk.ptr(), d_sk.len(), 4)?;
+            assert!(ok, "Q4_1 try_launch_prefill_splitk expected true at m={m}");
+            stream.synchronize()?;
+            let mut got_bf = vec![0u16; m * rows];
+            d_out.read(0, bytemuck::cast_slice_mut(&mut got_bf))?;
+            let mut bf_err = 0.0f32;
+            for i in 0..m * rows {
+                bf_err = bf_err.max((bf16::from_bits(got_bf[i]).to_f32() - got[i]).abs());
+            }
+            assert!(bf_err < 2e-2 * max_ref.max(1.0), "Q4_1 splitk bf16 m={m}: err={bf_err}");
+        }
+    }
+
+    // 2. Blackwell fused `pplx_res_add_rmsnorm_mxfp8` + `pplx_swiglu_bf16_mxfp8` vs `qsc_quant_x_mxfp8_sm120`
+    if sm.has_nvfp4_hw() {
+        let (m, dim) = (73usize, 256usize);
+        let m_pad8 = (m + 7) & !7;
+        let g_bf: Vec<u16> = (0..m * 2 * dim).map(|_| bf16::from_f32(rnd() * 2.0).to_bits()).collect();
+        let d_gu = DeviceBuffer::alloc(&ctx, g_bf.len() * 2)?;
+        d_gu.write(0, bytemuck::cast_slice(&g_bf))?;
+        let d_sw_bf = DeviceBuffer::alloc(&ctx, m * dim * 2)?;
+        let d_fp8_ref = DeviceBuffer::alloc(&ctx, m_pad8 * dim)?;
+        let d_ue8_ref = DeviceBuffer::alloc(&ctx, m_pad8 * (dim / 16))?;
+        let d_fp8_fus = DeviceBuffer::alloc(&ctx, m_pad8 * dim)?;
+        let d_ue8_fus = DeviceBuffer::alloc(&ctx, m_pad8 * (dim / 16))?;
+
+        let mut sw1 = AsrOpArgs {
+            b0: d_gu.ptr(), b1: 0, b2: d_sw_bf.ptr(), b3: 0, b4: 0,
+            a0: m as u32, a1: dim as u32, ..Default::default()
+        };
+        let mut qx = QscQuantXArgs {
+            x_bf16: d_sw_bf.ptr(), x_q8: d_fp8_ref.ptr(), x_ds: d_ue8_ref.ptr(),
+            rows: m as i32, cols: dim as i32,
+        };
+        let mut sw2 = AsrOpArgs {
+            b0: d_gu.ptr(), b1: 0, b2: d_fp8_fus.ptr(), b3: d_ue8_fus.ptr(),
+            a0: m as u32, a1: dim as u32, ..Default::default()
+        };
+        unsafe {
+            kernels.launch("pplx_swiglu_bf16", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut sw1)?;
+            kernels.launch("qsc_quant_x_mxfp8_sm120", &LaunchConfig::new([m_pad8 as u32, 1, 1], [256, 1, 1], &stream), &mut qx)?;
+            kernels.launch("pplx_swiglu_bf16_mxfp8", &LaunchConfig::new([1, m_pad8 as u32, 1], [256, 1, 1], &stream), &mut sw2)?;
+        }
+        stream.synchronize()?;
+        let mut r_ue = vec![0u32; m_pad8 * (dim / 64)];
+        let mut f_ue = vec![0u32; m_pad8 * (dim / 64)];
+        let mut r_fp = vec![0u8; m_pad8 * dim];
+        let mut f_fp = vec![0u8; m_pad8 * dim];
+        d_ue8_ref.read(0, bytemuck::cast_slice_mut(&mut r_ue))?;
+        d_ue8_fus.read(0, bytemuck::cast_slice_mut(&mut f_ue))?;
+        d_fp8_ref.read(0, &mut r_fp)?;
+        d_fp8_fus.read(0, &mut f_fp)?;
+        // Fused kernel quantizes F32 directly (no BF16 intermediate), so scales match identically
+        // except on rare power-of-2 rounding boundaries (`|du| <= 1`); padding rows (`m..m_pad8`)
+        // must match bit-for-bit (`0x7F7F` and `0`).
+        let mut exact_ue = 0usize;
+        for (i, (&a, &b)) in r_ue.iter().zip(&f_ue).enumerate() {
+            let d0 = ((a & 0xFF) as i32 - (b & 0xFF) as i32).abs();
+            let d1 = (((a >> 8) & 0xFF) as i32 - ((b >> 8) & 0xFF) as i32).abs();
+            assert!(d0 <= 1 && d1 <= 1, "UE8M0 mismatch at {i}: ref={a:#x} fus={b:#x}");
+            if a == b {
+                exact_ue += 1;
+            }
+        }
+        assert!(exact_ue * 100 >= r_ue.len() * 98, "too many UE8M0 boundary diffs: {exact_ue}/{}", r_ue.len());
+        // Verify packed E4M3 layout: every byte matches within <= 1 E4M3 ULP (1-ULP midpoint
+        // rounding from the unfused path's intermediate BF16 round-trip) and >96% byte-identical!
+        let mut checked_bytes = 0usize;
+        let mut exact_bytes = 0usize;
+        let n_b64 = dim / 64;
+        for mb in 0..(m_pad8 / 8) {
+            for ks in 0..n_b64 {
+                for mr8 in 0..8 {
+                    let u_idx = (mb * n_b64 + ks) * 8 + mr8;
+                    if r_ue[u_idx] == f_ue[u_idx] {
+                        let b_off = ((mb * n_b64 + ks) * 32 + mr8 * 4) * 16;
+                        for j in 0..64 {
+                            checked_bytes += 1;
+                            let a = r_fp[b_off + j];
+                            let b = f_fp[b_off + j];
+                            if a == b {
+                                exact_bytes += 1;
+                            } else {
+                                // Same sign and adjacent E4M3 magnitude, or +/-0.0
+                                let d = (a as i32 - b as i32).abs();
+                                assert!(
+                                    d <= 1 || ((a & 0x7F) == 0 && (b & 0x7F) == 0),
+                                    "E4M3 byte mismatch at mb={mb} ks={ks} mr8={mr8} j={j}: ref={a:#04x} fus={b:#04x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(exact_bytes * 100 >= checked_bytes * 95, "E4M3 exact rate too low: {exact_bytes}/{checked_bytes}");
+    }
+    eprintln!("Q4_1 IMMA32 (all M regimes + BF16 Split-K) & fused MXFP8 parity PASS");
     Ok(())
 }

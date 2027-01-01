@@ -2034,6 +2034,13 @@ LF_DEV void qsc_unpack32_s8(
         uint4 raw = __ldg((const uint4*)(rc + (int64_t)b32 * 16));
         *(uint4*)(dst32 + 0)  = make_uint4(raw.x & 0x0F0F0F0Fu, raw.y & 0x0F0F0F0Fu, raw.z & 0x0F0F0F0Fu, raw.w & 0x0F0F0F0Fu);
         *(uint4*)(dst32 + 16) = make_uint4((raw.x >> 4) & 0x0F0F0F0Fu, (raw.y >> 4) & 0x0F0F0F0Fu, (raw.z >> 4) & 0x0F0F0F0Fu, (raw.w >> 4) & 0x0F0F0F0Fu);
+    } else if constexpr (FMT == QSC_FMT_Q4_1) {
+        const uint8_t* pp = rp + (int64_t)b32 * 4;
+        dl_out = qsc_f16_ua(pp) * tsc;
+        ml_out = -qsc_f16_ua(pp + 2) * tsc;
+        uint4 raw = __ldg((const uint4*)(rc + (int64_t)b32 * 16));
+        *(uint4*)(dst32 + 0)  = make_uint4(raw.x & 0x0F0F0F0Fu, raw.y & 0x0F0F0F0Fu, raw.z & 0x0F0F0F0Fu, raw.w & 0x0F0F0F0Fu);
+        *(uint4*)(dst32 + 16) = make_uint4((raw.x >> 4) & 0x0F0F0F0Fu, (raw.y >> 4) & 0x0F0F0F0Fu, (raw.z >> 4) & 0x0F0F0F0Fu, (raw.w >> 4) & 0x0F0F0F0Fu);
     } else if constexpr (FMT == QSC_FMT_Q5_1) {
         const uint8_t* pp = rp + (int64_t)b32 * 8;
         dl_out = qsc_f16_ua(pp) * tsc;
@@ -2317,7 +2324,7 @@ LF_DEV void qsc_unpack64_s8_iq3xxs_smem(
 // - `0x4B400000` magic seed (ZERO quarter-rate `I2FP`!), `cp.async.cg` X overlapped with `W` unpack!
 template <int FMT, bool TILED = false, int BM = 128>
 LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
-    constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q4_0 || FMT == QSC_FMT_Q5_1);
+    constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q4_0 || FMT == QSC_FMT_Q4_1 || FMT == QSC_FMT_Q5_1);
     constexpr int WM_ROWS = BM / 2;
     constexpr int N_MP = WM_ROWS / 16;
     constexpr int N_MI = WM_ROWS / 8;
@@ -2614,6 +2621,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq3xxs_128x
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq4nl_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ4NL>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q5_0_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q5_0>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q4_0_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4_0>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q4_1_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q5_1_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q5_1>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq2xxs_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ2XXS>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq1s_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ1S>(a); }
@@ -2627,6 +2635,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq3xxs_64x1
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq4nl_64x128(const __grid_constant__ QscLinearArgs a)  { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ4NL, false, 64>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q5_0_64x128(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q5_0, false, 64>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q4_0_64x128(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4_0, false, 64>(a); }
+extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q4_1_64x128(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q4_1, false, 64>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q5_1_64x128(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_128x128_impl<QSC_FMT_Q5_1, false, 64>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq2xxs_64x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ2XXS, false, 64>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq1s_64x128(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ1S, false, 64>(a); }
@@ -3134,7 +3143,7 @@ template <int FMT, int MAX_M>
 LF_DEV void qsc_gemm_imma32_coal_m_impl(const QscLinearArgs& a) {
 #if LF_ARCH >= 800
     constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q2K
-                           || FMT == QSC_FMT_Q4_0 || FMT == QSC_FMT_Q5_1);
+                           || FMT == QSC_FMT_Q4_0 || FMT == QSC_FMT_Q4_1 || FMT == QSC_FMT_Q5_1);
     constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M
                          || FMT == QSC_FMT_Q2K || FMT == QSC_FMT_Q3K || FMT == QSC_FMT_Q6K);
     constexpr bool USE_BK256 = (FMT == QSC_FMT_Q8 && MAX_M <= 16);
@@ -3583,6 +3592,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q8_m8_tc(co
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_iq4nl_m8_tc(const __grid_constant__ QscLinearArgs a)  { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ4NL, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q5_0_m8_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q5_0, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q4_0_m8_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q4_0, 8>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q4_1_m8_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q4_1, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q5_1_m8_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q5_1, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_iq1s_m8_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ1S, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_iq1m_m8_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ1M, 8>(a); }
@@ -3602,6 +3612,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q8_m16_tc(c
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_iq4nl_m16_tc(const __grid_constant__ QscLinearArgs a)  { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ4NL, 16>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q5_0_m16_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q5_0, 16>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q4_0_m16_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q4_0, 16>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q4_1_m16_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q4_1, 16>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_q5_1_m16_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q5_1, 16>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_iq1s_m16_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ1S, 16>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemm_imma32_iq1m_m16_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ1M, 16>(a); }
@@ -3622,6 +3633,7 @@ extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_q8_m32_tc(cons
 extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_iq4nl_m32_tc(const __grid_constant__ QscLinearArgs a)  { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ4NL, 32>(a); }
 extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_q5_0_m32_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q5_0, 32>(a); }
 extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_q4_0_m32_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q4_0, 32>(a); }
+extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_q4_1_m32_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q4_1, 32>(a); }
 extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_q5_1_m32_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_Q5_1, 32>(a); }
 extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_iq1s_m32_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ1S, 32>(a); }
 extern "C" __global__ LF_LB_SM121(128, 2, 2) void qsc_gemm_imma32_iq1m_m32_tc(const __grid_constant__ QscLinearArgs a)   { qsc_gemm_imma32_coal_m_impl<QSC_FMT_IQ1M, 32>(a); }

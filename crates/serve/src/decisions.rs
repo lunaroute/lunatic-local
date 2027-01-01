@@ -1893,6 +1893,9 @@ pub fn evaluate_pplx_decisions_batch(
     }
     let mut results: Vec<Option<Result<EvalMetrics, DecisionErr>>> = (0..items.len()).map(|_| None).collect();
     let mut preps: Vec<(usize, ReqPrep)> = Vec::with_capacity(items.len());
+    let use_gpu_ids =
+        eng.supports_pplx_gpu_embed() && items.iter().all(|&(inp, _, _)| inp.images.is_empty());
+    let mut all_ids: Vec<u32> = Vec::new();
     let mut all_embeds: Vec<f32> = Vec::new();
     let mut unit_offsets: Vec<usize> = Vec::new();
     let mut unit_mropes: Vec<Vec<[u32; 3]>> = Vec::new();
@@ -1972,6 +1975,7 @@ pub fn evaluate_pplx_decisions_batch(
 
         let hdr = format!("<|im_start|>system\n{PPLX_V4_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n");
         let body = ctx_text.strip_prefix(&hdr).unwrap_or(&ctx_text);
+        let mut ctx_ids: Vec<u32> = Vec::new();
         let mut ctx_emb: Vec<f32> = Vec::new();
         let mut ctx_mrope: Vec<[u32; 3]> = Vec::new();
         let mut rpos = 0u32;
@@ -1983,6 +1987,13 @@ pub fn evaluate_pplx_decisions_batch(
                 ids.push(separator_id);
                 Ok(ids)
             }) {
+                Ok(ids) if use_gpu_ids => {
+                    for _ in 0..ids.len() {
+                        ctx_mrope.push([rpos, rpos, rpos]);
+                        rpos += 1;
+                    }
+                    ctx_ids = ids;
+                }
                 Ok(ids) => match eng.embed_pplx_tokens(&ids) {
                     Ok(emb) => {
                         for _ in 0..ids.len() {
@@ -2068,13 +2079,6 @@ pub fn evaluate_pplx_decisions_batch(
                 }
             };
             s_ids.push(marker_id);
-            let s_emb = match eng.embed_pplx_tokens(&s_ids) {
-                Ok(v) => v,
-                Err(e) => {
-                    suf_err = Some(format!("embed: {e}"));
-                    break;
-                }
-            };
             let mut u_mr = ctx_mrope.clone();
             for j in 0..s_ids.len() as u32 {
                 u_mr.push([next_base[0] + j, next_base[1] + j, next_base[2] + j]);
@@ -2083,8 +2087,20 @@ pub fn evaluate_pplx_decisions_batch(
             let unit_idx = unit_offsets.len();
             unit_offsets.push(cur_tok_off);
             unit_mropes.push(u_mr);
-            all_embeds.extend_from_slice(&ctx_emb);
-            all_embeds.extend_from_slice(&s_emb);
+            if use_gpu_ids {
+                all_ids.extend_from_slice(&ctx_ids);
+                all_ids.extend_from_slice(&s_ids);
+            } else {
+                let s_emb = match eng.embed_pplx_tokens(&s_ids) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        suf_err = Some(format!("embed: {e}"));
+                        break;
+                    }
+                };
+                all_embeds.extend_from_slice(&ctx_emb);
+                all_embeds.extend_from_slice(&s_emb);
+            }
             cur_tok_off += u_len;
             req_toks += u_len;
             active_meta.push((active_qs[local_i].0, opt_counts[local_i], unit_idx));
@@ -2102,7 +2118,12 @@ pub fn evaluate_pplx_decisions_batch(
             .zip(unit_mropes.iter())
             .map(|(&off, mr)| (off, mr.as_slice()))
             .collect();
-        match eng.eval_pplx_decision_multi_units(&all_embeds, &unit_refs) {
+        let eval_res = if use_gpu_ids {
+            eng.eval_pplx_decision_multi_units_ids(&all_ids, &unit_refs)
+        } else {
+            eng.eval_pplx_decision_multi_units(&all_embeds, &unit_refs)
+        };
+        match eval_res {
             Ok((all_logits, _, temp)) => {
                 let inv_t = if temp > 0.0 && temp.is_finite() { 1.0f64 / temp as f64 } else { 1.0 };
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
