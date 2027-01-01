@@ -87,6 +87,15 @@ pub struct GpuDecode {
 
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
+/// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
+/// of the online-softmax updates. `LUNATIC_ATTN_STAGE` overrides; `0` or `1` keeps the plain loop.
+#[cfg(target_os = "macos")]
+fn attend_stage() -> u32 {
+    std::env::var("LUNATIC_ATTN_STAGE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+}
 pub const OP_DELTA: u32 = 1000;
 pub const OP_ATTEND_FUSED: u32 = 1001;
 pub const OP_ARGMAX_STAGE1: u32 = 1002;
@@ -525,9 +534,16 @@ impl GpuDecode {
                         // the matrix prefill scratch and gated attention branches.
                         // Stage eight KV rows per SIMD group without changing reduction order.
                         let specs = [(0, cfg.head_dim), (1, 6), (2, 8)];
+                        let staged = [(0u32, cfg.head_dim), (1, 3), (2, attend_stage())];
                         let p_af = gpu.new_pipe(kernels::ATTN_SPV, &[
                             b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
-                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan { &specs } else { &[] })?;
+                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan {
+                            &specs
+                        } else if attend_stage() > 1 {
+                            &staged
+                        } else {
+                            &[]
+                        })?;
                         attend_fused_idx.insert(il, push_pipe(&mut pipes, p_af));
                     }
                 }
