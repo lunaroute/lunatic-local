@@ -235,6 +235,7 @@ pub struct Glm5Runner {
     vision: Option<crate::glm5_vision::Glm5VisionCuda>,
     d_mm_embeds: Option<DeviceBuffer>,
     pub(crate) tp_ep: Option<TpRankEndpoints>,
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 fn alloc_zero(ctx: &CudaContext, bytes: usize) -> Result<DeviceBuffer> {
@@ -399,6 +400,7 @@ impl Glm5Runner {
             vision: None,
             d_mm_embeds: None,
             tp_ep,
+            kv_snapshot: crate::kv_snapshot::env_path(dir),
         };
 
         if shard.rank == 0 {
@@ -1916,6 +1918,215 @@ impl Glm5Runner {
         let mut out = vec![0.0f32; self.weights.vocab_local];
         self.ws.logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        &self.hist
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<PathBuf>) -> Result<()> {
+        self.kv_snapshot = path.map(|p| (p, crate::kv_snapshot::ident(&self.model_dir)));
+        Ok(())
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> crate::kv_snapshot::Header {
+        crate::kv_snapshot::Header {
+            engine: crate::kv_snapshot::Engine::Glm5,
+            ident,
+            ctx_cap: self.ctx_len,
+            kv_q8: false,
+            n_layers: self.states.len(),
+            kv_tok_bytes: self.cfg.kv_lora_rank * 2,
+            mtp: false,
+        }
+    }
+
+    /// `serve --kv-snapshot`: dump live `TP = 1` KDA conv+state and DSA `c_kv`/`k_pool`/tails atomically.
+    pub fn save_kv_snapshot(&self) -> Result<bool> {
+        if self.tp_ep.is_some() {
+            return Ok(false);
+        }
+        let Some((ref path, ident)) = self.kv_snapshot else {
+            return Ok(false);
+        };
+        let len = self.hist.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.ctx.bind()?;
+        self.stream.synchronize()?;
+
+        let c_kv_bytes = len * self.cfg.kv_lora_rank * 2;
+        let n_groups = len.div_ceil(4).min(self.max_groups);
+        let k_pool_bytes = n_groups * self.cfg.index_head_dim * 2;
+
+        let mut w = crate::kv_snapshot::Writer::new(&self.kv_snapshot_header(ident));
+        w.usize(len);
+        w.tokens(&self.hist);
+        for st in &self.states {
+            match st {
+                LayerStateGpu::Kda(k) => {
+                    let cb = k.conv_state.len();
+                    let sb = k.state.len();
+                    w.usize(cb);
+                    w.usize(sb);
+                    let mut cbuf = vec![0u8; cb];
+                    let mut sbuf = vec![0u8; sb];
+                    unsafe {
+                        crate::runtime::copy_dtoh_raw_async(cbuf.as_mut_ptr(), k.conv_state.ptr(), cb, &self.stream)?;
+                        crate::runtime::copy_dtoh_raw_async(sbuf.as_mut_ptr(), k.state.ptr(), sb, &self.stream)?;
+                    }
+                    self.stream.synchronize()?;
+                    w.bytes(&cbuf);
+                    w.bytes(&sbuf);
+                }
+                LayerStateGpu::Dsa(d) => {
+                    let tkb = d.tail_k.len();
+                    let tgb = d.tail_g.len();
+                    w.usize(c_kv_bytes);
+                    w.usize(k_pool_bytes);
+                    w.usize(tkb);
+                    w.usize(tgb);
+                    if c_kv_bytes > 0 {
+                        let mut buf = vec![0u8; c_kv_bytes];
+                        unsafe {
+                            crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), d.c_kv.ptr(), c_kv_bytes, &self.stream)?;
+                        }
+                        self.stream.synchronize()?;
+                        w.bytes(&buf);
+                    }
+                    if k_pool_bytes > 0 {
+                        let mut buf = vec![0u8; k_pool_bytes];
+                        unsafe {
+                            crate::runtime::copy_dtoh_raw_async(buf.as_mut_ptr(), d.k_pool.ptr(), k_pool_bytes, &self.stream)?;
+                        }
+                        self.stream.synchronize()?;
+                        w.bytes(&buf);
+                    }
+                    let mut tk = vec![0u8; tkb];
+                    let mut tg = vec![0u8; tgb];
+                    unsafe {
+                        crate::runtime::copy_dtoh_raw_async(tk.as_mut_ptr(), d.tail_k.ptr(), tkb, &self.stream)?;
+                        crate::runtime::copy_dtoh_raw_async(tg.as_mut_ptr(), d.tail_g.ptr(), tgb, &self.stream)?;
+                    }
+                    self.stream.synchronize()?;
+                    w.bytes(&tk);
+                    w.bytes(&tg);
+                }
+            }
+        }
+        let raw = w.finish();
+        crate::kv_snapshot::write_atomic(path, &raw)?;
+        eprintln!(
+            "Glm5: saved kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            raw.len() as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(true)
+    }
+
+    /// `serve --kv-snapshot`: restore a matching snapshot at startup; mismatches start cold cleanly.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        if self.tp_ep.is_some() {
+            return Ok(false);
+        }
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Glm5: kv snapshot {} unreadable: {e}", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = std::time::Instant::now();
+        match self.apply_kv_snapshot(&bytes, ident) {
+            Ok(len) => {
+                eprintln!(
+                    "Glm5: restored kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+                    path.display(),
+                    bytes.len() as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("Glm5: kv snapshot {} ignored: {e}", path.display());
+                let _ = self.reset();
+                self.prefix_cache = None;
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], ident: [u64; 3]) -> Result<usize> {
+        let mut r = crate::kv_snapshot::Reader::new(bytes)?;
+        self.kv_snapshot_header(ident).check(r.header())?;
+
+        let len = r.usize()?;
+        ensure!(len > 0 && len <= self.ctx_len, "invalid snapshot length {len}");
+        let hist = r.tokens(len)?;
+
+        self.ctx.bind()?;
+        for st in &self.states {
+            match st {
+                LayerStateGpu::Kda(k) => {
+                    let cb = r.usize()?;
+                    let sb = r.usize()?;
+                    ensure!(cb == k.conv_state.len() && sb == k.state.len(), "KDA state size mismatch");
+                    let cs = r.bytes(cb)?;
+                    let ss = r.bytes(sb)?;
+                    unsafe {
+                        crate::runtime::copy_htod_raw_async(k.conv_state.ptr(), cs.as_ptr(), cb, &self.stream)?;
+                        crate::runtime::copy_htod_raw_async(k.state.ptr(), ss.as_ptr(), sb, &self.stream)?;
+                    }
+                }
+                LayerStateGpu::Dsa(d) => {
+                    let c_kv_b = r.usize()?;
+                    let k_pool_b = r.usize()?;
+                    let tkb = r.usize()?;
+                    let tgb = r.usize()?;
+                    ensure!(c_kv_b <= d.c_kv.len() && k_pool_b <= d.k_pool.len(), "DSA KV size mismatch");
+                    ensure!(tkb == d.tail_k.len() && tgb == d.tail_g.len(), "DSA tail size mismatch");
+                    if c_kv_b > 0 {
+                        let s = r.bytes(c_kv_b)?;
+                        unsafe {
+                            crate::runtime::copy_htod_raw_async(d.c_kv.ptr(), s.as_ptr(), c_kv_b, &self.stream)?;
+                        }
+                    }
+                    if k_pool_b > 0 {
+                        let s = r.bytes(k_pool_b)?;
+                        unsafe {
+                            crate::runtime::copy_htod_raw_async(d.k_pool.ptr(), s.as_ptr(), k_pool_b, &self.stream)?;
+                        }
+                    }
+                    let tks = r.bytes(tkb)?;
+                    let tgs = r.bytes(tgb)?;
+                    unsafe {
+                        crate::runtime::copy_htod_raw_async(d.tail_k.ptr(), tks.as_ptr(), tkb, &self.stream)?;
+                        crate::runtime::copy_htod_raw_async(d.tail_g.ptr(), tgs.as_ptr(), tgb, &self.stream)?;
+                    }
+                }
+            }
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+
+        if let Some(ref mut df) = self.dflash2 {
+            df.df_pos = 0;
+            df.prefix_df_pos = None;
+            df.df2.reset(&self.stream)?;
+            self.stream.synchronize()?;
+        }
+        self.pos = len;
+        self.hist = hist;
+        self.last_prefix_hit = 0;
+        self.save_prefix_snapshot()?;
+        Ok(len)
     }
 
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
@@ -3788,6 +3999,66 @@ impl Glm5Engine {
         match self {
             Self::Single(r) => r.eval_logits(ids),
             Self::Tp2(t) => t.eval_logits(ids),
+        }
+    }
+
+    /// Evaluate `Q` independent suffixes sharing `prefix` by priming `prefix` once into the GPU
+    /// prefix snapshot and reusing it across every suffix (`0.000000` reverse-order invariance).
+    pub fn eval_logits_batch(
+        &mut self,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        let mut out = Vec::with_capacity(suffixes.len());
+        if prefix.is_empty() {
+            for suf in suffixes {
+                self.reset()?;
+                out.push(self.eval_logits(suf)?);
+            }
+            return Ok((out, 0));
+        }
+        let _ = self.prime_prefix(prefix)?;
+        let mut total_cached = 0usize;
+        for suf in suffixes {
+            let mut full = Vec::with_capacity(prefix.len() + suf.len());
+            full.extend_from_slice(prefix);
+            full.extend_from_slice(suf);
+            let lg = self.eval_logits(&full)?;
+            total_cached += self.last_prefix_hit();
+            out.push(lg);
+        }
+        Ok((out, total_cached))
+    }
+
+    pub fn tok_hist(&self) -> &[u32] {
+        match self {
+            Self::Single(r) => r.tok_hist(),
+            Self::Tp2(t) => t.rank0.tok_hist(),
+        }
+    }
+
+    pub fn set_kv_snapshot_path(&mut self, path: Option<PathBuf>) -> Result<()> {
+        match self {
+            Self::Single(r) => r.set_kv_snapshot_path(path),
+            Self::Tp2(_) => Ok(()),
+        }
+    }
+
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Single(r) => r.save_kv_snapshot(),
+            Self::Tp2(_) => Ok(false),
+        }
+    }
+
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Single(r) => r.restore_kv_snapshot(),
+            Self::Tp2(_) => Ok(false),
         }
     }
 

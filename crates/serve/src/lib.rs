@@ -183,6 +183,7 @@ impl CudaGraph {
             Self::Dory2(r) => r.save_kv_snapshot(),
             Self::NemotronH { runner, .. } => runner.save_kv_snapshot(),
             Self::Hunyuan(r) => r.save_kv_snapshot(),
+            Self::Glm5(r) => r.save_kv_snapshot(),
             other => {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if cuda::kv_snapshot::env_path(Path::new("")).is_some()
@@ -202,6 +203,7 @@ impl CudaGraph {
             Self::Dory2(r) => r.restore_kv_snapshot(),
             Self::NemotronH { runner, .. } => runner.restore_kv_snapshot(),
             Self::Hunyuan(r) => r.restore_kv_snapshot(),
+            Self::Glm5(r) => r.restore_kv_snapshot(),
             _ => Ok(false),
         }
     }
@@ -4861,6 +4863,10 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda { graph: CudaGraph::Glimmer(r), .. } = &mut self.backend {
             return r.eval_logits_batch_with_cached(prefix, suffixes);
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::Glm5(r), .. } = &mut self.backend {
+            return r.eval_logits_batch(prefix, suffixes);
         }
         #[cfg(feature = "cuda")]
         if let Backend::Cuda { graph: CudaGraph::Engine(r), .. } = &mut self.backend {
