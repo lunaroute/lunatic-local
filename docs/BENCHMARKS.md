@@ -2141,7 +2141,8 @@ on long contexts (1,628-token state: HTTP 500 `logical device was lost` at 5.4 s
 short requests unchanged (`~440 ms`). Proxy mode on Arc was verified with both decision families in an
 `exclusive_pool` (cold loads 1.0–2.9 s, stops 0.1 s, warm `/v1/systemone` 190–205 ms pplx / 660–850 ms
 Nemotron, pplx JSON-array batches, pplx vision via JSON base64, live-response drain on switch; Nemotron
-rejects array batches upstream with 400 — pplx-decider-only feature).
+rejects array batches upstream with 400 — pplx-decider-only feature). Design and measurements:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
 All `pplx_decider`,
 `pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
 are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on

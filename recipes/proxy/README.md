@@ -33,7 +33,8 @@ pass through, and a live request drains before the switch. Set `default_model` w
 resolve an omitted selector and `/props` (otherwise omitted model is `400` for `/v1/systemone` with
 several decision models, and `/props` returns only `{"models_autoload":true}`). JSON-array batches on
 `/v1/systemone` are pplx-decider-only — Nemotron rejects the array body upstream with
-`{"detail":"request body must be a JSON object"}` (HTTP 400).
+`{"detail":"request body must be a JSON object"}` (HTTP 400). Measurements and notes:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](../../docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
 
 ## KV cache across model switches
 

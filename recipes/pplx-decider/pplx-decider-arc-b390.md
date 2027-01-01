@@ -180,7 +180,8 @@ kernel (both land at ~190 ms / ~311 ms with int8). W8A8 activation quantization 
 On the real 8B checkpoint `nemotron_decision_real_8b_gpu_vs_cpu_parity` gives `cos=0.999999 mad=0.074`
 with int8 active vs `cos=1.000000 mad=0.0295` opt-out (same argmax). `nemotron_decision`'s Q=1 vs Q=3
 exact batch invariance (`<= 1e-6`) still holds because the 64×64 tile and per-token k-loop are
-independent of `n_tok`.
+independent of `n_tok`. Design, measurements, proxy-mode verification and the Xe watchdog fix:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](../../docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
 
 Vulkan keeps the generic F16 `qwen4_mm` tiles (`64×64` for `N <= 512`, `64×128` above) and does not
 use the Metal M5 NAX `matmul2d`/INT8 NAX paths (`use_nax_summary=false`), so there is no 64-token

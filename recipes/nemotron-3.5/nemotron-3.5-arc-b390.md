@@ -68,7 +68,8 @@ still passes. Paired A–B–A–B
 `1,253 → 1,019 ms` (`1.23×`). W8A8 shifts probabilities ~1–2 points (`urgent 0.126 → 0.106`, `team
 support 0.99926 → 0.99927`, same top answers); real-checkpoint GPU-vs-CPU parity `cos=0.999999
 mad=0.074` with int8 vs `cos=1.000000 mad=0.029` opt-out (same argmax), so the test's Xe int8 tolerance
-is `cos > 0.9995, mad < 0.15`.
+is `cos > 0.9995, mad < 0.15`. Design, measurements, proxy-mode verification and the watchdog fix:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](../../docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
 **HF safetensors dir:** `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`model.safetensors` 7.09 GB +
 `config.json` + `tokenizer.json`) imports once into `.lunatic-nemotron-decision-v1-native.{gguf,qsc}`
 (2.15 + 5.05 GB) and serves on `vulkan (nemotron-decision)`: `info --ctx 4096` → `34 layers, hidden 4096,
