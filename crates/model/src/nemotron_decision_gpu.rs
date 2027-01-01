@@ -12,9 +12,8 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, nd_op_push, pipe_nd_attn, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
-    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16,
-    ND_OP_SWIGLU_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn, pipe_nd_attn_with, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
+    ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
 use kernels::tables_u32;
@@ -235,10 +234,11 @@ pub fn estimate_workspace_bytes_for_dims(
     total = total.saturating_add(ws_f32_bytes(n(cap_n, q_dim))); // i_q32
     total = total.saturating_add(ws_f32_bytes(n(cap_n, kv_dim))); // i_k32
     total = total.saturating_add(ws_f32_bytes(n(cap_n, kv_dim))); // i_v32
-    total = total.saturating_add(ws_u32_bytes(n(cap_n, q_dim / 2))); // i_q16
+    // i_q16 and i_attn16 carry 128 rows of slack for the attention's query tiles (see `build`).
+    total = total.saturating_add(ws_u32_bytes(n(cap_n + 128, q_dim / 2))); // i_q16
     total = total.saturating_add(ws_u32_bytes(n(cap_n, kv_dim / 2))); // i_k16
     total = total.saturating_add(ws_u32_bytes(n(cap_n, kv_dim / 2))); // i_v16
-    total = total.saturating_add(ws_u32_bytes(n(cap_n, q_dim / 2))); // i_attn16
+    total = total.saturating_add(ws_u32_bytes(n(cap_n + 128, q_dim / 2))); // i_attn16
     total = total.saturating_add(ws_f32_bytes(n(cap_n, n_ff))); // i_ff0
     total = total.saturating_add(ws_f32_bytes(n(cap_n, n_ff))); // i_ff1
     total = total.saturating_add(ws_u32_bytes(n(cap_n, n_ff / 2))); // i_ff16
@@ -475,6 +475,8 @@ struct NdWorkspace {
     i_ro_pos: usize,
     i_ro_f32: usize,
     pipes: Vec<Pipe>,
+    /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
+    attn_long: Option<usize>,
     steps: Vec<OpTemplate>,
     cached_key: Option<(u32, u32, u32, u32)>,
     /// Chained (watchdog-sized) submissions rather than one giant command buffer: a single queue
@@ -529,10 +531,12 @@ impl NdWorkspace {
         let i_q32 = alloc_f32(&mut bufs, gpu, cap_n * qd)?;
         let i_k32 = alloc_f32(&mut bufs, gpu, cap_n * kvd)?;
         let i_v32 = alloc_f32(&mut bufs, gpu, cap_n * kvd)?;
-        let i_q16 = alloc_u32(&mut bufs, gpu, cap_n * (qd / 2))?;
+        // 128 rows of slack: the long-context attention path reads query tiles of 32 rows and may
+        // read past the last token row (those rows are masked out).
+        let i_q16 = alloc_u32(&mut bufs, gpu, (cap_n + 128) * (qd / 2))?;
         let i_k16 = alloc_u32(&mut bufs, gpu, cap_n * (kvd / 2))?;
         let i_v16 = alloc_u32(&mut bufs, gpu, cap_n * (kvd / 2))?;
-        let i_attn16 = alloc_u32(&mut bufs, gpu, cap_n * (qd / 2))?;
+        let i_attn16 = alloc_u32(&mut bufs, gpu, (cap_n + 128) * (qd / 2))?;
         let i_ff0 = alloc_f32(&mut bufs, gpu, cap_n * ff)?;
         let i_ff1 = alloc_f32(&mut bufs, gpu, cap_n * ff)?;
         let i_ff16 = alloc_u32(&mut bufs, gpu, cap_n * (ff / 2))?;
@@ -550,6 +554,7 @@ impl NdWorkspace {
         let i_sa_ff = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (ff / 32).max(1) } else { 1 })?;
         let use_b = use_i8 && use_b256;
 
+        let mut attn_long: Option<usize> = None;
         let mut pipes = Vec::with_capacity(layers.len() * 20 + 8);
         let mut steps = Vec::with_capacity(layers.len() * 14 + 4);
         let d = &keep[i_dummy];
@@ -658,7 +663,9 @@ impl NdWorkspace {
             }
 
             {
-                let p = pipe_nd_attn(
+                // The tile pipe, whatever LUNATIC_DEC_ATTN says: it is the default and it serves
+                // every state longer than the measured length.
+                let p = pipe_nd_attn_with(
                     gpu,
                     hd,
                     &bufs[i_q16],
@@ -666,12 +673,31 @@ impl NdWorkspace {
                     &bufs[i_v16],
                     &bufs[i_attn16],
                     &bufs[i_segs],
+                    false,
                 )?;
                 pipes.push(p);
                 steps.push(OpTemplate::Attn {
                     pi: pipes.len() - 1,
                     bar: true,
                 });
+                // A second attention pipe on the Neural Accelerators, used for states within the
+                // measured length when LUNATIC_DEC_ATTN=1 selects it.
+                attn_long = if attn_long_context(gpu, hd) {
+                    let p = pipe_nd_attn_with(
+                        gpu,
+                        hd,
+                        &bufs[i_q16],
+                        &bufs[i_k16],
+                        &bufs[i_v16],
+                        &bufs[i_attn16],
+                        &bufs[i_segs],
+                        true,
+                    )?;
+                    pipes.push(p);
+                    Some(pipes.len() - 1)
+                } else {
+                    None
+                };
             }
 
             {
@@ -818,6 +844,7 @@ impl NdWorkspace {
             i_ro_f32,
             pipes,
             steps,
+            attn_long,
             cached_key: None,
             cached_cmd: None,
         };
@@ -839,6 +866,7 @@ impl NdWorkspace {
             let mut pushes = Vec::with_capacity(self.steps.len());
             let mut meta = Vec::with_capacity(self.steps.len());
             let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let attn_long = self.attn_long;
 
             for st in &self.steps {
                 match st {
@@ -902,11 +930,17 @@ impl NdWorkspace {
                             n_head: cfg.n_head,
                             n_kv: cfg.n_kv,
                             n_segs,
-                            pad: 0,
+                            pad: n_tok,
                             scale: attn_scale,
                         };
                         pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                        meta.push((*pi, max_q_tiles.max(1), cfg.n_head, n_segs, *bar));
+                        // The Neural-Accelerator pipe serves states within the measured length; the
+                        // tile pipe serves everything longer, whatever the variable says.
+                        let pi_use = match attn_long {
+                            Some(p) if n_tok <= kernels::nemotron_decision::attention_long_context_max_tokens() => p,
+                            _ => *pi,
+                        };
+                        meta.push((pi_use, max_q_tiles.max(1), cfg.n_head, n_segs, *bar));
                     }
                 }
             }
