@@ -115,7 +115,10 @@ pub fn pipe_nd_attn(
     out_f16: &Buf,
     seg_table: &Buf,
 ) -> Result<Pipe> {
-    pipe_nd_attn_with(gpu, head_dim, q_f16, k_f16, v_f16, out_f16, seg_table, attn_long_context(gpu, head_dim))
+    // Strictly the tile path: every other user of this wrapper (the pplx decider, which shares
+    // the shader with its own geometry and slack) keeps it; the Neural-Accelerator path is chosen
+    // explicitly by `pipe_nd_attn_with` in the engines that supply its geometry.
+    pipe_nd_attn_with(gpu, head_dim, q_f16, k_f16, v_f16, out_f16, seg_table, false)
 }
 
 /// As [`pipe_nd_attn`], with the Neural-Accelerator path (`long_context`) selected explicitly, so

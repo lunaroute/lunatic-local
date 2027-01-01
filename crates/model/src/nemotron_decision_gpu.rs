@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, attn_long_context, nd_op_push, pipe_nd_attn, pipe_nd_attn_with, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_with, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
     ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
