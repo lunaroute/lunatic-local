@@ -1,0 +1,4138 @@
+{
+  "source_base": "42d14e9",
+  "date": "2027-01-01",
+  "model": "Qwen4-35B-A3B-UD-IQ4_XS",
+  "devices": {
+    "tp1": [
+      3
+    ],
+    "tp2": [
+      3,
+      4
+    ]
+  },
+  "note": "Screening is one process per candidate. Final warm-confirm uses three repeats and discarded warmup processes. No performance candidate promoted.",
+  "phases": {
+    "screen": {
+      "candidates": {
+        "baseline": {},
+        "no_mixer_aux": {
+          "LUNATIC_MIXER_AUX": "0"
+        },
+        "no_aux": {
+          "QWEN4_NO_AUX_STREAM": "1"
+        },
+        "no_q8_cs": {
+          "LUNATIC_Q8_CS": "0"
+        },
+        "no_l2_prefetch": {
+          "LUNATIC_L2_PREFETCH": "0"
+        },
+        "no_threshold_sync": {
+          "LUNATIC_Q8P_NO_SYNC_THR": "1"
+        },
+        "gdn_c16": {
+          "LUNATIC_GDN_C16": "1"
+        },
+        "qsa_sk16": {
+          "LUNATIC_QSA_SPLIT_K": "16"
+        }
+      },
+      "binary_sha256": "bccdcbabfe0ac17b91ea03c88c972b110f98c696ff3b738d97082414e8aad89c",
+      "workload": {
+        "gen": 256,
+        "pp": 2048,
+        "ctx": 8192,
+        "chunk": 2048,
+        "n_draft": 2,
+        "repeats": 1,
+        "warmup_process": null
+      },
+      "draft": null,
+      "runs": [
+        {
+          "tp": 1,
+          "candidate": "no_aux",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6974.26,
+            "plain": 186.23,
+            "mtp": 270.16
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7038.23,
+            "plain": 199.87,
+            "mtp": 287.51
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_threshold_sync",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7099.23,
+            "plain": 201.03,
+            "mtp": 289.09
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "qsa_sk16",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7105.69,
+            "plain": 197.55,
+            "mtp": 283.93
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "a1f9b7ec1f39fcbd"
+            ],
+            "mtp": [
+              256,
+              "77da79f8828f4b2b"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7096.49,
+            "plain": 201.08,
+            "mtp": 290.9
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_q8_cs",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7087.9,
+            "plain": 200.83,
+            "mtp": 288.92
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_mixer_aux",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7081.09,
+            "plain": 197.46,
+            "mtp": 284.87
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "gdn_c16",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7085.14,
+            "plain": 201.35,
+            "mtp": 289.23
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_aux",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7930.0,
+            "plain": 230.63,
+            "mtp": 328.59
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7965.69,
+            "plain": 241.45,
+            "mtp": 350.26
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_threshold_sync",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7967.91,
+            "plain": 240.99,
+            "mtp": 348.54
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "qsa_sk16",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7972.34,
+            "plain": 241.52,
+            "mtp": 367.04
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "5244010766dd1215"
+            ],
+            "mtp": [
+              256,
+              "8fa2806f3a6ce057"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7971.87,
+            "plain": 240.74,
+            "mtp": 349.31
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_q8_cs",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7976.77,
+            "plain": 242.44,
+            "mtp": 347.91
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_mixer_aux",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7973.17,
+            "plain": 236.66,
+            "mtp": 340.7
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "gdn_c16",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7882.06,
+            "plain": 240.8,
+            "mtp": 349.16
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        }
+      ],
+      "summary": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 287.51,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 199.87,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7038.23,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "gdn_c16",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 289.23,
+              "mad": 0.0,
+              "vs_baseline": 1.0059824006121527
+            },
+            "plain": {
+              "median": 201.35,
+              "mad": 0.0,
+              "vs_baseline": 1.0074048131285336
+            },
+            "pp2048": {
+              "median": 7085.14,
+              "mad": 0.0,
+              "vs_baseline": 1.006665027997096
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_aux",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 270.16,
+              "mad": 0.0,
+              "vs_baseline": 0.9396542728948559
+            },
+            "plain": {
+              "median": 186.23,
+              "mad": 0.0,
+              "vs_baseline": 0.9317556411667584
+            },
+            "pp2048": {
+              "median": 6974.26,
+              "mad": 0.0,
+              "vs_baseline": 0.9909110671290936
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 290.9,
+              "mad": 0.0,
+              "vs_baseline": 1.011790894229766
+            },
+            "plain": {
+              "median": 201.08,
+              "mad": 0.0,
+              "vs_baseline": 1.0060539350577875
+            },
+            "pp2048": {
+              "median": 7096.49,
+              "mad": 0.0,
+              "vs_baseline": 1.008277649352181
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_mixer_aux",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 284.87,
+              "mad": 0.0,
+              "vs_baseline": 0.9908177106883239
+            },
+            "plain": {
+              "median": 197.46,
+              "mad": 0.0,
+              "vs_baseline": 0.9879421624055637
+            },
+            "pp2048": {
+              "median": 7081.09,
+              "mad": 0.0,
+              "vs_baseline": 1.006089599231625
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_q8_cs",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 288.92,
+              "mad": 0.0,
+              "vs_baseline": 1.004904177246009
+            },
+            "plain": {
+              "median": 200.83,
+              "mad": 0.0,
+              "vs_baseline": 1.0048031220293192
+            },
+            "pp2048": {
+              "median": 7087.9,
+              "mad": 0.0,
+              "vs_baseline": 1.007057172044676
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_threshold_sync",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 289.09,
+              "mad": 0.0,
+              "vs_baseline": 1.0054954610274425
+            },
+            "plain": {
+              "median": 201.03,
+              "mad": 0.0,
+              "vs_baseline": 1.0058037724520938
+            },
+            "pp2048": {
+              "median": 7099.23,
+              "mad": 0.0,
+              "vs_baseline": 1.008666951776228
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "qsa_sk16",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": false,
+          "same_tokens_by_workload": {
+            "plain": false,
+            "mtp": false
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 283.93,
+              "mad": 0.0,
+              "vs_baseline": 0.9875482591909848
+            },
+            "plain": {
+              "median": 197.55,
+              "mad": 0.0,
+              "vs_baseline": 0.9883924550958123
+            },
+            "pp2048": {
+              "median": 7105.69,
+              "mad": 0.0,
+              "vs_baseline": 1.009584796177448
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 350.26,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 241.45,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7965.69,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "gdn_c16",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 349.16,
+              "mad": 0.0,
+              "vs_baseline": 0.9968594758179639
+            },
+            "plain": {
+              "median": 240.8,
+              "mad": 0.0,
+              "vs_baseline": 0.9973079312487059
+            },
+            "pp2048": {
+              "median": 7882.06,
+              "mad": 0.0,
+              "vs_baseline": 0.9895012233717356
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_aux",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 328.59,
+              "mad": 0.0,
+              "vs_baseline": 0.9381316736138868
+            },
+            "plain": {
+              "median": 230.63,
+              "mad": 0.0,
+              "vs_baseline": 0.9551874094015325
+            },
+            "pp2048": {
+              "median": 7930.0,
+              "mad": 0.0,
+              "vs_baseline": 0.9955195344031716
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 349.31,
+              "mad": 0.0,
+              "vs_baseline": 0.9972877291155142
+            },
+            "plain": {
+              "median": 240.74,
+              "mad": 0.0,
+              "vs_baseline": 0.9970594325947402
+            },
+            "pp2048": {
+              "median": 7971.87,
+              "mad": 0.0,
+              "vs_baseline": 1.0007758273294594
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_mixer_aux",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 340.7,
+              "mad": 0.0,
+              "vs_baseline": 0.9727059898361218
+            },
+            "plain": {
+              "median": 236.66,
+              "mad": 0.0,
+              "vs_baseline": 0.9801615241250777
+            },
+            "pp2048": {
+              "median": 7973.17,
+              "mad": 0.0,
+              "vs_baseline": 1.000939027253132
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_q8_cs",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 347.91,
+              "mad": 0.0,
+              "vs_baseline": 0.9932906983383774
+            },
+            "plain": {
+              "median": 242.44,
+              "mad": 0.0,
+              "vs_baseline": 1.0041002277904327
+            },
+            "pp2048": {
+              "median": 7976.77,
+              "mad": 0.0,
+              "vs_baseline": 1.0013909655033024
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_threshold_sync",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 348.54,
+              "mad": 0.0,
+              "vs_baseline": 0.995089362188089
+            },
+            "plain": {
+              "median": 240.99,
+              "mad": 0.0,
+              "vs_baseline": 0.9980948436529303
+            },
+            "pp2048": {
+              "median": 7967.91,
+              "mad": 0.0,
+              "vs_baseline": 1.0002786952542717
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "qsa_sk16",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": false,
+          "same_tokens_by_workload": {
+            "plain": false,
+            "mtp": false
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 367.04,
+              "mad": 0.0,
+              "vs_baseline": 1.0479072688859705
+            },
+            "plain": {
+              "median": 241.52,
+              "mad": 0.0,
+              "vs_baseline": 1.0002899150962934
+            },
+            "pp2048": {
+              "median": 7972.34,
+              "mad": 0.0,
+              "vs_baseline": 1.000834830378787
+            }
+          }
+        }
+      ]
+    },
+    "group-m": {
+      "candidates": {
+        "baseline": {},
+        "group1": {
+          "LUNATIC_QSC_PREFILL_GROUP_M": "1"
+        },
+        "group2": {
+          "LUNATIC_QSC_PREFILL_GROUP_M": "2"
+        },
+        "group4": {
+          "LUNATIC_QSC_PREFILL_GROUP_M": "4"
+        },
+        "group8": {
+          "LUNATIC_QSC_PREFILL_GROUP_M": "8"
+        }
+      },
+      "binary_sha256": "71ec6de1660ce77a9a124b61e9749698549c2c1bd20fdd2c95ed8fe07438fc1b",
+      "workload": {
+        "gen": 256,
+        "pp": 2048,
+        "ctx": 8192,
+        "chunk": 2048,
+        "n_draft": 2,
+        "repeats": 1,
+        "warmup_process": null
+      },
+      "draft": null,
+      "runs": [
+        {
+          "tp": 1,
+          "candidate": "group2",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7052.23,
+            "plain": 195.17,
+            "mtp": 284.25
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7050.8,
+            "plain": 200.47,
+            "mtp": 286.76
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "group8",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7054.56,
+            "plain": 201.29,
+            "mtp": 288.19
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "group1",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6993.48,
+            "plain": 200.88,
+            "mtp": 288.14
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "group4",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7051.36,
+            "plain": 201.14,
+            "mtp": 288.39
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "mtp": [
+              256,
+              "178fecab91ae27a3"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "group2",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7941.9,
+            "plain": 240.19,
+            "mtp": 344.7
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7929.0,
+            "plain": 240.92,
+            "mtp": 347.2
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "group8",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7938.97,
+            "plain": 240.5,
+            "mtp": 347.15
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "group1",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7923.88,
+            "plain": 240.39,
+            "mtp": 347.98
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "group4",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7940.15,
+            "plain": 240.14,
+            "mtp": 345.61
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "mtp": [
+              256,
+              "26d29fd2f9327d9e"
+            ]
+          },
+          "fixture_match": 24
+        }
+      ],
+      "summary": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 286.76,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 200.47,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7050.8,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "group1",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 288.14,
+              "mad": 0.0,
+              "vs_baseline": 1.0048123866648069
+            },
+            "plain": {
+              "median": 200.88,
+              "mad": 0.0,
+              "vs_baseline": 1.0020451937945827
+            },
+            "pp2048": {
+              "median": 6993.48,
+              "mad": 0.0,
+              "vs_baseline": 0.9918704260509444
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "group2",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 284.25,
+              "mad": 0.0,
+              "vs_baseline": 0.9912470358487935
+            },
+            "plain": {
+              "median": 195.17,
+              "mad": 0.0,
+              "vs_baseline": 0.9735621289968573
+            },
+            "pp2048": {
+              "median": 7052.23,
+              "mad": 0.0,
+              "vs_baseline": 1.0002028138650931
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "group4",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 288.39,
+              "mad": 0.0,
+              "vs_baseline": 1.005684195843214
+            },
+            "plain": {
+              "median": 201.14,
+              "mad": 0.0,
+              "vs_baseline": 1.0033421459570009
+            },
+            "pp2048": {
+              "median": 7051.36,
+              "mad": 0.0,
+              "vs_baseline": 1.000079423611505
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "group8",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 288.19,
+              "mad": 0.0,
+              "vs_baseline": 1.0049867485004882
+            },
+            "plain": {
+              "median": 201.29,
+              "mad": 0.0,
+              "vs_baseline": 1.0040903875891654
+            },
+            "pp2048": {
+              "median": 7054.56,
+              "mad": 0.0,
+              "vs_baseline": 1.0005332728201055
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 347.2,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 240.92,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7929.0,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "group1",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 347.98,
+              "mad": 0.0,
+              "vs_baseline": 1.002246543778802
+            },
+            "plain": {
+              "median": 240.39,
+              "mad": 0.0,
+              "vs_baseline": 0.9978000996181305
+            },
+            "pp2048": {
+              "median": 7923.88,
+              "mad": 0.0,
+              "vs_baseline": 0.9993542691386051
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "group2",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 344.7,
+              "mad": 0.0,
+              "vs_baseline": 0.9927995391705069
+            },
+            "plain": {
+              "median": 240.19,
+              "mad": 0.0,
+              "vs_baseline": 0.9969699485306326
+            },
+            "pp2048": {
+              "median": 7941.9,
+              "mad": 0.0,
+              "vs_baseline": 1.0016269390843737
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "group4",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 345.61,
+              "mad": 0.0,
+              "vs_baseline": 0.9954205069124424
+            },
+            "plain": {
+              "median": 240.14,
+              "mad": 0.0,
+              "vs_baseline": 0.996762410758758
+            },
+            "pp2048": {
+              "median": 7940.15,
+              "mad": 0.0,
+              "vs_baseline": 1.001406230293858
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "group8",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "mtp": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "mtp": {
+              "median": 347.15,
+              "mad": 0.0,
+              "vs_baseline": 0.9998559907834101
+            },
+            "plain": {
+              "median": 240.5,
+              "mad": 0.0,
+              "vs_baseline": 0.9982566827162545
+            },
+            "pp2048": {
+              "median": 7938.97,
+              "mad": 0.0,
+              "vs_baseline": 1.001257409509396
+            }
+          }
+        }
+      ]
+    },
+    "dflash": {
+      "candidates": {
+        "baseline": {},
+        "no_l2_prefetch": {
+          "LUNATIC_L2_PREFETCH": "0"
+        },
+        "no_moe_lpt": {
+          "LUNATIC_MOE_LPT": "0"
+        },
+        "block4": {
+          "LUNATIC_DFLASH_BLOCK": "4"
+        }
+      },
+      "binary_sha256": "bccdcbabfe0ac17b91ea03c88c972b110f98c696ff3b738d97082414e8aad89c",
+      "workload": {
+        "gen": 256,
+        "pp": 2048,
+        "ctx": 8192,
+        "chunk": 2048,
+        "n_draft": 2,
+        "repeats": 1,
+        "warmup_process": null
+      },
+      "draft": "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+      "runs": [
+        {
+          "tp": 1,
+          "candidate": "no_moe_lpt",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6630.87,
+            "plain": 191.81,
+            "df2": 166.63,
+            "plain_math": 196.02,
+            "df2_math": 360.68,
+            "plain_python": 194.05,
+            "df2_python": 339.52,
+            "plain_json": 199.77,
+            "df2_json": 476.34
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6614.12,
+            "plain": 198.31,
+            "df2": 180.49,
+            "plain_math": 201.31,
+            "df2_math": 386.25,
+            "plain_python": 200.55,
+            "df2_python": 362.41,
+            "plain_json": 203.16,
+            "df2_json": 497.42
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6591.95,
+            "plain": 199.93,
+            "df2": 179.78,
+            "plain_math": 201.22,
+            "df2_math": 384.77,
+            "plain_python": 200.6,
+            "df2_python": 360.49,
+            "plain_json": 203.12,
+            "df2_json": 494.97
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "block4",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6590.39,
+            "plain": 199.53,
+            "df2": 236.84,
+            "plain_math": 200.48,
+            "df2_math": 392.71,
+            "plain_python": 200.7,
+            "df2_python": 372.3,
+            "plain_json": 203.2,
+            "df2_json": 423.99
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "178fecab91ae27a3"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "59f458421df3dd22"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_moe_lpt",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7406.93,
+            "plain": 236.88,
+            "df2": 234.07,
+            "plain_math": 237.04,
+            "df2_math": 452.89,
+            "plain_python": 237.02,
+            "df2_python": 474.87,
+            "plain_json": 236.99,
+            "df2_json": 557.09
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7405.88,
+            "plain": 236.66,
+            "df2": 240.5,
+            "plain_math": 237.03,
+            "df2_math": 462.41,
+            "plain_python": 237.1,
+            "df2_python": 484.64,
+            "plain_json": 237.04,
+            "df2_json": 570.99
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7395.51,
+            "plain": 236.62,
+            "df2": 239.38,
+            "plain_math": 236.94,
+            "df2_math": 459.31,
+            "plain_python": 236.81,
+            "df2_python": 483.28,
+            "plain_json": 237.61,
+            "df2_json": 572.25
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "block4",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7403.98,
+            "plain": 236.91,
+            "df2": 315.85,
+            "plain_math": 237.0,
+            "df2_math": 462.86,
+            "plain_python": 236.96,
+            "df2_python": 465.1,
+            "plain_json": 236.88,
+            "df2_json": 500.16
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "d69f1e51f09361e4"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "2e909c907135ca52"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        }
+      ],
+      "summary": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 179.78,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_json": {
+              "median": 494.97,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_math": {
+              "median": 384.77,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_python": {
+              "median": 360.49,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 199.93,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_json": {
+              "median": 203.12,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_math": {
+              "median": 201.22,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_python": {
+              "median": 200.6,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 6591.95,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "block4",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": false,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": false,
+            "plain_math": true,
+            "df2_math": false,
+            "plain_python": true,
+            "df2_python": false,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 236.84,
+              "mad": 0.0,
+              "vs_baseline": 1.3173879185671376
+            },
+            "df2_json": {
+              "median": 423.99,
+              "mad": 0.0,
+              "vs_baseline": 0.8565973695375477
+            },
+            "df2_math": {
+              "median": 392.71,
+              "mad": 0.0,
+              "vs_baseline": 1.0206357044468124
+            },
+            "df2_python": {
+              "median": 372.3,
+              "mad": 0.0,
+              "vs_baseline": 1.0327609642431135
+            },
+            "plain": {
+              "median": 199.53,
+              "mad": 0.0,
+              "vs_baseline": 0.9979992997549142
+            },
+            "plain_json": {
+              "median": 203.2,
+              "mad": 0.0,
+              "vs_baseline": 1.0003938558487593
+            },
+            "plain_math": {
+              "median": 200.48,
+              "mad": 0.0,
+              "vs_baseline": 0.9963224331577377
+            },
+            "plain_python": {
+              "median": 200.7,
+              "mad": 0.0,
+              "vs_baseline": 1.0004985044865404
+            },
+            "pp2048": {
+              "median": 6590.39,
+              "mad": 0.0,
+              "vs_baseline": 0.9997633477195671
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 180.49,
+              "mad": 0.0,
+              "vs_baseline": 1.0039492713316276
+            },
+            "df2_json": {
+              "median": 497.42,
+              "mad": 0.0,
+              "vs_baseline": 1.004949794937067
+            },
+            "df2_math": {
+              "median": 386.25,
+              "mad": 0.0,
+              "vs_baseline": 1.0038464537256024
+            },
+            "df2_python": {
+              "median": 362.41,
+              "mad": 0.0,
+              "vs_baseline": 1.005326083941302
+            },
+            "plain": {
+              "median": 198.31,
+              "mad": 0.0,
+              "vs_baseline": 0.9918971640074026
+            },
+            "plain_json": {
+              "median": 203.16,
+              "mad": 0.0,
+              "vs_baseline": 1.0001969279243796
+            },
+            "plain_math": {
+              "median": 201.31,
+              "mad": 0.0,
+              "vs_baseline": 1.0004472716429778
+            },
+            "plain_python": {
+              "median": 200.55,
+              "mad": 0.0,
+              "vs_baseline": 0.9997507477567299
+            },
+            "pp2048": {
+              "median": 6614.12,
+              "mad": 0.0,
+              "vs_baseline": 1.0033631929853837
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_moe_lpt",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 166.63,
+              "mad": 0.0,
+              "vs_baseline": 0.9268550450550673
+            },
+            "df2_json": {
+              "median": 476.34,
+              "mad": 0.0,
+              "vs_baseline": 0.9623613552336504
+            },
+            "df2_math": {
+              "median": 360.68,
+              "mad": 0.0,
+              "vs_baseline": 0.9373911687501625
+            },
+            "df2_python": {
+              "median": 339.52,
+              "mad": 0.0,
+              "vs_baseline": 0.9418291769535909
+            },
+            "plain": {
+              "median": 191.81,
+              "mad": 0.0,
+              "vs_baseline": 0.9593857850247587
+            },
+            "plain_json": {
+              "median": 199.77,
+              "mad": 0.0,
+              "vs_baseline": 0.9835072863332021
+            },
+            "plain_math": {
+              "median": 196.02,
+              "mad": 0.0,
+              "vs_baseline": 0.9741576384057251
+            },
+            "plain_python": {
+              "median": 194.05,
+              "mad": 0.0,
+              "vs_baseline": 0.9673479561316053
+            },
+            "pp2048": {
+              "median": 6630.87,
+              "mad": 0.0,
+              "vs_baseline": 1.0059041709964427
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 239.38,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_json": {
+              "median": 572.25,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_math": {
+              "median": 459.31,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_python": {
+              "median": 483.28,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 236.62,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_json": {
+              "median": 237.61,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_math": {
+              "median": 236.94,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_python": {
+              "median": 236.81,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7395.51,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "block4",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": false,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": false,
+            "plain_math": true,
+            "df2_math": false,
+            "plain_python": true,
+            "df2_python": false,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 315.85,
+              "mad": 0.0,
+              "vs_baseline": 1.3194502464700477
+            },
+            "df2_json": {
+              "median": 500.16,
+              "mad": 0.0,
+              "vs_baseline": 0.8740235910878114
+            },
+            "df2_math": {
+              "median": 462.86,
+              "mad": 0.0,
+              "vs_baseline": 1.00772898478152
+            },
+            "df2_python": {
+              "median": 465.1,
+              "mad": 0.0,
+              "vs_baseline": 0.9623820559510016
+            },
+            "plain": {
+              "median": 236.91,
+              "mad": 0.0,
+              "vs_baseline": 1.001225593779055
+            },
+            "plain_json": {
+              "median": 236.88,
+              "mad": 0.0,
+              "vs_baseline": 0.9969277387315348
+            },
+            "plain_math": {
+              "median": 237.0,
+              "mad": 0.0,
+              "vs_baseline": 1.000253228665485
+            },
+            "plain_python": {
+              "median": 236.96,
+              "mad": 0.0,
+              "vs_baseline": 1.0006334191968245
+            },
+            "pp2048": {
+              "median": 7403.98,
+              "mad": 0.0,
+              "vs_baseline": 1.0011452895067412
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 240.5,
+              "mad": 0.0,
+              "vs_baseline": 1.0046787534464032
+            },
+            "df2_json": {
+              "median": 570.99,
+              "mad": 0.0,
+              "vs_baseline": 0.9977981651376147
+            },
+            "df2_math": {
+              "median": 462.41,
+              "mad": 0.0,
+              "vs_baseline": 1.006749254316257
+            },
+            "df2_python": {
+              "median": 484.64,
+              "mad": 0.0,
+              "vs_baseline": 1.0028141036252276
+            },
+            "plain": {
+              "median": 236.66,
+              "mad": 0.0,
+              "vs_baseline": 1.0001690474178007
+            },
+            "plain_json": {
+              "median": 237.04,
+              "mad": 0.0,
+              "vs_baseline": 0.997601111064349
+            },
+            "plain_math": {
+              "median": 237.03,
+              "mad": 0.0,
+              "vs_baseline": 1.0003798429982274
+            },
+            "plain_python": {
+              "median": 237.1,
+              "mad": 0.0,
+              "vs_baseline": 1.001224610447194
+            },
+            "pp2048": {
+              "median": 7405.88,
+              "mad": 0.0,
+              "vs_baseline": 1.0014022021469784
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_moe_lpt",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 234.07,
+              "mad": 0.0,
+              "vs_baseline": 0.9778176957139276
+            },
+            "df2_json": {
+              "median": 557.09,
+              "mad": 0.0,
+              "vs_baseline": 0.9735080821319354
+            },
+            "df2_math": {
+              "median": 452.89,
+              "mad": 0.0,
+              "vs_baseline": 0.9860225120289129
+            },
+            "df2_python": {
+              "median": 474.87,
+              "mad": 0.0,
+              "vs_baseline": 0.9825980797881146
+            },
+            "plain": {
+              "median": 236.88,
+              "mad": 0.0,
+              "vs_baseline": 1.0010988082157044
+            },
+            "plain_json": {
+              "median": 236.99,
+              "mad": 0.0,
+              "vs_baseline": 0.9973906822103447
+            },
+            "plain_math": {
+              "median": 237.04,
+              "mad": 0.0,
+              "vs_baseline": 1.0004220477758081
+            },
+            "plain_python": {
+              "median": 237.02,
+              "mad": 0.0,
+              "vs_baseline": 1.0008867868755542
+            },
+            "pp2048": {
+              "median": 7406.93,
+              "mad": 0.0,
+              "vs_baseline": 1.0015441801850042
+            }
+          }
+        }
+      ]
+    },
+    "confirm": {
+      "candidates": {
+        "baseline": {},
+        "no_l2_prefetch": {
+          "LUNATIC_L2_PREFETCH": "0"
+        }
+      },
+      "binary_sha256": "bccdcbabfe0ac17b91ea03c88c972b110f98c696ff3b738d97082414e8aad89c",
+      "workload": {
+        "gen": 256,
+        "pp": 2048,
+        "ctx": 8192,
+        "chunk": 2048,
+        "n_draft": 2,
+        "repeats": 3,
+        "warmup_process": null
+      },
+      "draft": "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+      "runs": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6637.13,
+            "plain": 192.85,
+            "df2": 174.13,
+            "plain_math": 196.7,
+            "df2_math": 378.63,
+            "plain_python": 194.66,
+            "df2_python": 353.77,
+            "plain_json": 200.9,
+            "df2_json": 497.32
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6593.75,
+            "plain": 199.83,
+            "df2": 180.49,
+            "plain_math": 201.08,
+            "df2_math": 384.84,
+            "plain_python": 200.54,
+            "df2_python": 360.78,
+            "plain_json": 202.99,
+            "df2_json": 495.27
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7404.42,
+            "plain": 237.07,
+            "df2": 240.5,
+            "plain_math": 237.05,
+            "df2_math": 461.94,
+            "plain_python": 236.97,
+            "df2_python": 485.0,
+            "plain_json": 236.98,
+            "df2_json": 571.46
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7397.71,
+            "plain": 237.07,
+            "df2": 239.58,
+            "plain_math": 236.94,
+            "df2_math": 459.69,
+            "plain_python": 237.02,
+            "df2_python": 482.93,
+            "plain_json": 236.97,
+            "df2_json": 570.37
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 6584.2,
+            "plain": 192.3,
+            "df2": 172.57,
+            "plain_math": 196.82,
+            "df2_math": 375.71,
+            "plain_python": 195.2,
+            "df2_python": 351.22,
+            "plain_json": 200.82,
+            "df2_json": 493.97
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 6601.72,
+            "plain": 200.73,
+            "df2": 180.17,
+            "plain_math": 201.93,
+            "df2_math": 386.45,
+            "plain_python": 201.68,
+            "df2_python": 361.89,
+            "plain_json": 204.24,
+            "df2_json": 497.28
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 7416.0,
+            "plain": 237.28,
+            "df2": 239.88,
+            "plain_math": 237.36,
+            "df2_math": 460.3,
+            "plain_python": 237.38,
+            "df2_python": 483.54,
+            "plain_json": 237.28,
+            "df2_json": 570.42
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 7411.32,
+            "plain": 237.49,
+            "df2": 242.46,
+            "plain_math": 237.44,
+            "df2_math": 466.08,
+            "plain_python": 237.6,
+            "df2_python": 489.15,
+            "plain_json": 237.5,
+            "df2_json": 576.24
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 6603.37,
+            "plain": 192.58,
+            "df2": 171.91,
+            "plain_math": 195.56,
+            "df2_math": 375.69,
+            "plain_python": 194.7,
+            "df2_python": 351.51,
+            "plain_json": 200.53,
+            "df2_json": 492.83
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 6606.88,
+            "plain": 200.38,
+            "df2": 181.53,
+            "plain_math": 201.49,
+            "df2_math": 384.02,
+            "plain_python": 200.82,
+            "df2_python": 362.03,
+            "plain_json": 203.72,
+            "df2_json": 497.55
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 7413.05,
+            "plain": 237.27,
+            "df2": 240.33,
+            "plain_math": 237.44,
+            "df2_math": 461.69,
+            "plain_python": 236.86,
+            "df2_python": 485.66,
+            "plain_json": 236.97,
+            "df2_json": 571.63
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 7410.63,
+            "plain": 236.86,
+            "df2": 239.78,
+            "plain_math": 236.71,
+            "df2_math": 460.26,
+            "plain_python": 236.55,
+            "df2_python": 484.68,
+            "plain_json": 236.78,
+            "df2_json": 569.77
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        }
+      ],
+      "summary": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 174.13,
+              "mad": 2.219999999999999,
+              "vs_baseline": 1.0
+            },
+            "df2_json": {
+              "median": 497.28,
+              "mad": 0.040000000000020464,
+              "vs_baseline": 1.0
+            },
+            "df2_math": {
+              "median": 378.63,
+              "mad": 2.9399999999999977,
+              "vs_baseline": 1.0
+            },
+            "df2_python": {
+              "median": 353.77,
+              "mad": 2.259999999999991,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 192.85,
+              "mad": 0.2699999999999818,
+              "vs_baseline": 1.0
+            },
+            "plain_json": {
+              "median": 200.9,
+              "mad": 0.37000000000000455,
+              "vs_baseline": 1.0
+            },
+            "plain_math": {
+              "median": 196.7,
+              "mad": 1.1399999999999864,
+              "vs_baseline": 1.0
+            },
+            "plain_python": {
+              "median": 194.7,
+              "mad": 0.03999999999999204,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 6603.37,
+              "mad": 1.6499999999996362,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 180.49,
+              "mad": 1.039999999999992,
+              "vs_baseline": 1.0365244357663814
+            },
+            "df2_json": {
+              "median": 495.27,
+              "mad": 1.2999999999999545,
+              "vs_baseline": 0.9959580115830116
+            },
+            "df2_math": {
+              "median": 384.02,
+              "mad": 0.8199999999999932,
+              "vs_baseline": 1.0142355333703088
+            },
+            "df2_python": {
+              "median": 360.78,
+              "mad": 1.25,
+              "vs_baseline": 1.0198151341266926
+            },
+            "plain": {
+              "median": 199.83,
+              "mad": 0.549999999999983,
+              "vs_baseline": 1.0361939331086338
+            },
+            "plain_json": {
+              "median": 202.99,
+              "mad": 0.7299999999999898,
+              "vs_baseline": 1.0104031856645097
+            },
+            "plain_math": {
+              "median": 201.08,
+              "mad": 0.4099999999999966,
+              "vs_baseline": 1.0222674123029996
+            },
+            "plain_python": {
+              "median": 200.54,
+              "mad": 0.28000000000000114,
+              "vs_baseline": 1.029994863893169
+            },
+            "pp2048": {
+              "median": 6593.75,
+              "mad": 9.550000000000182,
+              "vs_baseline": 0.9985431681096167
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 240.5,
+              "mad": 0.1699999999999875,
+              "vs_baseline": 1.0
+            },
+            "df2_json": {
+              "median": 571.63,
+              "mad": 0.16999999999995907,
+              "vs_baseline": 1.0
+            },
+            "df2_math": {
+              "median": 461.94,
+              "mad": 0.25,
+              "vs_baseline": 1.0
+            },
+            "df2_python": {
+              "median": 485.66,
+              "mad": 0.660000000000025,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 237.27,
+              "mad": 0.20000000000001705,
+              "vs_baseline": 1.0
+            },
+            "plain_json": {
+              "median": 236.98,
+              "mad": 0.009999999999990905,
+              "vs_baseline": 1.0
+            },
+            "plain_math": {
+              "median": 237.44,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_python": {
+              "median": 236.97,
+              "mad": 0.10999999999998522,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7411.32,
+              "mad": 1.730000000000473,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 239.78,
+              "mad": 0.09999999999999432,
+              "vs_baseline": 0.997006237006237
+            },
+            "df2_json": {
+              "median": 570.37,
+              "mad": 0.049999999999954525,
+              "vs_baseline": 0.9977957769886115
+            },
+            "df2_math": {
+              "median": 460.26,
+              "mad": 0.040000000000020464,
+              "vs_baseline": 0.9963631640472789
+            },
+            "df2_python": {
+              "median": 483.54,
+              "mad": 0.6100000000000136,
+              "vs_baseline": 0.9956348062430507
+            },
+            "plain": {
+              "median": 237.07,
+              "mad": 0.20999999999997954,
+              "vs_baseline": 0.9991570784338517
+            },
+            "plain_json": {
+              "median": 236.97,
+              "mad": 0.18999999999999773,
+              "vs_baseline": 0.9999578023461896
+            },
+            "plain_math": {
+              "median": 236.94,
+              "mad": 0.22999999999998977,
+              "vs_baseline": 0.9978942048517521
+            },
+            "plain_python": {
+              "median": 237.02,
+              "mad": 0.3599999999999852,
+              "vs_baseline": 1.0002109971726378
+            },
+            "pp2048": {
+              "median": 7410.63,
+              "mad": 5.369999999999891,
+              "vs_baseline": 0.9999068991758554
+            }
+          }
+        }
+      ]
+    },
+    "warm-confirm": {
+      "candidates": {
+        "baseline": {},
+        "no_l2_prefetch": {
+          "LUNATIC_L2_PREFETCH": "0"
+        }
+      },
+      "binary_sha256": "bccdcbabfe0ac17b91ea03c88c972b110f98c696ff3b738d97082414e8aad89c",
+      "workload": {
+        "gen": 256,
+        "pp": 2048,
+        "ctx": 8192,
+        "chunk": 2048,
+        "n_draft": 2,
+        "repeats": 3,
+        "warmup_process": true
+      },
+      "draft": "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+      "runs": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6621.38,
+            "plain": 201.1,
+            "df2": 182.59,
+            "plain_math": 202.39,
+            "df2_math": 389.02,
+            "plain_python": 201.77,
+            "df2_python": 364.99,
+            "plain_json": 204.37,
+            "df2_json": 499.42
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 6638.22,
+            "plain": 201.06,
+            "df2": 182.18,
+            "plain_math": 202.7,
+            "df2_math": 388.75,
+            "plain_python": 201.8,
+            "df2_python": 364.13,
+            "plain_json": 204.44,
+            "df2_json": 498.57
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7419.6,
+            "plain": 237.93,
+            "df2": 240.39,
+            "plain_math": 237.95,
+            "df2_math": 461.07,
+            "plain_python": 237.93,
+            "df2_python": 485.55,
+            "plain_json": 237.72,
+            "df2_json": 570.47
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 0,
+          "metrics": {
+            "pp2048": 7418.12,
+            "plain": 237.62,
+            "df2": 241.59,
+            "plain_math": 237.54,
+            "df2_math": 463.77,
+            "plain_python": 237.63,
+            "df2_python": 487.58,
+            "plain_json": 237.44,
+            "df2_json": 572.98
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 6614.04,
+            "plain": 200.88,
+            "df2": 181.51,
+            "plain_math": 202.78,
+            "df2_math": 386.0,
+            "plain_python": 202.07,
+            "df2_python": 361.99,
+            "plain_json": 204.42,
+            "df2_json": 496.52
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 6604.97,
+            "plain": 200.98,
+            "df2": 180.96,
+            "plain_math": 202.64,
+            "df2_math": 385.79,
+            "plain_python": 201.85,
+            "df2_python": 361.78,
+            "plain_json": 203.89,
+            "df2_json": 495.71
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 7409.19,
+            "plain": 237.75,
+            "df2": 241.65,
+            "plain_math": 237.63,
+            "df2_math": 463.64,
+            "plain_python": 237.75,
+            "df2_python": 487.76,
+            "plain_json": 237.51,
+            "df2_json": 573.46
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 1,
+          "metrics": {
+            "pp2048": 7413.39,
+            "plain": 237.61,
+            "df2": 242.97,
+            "plain_math": 237.63,
+            "df2_math": 467.42,
+            "plain_python": 237.66,
+            "df2_python": 490.85,
+            "plain_json": 237.36,
+            "df2_json": 575.48
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 6600.75,
+            "plain": 200.88,
+            "df2": 180.95,
+            "plain_math": 202.09,
+            "df2_math": 385.51,
+            "plain_python": 201.56,
+            "df2_python": 361.5,
+            "plain_json": 203.89,
+            "df2_json": 495.6
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 6601.71,
+            "plain": 200.89,
+            "df2": 180.34,
+            "plain_math": 201.96,
+            "df2_math": 384.79,
+            "plain_python": 201.52,
+            "df2_python": 360.95,
+            "plain_json": 203.91,
+            "df2_json": 495.25
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "e7365ceffea21f9f"
+            ],
+            "df2": [
+              256,
+              "bdfc292984a86dfd"
+            ],
+            "plain_math": [
+              256,
+              "c417f42740a3355c"
+            ],
+            "df2_math": [
+              256,
+              "b618050b037ad5db"
+            ],
+            "plain_python": [
+              256,
+              "d23efe80b677a242"
+            ],
+            "df2_python": [
+              256,
+              "4d3174501fb52233"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 7415.36,
+            "plain": 237.56,
+            "df2": 240.62,
+            "plain_math": 237.62,
+            "df2_math": 461.72,
+            "plain_python": 237.6,
+            "df2_python": 486.0,
+            "plain_json": 237.2,
+            "df2_json": 570.51
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "repeat": 2,
+          "metrics": {
+            "pp2048": 7413.95,
+            "plain": 237.25,
+            "df2": 242.76,
+            "plain_math": 237.21,
+            "df2_math": 466.72,
+            "plain_python": 237.19,
+            "df2_python": 484.83,
+            "plain_json": 237.13,
+            "df2_json": 575.66
+          },
+          "tokens": {
+            "plain": [
+              256,
+              "fd2aa00d9faa816b"
+            ],
+            "df2": [
+              256,
+              "b6b4bf2e9179a721"
+            ],
+            "plain_math": [
+              256,
+              "683c5baad529d0d6"
+            ],
+            "df2_math": [
+              256,
+              "bd7de99a336e3b71"
+            ],
+            "plain_python": [
+              256,
+              "c29d7c31543701fe"
+            ],
+            "df2_python": [
+              256,
+              "2574c50213f41739"
+            ],
+            "plain_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ],
+            "df2_json": [
+              256,
+              "7ce6c7e0252ce458"
+            ]
+          },
+          "fixture_match": 24
+        }
+      ],
+      "summary": [
+        {
+          "tp": 1,
+          "candidate": "baseline",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 180.96,
+              "mad": 0.010000000000019327,
+              "vs_baseline": 1.0
+            },
+            "df2_json": {
+              "median": 495.71,
+              "mad": 0.1099999999999568,
+              "vs_baseline": 1.0
+            },
+            "df2_math": {
+              "median": 385.79,
+              "mad": 0.28000000000002956,
+              "vs_baseline": 1.0
+            },
+            "df2_python": {
+              "median": 361.78,
+              "mad": 0.2799999999999727,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 200.98,
+              "mad": 0.09999999999999432,
+              "vs_baseline": 1.0
+            },
+            "plain_json": {
+              "median": 203.89,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_math": {
+              "median": 202.39,
+              "mad": 0.25,
+              "vs_baseline": 1.0
+            },
+            "plain_python": {
+              "median": 201.77,
+              "mad": 0.07999999999998408,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 6604.97,
+              "mad": 4.220000000000255,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 1,
+          "candidate": "no_l2_prefetch",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 181.51,
+              "mad": 0.6700000000000159,
+              "vs_baseline": 1.0030393457117595
+            },
+            "df2_json": {
+              "median": 496.52,
+              "mad": 1.2699999999999818,
+              "vs_baseline": 1.001634019890662
+            },
+            "df2_math": {
+              "median": 386.0,
+              "mad": 1.2099999999999795,
+              "vs_baseline": 1.000544337592991
+            },
+            "df2_python": {
+              "median": 361.99,
+              "mad": 1.0400000000000205,
+              "vs_baseline": 1.0005804632649677
+            },
+            "plain": {
+              "median": 200.89,
+              "mad": 0.009999999999990905,
+              "vs_baseline": 0.9995521942481839
+            },
+            "plain_json": {
+              "median": 204.42,
+              "mad": 0.020000000000010232,
+              "vs_baseline": 1.0025994408749817
+            },
+            "plain_math": {
+              "median": 202.7,
+              "mad": 0.0800000000000125,
+              "vs_baseline": 1.001531696230051
+            },
+            "plain_python": {
+              "median": 201.8,
+              "mad": 0.2699999999999818,
+              "vs_baseline": 1.000148684145314
+            },
+            "pp2048": {
+              "median": 6614.04,
+              "mad": 12.329999999999927,
+              "vs_baseline": 1.0013732083567375
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 240.62,
+              "mad": 0.2300000000000182,
+              "vs_baseline": 1.0
+            },
+            "df2_json": {
+              "median": 570.51,
+              "mad": 0.03999999999996362,
+              "vs_baseline": 1.0
+            },
+            "df2_math": {
+              "median": 461.72,
+              "mad": 0.6500000000000341,
+              "vs_baseline": 1.0
+            },
+            "df2_python": {
+              "median": 486.0,
+              "mad": 0.44999999999998863,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 237.61,
+              "mad": 0.05000000000001137,
+              "vs_baseline": 1.0
+            },
+            "plain_json": {
+              "median": 237.36,
+              "mad": 0.160000000000025,
+              "vs_baseline": 1.0
+            },
+            "plain_math": {
+              "median": 237.63,
+              "mad": 0.009999999999990905,
+              "vs_baseline": 1.0
+            },
+            "plain_python": {
+              "median": 237.66,
+              "mad": 0.060000000000002274,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7415.36,
+              "mad": 1.9699999999993452,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "no_l2_prefetch",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_math": true,
+            "df2_math": true,
+            "plain_python": true,
+            "df2_python": true,
+            "plain_json": true,
+            "df2_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 241.65,
+              "mad": 0.060000000000002274,
+              "vs_baseline": 1.0042806084282272
+            },
+            "df2_json": {
+              "median": 573.46,
+              "mad": 0.4800000000000182,
+              "vs_baseline": 1.0051708120804193
+            },
+            "df2_math": {
+              "median": 463.77,
+              "mad": 0.12999999999999545,
+              "vs_baseline": 1.004439920298016
+            },
+            "df2_python": {
+              "median": 487.58,
+              "mad": 0.18000000000000682,
+              "vs_baseline": 1.0032510288065843
+            },
+            "plain": {
+              "median": 237.62,
+              "mad": 0.12999999999999545,
+              "vs_baseline": 1.0000420857708008
+            },
+            "plain_json": {
+              "median": 237.44,
+              "mad": 0.06999999999999318,
+              "vs_baseline": 1.0003370407819345
+            },
+            "plain_math": {
+              "median": 237.54,
+              "mad": 0.09000000000000341,
+              "vs_baseline": 0.9996212599419265
+            },
+            "plain_python": {
+              "median": 237.63,
+              "mad": 0.12000000000000455,
+              "vs_baseline": 0.9998737692501893
+            },
+            "pp2048": {
+              "median": 7413.95,
+              "mad": 4.170000000000073,
+              "vs_baseline": 0.9998098541405946
+            }
+          }
+        }
+      ]
+    }
+  },
+  "rejected_group_m_patch": "diff --git a/crates/cuda/cu/qsc_gemm_imma.cu b/crates/cuda/cu/qsc_gemm_imma.cu\nindex b692ed0..0c4ff66 100644\n--- a/crates/cuda/cu/qsc_gemm_imma.cu\n+++ b/crates/cuda/cu/qsc_gemm_imma.cu\n@@ -2319,6 +2319,21 @@ LF_DEV void qsc_unpack64_s8_iq3xxs_smem(\n     dec32(idx16.z, idx16.w, aux2.y, dst64 + 32, dl1);\n }\n \n+// Optional CTA reordering only: preserve every tile's reduction and Split-K plane.\n+// mode[24:20] is the number of adjacent M tiles sharing a weight working set.\n+LF_DEV void qsc_prefill_group_m(const QscLinearArgs& a, int& tm, int& tn) {\n+    int group_m = (a.mode >> 20) & 31;\n+    if (group_m == 0) return;\n+    int gx = (int)gridDim.x, gy = (int)gridDim.y;\n+    int pid = tm + tn * gx;\n+    int span = group_m * gy;\n+    int first_m = (pid / span) * group_m;\n+    int count_m = min(group_m, gx - first_m);\n+    int local = pid % span;\n+    tm = first_m + local % count_m;\n+    tn = local / count_m;\n+}\n+\n // FULL-RATE `284 TOPS` `IMMA.16832.S32.S8` `BK=128` Dense Prefill GEMM (`BN=128, BM=128, BK=128`, `256` threads):\n // - `41 KiB` smem (`2 CTAs/SM` @ 100 KiB carveout), 2x fewer barriers & 2x fewer Q4_K/Q5_K/IQ4_XS header/weight loads!\n // - `0x4B400000` magic seed (ZERO quarter-rate `I2FP`!), `cp.async.cg` X overlapped with `W` unpack!\n@@ -2329,8 +2344,10 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {\n     constexpr int N_MP = WM_ROWS / 16;\n     constexpr int N_MI = WM_ROWS / 8;\n     static_assert(!TILED || FMT == QSC_FMT_Q4K, \"tiled prefill kernel is Q4_K only\");\n-    int m_cta = (int)blockIdx.x * BM;\n-    int n_cta = (int)blockIdx.y * 128;\n+    int tm = (int)blockIdx.x, tn = (int)blockIdx.y;\n+    qsc_prefill_group_m(a, tm, tn);\n+    int m_cta = tm * BM;\n+    int n_cta = tn * 128;\n     if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;\n \n     int tid = (int)threadIdx.x;\n@@ -2648,8 +2665,10 @@ LF_DEV void qsc_gemm_imma32_sub16_128x128_impl(const QscLinearArgs& a) {\n     constexpr int WM_ROWS = BM / 2;\n     constexpr int N_MP = WM_ROWS / 16;\n     constexpr int N_MI = WM_ROWS / 8;\n-    int m_cta = (int)blockIdx.x * BM;\n-    int n_cta = (int)blockIdx.y * 128;\n+    int tm = (int)blockIdx.x, tn = (int)blockIdx.y;\n+    qsc_prefill_group_m(a, tm, tn);\n+    int m_cta = tm * BM;\n+    int n_cta = tn * 128;\n     if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;\n \n     int tid = (int)threadIdx.x;\ndiff --git a/crates/cuda/src/qsc_cuda.rs b/crates/cuda/src/qsc_cuda.rs\nindex b7f9de9..a8de4e3 100644\n--- a/crates/cuda/src/qsc_cuda.rs\n+++ b/crates/cuda/src/qsc_cuda.rs\n@@ -1553,7 +1553,13 @@ impl QscLinear {\n                 let raw_sk = compute_prefill_split_k(gn, gm128, max_sk, kernels.sm_count, mode);\n                 let (split_k, gemm_out) = clamp_sk(raw_sk);\n                 la.out = gemm_out;\n-                la.mode = (if split_k > 1 { 1 } else { mode }) | ((split_k as i32) << 8);\n+                let group_m = if m > 64 {\n+                    std::env::var(\"LUNATIC_QSC_PREFILL_GROUP_M\").ok()\n+                        .and_then(|s| s.parse::<u32>().ok())\n+                        .filter(|g| matches!(g, 1 | 2 | 4 | 8 | 16)).unwrap_or(0)\n+                } else { 0 };\n+                la.mode = (if split_k > 1 { 1 } else { mode }) | ((split_k as i32) << 8)\n+                    | ((group_m as i32) << 20);\n                 unsafe {\n                     kernels.launch(kname, &LaunchConfig::new([gm, gn, split_k], [256, 1, 1], stream), &mut la)?;\n                 }\n"
+}

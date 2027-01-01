@@ -8390,27 +8390,38 @@ pub fn sample_host_logits_with_presence(
 }
 
 pub fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
+    sample_host_indexed_logits(
+        logits.iter().copied().enumerate().map(|(i, v)| (i as u32, v)),
+        cfg,
+        rng,
+    )
+}
+
+/// Sample logits paired with global token IDs, which must be supplied in strictly
+/// ascending ID order to preserve the dense sampler's top-k boundary tie handling.
+pub(crate) fn sample_host_indexed_logits(
+    logits: impl Iterator<Item = (u32, f32)>,
+    cfg: &CudaSampleCfg,
+    rng: &mut u64,
+) -> u32 {
     if cfg.temp <= 0.0 {
         return logits
-            .iter()
-            .copied()
-            .enumerate()
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .map_or(0, |(i, _)| i as u32);
+            .map_or(0, |(i, _)| i);
     }
     let k = if cfg.top_k == 0 { 64 } else { cfg.top_k.min(64) };
     let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
-    for (i, &v) in logits.iter().enumerate() {
+    for (i, v) in logits {
         if !v.is_finite() {
             continue;
         }
         if top.len() < k {
-            top.push((v, i as u32));
+            top.push((v, i));
             if top.len() == k {
                 top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             }
         } else if v > top[k - 1].0 {
-            top[k - 1] = (v, i as u32);
+            top[k - 1] = (v, i);
             top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
     }
@@ -9282,6 +9293,103 @@ mod host_unit_tests {
                 "budget={mb} MiB exceeded by max_pinned={} MiB (na={na}, banks={n_banks}, cap_toks={cap_toks})",
                 max_pinned >> 20
             );
+        }
+    }
+
+    fn assert_indexed_sampling_matches_dense(
+        dense: &[f32],
+        sparse: &[(u32, f32)],
+        cfg: &CudaSampleCfg,
+    ) {
+        assert!(sparse.windows(2).all(|w| w[0].0 < w[1].0));
+        for seed in [0, 1, 42, 0x9E37_79B9_7F4A_7C15, u64::MAX] {
+            let (mut dense_rng, mut sparse_rng, mut expected_rng) = (seed, seed, seed);
+            for _ in 0..32 {
+                assert_eq!(
+                    sample_host_logits(dense, cfg, &mut dense_rng),
+                    sample_host_indexed_logits(sparse.iter().copied(), cfg, &mut sparse_rng),
+                    "cfg={cfg:?}, seed={seed}"
+                );
+                if cfg.temp > 0.0 && dense.iter().any(|v| v.is_finite()) {
+                    xorshift_f64(&mut expected_rng);
+                }
+                assert_eq!(dense_rng, expected_rng, "dense RNG, cfg={cfg:?}");
+                assert_eq!(sparse_rng, expected_rng, "sparse RNG, cfg={cfg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn host_indexed_sampling_matches_dense_top_candidates() {
+        // Non-contiguous global IDs; both varied logits and ties across the cap.
+        for tied in [false, true] {
+            let mut dense = vec![-20.0; 521];
+            for j in 0..96 {
+                dense[7 + j * 5] = if tied { 3.0 } else { ((j * 37) % 97) as f32 / 24.0 };
+            }
+            let mut sparse: Vec<(u32, f32)> = dense.iter().copied().enumerate()
+                .map(|(i, v)| (i as u32, v)).collect();
+            sparse.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            sparse.truncate(64);
+            sparse.sort_unstable_by_key(|&(id, _)| id);
+            for top_k in [0, 1, 20, 40, 64, 65, 128] {
+                for top_p in [0.0, 0.5, 0.92, 1.0] {
+                    for min_p in [0.0, 0.03, 0.5, 1.0] {
+                        let cfg = CudaSampleCfg {
+                            temp: 0.6, top_k, top_p, min_p, ..Default::default()
+                        };
+                        assert_indexed_sampling_matches_dense(&dense, &sparse, &cfg);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_indexed_sampling_preserves_ties_and_nonfinite_behavior() {
+        let cases = [
+            (vec![(7, 3.0), (19, 3.0), (43, 2.0)], 7, 7),
+            // Greedy uses total_cmp (including NaN); sampling skips nonfinite logits.
+            (vec![(7, f32::INFINITY), (19, f32::from_bits(0x7fc0_0000)),
+                  (43, 2.0), (59, f32::NEG_INFINITY)], 19, 43),
+            // Strict `>` replacement does not replace -0.0 with +0.0 at k=1.
+            (vec![(7, -0.0), (19, 0.0)], 19, 7),
+        ];
+        for (sparse, greedy_token, sampled_token) in cases {
+            let mut dense = vec![f32::NEG_INFINITY; 64];
+            for &(id, v) in &sparse {
+                dense[id as usize] = v;
+            }
+            for temp in [0.0, 0.6] {
+                let cfg = CudaSampleCfg { temp, top_k: 1, ..Default::default() };
+                assert_indexed_sampling_matches_dense(&dense, &sparse, &cfg);
+                let mut rng = 42;
+                assert_eq!(
+                    sample_host_indexed_logits(sparse.iter().copied(), &cfg, &mut rng),
+                    if temp == 0.0 { greedy_token } else { sampled_token }
+                );
+            }
+            for top_k in [0, 20, 40, 64, 128] {
+                let cfg = CudaSampleCfg { temp: 0.6, top_k, ..Default::default() };
+                assert_indexed_sampling_matches_dense(&dense, &sparse, &cfg);
+            }
+        }
+
+        let sparse = [(7, f32::NAN), (19, f32::INFINITY), (43, f32::NEG_INFINITY)];
+        let mut dense = vec![f32::NEG_INFINITY; 64];
+        for &(id, v) in &sparse {
+            dense[id as usize] = v;
+        }
+        let cfg = CudaSampleCfg { temp: 0.6, ..Default::default() };
+        assert_indexed_sampling_matches_dense(&dense, &sparse, &cfg);
+        let mut rng = 42;
+        assert_eq!(sample_host_indexed_logits(sparse.iter().copied(), &cfg, &mut rng), 0);
+        assert_eq!(rng, 42);
+        for temp in [0.0, 0.6] {
+            let cfg = CudaSampleCfg { temp, ..Default::default() };
+            assert_indexed_sampling_matches_dense(&[], &[], &cfg);
+            assert_eq!(sample_host_indexed_logits(std::iter::empty(), &cfg, &mut rng), 0);
+            assert_eq!(rng, 42);
         }
     }
 

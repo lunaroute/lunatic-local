@@ -435,6 +435,8 @@ def stream_chat_turn(
         "event_timestamps_s": event_ts,
         "content": "".join(content_parts),
         "reasoning": "".join(reasoning_parts),
+        "content_sha256": hashlib.sha256("".join(content_parts).encode("utf-8")).hexdigest(),
+        "reasoning_sha256": hashlib.sha256("".join(reasoning_parts).encode("utf-8")).hexdigest(),
     }
 
 

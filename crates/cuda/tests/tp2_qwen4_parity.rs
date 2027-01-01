@@ -621,8 +621,24 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
     if Device::count().unwrap_or(0) < 2 {
         return Ok(());
     }
+    // This TP suite runs with --test-threads=1. Restore caller flags even on panic.
+    let flags = ["LUNATIC_Q4_TP_SAMPLE_TOP64"];
+    struct RestoreFlags(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreFlags {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                unsafe {
+                    if let Some(value) = value { std::env::set_var(key, value); }
+                    else { std::env::remove_var(key); }
+                }
+            }
+        }
+    }
+    let _restore = RestoreFlags(flags.iter().map(|&k| (k, std::env::var_os(k))).collect());
+    for key in flags { unsafe { std::env::set_var(key, "0"); } }
     let tmp = tempfile::tempdir()?;
-    let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
+    // >128 local vocabulary entries exercises the compact sampler rather than its tiny-vocab fallback.
+    let (shard1, shard2) = common::build_toy_qwen4_with_vocab(tmp.path(), true, 1024)?;
     let g = gguf::Gguf::open(&shard1)?;
     let qsc = shard1.with_extension("qsc");
     sidecar::build(&g, &qsc, 4096)?;
@@ -684,47 +700,68 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
     }
 
     let sc = sidecar::Sidecar::open(&qsc)?;
-    let mut eng = CudaEngine::open_qwen4_from_loaded(
-        &g, &sc, 1024, 32, 1, Some(&shard2), PleModePref::GpuVram, 2, Some("0,1"),
-    )?;
-    eng.attach_dflash(&df_path, &g, &sc)?;
-    let prompt: Vec<u32> = (0..12u32).map(|i| 1 + (i * 7) % 85).collect();
-    let cfg = cuda::CudaSampleCfg {
-        temp: 0.6,
-        top_p: 0.95,
-        top_k: 40,
-        min_p: 0.0,
-        presence_penalty: 0.0,
-    };
+    for (tp, devices) in [(2, "0,1"), (4, "0,1,2,3")] {
+        if Device::count().unwrap_or(0) < tp { continue; }
+        for key in flags { unsafe { std::env::set_var(key, "0"); } }
+        let mut eng = CudaEngine::open_qwen4_from_loaded(
+            &g, &sc, 1024, 32, 1, Some(&shard2), PleModePref::GpuVram, tp, Some(devices),
+        )?;
+        eng.attach_dflash(&df_path, &g, &sc)?;
+        let prompt: Vec<u32> = (0..12u32).map(|i| 1 + (i * 7) % 85).collect();
+        let cfg = cuda::CudaSampleCfg {
+            temp: 0.6,
+            top_p: 0.95,
+            top_k: 40,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+        };
 
-    eng.reset()?;
-    let (toks_a, stats_a) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
-    assert_eq!(toks_a.len(), 24);
-    assert!(stats_a.drafted > 0, "expected TP=2 sampled DFlash to draft tokens, got {stats_a:?}");
+        eng.reset()?;
+        let (reference, reference_stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
+        assert_eq!(reference.len(), 96);
+        let mut follow = prompt.clone();
+        follow.extend_from_slice(&reference);
+        follow.extend_from_slice(&[17, 23, 31]);
+        let (reference_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
+        for key in flags { unsafe { std::env::set_var(key, "1"); } }
+        for _ in 0..2 {
+            eng.reset()?;
+            let (optimized, stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
+            assert_eq!(optimized, reference, "TP={tp} compact sampler differs after reset or wrap");
+            assert_eq!((stats.drafted, stats.accepted), (reference_stats.drafted, reference_stats.accepted));
+            let (optimized_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
+            assert_eq!(optimized_follow, reference_follow, "TP={tp} compact sampler cached follow-up differs");
+        }
 
-    eng.reset()?;
-    let (toks_b, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
-    assert_eq!(toks_a, toks_b, "TP=2 sampled DFlash-2 must be reproducible for identical seed");
+        eng.reset()?;
+        let (toks_a, stats_a) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
+        assert_eq!(toks_a.len(), 24);
+        assert!(stats_a.drafted > 0, "expected TP={tp} sampled DFlash to draft tokens, got {stats_a:?}");
 
-    // Early stop via sink returning false at 5 tokens.
-    eng.reset()?;
-    let mut seen = 0usize;
-    let (toks_early, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| {
-        seen += 1;
-        seen < 5
-    })?;
-    assert_eq!(toks_early.len(), 5);
-    assert_eq!(&toks_early[..], &toks_a[..5]);
+        eng.reset()?;
+        let (toks_b, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
+        assert_eq!(toks_a, toks_b, "TP={tp} sampled DFlash-2 must be reproducible for identical seed");
 
-    // Follow-up greedy run works cleanly without lingering worker desync.
-    eng.reset()?;
-    let (toks_greedy, stats_g) = eng.chat_stream(&prompt, 12, None, &mut |_| true)?;
-    assert_eq!(toks_greedy.len(), 12);
-    assert!(stats_g.drafted > 0);
-    eprintln!(
-        "Qwen4 TP=2 sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!",
-        stats_a.drafted, stats_a.accepted
-    );
+        // Early stop via sink returning false at 5 tokens.
+        eng.reset()?;
+        let mut seen = 0usize;
+        let (toks_early, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| {
+            seen += 1;
+            seen < 5
+        })?;
+        assert_eq!(toks_early.len(), 5);
+        assert_eq!(&toks_early[..], &toks_a[..5]);
+
+        // Follow-up greedy run works cleanly without lingering worker desync.
+        eng.reset()?;
+        let (toks_greedy, stats_g) = eng.chat_stream(&prompt, 12, None, &mut |_| true)?;
+        assert_eq!(toks_greedy.len(), 12);
+        assert!(stats_g.drafted > 0);
+        eprintln!(
+            "Qwen4 TP={tp} compact sampler sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!",
+            stats_a.drafted, stats_a.accepted
+        );
+    }
     Ok(())
 }
 

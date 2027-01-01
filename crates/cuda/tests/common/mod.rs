@@ -210,11 +210,14 @@ pub fn build_toy_qwen4(dir: &Path) -> Result<(std::path::PathBuf, std::path::Pat
 }
 
 pub fn build_toy_qwen4_parameterized(dir: &Path, tp4_shapes: bool) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    build_toy_qwen4_with_vocab(dir, tp4_shapes, if tp4_shapes { 128 } else { 96 })
+}
+
+pub fn build_toy_qwen4_with_vocab(dir: &Path, tp4_shapes: bool, vocab: usize) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let n_embd = 64usize;
     let hc = 4usize;
     let hc_dim = hc * n_embd; // 256
     let lr = 32usize;
-    let vocab = if tp4_shapes { 128usize } else { 96usize };
     let n_trunk = 3usize;
     let block_count = 4usize; // 3 trunk + 1 MTP
     let nk = if tp4_shapes { 4usize } else { 2usize };

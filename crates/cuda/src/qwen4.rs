@@ -34,6 +34,35 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+/// Host logits from one TP rank. Compact payloads contain, per row, 64 values and
+/// 64 global token IDs (stored as raw u32 bits), plus the original shard width.
+#[derive(Default)]
+pub struct TpSampleLogits {
+    values: Vec<f32>,
+    compact_vocab: Option<usize>,
+}
+
+impl TpSampleLogits {
+    fn append_row(&self, row: usize, rows: usize, offset: usize, vocab: usize, out: &mut Vec<(u32, f32)>) -> usize {
+        if let Some(width) = self.compact_vocab {
+            let src = &self.values[row * 128..(row + 1) * 128];
+            for i in 0..64 {
+                let id = src[64 + i].to_bits();
+                if (id as usize) < vocab && src[i].is_finite() {
+                    out.push((id, src[i]));
+                }
+            }
+            width
+        } else {
+            let width = self.values.len() / rows;
+            let src = &self.values[row * width..(row + 1) * width];
+            out.extend(src.iter().take(vocab.saturating_sub(offset)).enumerate()
+                .map(|(i, &v)| ((offset + i) as u32, v)));
+            width
+        }
+    }
+}
+
 /// Lock-free L3-cache (`Local`) or RoCEv2 RDMA mailbox (`Remote`) draft-token sync keeping
 /// `TP=2`/`TP=4` ranks locked to identical `(verify_m, n_drafts, batch_toks[..verify_m])` and
 /// post-verify `(mode, next_k, suffix_hit)` so split-K prefill noise or suffix matches can never
@@ -50,7 +79,7 @@ pub enum TpDraftSync {
         post_seq: AtomicU64,
         post_slots: [[AtomicU32; 4]; 4],
         peer_logits_seq: [AtomicU64; 3],
-        peer_logits: [std::sync::Mutex<Vec<f32>>; 3],
+        peer_logits: [std::sync::Mutex<TpSampleLogits>; 3],
         mismatches: AtomicU64,
     },
     Remote {
@@ -81,7 +110,7 @@ impl TpDraftSync {
             post_seq: AtomicU64::new(0),
             post_slots: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             peer_logits_seq: std::array::from_fn(|_| AtomicU64::new(0)),
-            peer_logits: std::array::from_fn(|_| std::sync::Mutex::new(Vec::new())),
+            peer_logits: std::array::from_fn(|_| std::sync::Mutex::new(TpSampleLogits::default())),
             mismatches: AtomicU64::new(0),
         }
     }
@@ -106,6 +135,10 @@ impl TpDraftSync {
 
     /// Publish Rank `rank` (`1..=3`)'s `[m * local_vocab]` logits for sampled local `TP=2/4` DFlash-2 verification.
     pub fn publish_peer_logits_rank(&self, rank: usize, round1: u64, logits: Vec<f32>) {
+        self.publish_peer_sample_rank(rank, round1, TpSampleLogits { values: logits, compact_vocab: None });
+    }
+
+    fn publish_peer_sample_rank(&self, rank: usize, round1: u64, logits: TpSampleLogits) {
         if let Self::Local { peer_logits_seq, peer_logits, .. } = self {
             let idx = rank.saturating_sub(1);
             if idx < 3 {
@@ -117,6 +150,10 @@ impl TpDraftSync {
 
     /// Wait for Rank `rank` (`1..=3`)'s logits for `round1` (local `TP=2/4`), returning `None` if aborted or remote.
     pub fn wait_peer_logits_rank(&self, rank: usize, round1: u64) -> Option<Vec<f32>> {
+        self.wait_peer_sample_rank(rank, round1).map(|v| v.values)
+    }
+
+    fn wait_peer_sample_rank(&self, rank: usize, round1: u64) -> Option<TpSampleLogits> {
         let Self::Local { peer_logits_seq, peer_logits, aborted, .. } = self else {
             return None;
         };
@@ -3534,6 +3571,7 @@ struct Q4DFlashState {
     verify_tree_graphs: std::collections::HashMap<usize, GraphExec>,
     verify_sample_warmed_mask: u32,
     verify_sample_graphs: std::collections::HashMap<usize, GraphExec>,
+    sample_candidates: Option<(DeviceBuffer, DeviceBuffer)>,
 }
 
 /// 4096-token grow-on-demand pinned host KV bank (`trunk_kv | mtp_kv | idx_pool`).
@@ -6058,6 +6096,7 @@ impl Qwen4Cuda {
             verify_tree_graphs: std::collections::HashMap::new(),
             verify_sample_warmed_mask: 0,
             verify_sample_graphs: std::collections::HashMap::new(),
+            sample_candidates: None,
         });
         Ok(())
     }
@@ -12925,9 +12964,9 @@ impl Qwen4Cuda {
         )
     }
 
-    /// Verify `m` tokens in a DFlash-2 block and return this rank's `[m * local_vocab]` FP32 logits
-    /// on host (for local `TP=2/4` sampled `T > 0` DFlash-2 verification).
-    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<f32>> {
+    /// Verify a DFlash-2 block and return dense logits or exact local top-64 candidates
+    /// for the host sampler (local TP=2/4 only; effective top-k is at most 64).
+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<TpSampleLogits> {
         let m = toks.len();
         let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
         ensure!((2..=max_b).contains(&m), "verify_dflash_local_logits m={m} out of 2..={max_b}");
@@ -12969,19 +13008,55 @@ impl Qwen4Cuda {
             self.launch_trunk_body_dflash(m, 0, false, false, false, cap_taps, true, None)?;
             self.launch_output_logits_dflash(m, res_ptr)?;
         }
+        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
+        let lv = self.weights.local_vocab;
+        // Ampere/Ada otherwise download every vocabulary logit on each sampled TP
+        // verification round. Keep other architectures unchanged until measured.
+        let compact = self.sm == Sm::Sm86 && crate::runner::env_default_on("LUNATIC_Q4_TP_SAMPLE_TOP64")
+            && lv > 128 && lv <= 262144;
+        if compact {
+            if self.dflash.as_ref().unwrap().sample_candidates.is_none() {
+                let partials = DeviceBuffer::alloc(&self.ctx, max_b * 64 * 128 * 4)?;
+                let final_rows = DeviceBuffer::alloc(&self.ctx, max_b * 128 * 4)?;
+                self.dflash.as_mut().unwrap().sample_candidates = Some((partials, final_rows));
+            }
+            let df = self.dflash.as_ref().unwrap();
+            let (partial, output) = df.sample_candidates.as_ref().unwrap();
+            let logits = if use_df_head { df.d_logits.ptr() } else { self.scratch.d_logits.ptr() };
+            let mut args = crate::params::AsrOpArgs {
+                b0: logits, b1: partial.ptr(), a0: lv as u32,
+                a1: self.weights.vocab_offset as u32, a2: self.full_cfg.vocab_size as u32,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch("tp_vocab_top64", &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream), &mut args)?;
+                args.b0 = partial.ptr();
+                args.b1 = output.ptr();
+                args.a0 = 4096;
+                args.a3 = 1;
+                self.kernels.launch("tp_vocab_top64", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut args)?;
+            }
+        }
         self.stream.synchronize()?;
         self.stage_dma_pending = false;
         self.mtp_dma_pending = false;
-        let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
-        let lv = self.weights.local_vocab;
+        if compact {
+            let mut values = vec![0.0f32; m * 128];
+            self.dflash.as_ref().unwrap().sample_candidates.as_ref().unwrap().1
+                .read(0, bytemuck::cast_slice_mut(&mut values))?;
+            // The historical CPU sampler uses total_cmp for sorting but `>` for
+            // admission. Mixed signed zeros need its original ascending-ID scan.
+            if values.chunks_exact(128).all(|row| !row[..64].contains(&0.0)) {
+                return Ok(TpSampleLogits { values, compact_vocab: Some(lv) });
+            }
+        }
         let mut out = vec![0.0f32; m * lv];
         if use_df_head {
-            let df = self.dflash.as_ref().unwrap();
-            df.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+            self.dflash.as_ref().unwrap().d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
         } else {
             self.scratch.d_logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
         }
-        Ok(out)
+        Ok(TpSampleLogits { values: out, compact_vocab: None })
     }
 
     fn verify_dflash_ex(
@@ -13729,7 +13804,7 @@ impl Qwen4Cuda {
                 let (n_acc, bonus) = if tp_sampled {
                     let local_logits = self.verify_dflash_local_logits(batch, pos)?;
                     let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);
-                    sync.publish_peer_logits_rank(rank, sync_round, local_logits);
+                    sync.publish_peer_sample_rank(rank, sync_round, local_logits);
                     let Some((na, b_tok, _)) = sync.wait_post(sync_round) else {
                         break;
                     };
@@ -14010,7 +14085,7 @@ impl Qwen4Cuda {
                 let mut peer_bufs = Vec::with_capacity(world - 1);
                 let mut aborted = false;
                 for r in 1..world {
-                    match sync.wait_peer_logits_rank(r, sync_round) {
+                    match sync.wait_peer_sample_rank(r, sync_round) {
                         Some(v) => peer_bufs.push(v),
                         None => {
                             aborted = true;
@@ -14024,27 +14099,41 @@ impl Qwen4Cuda {
                 let m = batch.len();
                 let full_v = self.full_cfg.vocab_size as usize;
                 let lv0 = self.weights.local_vocab;
-                let mut row_buf = vec![0.0f32; full_v];
+                let compact_rows = local_logits.compact_vocab.is_some()
+                    || peer_bufs.iter().any(|p| p.compact_vocab.is_some());
+                let mut row_buf = if compact_rows { Vec::new() } else { vec![0.0f32; full_v] };
+                let mut candidates = Vec::with_capacity(world * 64);
                 let pp_zero = model::sample::PresencePenalty::new(0.0, full_v);
                 let mut na = 0usize;
                 let mut bonus_tok = 0u32;
                 for j in 0..m {
-                    let mut off = 0usize;
-                    let s0 = &local_logits[j * lv0..(j + 1) * lv0];
-                    let take0 = s0.len().min(full_v - off);
-                    row_buf[off..off + take0].copy_from_slice(&s0[..take0]);
-                    off += take0;
-                    for p in &peer_bufs {
-                        let plv = p.len() / m;
-                        let sp = &p[j * plv..(j + 1) * plv];
-                        let take = sp.len().min(full_v.saturating_sub(off));
-                        if take > 0 {
-                            row_buf[off..off + take].copy_from_slice(&sp[..take]);
-                            off += take;
-                        }
-                    }
                     let mut rng = crate::runner::inkling_sample_seed(seed, emitted + j);
-                    let pred = crate::runner::sample_host_logits_with_presence(&mut row_buf, sc, &mut rng, &pp_zero);
+                    let pred = if compact_rows {
+                        candidates.clear();
+                        let mut off = local_logits.append_row(j, m, 0, full_v, &mut candidates);
+                        for p in &peer_bufs {
+                            off += p.append_row(j, m, off, full_v, &mut candidates);
+                        }
+                        // Match the original ascending-vocabulary scan, including equal-logit ties.
+                        candidates.sort_unstable_by_key(|&(id, _)| id);
+                        crate::runner::sample_host_indexed_logits(candidates.iter().copied(), sc, &mut rng)
+                    } else {
+                        let mut off = 0usize;
+                        let s0 = &local_logits.values[j * lv0..(j + 1) * lv0];
+                        let take0 = s0.len().min(full_v - off);
+                        row_buf[off..off + take0].copy_from_slice(&s0[..take0]);
+                        off += take0;
+                        for p in &peer_bufs {
+                            let plv = p.values.len() / m;
+                            let sp = &p.values[j * plv..(j + 1) * plv];
+                            let take = sp.len().min(full_v.saturating_sub(off));
+                            if take > 0 {
+                                row_buf[off..off + take].copy_from_slice(&sp[..take]);
+                                off += take;
+                            }
+                        }
+                        crate::runner::sample_host_logits_with_presence(&mut row_buf, sc, &mut rng, &pp_zero)
+                    };
                     if j < d_use && pred == batch[j + 1] {
                         na += 1;
                     } else {
@@ -14676,6 +14765,42 @@ fn q4_qsa_layer_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tp_sample_logits_mixed_compact_dense_rows_preserve_ids_and_padding() {
+        let mut values = vec![0.0f32; 2 * 128];
+        for (row, packet) in values.chunks_exact_mut(128).enumerate() {
+            packet[..64].fill(f32::NEG_INFINITY);
+            packet[64..].fill(f32::from_bits(u32::MAX));
+            for (i, id) in [4u32, 127, 159].into_iter().enumerate() {
+                packet[i] = (row + i + 1) as f32;
+                packet[64 + i] = f32::from_bits(id);
+            }
+        }
+        let compact = TpSampleLogits { values, compact_vocab: Some(160) };
+        let dense = TpSampleLogits {
+            values: (0..128).map(|i| (i % 17) as f32 * 0.25).collect(),
+            compact_vocab: None,
+        };
+        let cfg = CudaSampleCfg { temp: 0.6, top_k: 40, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        for row in 0..2 {
+            let mut candidates = Vec::new();
+            let offset = compact.append_row(row, 2, 0, 190, &mut candidates);
+            assert_eq!(offset, 160);
+            assert_eq!(dense.append_row(row, 2, offset, 190, &mut candidates), 64);
+            candidates.sort_unstable_by_key(|&(id, _)| id);
+            assert_eq!(candidates.len(), 33);
+            assert_eq!(candidates.last().unwrap().0, 189);
+            let mut full = vec![f32::NEG_INFINITY; 190];
+            for &(id, value) in &candidates { full[id as usize] = value; }
+            for seed in 1..128 {
+                let (mut a, mut b) = (seed, seed);
+                assert_eq!(crate::runner::sample_host_logits(&full, &cfg, &mut a),
+                    crate::runner::sample_host_indexed_logits(candidates.iter().copied(), &cfg, &mut b));
+                assert_eq!(a, b);
+            }
+        }
+    }
 
     #[test]
     fn qwen4_gpu_row_sample_accepts_default_qwen4_and_openai_sampling_on_tp1() {

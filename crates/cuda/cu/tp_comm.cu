@@ -1075,6 +1075,133 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
     }
 }
 
+// Exact two-pass TP sampled-decoding candidate compaction. This deliberately
+// does not reuse tp2_sample_topk_stage1: four winners per partition are not enough.
+struct AsrOpArgs {
+    uint64_t b0, b1, b2, b3, b4, b5, b6;
+    uint32_t a0, a1, a2, a3, a4, a5;
+    float f0, f1;
+};
+static_assert(sizeof(AsrOpArgs) == 88, "AsrOpArgs ABI mismatch");
+
+// Integer comparisons preserve subnormals even with FTZ compiler flags. Treat
+// +/-0 as equal, but carry the original bits through selection and output.
+LF_DEV uint32_t tp_vocab_top64_key(uint32_t bits) {
+    if ((bits & 0x7fffffffu) == 0u) return 0x80000000u;
+    return lf_xor_b32(bits, (bits >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
+LF_DEV bool tp_vocab_top64_better(uint32_t vb, uint32_t id, uint32_t ob, uint32_t oi) {
+    uint32_t vk = tp_vocab_top64_key(vb), ok = tp_vocab_top64_key(ob);
+    return vk > ok || (vk == ok && id < oi);
+}
+
+LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        uint32_t vb = __shfl_down_sync(0xffffffffu, bits, delta);
+        uint32_t vi = __shfl_down_sync(0xffffffffu, id, delta);
+        if (tp_vocab_top64_better(vb, vi, bits, id)) { bits = vb; id = vi; }
+    }
+}
+
+// AsrOpArgs ABI (all other fields unused):
+//   b0 = input, b1 = output (non-overlapping device buffers).
+//   a0 = input width, a1 = vocab_offset, a2 = unpadded_vocab (exclusive ID bound),
+//   a3 = mode: 0 dense float input [rows, a0]; 1 candidate input with a0=4096,
+//        each row [4096 float values, 4096 u32 global IDs]; a1 ignored in mode 1.
+// Launch exactly block=[256,1,1]. Pass 1: mode=0, grid=[64,rows,1], a0<=262144.
+// Pass 2: mode=1, grid=[1,rows,1], b0=pass-1 output. Valid IDs must be unique per row
+// (as produced by pass 1). Dense IDs a1+c must fit u32 and be < a2 to be valid.
+// With parts=gridDim.x, output is per row [parts*64 floats, parts*64 u32 IDs],
+// partition p at p*64 in each half. Partition p covers [p*a0/parts,(p+1)*a0/parts).
+// Each partition emits descending values, ties by smaller global ID; ignore all
+// nonfinite values and padding. Unused entries are (-inf, UINT32_MAX).
+// The host may fall back if the top-k boundary is zero for CPU +/-0 semantics.
+//
+// Each partition has <=4096 inputs: retain ALL <=16 candidates/thread, not a
+// truncated local shortlist. Scalar-indexed, fully unrolled arrays permit register
+// allocation without local-memory indexing; a modest launch bound avoids an
+// aggressive occupancy register cap (verify spill counts when building).
+// Only the winning thread rescans its candidates after each shared winner reduction.
+// Any global top-64 entry is in its partition's top-64, so both passes are exact.
+extern "C" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid_constant__ AsrOpArgs a) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
+        || a.a3 > 1 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))
+        || (a.a3 == 1 && (a.a0 != 4096 || gridDim.x != 1))) return;
+
+    const uint32_t invalid_bits = 0xff800000u, invalid_id = 0xffffffffu;
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const uint32_t parts = gridDim.x, width = a.a0;
+    const uint32_t begin = blockIdx.x * width / parts;
+    const uint32_t end = (blockIdx.x + 1) * width / parts;
+    const uint64_t input_stride = (a.a3 == 0 ? 1ull : 2ull) * width;
+    const uint32_t* input = (const uint32_t*)a.b0 + blockIdx.y * input_stride;
+    const uint32_t output_width = parts * 64;
+    uint32_t* output = (uint32_t*)a.b1 + (uint64_t)blockIdx.y * output_width * 2;
+    __shared__ uint32_t warp_bits[8], warp_ids[8], winner_id;
+
+    uint32_t values[16], ids[16];
+    uint32_t head_bits = invalid_bits, head_id = invalid_id;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        uint32_t c = begin + tid + j * 256;
+        uint32_t bits = invalid_bits, id = invalid_id;
+        if (c < end) {
+            bits = input[c];
+            if (a.a3 == 0) {
+                uint64_t global_id = (uint64_t)a.a1 + c;
+                if (global_id < a.a2) id = (uint32_t)global_id;
+            } else {
+                id = input[width + c];
+            }
+            if ((bits & 0x7f800000u) == 0x7f800000u || id >= a.a2) {
+                bits = invalid_bits;
+                id = invalid_id;
+            }
+        }
+        values[j] = bits;
+        ids[j] = id;
+        if (tp_vocab_top64_better(bits, id, head_bits, head_id)) {
+            head_bits = bits;
+            head_id = id;
+        }
+    }
+
+    #pragma unroll 1
+    for (int rank = 0; rank < 64; ++rank) {
+        uint32_t bits = head_bits, id = head_id;
+        tp_vocab_top64_warp(bits, id);
+        if (lane == 0) { warp_bits[warp] = bits; warp_ids[warp] = id; }
+        __syncthreads();
+        if (warp == 0) {
+            bits = lane < 8 ? warp_bits[lane] : invalid_bits;
+            id = lane < 8 ? warp_ids[lane] : invalid_id;
+            tp_vocab_top64_warp(bits, id);
+            if (lane == 0) {
+                winner_id = id;
+                uint32_t dst = blockIdx.x * 64 + rank;
+                output[dst] = bits;
+                output[output_width + dst] = id;
+            }
+        }
+        __syncthreads();
+        if (rank != 63 && head_id != invalid_id && head_id == winner_id) {
+            uint32_t removed = head_id;
+            head_bits = invalid_bits;
+            head_id = invalid_id;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (ids[j] == removed) { values[j] = invalid_bits; ids[j] = invalid_id; }
+                if (tp_vocab_top64_better(values[j], ids[j], head_bits, head_id)) {
+                    head_bits = values[j];
+                    head_id = ids[j];
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // E5: In-Graph `TP=1` / `TP=2` GPU Top-K / Top-P / Min-P Sampler (`0` DtoH logits!)
 // ============================================================================
