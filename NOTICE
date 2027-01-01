@@ -111,10 +111,13 @@ crates/vk/{objc/metal_rt.{h,mm},src/metal.rs}, crates/model/src/spec_gpu.{rs,met
 crates/model/src/qwen4_decode_ahead.{rs,metal}, and the `DecodeAhead` speculative
 pipelines in crates/model/src/{glimmer/{dflash,batch}.rs,qwen4_{gpu,lanes}.rs}
 adapt multi-ticket chained async command submission (`submitCommandPartsAsync`),
-device-side Gumbel-Max tree verification, and chained `DecodeAhead` speculative
-tail execution (`encodeVerifyCommit`, `encodeDraftAhead`, `continuesDraftAhead`)
-from Splash 1.9.3 (Apache-2.0). Source files:
+device-side Gumbel-Max tree verification, chained `DecodeAhead` speculative
+tail execution (`encodeVerifyCommit`, `encodeDraftAhead`, `continuesDraftAhead`),
+and the 500 ms `MTLResidencySet` keep-alive heartbeat (keeping the residency set
+detached from the command queue while active) from Splash 1.9.3 (commit 0f6074d,
+Apache-2.0). Source files:
   runtime/metal/MetalBackend.mm
+  runtime/metal/Residency.hpp
   runtime/metal/kernels/decode/sampling.metal
   runtime/model/Runtime.cpp
 

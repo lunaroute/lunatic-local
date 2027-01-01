@@ -163,7 +163,7 @@ fn lane_consumes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool>(
+fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool, const ONE_ROW: bool>(
     gpu: &Gpu,
     sc: &Sidecar,
     keep: &[Buf],
@@ -178,7 +178,7 @@ fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool>(
 ) -> Result<()> {
     let plan = kernels::Resident::plan(sc, name)?;
     let (pipe, meta) = kernels::matvec_with_metal_tiles_opts(
-        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3, TWO_ROWS,
+        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3, TWO_ROWS, ONE_ROW,
     )?;
     mv_idx.insert(name.to_string(), push_pipe(pipes, pipe));
     metas.push(meta);
@@ -339,10 +339,20 @@ impl GpuDecode {
         let mut attn_prep_idx = HashMap::new();
         let mut attend_fused_idx = HashMap::new();
         let allow_2row = cfg!(target_os = "macos") && share == 0.0;
-        let add_matvec = match (cfg.hunyuan, allow_2row) {
-            (true, _) => add_matvec::<true, true>,
-            (false, true) => add_matvec::<false, true>,
-            (false, false) => add_matvec::<false, false>,
+        // One row per simdgroup in the K-quant matvec pays only where it was paired-measured:
+        // an M1, an M2 Ultra and an M5 Ultra, each with a hidden size up to 2560 (Qwen3.5-0.8B
+        // and 4B: M2 Ultra -8.4 and -5.4 percent, M1 -2.1 and -3.6, M5 Ultra -2.9 and -5.2
+        // percent). An M2 Air measured slower with one row, an M4 Max was within noise, and the
+        // 9B (hidden size 4096) was slower on an M5 Ultra. Every other GPU keeps two rows.
+        let one_row = allow_2row
+            && !cfg.hunyuan
+            && cfg.n_embd <= 2560
+            && matches!(gpu.device_name().as_str(), "Apple M1" | "Apple M2 Ultra" | "Apple M5 Ultra");
+        let add_matvec = match (cfg.hunyuan, allow_2row, one_row) {
+            (true, _, _) => add_matvec::<true, true, false>,
+            (false, true, true) => add_matvec::<false, true, true>,
+            (false, true, false) => add_matvec::<false, true, false>,
+            (false, false, _) => add_matvec::<false, false, false>,
         };
         let mut conv_ab_idx = HashMap::new();
         let mut append_idx = HashMap::new();

@@ -654,3 +654,103 @@ fn dense_prefill_q4k_int8_vs_f16_bench() {
         );
     }
 }
+
+/// Decision-engine dense GEMM A/B on Intel Xe: F16 `qwen4_mm` tiles with SWAP_GRID vs int8 XMX
+/// `gemm_kq_xmx` (t64 / t128, swap) at the real pplx-decider-flash (Q8_0 weights, Qwen3.5-4B
+/// backbone) and Nemotron-3.5-Decision-8B (Q4_K) shapes and prompt lengths.
+#[test]
+#[ignore]
+fn decider_dense_gemm_bench() {
+    use kernels::inkling::pipe_gemm_kq_xmx_t128;
+    use kernels::qwen4::{pipe_q4_mm_acc_grid, PcQ4Mm, Q4_MM_Q4K, Q4_MM_Q8};
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coop_mat_i8_xmx {
+        eprintln!("skipping: no Intel XMX int8 cooperative matrix");
+        return;
+    }
+    let iters = 5u32;
+    // (label, format, m rows, k, n tokens)
+    for &(label, q8, m, k, n) in &[
+        ("flash-q", true, 8192usize, 2560usize, 288usize),
+        ("flash-k/v", true, 1024, 2560, 288),
+        ("flash-o", true, 2560, 4096, 288),
+        ("flash-qkv_gate", true, 12288, 2560, 288),
+        ("flash-ff-gate/up", true, 9216, 2560, 288),
+        ("flash-ff-down", true, 2560, 9216, 288),
+        ("flash-qkv_gate-700", true, 12288, 2560, 700),
+        ("flash-ff-down-700", true, 2560, 9216, 700),
+        ("ned8b-q", false, 4096, 4096, 288),
+        ("ned8b-ff-gate/up", false, 14336, 4096, 288),
+        ("ned8b-ff-down", false, 4096, 14336, 288),
+        ("ned8b-ff-down-700", false, 4096, 14336, 700),
+    ] {
+        let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+        let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let bc; let bp; let fmt;
+        if q8 {
+            let wf: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 3) % 251) as f32 - 125.0) * 0.02).collect();
+            let (c, p) = q8_0_rows(&wf, m, k);
+            bc = gpu.alloc((c.len() as u64).max(4)).unwrap();
+            gpu.write_buf(&bc, &c).unwrap();
+            bp = gpu.alloc((p.len() * 2) as u64).unwrap();
+            gpu.write_buf(&bp, bytemuck::cast_slice(&p)).unwrap();
+            fmt = Q4_MM_Q8;
+        } else {
+            let (c, p) = q4k_rows(m, k);
+            bc = gpu.alloc((c.len() as u64).max(4)).unwrap();
+            gpu.write_buf(&bc, &c).unwrap();
+            bp = gpu.alloc((p.len() as u64).max(4)).unwrap();
+            gpu.write_buf(&bp, &p).unwrap();
+            fmt = Q4_MM_Q4K;
+        }
+        let ba = gpu.alloc((n * k) as u64).unwrap();
+        let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+        let by = gpu.alloc((n * m * 4) as u64).unwrap();
+        let dummy = gpu.alloc(16).unwrap();
+        let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+        let canon = if q8 { quant::Canonical::Q8 } else { quant::Canonical::Q4K };
+        let pi64 = pipe_gemm_kq(&gpu, canon, &bc, &bp, &ba, &bs, &by).unwrap();
+        let pi128 = pipe_gemm_kq_xmx_t128(&gpu, canon, &bc, &bp, &ba, &bs, &by).unwrap().unwrap();
+        let mut time = |p: &vk::Pipe, swap: bool, kind: u8, bm: u32, bn: u32, tile: u32| -> f64 {
+            let nr = (m as u32).div_ceil(bm);
+            let nt = (n as u32).div_ceil(bn);
+            let (gx, gy) = if swap { (nt, nr) } else { (nr, nt) };
+            let cmd = if kind == 0 {
+                let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+                gpu.record_items(&[Item::Dispatch3(p, bytemuck::bytes_of(&pc), gx, gy, 1, true)]).unwrap()
+            } else {
+                let pc = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: u32::from(swap) };
+                let _ = tile;
+                gpu.record_items(&[Item::Dispatch3(p, bytemuck::bytes_of(&pc), gx, gy, 1, true)]).unwrap()
+            };
+            for _ in 0..2 { gpu.submit_recorded(&cmd).unwrap(); }
+            let t = Instant::now();
+            for _ in 0..iters { gpu.submit_recorded(&cmd).unwrap(); }
+            t.elapsed().as_secs_f64() / iters as f64
+        };
+        let pf = |bm: u32, bn: u32| pipe_q4_mm_acc_grid(&gpu, fmt, true, 0, bm, bn, false, true, &bc, &bp, &bx16, &by, &dummy, &dummy).unwrap();
+        let p64 = pf(64, 64); let p64x128 = pf(64, 128); let p128 = pf(128, 128);
+        let f64a = time(&p64, true, 0, 64, 64, 0);
+        let f128a = time(&p64x128, true, 0, 64, 128, 0);
+        let f256a = time(&p128, true, 0, 128, 128, 0);
+        let i64a = time(&pi64, true, 1, 64, 64, 64);
+        let i128a = time(&pi128, true, 1, 64, 64, 128);
+        let f64b = time(&p64, true, 0, 64, 64, 0);
+        let f128b = time(&p64x128, true, 0, 64, 128, 0);
+        let f256b = time(&p128, true, 0, 128, 128, 0);
+        let i64b = time(&pi64, true, 1, 64, 64, 64);
+        let i128b = time(&pi128, true, 1, 64, 64, 128);
+        let f64 = (f64a + f64b) / 2.0; let f128 = (f128a + f128b) / 2.0; let f256 = (f256a + f256b) / 2.0;
+        let i64 = (i64a + i64b) / 2.0; let i128 = (i128a + i128b) / 2.0;
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        eprintln!(
+            "{label:18} {m:5}x{k:5}x{n:3}: F16 64x64 {:.2}ms ({:.1}TF/s) | 64x128 {:.2}ms | 128x128 {:.2}ms | i8-t64 {:.2}ms ({:.2}x64) | i8-t128 {:.2}ms ({:.2}x64, {:.2}x128x128)",
+            f64 * 1e3, flops / f64 / 1e12, f128 * 1e3, f256 * 1e3,
+            i64 * 1e3, f64 / i64, i128 * 1e3, f64 / i128, f256 / i128
+        );
+    }
+}

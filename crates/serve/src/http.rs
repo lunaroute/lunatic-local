@@ -582,6 +582,8 @@ pub fn reasoning_effort_levels_for(dialect: ModelDialect, is_qwen4: bool, decisi
         ModelDialect::Inkling => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
         ModelDialect::Mistral => &["none", "low", "high", "max"],
         ModelDialect::Glimmer => &["none", "low", "medium", "high", "xhigh", "max"],
+        // Only `none` (and `enable_thinking: false`) closes thinking; the other levels leave it open.
+        ModelDialect::NemotronH => &["none", "low", "medium", "high"],
         ModelDialect::Qwen | ModelDialect::Flint => &["none", "medium", "high"],
         ModelDialect::Hunyuan | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => &[],
         // `none` turns thinking off; `low`/`medium` set the template's `medium_effort` flag.
@@ -1556,8 +1558,12 @@ impl ChatPhase {
             None => (None, None),
         };
         Self {
-            id_think_o: tok.special_id(crate::qwen4_chat::THINK_O),
-            id_think_c: tok.special_id(crate::qwen4_chat::THINK_C),
+            id_think_o: tok
+                .special_id(crate::qwen4_chat::THINK_O)
+                .or_else(|| crate::nemotron_chat::marker_id(tok, crate::qwen4_chat::THINK_O)),
+            id_think_c: tok
+                .special_id(crate::qwen4_chat::THINK_C)
+                .or_else(|| crate::nemotron_chat::marker_id(tok, crate::qwen4_chat::THINK_C)),
             id_tc_o,
             id_tc_c,
             in_thinking: thinking_open,
@@ -2183,6 +2189,8 @@ pub fn prepare_prompt(
             effort.map(str::trim),
             Some("low" | "medium" | "high" | "xhigh" | "max")
         );
+    let nemotron_off = dialect == ModelDialect::NemotronH
+        && crate::nemotron_chat::thinking_off(effort, enable_thinking);
     let prompt = match dialect {
         ModelDialect::Inkling | ModelDialect::Mistral | ModelDialect::Dory2 | ModelDialect::Glimmer => unreachable!(),
         ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => {
@@ -2193,6 +2201,11 @@ pub fn prepare_prompt(
         }
         ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
+        ModelDialect::NemotronH => crate::nemotron_chat::render_string(
+            req.system.as_deref(),
+            &req.messages,
+            nemotron_off,
+        ),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Glm5 => {
             let tools_slice = raw_body
@@ -2256,9 +2269,13 @@ pub fn prepare_prompt(
         }
     };
     let (ids, mm) = if images.is_empty() {
-        let ids = tok
-            .encode(&prompt)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        let ids = if dialect == ModelDialect::NemotronH {
+            crate::nemotron_chat::render_tokens(tok, req.system.as_deref(), &req.messages, nemotron_off)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?
+        } else {
+            tok.encode(&prompt)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?
+        };
         (ids, None)
     } else {
         let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
@@ -2297,7 +2314,10 @@ pub fn prepare_prompt(
     // The generic Qwen3.5/3.8 renderer appends a scaffold after `<|im_start|>assistant\n` that no
     // history assistant turn echoes, so a tail anchor at `prompt_len` (or after the scaffold)
     // mismatches every Turn N+1 restore. Point the PromptEnd anchor at the scaffold start instead.
-    let pre_gen_end = if mm.is_none() && dialect == ModelDialect::Qwen {
+    let pre_gen_end = if mm.is_none() && dialect == ModelDialect::NemotronH {
+        let p = ids.len().saturating_sub(crate::nemotron_chat::scaffold_len(nemotron_off));
+        (p >= prefix_cache::MIN_ANCHOR_LEN && p < ids.len()).then_some(p)
+    } else if mm.is_none() && dialect == ModelDialect::Qwen {
         match crate::Engine::chat_effort_scaffold(effort) {
             "" => None,
             scaffold => tok
@@ -2323,7 +2343,7 @@ pub fn prepare_prompt(
         }),
     };
     let mut stops = vec![tok.eos()];
-    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan | ModelDialect::Glm5) {
+    if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan | ModelDialect::Glm5 | ModelDialect::NemotronH) {
         let skip_eom = glimmer_recipient_open.then(|| tok.special_id("<|eom|>")).flatten();
         for &st in extra_stops {
             if Some(st) != skip_eom {
@@ -2342,7 +2362,9 @@ pub fn prepare_prompt(
         mm,
         mm_protocol_tokens: false,
         stops,
-        qwen4_thinking_open: (dialect == ModelDialect::Qwen && !effort_off) || glimmer_recipient_open,
+        qwen4_thinking_open: (dialect == ModelDialect::Qwen && !effort_off)
+            || (dialect == ModelDialect::NemotronH && !nemotron_off)
+            || glimmer_recipient_open,
         inkling_thinking_open: false,
         prediction_tokens,
         shadow_views,
@@ -2688,7 +2710,10 @@ fn enqueue_prepared(
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
         is_qwen4: ctx.is_qwen4,
-        split_reasoning: matches!(ctx.dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Dory2 | ModelDialect::Glm5),
+        split_reasoning: matches!(
+            ctx.dialect,
+            ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Dory2 | ModelDialect::Glm5 | ModelDialect::NemotronH
+        ),
         qwen4_thinking_open: prepared.qwen4_thinking_open,
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
@@ -3111,7 +3136,7 @@ async fn drive_openai_chat_stream_core(
     };
     let emit = &mut wrapped_emit;
     // Dory 2.0's tokenizer is Tekken too, but it speaks the Qwen-style tool protocol.
-    let is_mistral = tok.is_tekken() && !tok.is_dory2();
+    let is_mistral = tok.is_tekken() && !tok.is_dory2() && !tok.is_nemotron_h();
     let parse_tool_call: fn(&str) -> Option<(String, serde_json::Map<String, Value>)> = if tok.is_dory2() {
         crate::dory2_chat::parse_dory2_tool_call
     } else if tok.special_id("[gMASK]").is_some() {

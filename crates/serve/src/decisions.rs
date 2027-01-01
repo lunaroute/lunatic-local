@@ -1185,7 +1185,7 @@ fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
         // Dory 2.0's template opens with the same ChatML system and user blocks.
-        ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 | ModelDialect::Dory2 => format!(
+        ModelDialect::Qwen | ModelDialect::NemotronH | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 | ModelDialect::Dory2 => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
@@ -1213,6 +1213,9 @@ fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static st
         ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
+        // Nemotron-H's thinking-off generation prompt; `encode_decision_suffix` keeps the
+        // anchor's think markers whole while encoding question text as ordinary data.
+        ModelDialect::NemotronH => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
         ModelDialect::Mistral => "[/INST]",
         // Dory 2.0's thinking-off generation prompt.
         ModelDialect::Dory2 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
@@ -1331,6 +1334,26 @@ fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQue
     let mut s = crate::escape_literal_sentinels(&s);
     s.push_str(format_assistant_anchor(dialect, is_qwen4));
     (s, label_variants)
+}
+
+/// Encode a decision question suffix. For Nemotron-H, only the trailing assistant anchor uses
+/// `tokenize_protocol_segment` so its `<think></think>` markers stay whole without letting
+/// question text inject protocol tokens.
+fn encode_decision_suffix(
+    tok: &Tokenizer,
+    dialect: ModelDialect,
+    is_qwen4: bool,
+    text: &str,
+) -> anyhow::Result<Vec<u32>> {
+    if dialect == ModelDialect::NemotronH {
+        let anchor = format_assistant_anchor(dialect, is_qwen4);
+        if let Some(body) = text.strip_suffix(anchor) {
+            let mut ids = tok.tokenize_segment(body, false)?;
+            ids.extend(tok.tokenize_protocol_segment(anchor)?);
+            return Ok(ids);
+        }
+    }
+    tok.encode(text)
 }
 
 /// Parse normalized `(top, bottom, left, right)` coordinates in `[0.0, 1.0]` from VLM JSON or array output.
@@ -2696,9 +2719,7 @@ pub fn evaluate_decisions(
                 ));
             }
             let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
-            let suffix_ids = eng
-                .tok
-                .encode(&q_suffix)
+            let suffix_ids = encode_decision_suffix(&eng.tok, dialect, is_qwen4, &q_suffix)
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
             eval_items.push((orig_idx, label_groups, suffix_ids));
         }

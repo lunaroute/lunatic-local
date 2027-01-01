@@ -12175,8 +12175,7 @@ impl Qwen4Cuda {
             }
             Ok((out, total_cached))
         };
-        if self.tp_ep.is_some()
-            || self.pp.pp_stages > 1
+        if self.pp.pp_stages > 1
             || self.full_cfg.head_dim != 256
             || self.full_cfg.d_state != 128
             || !self.sm.has_imma_s8()
@@ -12374,6 +12373,9 @@ impl Qwen4Cuda {
 
             // Run trunk in read-only segmented mode
             let sp = self.single_slot_ptrs();
+            if let Some(ep) = &self.tp_ep {
+                ep.launch_begin_step(&self.kernels, &self.stream)?;
+            }
             self.launch_stage_entry(sub_n, false, false)?;
             for (il, blk) in self.weights.blocks.iter().enumerate() {
                 let kv_layer = match &blk.mixer {
@@ -12390,7 +12392,7 @@ impl Qwen4Cuda {
                     sp.kv,
                     kv_layer,
                     false,
-                    false,
+                    self.tp_ep.is_some(),
                     false,
                     0,
                     None,

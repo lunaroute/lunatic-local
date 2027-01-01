@@ -173,10 +173,18 @@ struct LmtlDevice {
     id<MTLBuffer> dummy_buf;
     uint64_t dummy_gpu_addr;
 
-    // Residency set (macOS 15+) + ds4-style decayed-hotness working-set budget
+    // Residency set (macOS 15+) + ds4-style decayed-hotness working-set budget.
+    // macOS holds `requestResidency` for ~2 s, so a 500 ms heartbeat renews it while active;
+    // when active, we keep the set detached from `mtl4_queue` because queue-attached multi-GB
+    // residency sets stall `[MTL4CommandQueue commit:]` for ~200-350 ms per validation pass.
     id<MTLResidencySet> residency_set;
+    std::mutex residency_mu;
+    dispatch_queue_t residency_dq = nullptr;
+    dispatch_source_t residency_timer = nullptr;
+    std::atomic<double> last_gpu_use_secs{0.0};
     bool residency_dirty;
     bool residency_requested;
+    bool queue_has_residency = false;
     uint64_t pinned_residency_bytes;
     uint64_t wired_import_bytes;
     std::vector<LmtlBuf*> import_bufs;
@@ -280,6 +288,7 @@ static void register_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
     if (!alloc) return;
     if (macos_at_least(15)) {
         if (dev->residency_set) {
+            std::lock_guard<std::mutex> rlk(dev->residency_mu);
             [dev->residency_set addAllocation:alloc];
             dev->residency_dirty = true;
         }
@@ -290,6 +299,7 @@ static void unregister_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc)
     if (!alloc) return;
     if (macos_at_least(15)) {
         if (dev->residency_set) {
+            std::lock_guard<std::mutex> rlk(dev->residency_mu);
             [dev->residency_set removeAllocation:alloc];
             dev->residency_dirty = true;
         }
@@ -370,23 +380,52 @@ static void rebalance_import_residency_locked(LmtlDevice* dev) {
     }
 }
 
+static constexpr uint64_t kResidencyBeatNs = 500ull * NSEC_PER_MSEC;
+static constexpr double kResidencyKeepAliveSecs = 600.0;
+
+static void sync_mtl4_queue_residency_locked(LmtlDevice* dev, bool want_queue_res) {
+#if LUNATIC_HAS_MTL4_SDK
+    if (macos_at_least(26) && dev->mtl4_queue && dev->residency_set) {
+        if (want_queue_res && !dev->queue_has_residency) {
+            [(id<MTL4CommandQueue>)dev->mtl4_queue addResidencySet:dev->residency_set];
+            dev->queue_has_residency = true;
+        } else if (!want_queue_res && dev->queue_has_residency) {
+            [(id<MTL4CommandQueue>)dev->mtl4_queue removeResidencySet:dev->residency_set];
+            dev->queue_has_residency = false;
+        }
+    }
+#else
+    (void)dev;
+    (void)want_queue_res;
+#endif
+}
+
 static void flush_residency_locked(LmtlDevice* dev) {
     if (macos_at_least(15)) {
+        dev->last_gpu_use_secs.store(now_secs(), std::memory_order_relaxed);
+        std::lock_guard<std::mutex> rlk(dev->residency_mu);
         rebalance_import_residency_locked(dev);
-        if (dev->residency_set && dev->residency_dirty) {
+        if (!dev->residency_set) return;
+        bool committed = false;
+        if (dev->residency_dirty) {
             [dev->residency_set commit];
-            uint64_t alloc_sz = dev->residency_set.allocatedSize;
-            uint64_t ws_cap = dev->info.recommended_ws > 0 ? dev->info.recommended_ws : ~0ull;
-            if (alloc_sz <= ws_cap) {
-                if (!dev->residency_requested) {
-                    [dev->residency_set requestResidency];
-                    dev->residency_requested = true;
-                }
-            } else if (dev->residency_requested) {
+            dev->residency_dirty = false;
+            committed = true;
+        }
+        uint64_t alloc_sz = dev->residency_set.allocatedSize;
+        uint64_t ws_cap = dev->info.recommended_ws > 0 ? dev->info.recommended_ws : ~0ull;
+        if (alloc_sz <= ws_cap && dev->residency_timer != nil) {
+            if (!dev->residency_requested || committed) {
+                [dev->residency_set requestResidency];
+                dev->residency_requested = true;
+            }
+            sync_mtl4_queue_residency_locked(dev, /*want_queue_res=*/false);
+        } else {
+            if (dev->residency_requested) {
                 [dev->residency_set endResidency];
                 dev->residency_requested = false;
             }
-            dev->residency_dirty = false;
+            sync_mtl4_queue_residency_locked(dev, /*want_queue_res=*/true);
         }
     }
 }
@@ -849,6 +888,7 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
             rdesc.label = @"lunatic-local-residency";
             rdesc.initialCapacity = 4096;
             dev->residency_set = [mtl newResidencySetWithDescriptor:rdesc error:&rerr];
+            dev->last_gpu_use_secs.store(now_secs(), std::memory_order_relaxed);
         }
 
         dev->dummy_buf = [mtl newBufferWithLength:256 options:MTLResourceStorageModeShared];
@@ -920,9 +960,6 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
                         tmp_slots[i].arg_table = at4;
                     }
                     if (slots_ok) {
-                        if (dev->residency_set) {
-                            [q4 addResidencySet:dev->residency_set];
-                        }
                         dev->mtl4_queue = q4;
                         for (uint32_t i = 0; i < LmtlDevice::kAsyncSlots; ++i) {
                             dev->mtl4_slots[i] = tmp_slots[i];
@@ -942,6 +979,31 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
 #else
         (void)want_m4;
 #endif
+        if (macos_at_least(15) && dev->residency_set) {
+            dispatch_queue_attr_t rattr = dispatch_queue_attr_make_with_autorelease_frequency(
+                DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+            dev->residency_dq = dispatch_queue_create("lunatic.metal.residency", rattr);
+            dev->residency_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dev->residency_dq);
+            if (dev->residency_timer) {
+                dispatch_source_set_timer(
+                    dev->residency_timer,
+                    dispatch_time(DISPATCH_TIME_NOW, kResidencyBeatNs),
+                    kResidencyBeatNs,
+                    kResidencyBeatNs / 10);
+                dispatch_source_set_event_handler(dev->residency_timer, ^{
+                    std::lock_guard<std::mutex> rlk(dev->residency_mu);
+                    if (!dev->residency_set || !dev->residency_requested) return;
+                    double idle = now_secs() - dev->last_gpu_use_secs.load(std::memory_order_relaxed);
+                    if (idle < kResidencyKeepAliveSecs) {
+                        [dev->residency_set requestResidency];
+                    } else {
+                        [dev->residency_set endResidency];
+                        dev->residency_requested = false;
+                    }
+                });
+                dispatch_activate(dev->residency_timer);
+            }
+        }
         flush_residency_locked(dev);
         return dev;
     }
@@ -971,9 +1033,18 @@ extern "C" void lmtl_device_destroy(LmtlDevice* dev) {
                 dev->mtl4_slots[i].arg_table = nil;
             }
         }
+        if (dev->residency_timer) {
+            dispatch_source_cancel(dev->residency_timer);
+            dispatch_sync(dev->residency_dq, ^{});
+            dev->residency_timer = nil;
+            dev->residency_dq = nil;
+        }
         if (macos_at_least(15)) {
+            std::lock_guard<std::mutex> rlk(dev->residency_mu);
+            sync_mtl4_queue_residency_locked(dev, /*want_queue_res=*/false);
             if (dev->residency_set && dev->residency_requested) {
                 [dev->residency_set endResidency];
+                dev->residency_requested = false;
             }
         }
         delete dev;
@@ -1057,6 +1128,7 @@ extern "C" LmtlBuf* lmtl_buf_import(LmtlDevice* dev, void* host_ptr, uint64_t si
         {
             std::lock_guard<std::mutex> lk(dev->mu);
             dev->import_bufs.push_back(b);
+            std::lock_guard<std::mutex> rlk(dev->residency_mu);
             rebalance_import_residency_locked(dev);
         }
         return b;
@@ -1113,7 +1185,10 @@ extern "C" void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf) {
 
 extern "C" uint64_t lmtl_nonresident_import_bytes(LmtlDevice* dev) {
     std::lock_guard<std::mutex> lk(dev->mu);
-    rebalance_import_residency_locked(dev);
+    {
+        std::lock_guard<std::mutex> rlk(dev->residency_mu);
+        rebalance_import_residency_locked(dev);
+    }
     uint64_t missing = 0;
     for (auto* b : dev->import_bufs) {
         if (!b->in_residency) missing += b->size;
@@ -1147,7 +1222,10 @@ extern "C" void lmtl_buf_note_hotness(
             root->hotness = (nh > 0xFFFFu) ? 0xFFFFu : (uint32_t)nh;
         }
     }
-    rebalance_import_residency_locked(dev);
+    {
+        std::lock_guard<std::mutex> rlk(dev->residency_mu);
+        rebalance_import_residency_locked(dev);
+    }
 }
 
 extern "C" void* lmtl_buf_host_ptr(LmtlBuf* buf) {
@@ -1561,8 +1639,8 @@ static int encode_mtl4_spans_locked(
     if (!macos_at_least(26)) return -1;
     [a4 reset];
     [cb4 beginCommandBufferWithAllocator:a4];
-    // Note: `dev->residency_set` is already attached to `q4` via `[q4 addResidencySet:]`;
-    // omitting redundant per-CB `[cb4 useResidencySet:]` avoids macOS 26 driver validation overhead.
+    // Residency is held via the 500 ms `requestResidency` heartbeat (or attached to `q4` in the
+    // oversubscribed `alloc_sz > ws_cap` fallback), so per-CB `[cb4 useResidencySet:]` is omitted.
     id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
     if (!enc) {
         [cb4 endCommandBuffer];

@@ -4659,8 +4659,7 @@ impl InklingCuda {
             Ok((out, total_cached))
         };
         let t_cfg = self.cfg.text.clone();
-        if self.tp_ep.is_some()
-            || t_cfg.head_dim != 128
+        if t_cfg.head_dim != 128
             || t_cfg.d_rel > 16
             || prefix.is_empty()
             || suffixes.len() == 1

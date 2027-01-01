@@ -1903,3 +1903,84 @@ fn pplx_decider_hf_gdn_vhead_perm_custom_codes_and_mmproj_invalidation() -> Resu
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn pplx_decider_gpu_xe_int8_xmx_matches_cpu_and_order_invariance() -> Result<()> {
+    use model::pplx_decider_gpu::PplxDeciderGpu;
+    use sidecar::Sidecar;
+
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = std::env::temp_dir().join(format!("pplx_decider_int8_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let dec_path = dir.join("dec_q8.gguf");
+    let sc_path = dir.join("dec_q8.qsc");
+    model::pplx_decider::write_toy_pplx_v4_gguf_quant(&dec_path, true, true, 4, true)?;
+    let g = Gguf::open(&dec_path)?;
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = Sidecar::open(&sc_path)?;
+    let cfg = PplxDeciderConfig::from_gguf(&g)?;
+    let e = cfg.qwen35.n_embd as usize;
+    let readout = read_pplx_readout_weights_f32(&g, &cfg, &[])?;
+    let cpu = PplxDeciderCpu::new(cfg.clone());
+    let mut eng = PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, 512)?;
+
+    // Context + two separate-question sequences long enough that the packed batch has n_tok >= 64
+    // (the threshold at which the Intel Xe int8 XMX GEMM path takes over).
+    let ctx: Vec<u32> = (0..30).map(|i| (i % 20) as u32 + 1).collect();
+    let s0: Vec<u32> = (0..25).map(|i| (i % 17) as u32 + 21).collect();
+    let s1: Vec<u32> = (0..21).map(|i| (i % 13) as u32 + 5).collect();
+    let ctx_mrope: Vec<[u32; 3]> = (0..ctx.len() as u32).map(|p| [p, p, p]).collect();
+    let mut all_ids = ctx.clone();
+    all_ids.extend_from_slice(&s0);
+    all_ids.extend_from_slice(&s1);
+    let src = eng.embed_tokens(&g, &all_ids)?;
+
+    let batch = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s0.len(), s1.len()]);
+    assert!(batch.n_tokens() >= 64, "batch n_tok={} must reach the int8 GEMM threshold", batch.n_tokens());
+    let packed: Vec<f32> = batch
+        .token_indices
+        .iter()
+        .flat_map(|&idx| src[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let cpu_out = cpu.eval_readouts(&g, &packed, &batch, &readout)?;
+    let gpu_out = eng.eval_readouts(&gpu, &packed, &batch, &readout)?;
+
+    let int8_on = gpu.coop_mat_i8_xmx
+        && !cfg!(target_os = "macos")
+        && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true);
+    if int8_on {
+        assert!(eng.xe_int8_active(), "int8 XMX path should be active on Xe with Q8_0 weights");
+    }
+    let mut max_err = 0.0f32;
+    for qi in 0..2 {
+        for c in 0..8 {
+            max_err = max_err.max((cpu_out[qi][c] - gpu_out[qi][c]).abs());
+        }
+    }
+    eprintln!("pplx int8_xmx_active={} gpu-vs-cpu max_err={max_err:.5}", eng.xe_int8_active());
+    // Per-32-block int8 activations add ~1e-2 logit noise vs the F32 CPU oracle.
+    assert!(max_err < 5e-2, "GPU vs CPU max_err={max_err}");
+
+    // Reversed question order reuses the same per-token arithmetic: identical outputs.
+    let mut rev_ids = ctx.clone();
+    rev_ids.extend_from_slice(&s1);
+    rev_ids.extend_from_slice(&s0);
+    let rev_src = eng.embed_tokens(&g, &rev_ids)?;
+    let b_rev = pack_pplx_batch(PplxDeciderMode::Separate, ctx.len(), &ctx_mrope, &[s1.len(), s0.len()]);
+    let packed_rev: Vec<f32> = b_rev
+        .token_indices
+        .iter()
+        .flat_map(|&idx| rev_src[idx * e..(idx + 1) * e].iter().copied())
+        .collect();
+    let gpu_rev = eng.eval_readouts(&gpu, &packed_rev, &b_rev, &readout)?;
+    for qi in 0..2 {
+        let rqi = 1 - qi;
+        for c in 0..8 {
+            let d = (gpu_out[qi][c] - gpu_rev[rqi][c]).abs();
+            assert!(d < 1e-4, "order invariance drifted at q={qi} c={c}: {d}");
+        }
+    }
+    Ok(())
+}
