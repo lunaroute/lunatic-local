@@ -1185,7 +1185,7 @@ fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
         // Dory 2.0's template opens with the same ChatML system and user blocks.
-        ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 | ModelDialect::Dory2 => format!(
+        ModelDialect::Qwen | ModelDialect::NemotronH | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 | ModelDialect::Dory2 => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
@@ -1213,6 +1213,9 @@ fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static st
         ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::PplxDeciderV4 => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
+        // Nemotron-H's thinking-off generation prompt; `encode_decision_suffix` keeps the
+        // anchor's think markers whole while encoding question text as ordinary data.
+        ModelDialect::NemotronH => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
         ModelDialect::Mistral => "[/INST]",
         // Dory 2.0's thinking-off generation prompt.
         ModelDialect::Dory2 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
@@ -1331,6 +1334,26 @@ fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQue
     let mut s = crate::escape_literal_sentinels(&s);
     s.push_str(format_assistant_anchor(dialect, is_qwen4));
     (s, label_variants)
+}
+
+/// Encode a decision question suffix. For Nemotron-H, only the trailing assistant anchor uses
+/// `tokenize_protocol_segment` so its `<think></think>` markers stay whole without letting
+/// question text inject protocol tokens.
+fn encode_decision_suffix(
+    tok: &Tokenizer,
+    dialect: ModelDialect,
+    is_qwen4: bool,
+    text: &str,
+) -> anyhow::Result<Vec<u32>> {
+    if dialect == ModelDialect::NemotronH {
+        let anchor = format_assistant_anchor(dialect, is_qwen4);
+        if let Some(body) = text.strip_suffix(anchor) {
+            let mut ids = tok.tokenize_segment(body, false)?;
+            ids.extend(tok.tokenize_protocol_segment(anchor)?);
+            return Ok(ids);
+        }
+    }
+    tok.encode(text)
 }
 
 /// Parse normalized `(top, bottom, left, right)` coordinates in `[0.0, 1.0]` from VLM JSON or array output.
@@ -1893,6 +1916,9 @@ pub fn evaluate_pplx_decisions_batch(
     }
     let mut results: Vec<Option<Result<EvalMetrics, DecisionErr>>> = (0..items.len()).map(|_| None).collect();
     let mut preps: Vec<(usize, ReqPrep)> = Vec::with_capacity(items.len());
+    let use_gpu_ids =
+        eng.supports_pplx_gpu_embed() && items.iter().all(|&(inp, _, _)| inp.images.is_empty());
+    let mut all_ids: Vec<u32> = Vec::new();
     let mut all_embeds: Vec<f32> = Vec::new();
     let mut unit_offsets: Vec<usize> = Vec::new();
     let mut unit_mropes: Vec<Vec<[u32; 3]>> = Vec::new();
@@ -1972,6 +1998,7 @@ pub fn evaluate_pplx_decisions_batch(
 
         let hdr = format!("<|im_start|>system\n{PPLX_V4_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n");
         let body = ctx_text.strip_prefix(&hdr).unwrap_or(&ctx_text);
+        let mut ctx_ids: Vec<u32> = Vec::new();
         let mut ctx_emb: Vec<f32> = Vec::new();
         let mut ctx_mrope: Vec<[u32; 3]> = Vec::new();
         let mut rpos = 0u32;
@@ -1983,6 +2010,13 @@ pub fn evaluate_pplx_decisions_batch(
                 ids.push(separator_id);
                 Ok(ids)
             }) {
+                Ok(ids) if use_gpu_ids => {
+                    for _ in 0..ids.len() {
+                        ctx_mrope.push([rpos, rpos, rpos]);
+                        rpos += 1;
+                    }
+                    ctx_ids = ids;
+                }
                 Ok(ids) => match eng.embed_pplx_tokens(&ids) {
                     Ok(emb) => {
                         for _ in 0..ids.len() {
@@ -2068,13 +2102,6 @@ pub fn evaluate_pplx_decisions_batch(
                 }
             };
             s_ids.push(marker_id);
-            let s_emb = match eng.embed_pplx_tokens(&s_ids) {
-                Ok(v) => v,
-                Err(e) => {
-                    suf_err = Some(format!("embed: {e}"));
-                    break;
-                }
-            };
             let mut u_mr = ctx_mrope.clone();
             for j in 0..s_ids.len() as u32 {
                 u_mr.push([next_base[0] + j, next_base[1] + j, next_base[2] + j]);
@@ -2083,8 +2110,20 @@ pub fn evaluate_pplx_decisions_batch(
             let unit_idx = unit_offsets.len();
             unit_offsets.push(cur_tok_off);
             unit_mropes.push(u_mr);
-            all_embeds.extend_from_slice(&ctx_emb);
-            all_embeds.extend_from_slice(&s_emb);
+            if use_gpu_ids {
+                all_ids.extend_from_slice(&ctx_ids);
+                all_ids.extend_from_slice(&s_ids);
+            } else {
+                let s_emb = match eng.embed_pplx_tokens(&s_ids) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        suf_err = Some(format!("embed: {e}"));
+                        break;
+                    }
+                };
+                all_embeds.extend_from_slice(&ctx_emb);
+                all_embeds.extend_from_slice(&s_emb);
+            }
             cur_tok_off += u_len;
             req_toks += u_len;
             active_meta.push((active_qs[local_i].0, opt_counts[local_i], unit_idx));
@@ -2102,7 +2141,12 @@ pub fn evaluate_pplx_decisions_batch(
             .zip(unit_mropes.iter())
             .map(|(&off, mr)| (off, mr.as_slice()))
             .collect();
-        match eng.eval_pplx_decision_multi_units(&all_embeds, &unit_refs) {
+        let eval_res = if use_gpu_ids {
+            eng.eval_pplx_decision_multi_units_ids(&all_ids, &unit_refs)
+        } else {
+            eng.eval_pplx_decision_multi_units(&all_embeds, &unit_refs)
+        };
+        match eval_res {
             Ok((all_logits, _, temp)) => {
                 let inv_t = if temp > 0.0 && temp.is_finite() { 1.0f64 / temp as f64 } else { 1.0 };
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -2675,9 +2719,7 @@ pub fn evaluate_decisions(
                 ));
             }
             let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
-            let suffix_ids = eng
-                .tok
-                .encode(&q_suffix)
+            let suffix_ids = encode_decision_suffix(&eng.tok, dialect, is_qwen4, &q_suffix)
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
             eval_items.push((orig_idx, label_groups, suffix_ids));
         }

@@ -4,7 +4,7 @@ Ready-to-adapt `lunatic-local proxy` configurations. Paths in a config resolve f
 
 ## Dedicated decision-only models (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
 
-You can include pure decision-only models alongside chat and audio models in any proxy YAML — either a `pplx-decider-v4` GGUF (with optional sibling/`--mmproj` vision projector), a `pplx-decider-v4` HF safetensors directory (`args: ["--quant", "q8_0"]`), or a `Nemotron-3.5-Decision-8B` GGUF:
+You can include pure decision-only models alongside chat and audio models in any proxy YAML — either a `pplx-decider-v4` GGUF (with optional sibling/`--mmproj` vision projector), a `pplx-decider-v4` HF safetensors directory (`args: ["--quant", "q8_0"]`), or a `Nemotron-3.5-Decision-8B` GGUF or HF safetensors directory (`BF16` or `NVFP4`):
 
 ```yaml
 models:
@@ -18,7 +18,22 @@ groups:
     startup: lazy
 ```
 
+On high-memory CUDA hosts like NVIDIA DGX Spark (`GB10`, 128 GiB UMA), both HF directories (`pplx-decider-flash-v1.3 --quant q8_0` at ~10 GiB and `nemotron-3.5-decision-8b-nvfp4` at ~14.9 GiB with Blackwell `MXFP8`) fit unpooled and stay co-resident with zero eviction latency (verified live on GB10: `pplx-flash` `40.7 ms` warm / `62.4 ms` 2-request JSON-array batch / `176.2 ms` warm 1280×720 JPEG, `nemotron-decision` `85.6 ms` warm, or put both in an `exclusive_pool` for ~0.46 s drain + 4–5.5 s switch).
+
 The proxy advertises `surfaces: ["decisions", "systemone"]` (and `vision: true` when a projector or HF `vision_config` is present) even before first load, rejects chat/generation calls pre-load with HTTP 400, and routes both `/v1/decisions` and `/v1/systemone` (including JSON-array batches `[req1, req2, ...]`).
+
+Tested on Arc B390 (Intel Xe3 Vulkan, 23.16 GiB heap) with one group per model in a shared
+`exclusive_pool` — `pplx-decider-flash-v1.3` IQ4_XS/Q8_0 GGUF, `Nemotron-3.5-Decision-8B` Q4_K_M GGUF
+and NVFP4 HF dir (`args: ["--quant", "native"]`), plus a chat model (`hy-mt3`, `ctx 4096`): `--check`
+accepts all entries as `decision`/`text`, `/v1/models` lists cold `surfaces`, `vision`, `locate: false`
+and `n_ctx_train` (262144 pplx, 131072 Nemotron), switching takes 0.1 s to stop the old child and
+1.0–2.9 s to load the next, warm `/v1/systemone` is ~190–205 ms (pplx Flash) / ~660–850 ms (Nemotron),
+pplx JSON-array batches and `TypeSafe-Danger-Zone-Images` vision (`"images": ["data:image/jpeg;base64,..."]`)
+pass through, and a live request drains before the switch. Set `default_model` when a harness should
+resolve an omitted selector and `/props` (otherwise omitted model is `400` for `/v1/systemone` with
+several decision models, and `/props` returns only `{"models_autoload":true}`). JSON-array batches on
+`/v1/systemone` are pplx-decider-only — Nemotron rejects the array body upstream with
+`{"detail":"request body must be a JSON object"}` (HTTP 400).
 
 ## KV cache across model switches
 

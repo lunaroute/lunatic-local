@@ -49,3 +49,22 @@ hf download ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF \
 ./target/release/perf_nemotron --model models/Nemotron-3.5-Lightning-30B-A3B-NVFP4/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4.gguf --mtp models/Nemotron-3.5-Lightning-30B-A3B-NVFP4/mtp-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q8_0.gguf --ctx 8192 --pp 512 --n-gen 128 --verify-mtp-parity
 cargo test --release --locked --no-default-features --features cuda -p cuda --test nemotron_cuda_parity --test qsc_parity -- --test-threads=1
 ```
+
+---
+
+## Nemotron-3.5-Decision-8B-NVFP4 (`mistral3` bidirectional encoder) on DGX Spark (`GB10`)
+
+`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (34L `E=4096, 32H/8KV×128D`, mixed `NVFP4` + `F8_E4M3 → Q8_0`, 256 labels) runs through `cuda::NemotronDecisionCuda` (`crates/cuda/src/nemotron_decision.rs` + `crates/cuda/cu/nemotron_decision.cu`):
+
+- **Blackwell `QMMA.SF.16832` (`MXFP8`) on all 204 projections:** at load, `Q8_0` weights repack via `enable_mxfp8_q8_sm120` and `NVFP4` weights pre-unpack once via `enable_nvfp4_mxfp8_sm120` (`14.9 GiB` VRAM, `LUNATIC_NO_ND_MXFP8=1` opts out). Fixed `split_k = 1` across every projection preserves exact **`BAT = 0.00000000`** batch invariance (`Q = 1` vs `Q = 3` and `Q = 1` vs `Q = 8` measured bit-for-bit identical).
+- **Fused BF16 / MXFP8 pipeline & `prune_last`:** shares `pplx_embed_lookup`, `pplx_res_add_rmsnorm_mxfp8` (with BF16 intra-forward `d_h`, `LUNATIC_NO_BF16_H=1` opt-out), fused `[2*n_ff, e]` `w_gate_up` + `pplx_swiglu_bf16_mxfp8`, BF16 `d_sub`/`d_q`/`d_k`/`d_v`, direct BF16 `nd_seg_fa_hmma_d128`, and final-layer readout pruning (`LUNATIC_NO_ND_PRUNE_LAST=1` opt-out).
+
+Measured over loopback HTTP `/v1/systemone` on `1× NVIDIA GB10`:
+
+| Workload | Before (`IMMA32` Split-K) | Tuned (`MXFP8` + `BF16 d_h` + `prune_last`) | `state_sees_no_questions` | Gain (default) |
+|---|---:|---:|---:|---:|
+| `1Q` short `noul` (141 tok) | `124.8 ms` | **`48.6 ms`** | **`48.0 ms`** | **`2.57×`** |
+| `3Q` ticket (560 / 362 tok) | `360.1 ms` | **`81.9 ms`** | **`57.1 ms`** | **`4.40×`** |
+| `Q=8` over 570t state (5,264 / 1,211 tok) | `3,302.3 ms` (`1,594 tok/s`) | **`675.7 ms` (`7,791 tok/s`)** | **`177.7 ms`** | **`4.89×`** |
+| `Q=4` over 3Kt state (13,036 / 3,499 tok) | `13,429.1 ms` (`970 tok/s`) | **`1,876.6 ms` (`6,947 tok/s`)** | **`522.4 ms`** | **`7.16×`** |
+| `BAT(1 vs 3)` & `BAT(1 vs 8)` | `0.00000000` | **`0.00000000`** | **`0.00000000`** | exact |

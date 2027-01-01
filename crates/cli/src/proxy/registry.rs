@@ -664,7 +664,8 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                 && (model.args.iter().any(|a| a == "--mmproj")
                     || cfg_val.as_ref().and_then(|v| v.get("vision_config")).is_some());
             let no_loc = model.args.iter().any(|a| a == "--no-locate");
-            let has_loc = !no_loc
+            let has_loc = cfg!(feature = "vulkan")
+                && !no_loc
                 && (model.args.iter().any(|a| a == "--locate")
                     || model::pplx_locate::discover_locate_dir(path).is_some());
             return Ok(Facts::Decision { trained_ctx, supports_vision: has_mm, supports_locate: has_loc });
@@ -724,7 +725,8 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                             s.starts_with("mmproj") && s.ends_with(".gguf")
                         }));
             let no_loc = model.args.iter().any(|a| a == "--no-locate");
-            let has_loc = !no_loc
+            let has_loc = cfg!(feature = "vulkan")
+                && !no_loc
                 && (model.args.iter().any(|a| a == "--locate")
                     || model::pplx_locate::discover_locate_dir(path).is_some());
             Ok(Facts::Decision {

@@ -84,19 +84,14 @@ LF_DEV void nd_ldsm4_bt(uint32_t (&r)[4], const uint16_t* base, int stride, int 
 
 // ============================================================================
 // 1. YaRN Normal RoPE + Llama-4 Query Temperature Scaling -> [H, N, HD] F16
-//    Transposes [N, H, HD] F32 -> [H, N, HD] F16 so Tensor-Core FA2 gets contiguous
-//    16B cp.async.cg streams per head!
-//    `grid = [N, n_head + 2 * n_kv, 1], block = [64, 1, 1]` (each thread handles 1 pair `(2*t, 2*t+1)` for HD=128!).
-//    b0=q_f32 [N, n_head, HD], b1=k_f32 [N, n_kv, HD], b2=v_f32 [N, n_kv, HD],
-//    b3=q_f16 [n_head, N, HD], b4=k_f16 [n_kv, N, HD], b5=v_f16 [n_kv, N, HD],
-//    b6=pos_ids_and_invfreq_ptr: wait -> pack pos_ids in b6, pass inv_freq via separate kernel or pack!
-//    Even cleaner: pack `pos_ids` (N * u32) at `b6` and `inv_freq` (half_rot * f32) at `b6 + a5` (byte offset)!
-//    a0=N, a1=n_head | (n_kv << 16), a2=hd | (half_rot << 16), a3=orig_ctx, a5=inv_freq_byte_off.
-//    f0=attn_temp_scale (beta), f1=yarn_attn_factor.
+//    Transposes [N, H, HD] (F32 or BF16 when a4 & 1) -> [H, N, HD] F16.
+//    `grid = [N, n_head + 2 * n_kv, 1]` (or `[N, 2 * n_kv, 1]` when a4 & 2 K/V-only, or
+//    `[N_q, n_head, 1]` for Q-only), `block = [64, 1, 1]`.
+//    a0=N, a1=n_head | (n_kv << 16), a2=hd | (half_rot << 16), a3=orig_ctx,
+//    a4=flags (bit 0: BF16 inputs, bit 1: K/V-only), a5=inv_freq_byte_off.
 // ============================================================================
 extern "C" __global__ __launch_bounds__(64, 8) void nd_rope_qk_f16(const __grid_constant__ NdOpArgs a) {
     uint32_t tok = blockIdx.x;
-    uint32_t wg = blockIdx.y;
     uint32_t t = threadIdx.x;
     uint32_t N = a.a0;
     uint32_t n_head = a.a1 & 0xFFFFu;
@@ -106,15 +101,31 @@ extern "C" __global__ __launch_bounds__(64, 8) void nd_rope_qk_f16(const __grid_
     uint32_t hd2 = hd >> 1;
     if (tok >= N || t >= hd2) return;
 
+    bool in_bf16 = (a.a4 & 1u) != 0u;
+    bool kv_only = (a.a4 & 2u) != 0u;
+    uint32_t wg = blockIdx.y + (kv_only ? n_head : 0u);
+
+    auto load2 = [&](uint64_t base_ptr, int64_t elem_off, float& x0, float& x1) {
+        if (in_bf16) {
+            const bf16_t* p = ((const bf16_t*)base_ptr) + elem_off;
+            x0 = lf_bf(__ldg(p));
+            x1 = lf_bf(__ldg(p + 1));
+        } else {
+            const float* p = ((const float*)base_ptr) + elem_off;
+            x0 = p[0];
+            x1 = p[1];
+        }
+    };
+
     const uint32_t* pos_ids = (const uint32_t*)a.b6;
     const float* inv_freq = (const float*)((const uint8_t*)a.b6 + a.a5);
     uint32_t pos = pos_ids[tok];
 
     if (wg < n_head) {
         uint32_t h = wg;
-        const float* src = ((const float*)a.b0) + ((int64_t)tok * n_head + h) * hd + t * 2u;
+        float x0, x1;
+        load2(a.b0, ((int64_t)tok * n_head + h) * hd + t * 2u, x0, x1);
         uint32_t* dst2 = ((uint32_t*)a.b3) + ((int64_t)h * N + tok) * hd2;
-        float x0 = src[0], x1 = src[1];
         float qs = (a.f0 != 0.f && a.a3 > 0u) ? (1.f + a.f0 * logf(1.f + (float)(pos / a.a3))) : 1.f;
         if (t < half_rot) {
             float ang = (float)pos * __ldg(inv_freq + t);
@@ -128,9 +139,9 @@ extern "C" __global__ __launch_bounds__(64, 8) void nd_rope_qk_f16(const __grid_
         }
     } else if (wg < n_head + n_kv) {
         uint32_t kvh = wg - n_head;
-        const float* src = ((const float*)a.b1) + ((int64_t)tok * n_kv + kvh) * hd + t * 2u;
+        float x0, x1;
+        load2(a.b1, ((int64_t)tok * n_kv + kvh) * hd + t * 2u, x0, x1);
         uint32_t* dst2 = ((uint32_t*)a.b4) + ((int64_t)kvh * N + tok) * hd2;
-        float x0 = src[0], x1 = src[1];
         if (t < half_rot) {
             float ang = (float)pos * __ldg(inv_freq + t);
             float s, c;
@@ -142,9 +153,10 @@ extern "C" __global__ __launch_bounds__(64, 8) void nd_rope_qk_f16(const __grid_
         }
     } else {
         uint32_t kvh = wg - n_head - n_kv;
-        const float* src = ((const float*)a.b2) + ((int64_t)tok * n_kv + kvh) * hd + t * 2u;
+        float x0, x1;
+        load2(a.b2, ((int64_t)tok * n_kv + kvh) * hd + t * 2u, x0, x1);
         uint32_t* dst2 = ((uint32_t*)a.b5) + ((int64_t)kvh * N + tok) * hd2;
-        dst2[t] = nd_pack_half2(src[0], src[1]);
+        dst2[t] = nd_pack_half2(x0, x1);
     }
 }
 
@@ -153,9 +165,9 @@ extern "C" __global__ __launch_bounds__(64, 8) void nd_rope_qk_f16(const __grid_
 //    Queries `[seg.q_start, seg.q_end)` attend bidirectionally to `[k0_start, k0_end) U [k1_start, k1_end)`.
 //    100% deterministic per segment -> exact `BAT = 0.0` batch invariance!
 //    `grid = [max_q_tiles, n_head, n_segs], block = [128, 1, 1]`.
-//    b0=Q [n_head, N, 128] F16, b1=K [n_kv, N, 128] F16, b2=V [n_kv, N, 128] F16,
-//    b3=out [N, n_head * 128] F32, b4=segments [n_segs * 8] u32.
-//    a0=N, a1=n_head, a2=n_kv, a3=n_segs, f0=scale (1/sqrt(128)).
+//    b0=Q [n_head, N_q, 128] F16, b1=K [n_kv, N_kv, 128] F16, b2=V [n_kv, N_kv, 128] F16,
+//    b3=out [N_q, n_head * 128] (F32 when a5==0, BF16 when a5==1), b4=segments [n_segs * 8] u32.
+//    a0=N_kv, a1=n_head, a2=n_kv, a3=n_segs, a4=N_q (0 => N_kv), a5=out_bf16 (0|1), f0=scale (1/sqrt(128)).
 // ============================================================================
 extern "C" __global__ __launch_bounds__(128, 2) void nd_seg_fa_hmma_d128(const __grid_constant__ NdOpArgs a) {
 #if LF_ARCH >= 800
@@ -176,7 +188,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void nd_seg_fa_hmma_d128(const _
     uint32_t q0 = seg_q_start + q_tile * BQ;
     if (q0 >= seg_q_end) return;
 
-    uint32_t N = a.a0, H = a.a1, KV = a.a2;
+    uint32_t N_kv = a.a0, H = a.a1, KV = a.a2;
+    uint32_t N_q = (a.a4 > 0u) ? a.a4 : N_kv;
     uint32_t kvh = h / (H / KV);
 
     __shared__ __align__(128) union {
@@ -193,10 +206,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void nd_seg_fa_hmma_d128(const _
     int g = lane >> 2;
     int t = lane & 3;
 
-    const uint16_t* q_h = ((const uint16_t*)a.b0) + (int64_t)h * N * D;
-    const uint16_t* k_h = ((const uint16_t*)a.b1) + (int64_t)kvh * N * D;
-    const uint16_t* v_h = ((const uint16_t*)a.b2) + (int64_t)kvh * N * D;
+    const uint16_t* q_h = ((const uint16_t*)a.b0) + (int64_t)h * N_q * D;
+    const uint16_t* k_h = ((const uint16_t*)a.b1) + (int64_t)kvh * N_kv * D;
+    const uint16_t* v_h = ((const uint16_t*)a.b2) + (int64_t)kvh * N_kv * D;
     float* o_out = (float*)a.b3;
+    bf16_t* o_out_bf = (bf16_t*)a.b3;
+    bool out_bf16 = (a.a5 != 0u);
 
     int lr0 = tid >> 4;
     int lc8 = (tid & 15) << 3;
@@ -351,10 +366,24 @@ extern "C" __global__ __launch_bounds__(128, 2) void nd_seg_fa_hmma_d128(const _
     for (int dt = 0; dt < 16; ++dt) {
         uint32_t d0 = (uint32_t)(dt * 8 + 2 * t);
         if (qt0 < seg_q_end) {
-            *(float2*)(o_out + (int64_t)qt0 * (H * D) + h * D + d0) = make_float2(o[dt][0] * il_lo, o[dt][1] * il_lo);
+            float y0 = o[dt][0] * il_lo, y1 = o[dt][1] * il_lo;
+            int64_t oidx = (int64_t)qt0 * (H * D) + h * D + d0;
+            if (out_bf16) {
+                __nv_bfloat162 b2 = __floats2bfloat162_rn(y0, y1);
+                *(uint32_t*)(o_out_bf + oidx) = *(const uint32_t*)&b2;
+            } else {
+                *(float2*)(o_out + oidx) = make_float2(y0, y1);
+            }
         }
         if (qt1 < seg_q_end) {
-            *(float2*)(o_out + (int64_t)qt1 * (H * D) + h * D + d0) = make_float2(o[dt][2] * il_hi, o[dt][3] * il_hi);
+            float y0 = o[dt][2] * il_hi, y1 = o[dt][3] * il_hi;
+            int64_t oidx = (int64_t)qt1 * (H * D) + h * D + d0;
+            if (out_bf16) {
+                __nv_bfloat162 b2 = __floats2bfloat162_rn(y0, y1);
+                *(uint32_t*)(o_out_bf + oidx) = *(const uint32_t*)&b2;
+            } else {
+                *(float2*)(o_out + oidx) = make_float2(y0, y1);
+            }
         }
     }
 #else

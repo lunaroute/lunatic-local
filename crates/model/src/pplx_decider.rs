@@ -7,9 +7,12 @@
 
 use crate::nemotron_decision::DecisionSegment;
 use crate::qwen35::{Qwen35Config, Qwen35Ffn};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use half::bf16;
+use std::path::Path;
+
 use gguf::Gguf;
-use quant::{dequant_row, Canonical};
+use quant::{Canonical, dequant_row};
 
 pub const PPLX_MAX_OPTIONS: usize = 255;
 pub const PPLX_DEFAULT_MARKER: &str = "<|fim_suffix|>";
@@ -106,7 +109,9 @@ impl PplxDeciderConfig {
             bail!("pplx-decider-v4 requires a dense qwen35 backbone");
         }
         if g.meta.get_bool("qwen35.attention.causal") == Some(true) {
-            bail!("pplx-decider-v4 requires non-causal full attention (qwen35.attention.causal=false)");
+            bail!(
+                "pplx-decider-v4 requires non-causal full attention (qwen35.attention.causal=false)"
+            );
         }
         let m = &g.meta;
         let temperature = m
@@ -145,7 +150,11 @@ impl PplxDeciderConfig {
                     _ => None,
                 })
                 .collect();
-            if parsed.is_empty() { canonical_pplx_codes() } else { parsed }
+            if parsed.is_empty() {
+                canonical_pplx_codes()
+            } else {
+                parsed
+            }
         } else {
             canonical_pplx_codes()
         };
@@ -155,7 +164,10 @@ impl PplxDeciderConfig {
                 bail!("invalid readout.weight rows: {n_codes}");
             }
             if codes.len() < n_codes {
-                bail!("qwen35.decision.codes has {} entries but readout.weight has {n_codes} rows", codes.len());
+                bail!(
+                    "qwen35.decision.codes has {} entries but readout.weight has {n_codes} rows",
+                    codes.len()
+                );
             }
             codes.truncate(n_codes);
         }
@@ -192,16 +204,24 @@ pub fn read_pplx_readout_weights_f32(
             .find(|t| t.name == "readout.weight")
             .context("missing readout.weight")?;
         if t.dims.len() != 2 || t.dims[0] as usize != e {
-            bail!("readout.weight shape {:?} incompatible with n_embd={e}", t.dims);
+            bail!(
+                "readout.weight shape {:?} incompatible with n_embd={e}",
+                t.dims
+            );
         }
         let n_codes = t.dims[1] as usize;
         let ty = t.ty.context("unsupported readout.weight type")?;
-        let canon = Canonical::from_ggml(ty).with_context(|| format!("unmapped readout.weight type {ty:?}"))?;
+        let canon = Canonical::from_ggml(ty)
+            .with_context(|| format!("unmapped readout.weight type {ty:?}"))?;
         let row_bytes = (e / canon.block_elems() as usize) * canon.block_bytes() as usize;
         let raw = g.tensor_bytes("readout.weight")?;
         let mut out = vec![0.0f32; n_codes * e];
         for r in 0..n_codes {
-            dequant_row(canon, &raw[r * row_bytes..(r + 1) * row_bytes], &mut out[r * e..(r + 1) * e]);
+            dequant_row(
+                canon,
+                &raw[r * row_bytes..(r + 1) * row_bytes],
+                &mut out[r * e..(r + 1) * e],
+            );
         }
         Ok(out)
     } else {
@@ -214,11 +234,15 @@ pub fn read_pplx_readout_weights_f32(
             .find(|t| t.name == "output.weight")
             .context("missing output.weight for pplx-decider-v4 readout")?;
         if t.dims.len() != 2 || t.dims[0] as usize != e {
-            bail!("output.weight shape {:?} incompatible with n_embd={e}", t.dims);
+            bail!(
+                "output.weight shape {:?} incompatible with n_embd={e}",
+                t.dims
+            );
         }
         let vocab = t.dims[1] as usize;
         let ty = t.ty.context("unsupported output.weight type")?;
-        let canon = Canonical::from_ggml(ty).with_context(|| format!("unmapped output.weight type {ty:?}"))?;
+        let canon = Canonical::from_ggml(ty)
+            .with_context(|| format!("unmapped output.weight type {ty:?}"))?;
         let row_bytes = (e / canon.block_elems() as usize) * canon.block_bytes() as usize;
         let raw = g.tensor_bytes("output.weight")?;
         let mut out = vec![0.0f32; code_token_ids.len() * e];
@@ -227,7 +251,11 @@ pub fn read_pplx_readout_weights_f32(
             if tid >= vocab {
                 bail!("code token id {tid} out of range (vocab={vocab})");
             }
-            dequant_row(canon, &raw[tid * row_bytes..(tid + 1) * row_bytes], &mut out[i * e..(i + 1) * e]);
+            dequant_row(
+                canon,
+                &raw[tid * row_bytes..(tid + 1) * row_bytes],
+                &mut out[i * e..(i + 1) * e],
+            );
         }
         Ok(out)
     }
@@ -282,7 +310,9 @@ pub fn pack_pplx_multi_units(units: &[(usize, &[[u32; 3]])]) -> PackedPplxBatch 
             mrope_pos.push(pos);
         }
         let e = token_indices.len();
-        attn_segments.push(DecisionSegment::new(s as u32, e as u32, s as u32, e as u32, 0, 0));
+        attn_segments.push(DecisionSegment::new(
+            s as u32, e as u32, s as u32, e as u32, 0, 0,
+        ));
         if e > s {
             readout_positions.push((e - 1) as u32);
         }
@@ -306,12 +336,20 @@ pub fn pack_pplx_batch(
     ctx_mrope: &[[u32; 3]],
     suffix_lens: &[usize],
 ) -> PackedPplxBatch {
-    assert_eq!(ctx_mrope.len(), ctx_len, "ctx_mrope length must match ctx_len");
+    assert_eq!(
+        ctx_mrope.len(),
+        ctx_len,
+        "ctx_mrope length must match ctx_len"
+    );
     let last_ctx_pos = ctx_mrope.last().copied().unwrap_or([0, 0, 0]);
     let next_base = if ctx_len == 0 {
         [0, 0, 0]
     } else {
-        [last_ctx_pos[0] + 1, last_ctx_pos[1] + 1, last_ctx_pos[2] + 1]
+        [
+            last_ctx_pos[0] + 1,
+            last_ctx_pos[1] + 1,
+            last_ctx_pos[2] + 1,
+        ]
     };
 
     match mode {
@@ -427,7 +465,8 @@ fn read_1d_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
         .with_context(|| format!("missing tensor {name}"))?;
     let ne: usize = t.dims.iter().product::<u64>() as usize;
     let ty = t.ty.with_context(|| format!("unsupported ty for {name}"))?;
-    let canon = Canonical::from_ggml(ty).with_context(|| format!("unmapped ty {ty:?} for {name}"))?;
+    let canon =
+        Canonical::from_ggml(ty).with_context(|| format!("unmapped ty {ty:?} for {name}"))?;
     let mut out = vec![0.0f32; ne];
     dequant_row(canon, g.tensor_bytes(name)?, &mut out);
     Ok(out)
@@ -442,7 +481,8 @@ fn matmul_rows_2d(g: &Gguf, name: &str, xs: &[f32], n_tok: usize) -> Result<Vec<
     let k = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
     let ty = t.ty.with_context(|| format!("unsupported ty for {name}"))?;
-    let canon = Canonical::from_ggml(ty).with_context(|| format!("unmapped ty {ty:?} for {name}"))?;
+    let canon =
+        Canonical::from_ggml(ty).with_context(|| format!("unmapped ty {ty:?} for {name}"))?;
     let row_bytes = (k / canon.block_elems() as usize) * canon.block_bytes() as usize;
     let raw = g.tensor_bytes(name)?;
     let mut w_row = vec![0.0f32; k];
@@ -476,11 +516,7 @@ fn sigmoid(v: f32) -> f32 {
 }
 
 fn softplus(v: f32) -> f32 {
-    if v > 20.0 {
-        v
-    } else {
-        (1.0 + v.exp()).ln()
-    }
+    if v > 20.0 { v } else { (1.0 + v.exp()).ln() }
 }
 
 /// Apply partial interleaved 3D M-RoPE (`sections = [s0, s1, s2]`, e.g. `[11, 11, 10]`)
@@ -537,10 +573,16 @@ impl PplxDeciderCpu {
         let n_tok = batch.n_tokens();
         let e = q.n_embd as usize;
         if embeds_f32.len() != n_tok * e {
-            bail!("embeds_f32 len {} != n_tok({n_tok}) * n_embd({e})", embeds_f32.len());
+            bail!(
+                "embeds_f32 len {} != n_tok({n_tok}) * n_embd({e})",
+                embeds_f32.len()
+            );
         }
         if readout_weights_f32.len() % e != 0 {
-            bail!("readout_weights_f32 len {} not divisible by n_embd {e}", readout_weights_f32.len());
+            bail!(
+                "readout_weights_f32 len {} not divisible by n_embd {e}",
+                readout_weights_f32.len()
+            );
         }
         let n_codes = readout_weights_f32.len() / e;
         let mut h = embeds_f32.to_vec();
@@ -580,14 +622,20 @@ impl PplxDeciderCpu {
             }
 
             let sub = if q.is_recr[il] {
-                let (qkv_all, z_all) = if g.tensors.iter().any(|t| t.name == pfx("attn_qkv_gate.weight")) {
+                let (qkv_all, z_all) = if g
+                    .tensors
+                    .iter()
+                    .any(|t| t.name == pfx("attn_qkv_gate.weight"))
+                {
                     let qz = matmul_rows_2d(g, &pfx("attn_qkv_gate.weight"), &xn, n_tok)?;
                     let stride = cd + vd;
                     let mut qkv = vec![0.0f32; n_tok * cd];
                     let mut z = vec![0.0f32; n_tok * vd];
                     for ti in 0..n_tok {
-                        qkv[ti * cd..(ti + 1) * cd].copy_from_slice(&qz[ti * stride..ti * stride + cd]);
-                        z[ti * vd..(ti + 1) * vd].copy_from_slice(&qz[ti * stride + cd..(ti + 1) * stride]);
+                        qkv[ti * cd..(ti + 1) * cd]
+                            .copy_from_slice(&qz[ti * stride..ti * stride + cd]);
+                        z[ti * vd..(ti + 1) * vd]
+                            .copy_from_slice(&qz[ti * stride + cd..(ti + 1) * stride]);
                     }
                     (qkv, z)
                 } else {
@@ -596,14 +644,20 @@ impl PplxDeciderCpu {
                         matmul_rows_2d(g, &pfx("attn_gate.weight"), &xn, n_tok)?,
                     )
                 };
-                let (beta_all, alpha_all) = if g.tensors.iter().any(|t| t.name == pfx("ssm_beta_alpha.weight")) {
+                let (beta_all, alpha_all) = if g
+                    .tensors
+                    .iter()
+                    .any(|t| t.name == pfx("ssm_beta_alpha.weight"))
+                {
                     let ba = matmul_rows_2d(g, &pfx("ssm_beta_alpha.weight"), &xn, n_tok)?;
                     let stride = 2 * nv;
                     let mut beta = vec![0.0f32; n_tok * nv];
                     let mut alpha = vec![0.0f32; n_tok * nv];
                     for ti in 0..n_tok {
-                        beta[ti * nv..(ti + 1) * nv].copy_from_slice(&ba[ti * stride..ti * stride + nv]);
-                        alpha[ti * nv..(ti + 1) * nv].copy_from_slice(&ba[ti * stride + nv..(ti + 1) * stride]);
+                        beta[ti * nv..(ti + 1) * nv]
+                            .copy_from_slice(&ba[ti * stride..ti * stride + nv]);
+                        alpha[ti * nv..(ti + 1) * nv]
+                            .copy_from_slice(&ba[ti * stride + nv..(ti + 1) * stride]);
                     }
                     (beta, alpha)
                 } else {
@@ -683,7 +737,8 @@ impl PplxDeciderCpu {
                                 }
                                 out_tok[hv * ds + j] = (dot_q as f32) * scale;
                             }
-                            let normed = rms_norm(&out_tok[hv * ds..(hv + 1) * ds], &ssm_norm, q.rms_eps);
+                            let normed =
+                                rms_norm(&out_tok[hv * ds..(hv + 1) * ds], &ssm_norm, q.rms_eps);
                             for j in 0..ds {
                                 out_tok[hv * ds + j] = normed[j] * silu(z[hv * ds + j]);
                             }
@@ -695,7 +750,13 @@ impl PplxDeciderCpu {
                     let mut ctx_hist = vec![0.0f32; (ck - 1) * cd];
                     let mut ctx_state = vec![0.0f32; nv * ds * ds];
                     if batch.gdn_ctx_len > 0 {
-                        run_gdn_range(0, batch.gdn_ctx_len, &mut ctx_hist, &mut ctx_state, &mut gdn_out_all);
+                        run_gdn_range(
+                            0,
+                            batch.gdn_ctx_len,
+                            &mut ctx_hist,
+                            &mut ctx_state,
+                            &mut gdn_out_all,
+                        );
                     }
                     for &(s, end) in &gdn_ranges {
                         let mut seg_hist = ctx_hist.clone();
@@ -727,7 +788,13 @@ impl PplxDeciderCpu {
                         let q_dst = &mut q_all[(ti * nh + hi) * hd..(ti * nh + hi + 1) * hd];
                         let qn = rms_norm(&qg_all[qg_base..qg_base + hd], &qnw, q.rms_eps);
                         q_dst.copy_from_slice(&qn);
-                        apply_partial_imrope_cpu(q_dst, pos, q.rope_dims as usize, q.rope_sections, q.rope_base);
+                        apply_partial_imrope_cpu(
+                            q_dst,
+                            pos,
+                            q.rope_dims as usize,
+                            q.rope_sections,
+                            q.rope_base,
+                        );
                         gate_all[(ti * nh + hi) * hd..(ti * nh + hi + 1) * hd]
                             .copy_from_slice(&qg_all[qg_base + hd..qg_base + 2 * hd]);
                     }
@@ -735,7 +802,13 @@ impl PplxDeciderCpu {
                         let k_dst = &mut k_all[(ti * nkv + kh) * hd..(ti * nkv + kh + 1) * hd];
                         let kn = rms_norm(k_dst, &knw, q.rms_eps);
                         k_dst.copy_from_slice(&kn);
-                        apply_partial_imrope_cpu(k_dst, pos, q.rope_dims as usize, q.rope_sections, q.rope_base);
+                        apply_partial_imrope_cpu(
+                            k_dst,
+                            pos,
+                            q.rope_dims as usize,
+                            q.rope_sections,
+                            q.rope_base,
+                        );
                     }
                 }
 
@@ -832,4 +905,407 @@ impl PplxDeciderCpu {
         }
         Ok(results)
     }
+}
+
+// --------------------------------------------------------------------------------------------
+// Synthetic tiny `pplx-decider-v4` checkpoint writer (and its byte/KV helpers) shared by the
+// Metal/Vulkan and CUDA parity tests.
+// --------------------------------------------------------------------------------------------
+
+fn put_u32(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+fn put_u64(v: &mut Vec<u8>, x: u64) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+fn put_str(v: &mut Vec<u8>, s: &str) {
+    put_u64(v, s.len() as u64);
+    v.extend_from_slice(s.as_bytes());
+}
+pub fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
+    put_str(v, k);
+    put_u32(v, 8);
+    put_str(v, val);
+}
+pub fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
+    put_str(v, k);
+    put_u32(v, 4);
+    put_u32(v, val);
+}
+pub fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
+    put_str(v, k);
+    put_u32(v, 6);
+    v.extend_from_slice(&val.to_le_bytes());
+}
+pub fn put_kv_bool(v: &mut Vec<u8>, k: &str, val: bool) {
+    put_str(v, k);
+    put_u32(v, 7);
+    v.push(u8::from(val));
+}
+pub fn put_kv_i32_arr(v: &mut Vec<u8>, k: &str, vals: &[i32]) {
+    put_str(v, k);
+    put_u32(v, 9); // GGUF_TYPE_ARRAY
+    put_u32(v, 5); // GGUF_TYPE_INT32
+    put_u64(v, vals.len() as u64);
+    for &x in vals {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+pub fn ggml_type_id(c: Canonical) -> u32 {
+    let want = c.ggml();
+    (0..=50u32)
+        .find(|&id| gguf::GgufType::from_u32(id) == Some(want))
+        .expect("ggml type id")
+}
+
+pub fn synth_bf16_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(n_elems * 2);
+    for _ in 0..n_elems {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s >> 40) as u32) as f32 / ((1u32 << 24) as f32) - 0.5;
+        out.extend_from_slice(&bf16::from_f32(u * scale).to_bits().to_le_bytes());
+    }
+    out
+}
+
+/// Deterministic Q8_0 GGUF tensor bytes (per 32-block: f16 scale + 32 int8 codes).
+pub fn synth_q8_bytes(n_elems: usize, seed: u64, scale: f32) -> Vec<u8> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut vals = Vec::with_capacity(n_elems);
+    for _ in 0..n_elems {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s >> 40) as u32) as f32 / ((1u32 << 24) as f32) - 0.5;
+        vals.push(u * scale);
+    }
+    let mut out = Vec::with_capacity(n_elems / 32 * 34);
+    for chunk in vals.chunks(32) {
+        let amax = chunk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let d = amax / 127.0;
+        out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        for &v in chunk {
+            out.push((v * inv).round().clamp(-127.0, 127.0) as i8 as u8);
+        }
+    }
+    out
+}
+
+pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    bytemuck::cast_slice(vals).to_vec()
+}
+
+pub fn gen_f32_vec(n: usize, seed: u64, base: f32, amp: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_add(0xD1B5_4A32_D192_ED03) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = ((s >> 40) as u32) as f32 / ((1u32 << 24) as f32) - 0.5;
+            base + u * amp
+        })
+        .collect()
+}
+
+pub struct TensorDef {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ty: u32,
+    pub bytes: Vec<u8>,
+}
+
+pub fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    put_u32(&mut buf, 3);
+    put_u64(&mut buf, tensors.len() as u64);
+    put_u64(&mut buf, n_kv);
+    buf.extend_from_slice(kvs);
+
+    let mut off = 0u64;
+    for t in tensors {
+        put_str(&mut buf, &t.name);
+        put_u32(&mut buf, t.dims.len() as u32);
+        for &d in &t.dims {
+            put_u64(&mut buf, d);
+        }
+        put_u32(&mut buf, t.ty);
+        put_u64(&mut buf, off);
+        let aligned = (t.bytes.len() as u64).next_multiple_of(32);
+        off += aligned;
+    }
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    for t in tensors {
+        buf.extend_from_slice(&t.bytes);
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+    }
+    std::fs::write(path, buf)?;
+    Ok(())
+}
+
+/// Build a tiny 4-layer `pplx-decider-v4` GGUF (3 GDN layers + 1 noncausal full-attention layer)
+/// using real `d_state = 128`, `head_dim = 256`, `rope_dims = 64`, `n_embd = 256`, `n_ff = 256`.
+pub fn write_toy_pplx_v4_gguf(path: &Path, is_decision: bool, compact_readout: bool) -> Result<()> {
+    write_toy_pplx_v4_gguf_with_interval(path, is_decision, compact_readout, 4)
+}
+
+/// Same toy checkpoint with a custom `full_attention_interval` (`1` -> every layer full attention,
+/// `> n_layer` -> every layer GDN) to isolate the two mixer paths in parity tests.
+pub fn write_toy_pplx_v4_gguf_with_interval(
+    path: &Path,
+    is_decision: bool,
+    compact_readout: bool,
+    interval: u32,
+) -> Result<()> {
+    write_toy_pplx_v4_gguf_quant(path, is_decision, compact_readout, interval, false)
+}
+
+/// Same toy checkpoint with optional `Q8_0` 2D projection weights (`q8_weights = true`).
+pub fn write_toy_pplx_v4_gguf_quant(
+    path: &Path,
+    is_decision: bool,
+    compact_readout: bool,
+    interval: u32,
+    q8_weights: bool,
+) -> Result<()> {
+    let e = 256usize;
+    let ff = 256usize;
+    let n_layer = 4usize;
+    let n_head = 2usize;
+    let n_kv = 1usize;
+    let hd = 256usize;
+    let ds = 128usize;
+    let nk = 1usize;
+    let nv = 2usize;
+    let ck = 4usize;
+    let kd = nk * ds;
+    let vd = nv * ds;
+    let cd = 2 * kd + vd;
+    let vocab = 64usize;
+    let n_codes = 8usize;
+
+    let mut kvs = Vec::new();
+    let mut n_kv_cnt = 0u64;
+    macro_rules! kv {
+        ($f:ident, $k:expr, $v:expr) => {{
+            $f(&mut kvs, $k, $v);
+            n_kv_cnt += 1;
+        }};
+    }
+    kv!(put_kv_str, "general.architecture", "qwen35");
+    kv!(put_kv_u32, "qwen35.block_count", n_layer as u32);
+    kv!(put_kv_u32, "qwen35.embedding_length", e as u32);
+    kv!(put_kv_u32, "qwen35.feed_forward_length", ff as u32);
+    kv!(put_kv_u32, "qwen35.attention.head_count", n_head as u32);
+    kv!(put_kv_u32, "qwen35.attention.head_count_kv", n_kv as u32);
+    kv!(put_kv_u32, "qwen35.attention.key_length", hd as u32);
+    kv!(put_kv_u32, "qwen35.attention.value_length", hd as u32);
+    kv!(put_kv_f32, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+    kv!(put_kv_u32, "qwen35.rope.dimension_count", 64);
+    kv!(put_kv_f32, "qwen35.rope.freq_base", 10_000_000.0);
+    kv!(
+        put_kv_i32_arr,
+        "qwen35.rope.dimension_sections",
+        &[11, 11, 10, 0]
+    );
+    kv!(put_kv_u32, "qwen35.full_attention_interval", interval);
+    kv!(put_kv_u32, "qwen35.ssm.conv_kernel", ck as u32);
+    kv!(put_kv_u32, "qwen35.ssm.state_size", ds as u32);
+    kv!(put_kv_u32, "qwen35.ssm.group_count", nk as u32);
+    kv!(put_kv_u32, "qwen35.ssm.time_step_rank", nv as u32);
+    kv!(put_kv_u32, "qwen35.ssm.inner_size", vd as u32);
+    kv!(put_kv_u32, "qwen35.context_length", 1024);
+    if is_decision {
+        kv!(put_kv_str, "qwen35.decision.type", "pplx-decider-v4");
+        kv!(put_kv_bool, "qwen35.attention.causal", false);
+        kv!(put_kv_f32, "qwen35.decision.temperature.choice", 1.226388);
+        kv!(put_kv_f32, "qwen35.decision.temperature.score", 1.226388);
+        kv!(put_kv_f32, "qwen35.decision.temperature.noul", 1.226388);
+    }
+
+    let bf16_ty = ggml_type_id(Canonical::Bf16);
+    let f32_ty = ggml_type_id(Canonical::F32);
+    let wty = if q8_weights { ggml_type_id(Canonical::Q8) } else { bf16_ty };
+    let wb = |n: usize, seed: u64, scale: f32| -> Vec<u8> {
+        if q8_weights {
+            synth_q8_bytes(n, seed, scale)
+        } else {
+            synth_bf16_bytes(n, seed, scale)
+        }
+    };
+    let mut tensors = Vec::new();
+    let mut seed = 100u64;
+    let mut next_seed = || {
+        seed += 17;
+        seed
+    };
+
+    tensors.push(TensorDef {
+        name: "token_embd.weight".into(),
+        dims: vec![e as u64, vocab as u64],
+        ty: bf16_ty,
+        bytes: synth_bf16_bytes(e * vocab, next_seed(), 0.25),
+    });
+
+    for il in 0..n_layer {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        tensors.push(TensorDef {
+            name: p("attn_norm.weight"),
+            dims: vec![e as u64],
+            ty: f32_ty,
+            bytes: f32_bytes(&gen_f32_vec(e, next_seed(), 1.0, 0.2)),
+        });
+        let is_full = (il + 1) % interval as usize == 0;
+        if !is_full {
+            tensors.push(TensorDef {
+                name: p("attn_qkv.weight"),
+                dims: vec![e as u64, cd as u64],
+                ty: wty,
+                bytes: wb(e * cd, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("attn_gate.weight"),
+                dims: vec![e as u64, vd as u64],
+                ty: wty,
+                bytes: wb(e * vd, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_beta.weight"),
+                dims: vec![e as u64, nv as u64],
+                ty: wty,
+                bytes: wb(e * nv, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_alpha.weight"),
+                dims: vec![e as u64, nv as u64],
+                ty: wty,
+                bytes: wb(e * nv, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_dt.bias"),
+                dims: vec![nv as u64],
+                ty: f32_ty,
+                bytes: f32_bytes(&gen_f32_vec(nv, next_seed(), -0.5, 0.4)),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_a"),
+                dims: vec![nv as u64],
+                ty: f32_ty,
+                bytes: f32_bytes(&gen_f32_vec(nv, next_seed(), -0.8, 0.4)),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_conv1d.weight"),
+                dims: vec![ck as u64, cd as u64],
+                ty: f32_ty,
+                bytes: f32_bytes(&gen_f32_vec(ck * cd, next_seed(), 0.0, 0.2)),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_norm.weight"),
+                dims: vec![ds as u64],
+                ty: f32_ty,
+                bytes: f32_bytes(&gen_f32_vec(ds, next_seed(), 1.0, 0.2)),
+            });
+            tensors.push(TensorDef {
+                name: p("ssm_out.weight"),
+                dims: vec![vd as u64, e as u64],
+                ty: wty,
+                bytes: wb(vd * e, next_seed(), 0.08),
+            });
+        } else {
+            tensors.push(TensorDef {
+                name: p("attn_q.weight"),
+                dims: vec![e as u64, (2 * n_head * hd) as u64],
+                ty: wty,
+                bytes: wb(e * 2 * n_head * hd, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("attn_k.weight"),
+                dims: vec![e as u64, (n_kv * hd) as u64],
+                ty: wty,
+                bytes: wb(e * n_kv * hd, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("attn_v.weight"),
+                dims: vec![e as u64, (n_kv * hd) as u64],
+                ty: wty,
+                bytes: wb(e * n_kv * hd, next_seed(), 0.08),
+            });
+            tensors.push(TensorDef {
+                name: p("attn_q_norm.weight"),
+                dims: vec![hd as u64],
+                ty: f32_ty,
+                bytes: f32_bytes(&gen_f32_vec(hd, next_seed(), 1.0, 0.2)),
+            });
+            tensors.push(TensorDef {
+                name: p("attn_k_norm.weight"),
+                dims: vec![hd as u64],
+                ty: f32_ty,
+                bytes: f32_bytes(&gen_f32_vec(hd, next_seed(), 1.0, 0.2)),
+            });
+            tensors.push(TensorDef {
+                name: p("attn_output.weight"),
+                dims: vec![(n_head * hd) as u64, e as u64],
+                ty: wty,
+                bytes: wb(n_head * hd * e, next_seed(), 0.08),
+            });
+        }
+        tensors.push(TensorDef {
+            name: p("post_attention_norm.weight"),
+            dims: vec![e as u64],
+            ty: f32_ty,
+            bytes: f32_bytes(&gen_f32_vec(e, next_seed(), 1.0, 0.2)),
+        });
+        tensors.push(TensorDef {
+            name: p("ffn_gate.weight"),
+            dims: vec![e as u64, ff as u64],
+            ty: wty,
+            bytes: wb(e * ff, next_seed(), 0.08),
+        });
+        tensors.push(TensorDef {
+            name: p("ffn_up.weight"),
+            dims: vec![e as u64, ff as u64],
+            ty: wty,
+            bytes: wb(e * ff, next_seed(), 0.08),
+        });
+        tensors.push(TensorDef {
+            name: p("ffn_down.weight"),
+            dims: vec![ff as u64, e as u64],
+            ty: wty,
+            bytes: wb(ff * e, next_seed(), 0.08),
+        });
+    }
+
+    tensors.push(TensorDef {
+        name: "output_norm.weight".into(),
+        dims: vec![e as u64],
+        ty: f32_ty,
+        bytes: f32_bytes(&gen_f32_vec(e, next_seed(), 1.0, 0.2)),
+    });
+    if compact_readout {
+        tensors.push(TensorDef {
+            name: "readout.weight".into(),
+            dims: vec![e as u64, n_codes as u64],
+            ty: f32_ty,
+            bytes: f32_bytes(&gen_f32_vec(e * n_codes, next_seed(), 0.0, 0.2)),
+        });
+    } else {
+        tensors.push(TensorDef {
+            name: "output.weight".into(),
+            dims: vec![e as u64, vocab as u64],
+            ty: bf16_ty,
+            bytes: synth_bf16_bytes(e * vocab, next_seed(), 0.15),
+        });
+    }
+
+    write_gguf(path, &kvs, n_kv_cnt, &tensors)
 }

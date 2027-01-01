@@ -406,6 +406,57 @@ impl QscLinear {
         Ok(true)
     }
 
+    /// Pre-repack a `Canonical::Nvfp4` weight (`rows % 16 == 0, cols % 64 == 0`) first into
+    /// Blackwell `nvfp4_rep_sm120` layout and then into an `MXFP8` (`E4M3` + `UE8M0`) shadow via
+    /// `qsc_unpack_w_nvfp4_to_mxfp8_sm120` so large-M `QMMA.SF.16832` runs with zero inner-loop
+    /// unpack ALU while small-M can still read 4-bit `nvfp4_rep_sm120` bit-for-bit identically.
+    pub fn enable_nvfp4_mxfp8_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<bool> {
+        if self.mxfp8_q8_sm120.is_some()
+            || self.canonical != Canonical::Nvfp4
+            || !kernels.sm.has_nvfp4_hw()
+            || (self.rows & 15) != 0
+            || (self.cols & 63) != 0
+        {
+            return Ok(false);
+        }
+        if !self.nvfp4_rep_sm120 && !self.enable_nvfp4_rep_sm120(ctx, kernels, stream)? {
+            return Ok(false);
+        }
+        let Some(ref src_params) = self.params else {
+            return Ok(false);
+        };
+        let n_tiles16 = self.rows / 16;
+        let n_b64 = self.cols / 64;
+        let w_fp8 = DeviceBuffer::alloc(ctx, n_tiles16 * n_b64 * 1024)?;
+        let ws_ue8 = DeviceBuffer::alloc(ctx, n_tiles16 * n_b64 * 64)?;
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: src_params.ptr(),
+            x: w_fp8.ptr(),
+            x_q8_ds: ws_ue8.ptr(),
+            tensor_sc: 0,
+            out: 0,
+            m: 0,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode: 0,
+            softcap: 0.0,
+            unpadded_n: 0,
+            x_is_q8: 0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_unpack_w_nvfp4_to_mxfp8_sm120",
+                &LaunchConfig::new([n_b64 as u32, (n_tiles16 as u32).div_ceil(8), 1], [256, 1, 1], stream),
+                &mut la,
+            )?;
+        }
+        stream.synchronize()?;
+        self.mxfp8_q8_sm120 = Some((w_fp8, ws_ue8));
+        Ok(true)
+    }
+
     /// Repack a `Q8_0` `lm_head` into a `4`-bit `hi4` nibble screen buffer (`rows * cols / 2` bytes extra VRAM)
     /// so greedy decode screens only `hi4` + `f16` scales (`53.1%` of bytes) and rescores survivors bit-exactly
     /// off the original `Q8_0` codes + `f16` scales.
@@ -1016,6 +1067,8 @@ impl QscLinear {
             (Canonical::Q5_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
             (Canonical::Q4_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_64x128", 128u32, 64u32)),
             (Canonical::Q4_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_128x128", 128u32, 128u32)),
+            (Canonical::Q4_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_1_64x128", 128u32, 64u32)),
+            (Canonical::Q4_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_1_128x128", 128u32, 128u32)),
             (Canonical::Q5_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_64x128", 128u32, 64u32)),
             (Canonical::Q5_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_128x128", 128u32, 128u32)),
             (Canonical::Iq2Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_64x128", 128u32, 64u32)),
@@ -1061,6 +1114,7 @@ impl QscLinear {
             Canonical::Q5K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5k_m8_tc" } else { "qsc_gemm_imma32_q5k_m16_tc" }),
             Canonical::Q6K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q6k_m8_tc" } else { "qsc_gemm_imma32_q6k_m16_tc" }),
             Canonical::Q4_0 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4_0_m8_tc" } else { "qsc_gemm_imma32_q4_0_m16_tc" }),
+            Canonical::Q4_1 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4_1_m8_tc" } else { "qsc_gemm_imma32_q4_1_m16_tc" }),
             Canonical::Q5_0 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5_0_m8_tc" } else { "qsc_gemm_imma32_q5_0_m16_tc" }),
             Canonical::Q5_1 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5_1_m8_tc" } else { "qsc_gemm_imma32_q5_1_m16_tc" }),
             Canonical::Iq4Nl if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq4nl_m8_tc" } else { "qsc_gemm_imma32_iq4nl_m16_tc" }),
@@ -1680,7 +1734,10 @@ impl QscLinear {
                 Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_128x128"),
                 Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q6k_128x128"),
                 Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_128x128"),
+                Canonical::Q4_0 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q4_0_128x128"),
+                Canonical::Q4_1 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q4_1_128x128"),
                 Canonical::Q5_0 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q5_0_128x128"),
+                Canonical::Q5_1 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q5_1_128x128"),
                 Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3s_128x128"),
                 Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3xxs_128x128"),
                 Canonical::Iq4Nl if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_iq4nl_128x128"),
@@ -3213,6 +3270,7 @@ impl QscLinear {
                 Canonical::Iq4Nl if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m16_tc"),
                 Canonical::Q5_0 if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m16_tc"),
                 Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m16_tc"),
+                Canonical::Q4_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_1_m16_tc"),
                 Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m16_tc"),
                 Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m16_tc"),
                 Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m16_tc"),
@@ -3249,6 +3307,7 @@ impl QscLinear {
                 Canonical::Iq4Nl if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m32_tc"),
                 Canonical::Q5_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m32_tc"),
                 Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m32_tc"),
+                Canonical::Q4_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_1_m32_tc"),
                 Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m32_tc"),
                 Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m32_tc"),
                 Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m32_tc"),
@@ -3400,6 +3459,7 @@ impl QscLinear {
                     Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m8"),
                     Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m8"),
                     Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m8_tc"),
+                    Canonical::Q4_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_1_m8_tc"),
                     Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m8_tc"),
                     Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m8_tc"),
                     Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m8_tc"),

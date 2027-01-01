@@ -2846,7 +2846,8 @@ impl Glimmer {
         {
             let map = g.primary_mapping().0;
             let try_build = || -> Result<Option<DecodeAheadGpu>> {
-                let emb_buf = match gpu.import_from_mmap(&map, emb as u64, emb_total_bytes as u64) {
+                // Import only the embedding table's page-aligned span, not the whole shared mmap window.
+                let emb_buf = match gpu.import_from_mmap_span(&map, emb as u64, emb_total_bytes as u64) {
                     Ok(b) => b,
                     Err(err) => {
                         eprintln!("Glimmer: DecodeAhead disabled (token_embd import failed: {err})");

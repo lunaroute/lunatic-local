@@ -2135,6 +2135,13 @@ with paired A–B–A–B `/v1/systemone` medians: pplx flash `Q8_0` 3-question 
 `352 → 313 ms`, `IQ4_XS` `376 → 192 ms` / `553 → 311 ms` (tiny 1-question `151 → 73 ms`), Nemotron
 Decision 8B `Q4_K_M` 3-question `877 → 681 ms` / 506-tok `1,253 → 1,019 ms`; W8A8 shifts probabilities
 ≤2 points (same top answers; real 8B parity `cos 0.999999 mad 0.074`, Q=1 vs Q=3 invariance kept).
+The Vulkan `mistral3` engine's whole-forward single submission also exceeded the Xe ~5 s job watchdog
+on long contexts (1,628-token state: HTTP 500 `logical device was lost` at 5.4 s); it now records a
+`record_chain` of 32-dispatch chunks and serves 1,628 / 2,228-token states in 6.5 / 11.4 s with warm
+short requests unchanged (`~440 ms`). Proxy mode on Arc was verified with both decision families in an
+`exclusive_pool` (cold loads 1.0–2.9 s, stops 0.1 s, warm `/v1/systemone` 190–205 ms pplx / 660–850 ms
+Nemotron, pplx JSON-array batches, pplx vision via JSON base64, live-response drain on switch; Nemotron
+rejects array batches upstream with 400 — pplx-decider-only feature).
 All `pplx_decider`,
 `pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
 are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on
@@ -2953,6 +2960,19 @@ one CUDA graph per rank, TP=2 rank 1 skips head/draft ops).
   neutrino_kernels` (scalar references + TP=2 exchange round-trip), and with `NEUTRINO_MODEL_DIR`:
   `--test neutrino_cuda -- --ignored --nocapture` (TP=1 greedy, TP=2 parity, decode benchmark).
   `0` `ptxas` spills on `sm_86`/`sm_120a`/`sm_121a`.
+
+### Dedicated Decision Encoders on NVIDIA DGX Spark (`GB10`, `sm_121a` CUDA: `pplx-decider-v4` & `Nemotron-3.5-Decision-8B-NVFP4`)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5x, CUDA 13.0, `0` `ptxas` stack spills in `pplx_decider.cu`, `nemotron_decision.cu`, and `qsc_gemm_imma.cu`), loopback HTTP `/v1/systemone` & `/v1/decisions` medians. Both engines use Blackwell `QMMA.SF.16832` (`MXFP8` on `Q8_0` and pre-unpacked `NVFP4` weights), fused warp-level MXFP8 producers (`pplx_res_add_rmsnorm_mxfp8` with BF16 intra-forward `d_h`, `pplx_swiglu_bf16_mxfp8`, `pplx_gdn_norm_gate_bf16`), fused `[2*n_ff, e]` `w_gate_up`, BF16 intermediates, GPU `pplx_embed_lookup`, and final-layer readout pruning (`prune_last`). Full recipes: [`recipes/pplx-decider/pplx-decider-dgx-spark.md`](../recipes/pplx-decider/pplx-decider-dgx-spark.md) and [`recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md`](../recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md#nemotron-35-decision-8b-nvfp4-mistral3-bidirectional-encoder-on-dgx-spark-gb10).
+
+| Model / Quant | `1Q` short | `3Q` ticket | `Q=8` medium | `Q=4` long | Shared-state / alt mode | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`pplx-decider-flash-v1.3` (`q8_0`, MXFP8)** | **`27.2 ms`** (81t) | **`37.8 ms`** (360t) | **`375.4 ms`** (`12,211 tok/s`, 4.6Kt) | **`2,179 ms`** (`11,068 tok/s`, 24.1Kt) | `isolated`: **`74.5 / 558.5 ms`** | `1.7–3.4×` over IMMA32 baseline; 1280×720 JPEG `567 / 178 ms` cold/warm; `/v1/decisions` `33.8 ms` |
+| **`pplx-decider-flash-v1.3` (`q4_1`, IMMA32)** | **`27.3 ms`** | `61.5 ms` | `734.1 ms` (`6,244 tok/s`) | `4,400 ms` (`5,481 tok/s`) | — | Native `Q4_1` `IMMA32` (`128x128`/`64x128`/`m{8,16,32}_tc`), `2.2–2.75×` over `64x32` fallback |
+| **`pplx-decider-flash-v1.3` (`bf16`, HMMA)** | `76.0 ms` | `94.0 ms` | `831.6 ms` (`5,512 tok/s`) | `5,280 ms` (`4,568 tok/s`) | — | Lossless reference weights (`q8_0` MXFP8 ticket probs within `0.0006`) |
+| **`Nemotron-3.5-Decision-8B-NVFP4` (MXFP8)** | **`48.6 ms`** (141t) | **`81.9 ms`** (560t) | **`675.7 ms`** (`7,791 tok/s`, 5.3Kt) | **`1,877 ms`** (`6,947 tok/s`, 13.0Kt) | `state_sees_no_questions`: **`57.1 / 177.7 / 522.4 ms`** | **`2.6–7.2×`** over IMMA32 Split-K (`124.8 / 360.1 / 3,302 / 13,429 ms`), **`BAT = 0.00000000`** |
+
+- **Proxy mode (`lunatic-local proxy`):** both HF directories run co-resident unpooled on GB10 (~25 GiB combined: `pplx-flash` `40.7 ms`, `nemotron-decision` `85.6 ms`, `pplx-flash` 2-request JSON-array `/v1/systemone` `62.4 ms`, 4 concurrent requests `176.6 ms`) or in an `exclusive_pool` (`0.46 s` drain + `3.9–5.5 s` switch); chat endpoints reject pre-load in `0.3 ms`.
 
 ### Upstream `llama.cpp` baseline
 

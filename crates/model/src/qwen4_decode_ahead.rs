@@ -573,7 +573,10 @@ impl Q4DecodeAheadGpu {
             };
             (mapped, file_off)
         };
-        let emb_buf = match gpu.import_from_mmap(&mmap_arc, sub_off, byte_len) {
+        // `token_embd.weight` can sit near the end of a shard. Import only its page-aligned span:
+        // the shared 4 GiB import window maps ~2.4 GiB of unrelated preceding weights into the
+        // Metal residency set for this 0.28 GiB tensor.
+        let emb_buf = match gpu.import_from_mmap_span(&mmap_arc, sub_off, byte_len) {
             Ok(b) => b,
             Err(err) => {
                 eprintln!("Qwen4: DecodeAhead disabled (token_embd import failed: {err})");

@@ -833,8 +833,9 @@ pub fn matvec_with_metal_tiles_opts(
             0
         };
         let wg = if hy_q6_512 { 512 } else { 256 };
-        let use_specs = hy_q6_512 || nb1_q6 || two_rows || spec5 > 0;
-        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, spec5), (6, two_rows as u32)];
+        let use_specs = hy_q6_512 || nb1_q6 || two_rows || spec5 > 0 || (cfg!(target_os = "macos") && fmt == 5 && wg == 256);
+        // SPEC_7 = 1: 256-thread threadgroups, which the Q4_K block's scale table assumes.
+        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, spec5), (6, two_rows as u32), (7, (wg == 256) as u32)];
         if hy_q6_512 || nb1_q6 || two_rows {
             groups = plan.rows.div_ceil(16);
         }

@@ -22,9 +22,9 @@ pub mod cohere_asr;
 #[cfg(feature = "cuda")]
 pub mod dflash;
 #[cfg(feature = "cuda")]
-pub mod draft_tree;
-#[cfg(feature = "cuda")]
 pub mod dory2;
+#[cfg(feature = "cuda")]
+pub mod draft_tree;
 #[cfg(feature = "cuda")]
 pub mod engine;
 #[cfg(feature = "cuda")]
@@ -67,6 +67,8 @@ pub mod nemotron_decision;
 pub mod nemotron_h;
 #[cfg(feature = "cuda")]
 pub mod nemotron_h_runner;
+#[cfg(feature = "cuda")]
+pub mod pplx_decider;
 #[cfg(feature = "cuda")]
 pub use nemotron_h_runner::NemotronHRunner;
 #[cfg(feature = "cuda")]
