@@ -8,11 +8,10 @@
 //! ```
 use gguf::Gguf;
 use model::qwen35_metal::Qwen35MetalEngine;
-use sidecar::Sidecar;
 use std::path::PathBuf;
 
 #[test]
-#[ignore = "needs QWEN35_TEST_MODEL, its .qsc sidecar and a Metal GPU"]
+#[ignore = "needs QWEN35_TEST_MODEL and a Metal GPU"]
 fn zero_budget_serves_without_saving_and_the_default_budget_saves() -> anyhow::Result<()> {
     let Some(model) = std::env::var_os("QWEN35_TEST_MODEL").map(PathBuf::from) else {
         eprintln!("skipping: set QWEN35_TEST_MODEL");
@@ -20,7 +19,8 @@ fn zero_budget_serves_without_saving_and_the_default_budget_saves() -> anyhow::R
     };
     let gpu = vk::Gpu::new()?;
     let g = Gguf::open(&model)?;
-    let sc = Sidecar::open(&model.with_extension("qsc"))?;
+    // The weights laid out in memory, so the test needs no .qsc sidecar.
+    let sc = model::weight_image::open(&g, &gpu, 16384, 0)?;
     let open = |budget_mb: Option<&str>| -> anyhow::Result<Qwen35MetalEngine> {
         // Single-threaded here: nothing else reads the environment while the engine opens.
         unsafe {
@@ -39,6 +39,8 @@ fn zero_budget_serves_without_saving_and_the_default_budget_saves() -> anyhow::R
     for ids in [&short, &long] {
         let (first, hit) = zero.eval_logits(&gpu, &g, ids)?;
         assert_eq!(hit, 0);
+        // Drop the live state so a restored row can only come from a saved conversation.
+        zero.invalidate_live();
         let (again, hit) = zero.eval_logits(&gpu, &g, ids)?;
         assert_eq!(hit, 0, "a zero budget saves nothing: {} tokens", ids.len());
         assert!(first.iter().zip(&again).all(|(a, b)| a.to_bits() == b.to_bits()), "the two cold passes differ");
@@ -49,6 +51,7 @@ fn zero_budget_serves_without_saving_and_the_default_budget_saves() -> anyhow::R
     for (ids, expected) in [&short, &long].iter().zip(&reference) {
         let (_, hit) = default.eval_logits(&gpu, &g, ids)?;
         assert_eq!(hit, 0);
+        default.invalidate_live();
         let (cached, hit) = default.eval_logits(&gpu, &g, ids)?;
         assert!(hit > 0, "the default budget saves a {}-token conversation", ids.len());
         assert!(cached.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()), "cached logits differ from the cold pass under the zero budget");
