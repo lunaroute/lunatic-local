@@ -230,7 +230,7 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
 Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
-Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Metal, Vulkan & CUDA), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, dory2 (Dory 2.0 4B, Metal & CUDA), mmproj ViT
+Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Metal, Vulkan & CUDA), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), pplx-decider-v4 (Perplexity Decider v1.3 / Flash v1.3, Metal & Vulkan), inkling2_loop, flint, dory2 (Dory 2.0 4B, Metal & CUDA), mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
@@ -261,7 +261,7 @@ GLOBAL OPTIONS:
 KEY `serve` OPTIONS:
   --host <IP>                     Bind IP address [default: 127.0.0.1]
   --port <PORT>                   Listen TCP port [default: 8080]
-  --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
+  --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF (decision-only: fit-checked up to model max), 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 decodes N concurrent
                                   greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
                                   on Metal Qwen4, retains N prompt history banks + branch/turn anchors (and on Apple M5+,
@@ -413,7 +413,7 @@ DESCRIPTION:
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
   --port <PORT>                   TCP port [default: 8080]
-  --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
+  --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF (decision-only: fit-checked up to model max), 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 decodes N concurrent
                                   greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
                                   on Metal Qwen4, retains N prompt history banks + branch/turn anchors (and on Apple M5+,

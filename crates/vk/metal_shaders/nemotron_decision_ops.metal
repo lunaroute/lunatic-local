@@ -26,6 +26,11 @@ constant uint ND_OP_RES_ADD_RMSNORM_F16 = 1u;
 constant uint ND_OP_ROPE_QK_F16         = 2u;
 constant uint ND_OP_SWIGLU_F16          = 3u;
 constant uint ND_OP_GATHER_NORM_F16     = 4u;
+constant uint ND_OP_Q35_Q_NORM_MROPE_F16  = 5u;
+constant uint ND_OP_Q35_KV_NORM_MROPE_F16 = 6u;
+constant uint ND_OP_Q35_ATTN_GATE_F16     = 7u;
+constant uint ND_OP_GATHER_PAIR_U32       = 8u;
+constant uint ND_OP_LORA_ADD              = 9u;
 
 inline float warp_sum(float v) {
     v += simd_shuffle_xor(v, 16u);
@@ -53,6 +58,8 @@ kernel void main0(
     uint3 wg_id [[threadgroup_position_in_grid]],
     uint t [[thread_index_in_threadgroup]]
 ) {
+    device uint* b0u = reinterpret_cast<device uint*>(b0f);
+    device uint* b1u = reinterpret_cast<device uint*>(b1f);
     device uint* b2u = reinterpret_cast<device uint*>(b2f);
     device uint* b3u = reinterpret_cast<device uint*>(b3f);
     device uint* b4u = reinterpret_cast<device uint*>(b4f);
@@ -62,6 +69,7 @@ kernel void main0(
     uint lane = t & 31u;
     uint warp = t >> 5u;
     threadgroup float sm0[8];
+    threadgroup float sm_rope[256];
     uint op = (SPEC_OP < 255u) ? SPEC_OP : pc.op;
 
     // 0: RMSNorm(h, w) -> packed F16 `xn_f16 [N, d/2 u32]` (register-cached at d == 4096).
@@ -245,6 +253,152 @@ kernel void main0(
             b3u[r * n2 + p] = pack_f16x2(y0, y1);
             b4f[r * n + i]      = y0;
             b4f[r * n + i + 1u] = y1;
+        }
+        return;
+    }
+
+    // 5: Qwen3.5 Q/gate split + per-head Q RMSNorm + partial interleaved 3D M-RoPE -> packed F16 Q & gate.
+    // Dispatch: (n_head, n_tok, 1). WG=256 (t < hd active, hd <= 256).
+    // b0f=q_full [N, n_head, 2*hd], b1f=q_norm [hd], b2u=mrope_pos [N*3], b3u=q_f16, b4u=gate_f16.
+    // Push: a0=n_head, a1=hd, a2=n_rot, a3=s0|(s1<<8)|(s2<<16), a4=n_tok, f0=eps, f1=rope_base.
+    if (op == ND_OP_Q35_Q_NORM_MROPE_F16) {
+        uint h = wg_id.x;
+        uint tok = wg_id.y;
+        uint n_head = pc.a0;
+        uint hd = pc.a1;
+        uint n_rot = pc.a2;
+        uint hd2 = hd >> 1u;
+        uint qg_base = (tok * n_head + h) * (2u * hd);
+
+        float qv = (t < hd) ? b0f[qg_base + t] : 0.0f;
+        float ss = warp_sum(qv * qv);
+        if (lane == 0u) { sm0[warp] = ss; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc = rsqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(hd) + pc.f0);
+        if (t < hd) { qv = qv * sc * b1f[t]; }
+        if (t < n_rot) { sm_rope[t] = qv; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (t < n_rot) {
+            uint half_r = n_rot >> 1u;
+            uint pair = (t < half_r) ? t : (t - half_r);
+            uint s1_lim = ((pc.a3 >> 8u) & 0xFFu) * 3u;
+            uint s2_lim = ((pc.a3 >> 16u) & 0xFFu) * 3u;
+            uint r = pair % 3u;
+            uint pt = b2u[tok * 3u + 0u];
+            uint py = b2u[tok * 3u + 1u];
+            uint px = b2u[tok * 3u + 2u];
+            uint p = (r == 1u && pair < s1_lim) ? py : ((r == 2u && pair < s2_lim) ? px : pt);
+            float freq = pow(pc.f1, -2.0f * float(pair) / float(n_rot));
+            float ang = float(p) * freq;
+            float c;
+            float s = sincos(ang, c);
+            float x0 = sm_rope[pair];
+            float x1 = sm_rope[pair + half_r];
+            qv = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        float qv_hi = simd_shuffle_xor(qv, 1u);
+        float gv = (t < hd) ? b0f[qg_base + hd + t] : 0.0f;
+        float gv_hi = simd_shuffle_xor(gv, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            uint ooff = (tok * n_head + h) * hd2 + (t >> 1u);
+            b3u[ooff] = pack_f16x2(qv, qv_hi);
+            b4u[ooff] = pack_f16x2(gv, gv_hi);
+        }
+        return;
+    }
+
+    // 6: Qwen3.5 per-head K RMSNorm + partial interleaved 3D M-RoPE + V pack -> packed F16 K & V.
+    // Dispatch: (n_kv, n_tok, 1). WG=256 (t < hd active, hd <= 256).
+    // b0f=k_in [N, n_kv, hd], b1f=v_in [N, n_kv, hd], b2f=k_norm [hd], b3u=mrope_pos [N*3], b4u=k_f16, b5u=v_f16.
+    // Push: a0=n_kv, a1=hd, a2=n_rot, a3=s0|(s1<<8)|(s2<<16), a4=n_tok, f0=eps, f1=rope_base.
+    if (op == ND_OP_Q35_KV_NORM_MROPE_F16) {
+        uint kh = wg_id.x;
+        uint tok = wg_id.y;
+        uint n_kv = pc.a0;
+        uint hd = pc.a1;
+        uint n_rot = pc.a2;
+        uint hd2 = hd >> 1u;
+        uint base = (tok * n_kv + kh) * hd;
+
+        float kv = (t < hd) ? b0f[base + t] : 0.0f;
+        float ss = warp_sum(kv * kv);
+        if (lane == 0u) { sm0[warp] = ss; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc = rsqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(hd) + pc.f0);
+        if (t < hd) { kv = kv * sc * b2f[t]; }
+        if (t < n_rot) { sm_rope[t] = kv; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (t < n_rot) {
+            uint half_r = n_rot >> 1u;
+            uint pair = (t < half_r) ? t : (t - half_r);
+            uint s1_lim = ((pc.a3 >> 8u) & 0xFFu) * 3u;
+            uint s2_lim = ((pc.a3 >> 16u) & 0xFFu) * 3u;
+            uint r = pair % 3u;
+            uint pt = b3u[tok * 3u + 0u];
+            uint py = b3u[tok * 3u + 1u];
+            uint px = b3u[tok * 3u + 2u];
+            uint p = (r == 1u && pair < s1_lim) ? py : ((r == 2u && pair < s2_lim) ? px : pt);
+            float freq = pow(pc.f1, -2.0f * float(pair) / float(n_rot));
+            float ang = float(p) * freq;
+            float c;
+            float s = sincos(ang, c);
+            float x0 = sm_rope[pair];
+            float x1 = sm_rope[pair + half_r];
+            kv = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        float kv_hi = simd_shuffle_xor(kv, 1u);
+        float vv = (t < hd) ? b1f[base + t] : 0.0f;
+        float vv_hi = simd_shuffle_xor(vv, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            uint ooff = (tok * n_kv + kh) * hd2 + (t >> 1u);
+            b4u[ooff] = pack_f16x2(kv, kv_hi);
+            b5u[ooff] = pack_f16x2(vv, vv_hi);
+        }
+        return;
+    }
+
+    // 7: Output-gated attention (`attn_f16 * sigmoid(gate_f16) -> out_f16`).
+    // Dispatch: (ceil(total_pairs / 256), 1, 1). b0u=attn_f16, b1u=gate_f16, b2u=out_f16. Push: a0=total_pairs.
+    if (op == ND_OP_Q35_ATTN_GATE_F16) {
+        uint p = wg_id.x * 256u + t;
+        if (p >= pc.a0) { return; }
+        float2 a = float2(as_type<half2>(b0u[p]));
+        float2 g = float2(as_type<half2>(b1u[p]));
+        float2 y = a / (1.0f + exp(-g));
+        b2u[p] = pack_f16x2(y.x, y.y);
+        return;
+    }
+
+    // 8: Gather `n_readouts` rows of two buffers at `b4u[r]` into contiguous rows `0..n_readouts`.
+    // Dispatch: (ceil(max(a0, a1) / 256), n_readouts, 1).
+    // b0u=src0, b1u=dst0, b2u=src1, b3u=dst1, b4u=readout_pos. Push: a0=stride0_u32, a1=stride1_u32.
+    if (op == ND_OP_GATHER_PAIR_U32) {
+        uint r = wg_id.y;
+        uint tok = b4u[r];
+        uint i = wg_id.x * 256u + t;
+        if (i < pc.a0) { b1u[r * pc.a0 + i] = b0u[tok * pc.a0 + i]; }
+        if (i < pc.a1) { b3u[r * pc.a1 + i] = b2u[tok * pc.a1 + i]; }
+        return;
+    }
+
+    // 9: Scaled LoRA residual add (`out[tok, col_off..col_off+cols] += scale * delta[tok, 0..cols]`).
+    // Dispatch: (ceil(a0 / 256), n_tok, 1). b0=out (rw, f32 if a3==0 else packed f16 pairs), b1=delta (ro, f32).
+    // Push: a0=delta_cols (or pairs if a3==1), a1=out_stride (or pairs), a2=col_off (or pairs), a3=is_f16, f0=scale.
+    if (op == ND_OP_LORA_ADD) {
+        uint c = wg_id.x * 256u + t;
+        if (c >= pc.a0) { return; }
+        uint tok = wg_id.y;
+        uint oidx = tok * pc.a1 + pc.a2 + c;
+        if (pc.a3 == 0u) {
+            b0f[oidx] += pc.f0 * b1f[tok * pc.a0 + c];
+        } else {
+            uint didx = (tok * pc.a0 + c) * 2u;
+            float2 y = float2(as_type<half2>(b0u[oidx]));
+            y.x += pc.f0 * b1f[didx];
+            y.y += pc.f0 * b1f[didx + 1u];
+            b0u[oidx] = pack_f16x2(y.x, y.y);
         }
         return;
     }

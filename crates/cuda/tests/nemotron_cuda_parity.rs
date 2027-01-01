@@ -202,6 +202,82 @@ fn nd_rope_and_seg_fa_hmma_d128_match_cpu() {
     let cos = cosine(&cpu_out, &gpu_out);
     let max_err = cpu_out.iter().zip(&gpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(cos > 0.9999 && max_err < 0.005, "nd_seg_fa_hmma_d128 mismatch: cos={cos:.6} max_err={max_err:.5}");
+
+    // Also verify BF16 inputs + K/V-only / Q-only RoPE + `prune_last` (`N_q < N_kv`) + BF16 FA output!
+    let ro_rows = [15usize, 31usize, 47usize];
+    let n_ro = ro_rows.len();
+    let to_bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect() };
+    let up_u16 = |v: &[u16]| {
+        let b = DeviceBuffer::alloc(&ctx, v.len() * 2).unwrap();
+        b.write(0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let q_ro_f32: Vec<f32> = ro_rows
+        .iter()
+        .flat_map(|&r| q_f32[r * nh * hd..(r + 1) * nh * hd].iter().copied())
+        .collect();
+    let dq_ro_bf = up_u16(&to_bf(&q_ro_f32));
+    let dk_bf = up_u16(&to_bf(&k_f32));
+    let dv_bf = up_u16(&to_bf(&v_f32));
+    let dqf_ro = DeviceBuffer::alloc(&ctx, n_ro * nh * hd * 2).unwrap();
+    let pos_last: Vec<u32> = ro_rows.iter().map(|&r| pos_ids[r]).collect();
+    let inv_off_ro = (n_ro * 4).next_multiple_of(256);
+    let d_pos_ro = DeviceBuffer::alloc(&ctx, inv_off_ro + inv_freq.len() * 4).unwrap();
+    d_pos_ro.write(0, bytemuck::cast_slice(&pos_last)).unwrap();
+    d_pos_ro.write(inv_off_ro, bytemuck::cast_slice(&inv_freq)).unwrap();
+    let segs_ro: Vec<model::nemotron_decision::DecisionSegment> = ro_rows
+        .iter()
+        .enumerate()
+        .map(|(ri, &r)| {
+            let own = segs.iter().find(|s| (r as u32) >= s.q_start && (r as u32) < s.q_end).unwrap();
+            model::nemotron_decision::DecisionSegment::new(
+                ri as u32,
+                (ri + 1) as u32,
+                own.k0_start,
+                own.k0_end,
+                own.k1_start,
+                own.k1_end,
+            )
+        })
+        .collect();
+    let dsegs_ro = DeviceBuffer::alloc(&ctx, segs_ro.len() * 32).unwrap();
+    dsegs_ro.write(0, bytemuck::cast_slice(&segs_ro)).unwrap();
+    let dout_ro_bf = DeviceBuffer::alloc(&ctx, n_ro * nh * hd * 2).unwrap();
+
+    let mut rp_kv = AsrOpArgs {
+        b0: 0, b1: dk_bf.ptr(), b2: dv_bf.ptr(), b3: 0, b4: dkf.ptr(), b5: dvf.ptr(),
+        b6: d_pos_inv.ptr(), a0: n_tok as u32, a1: (nh as u32) | ((nkv as u32) << 16),
+        a2: (hd as u32) | (((hd / 2) as u32) << 16), a3: orig_ctx, a4: 1 | 2, a5: inv_off as u32,
+        f0: beta, f1: attn_factor, ..Default::default()
+    };
+    let mut rp_q = AsrOpArgs {
+        b0: dq_ro_bf.ptr(), b1: 0, b2: 0, b3: dqf_ro.ptr(), b4: 0, b5: 0,
+        b6: d_pos_ro.ptr(), a0: n_ro as u32, a1: (nh as u32) | ((nkv as u32) << 16),
+        a2: (hd as u32) | (((hd / 2) as u32) << 16), a3: orig_ctx, a4: 1, a5: inv_off_ro as u32,
+        f0: beta, f1: attn_factor, ..Default::default()
+    };
+    let mut fa_ro = AsrOpArgs {
+        b0: dqf_ro.ptr(), b1: dkf.ptr(), b2: dvf.ptr(), b3: dout_ro_bf.ptr(), b4: dsegs_ro.ptr(),
+        a0: n_tok as u32, a1: nh as u32, a2: nkv as u32, a3: n_ro as u32, a4: n_ro as u32, a5: 1,
+        f0: scale, ..Default::default()
+    };
+    unsafe {
+        kernels.launch("nd_rope_qk_f16", &LaunchConfig::new([n_tok as u32, (2 * nkv) as u32, 1], [64, 1, 1], &stream), &mut rp_kv).unwrap();
+        kernels.launch("nd_rope_qk_f16", &LaunchConfig::new([n_ro as u32, nh as u32, 1], [64, 1, 1], &stream), &mut rp_q).unwrap();
+        kernels.launch("nd_seg_fa_hmma_d128", &LaunchConfig::new([1, nh as u32, n_ro as u32], [128, 1, 1], &stream), &mut fa_ro).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let mut ro_bits = vec![0u16; n_ro * nh * hd];
+    dout_ro_bf.read(0, bytemuck::cast_slice_mut(&mut ro_bits)).unwrap();
+    let mut max_ro_err = 0.0f32;
+    for (ri, &r) in ro_rows.iter().enumerate() {
+        for j in 0..nh * hd {
+            let got = half::bf16::from_bits(ro_bits[ri * nh * hd + j]).to_f32();
+            let want = cpu_out[r * nh * hd + j];
+            max_ro_err = max_ro_err.max((got - want).abs());
+        }
+    }
+    assert!(max_ro_err < 0.015, "nd_seg_fa_hmma_d128 prune_last BF16 mismatch: max_err={max_ro_err:.5}");
 }
 
 #[test]
@@ -831,19 +907,9 @@ fn nh_moe_up_relu2_nvfp4_sm120_matches_batch_reference() {
     );
 }
 
-#[test]
-fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
-    if !cuda::runtime::has_cuda_gpu()
-        || cuda::rdma::IbvLib::load().is_err()
-        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
-    {
-        eprintln!("[skip] nemotron_h_cluster_rdma_tp2_matches_tp1: no CUDA/RoCEv2");
-        return Ok(());
-    }
-    let Some(dev) = test_device() else { return Ok(()); };
-
-    // Build a 3-layer (`mamba`, `attention`, `mlp`) + inline MTP (`nextn`) toy `nemotron_h` GGUF
-    // satisfying NemotronHCuda TP=2 constraints (`hd=128`, `d_state=128`, `d_conv=4`, `vocab%64==0`).
+/// Build a 3-layer (`mamba`, `attention`, `mlp`) + inline MTP (`nextn`) toy `nemotron_h` GGUF
+/// satisfying NemotronHCuda TP=1/2 constraints (`hd=128`, `d_state=128`, `d_conv=4`, `vocab%64==0`).
+fn write_toy_nemotron_h_gguf(gguf_path: &std::path::Path) -> anyhow::Result<()> {
     fn put_s(v: &mut Vec<u8>, s: &str) {
         v.extend_from_slice(&(s.len() as u64).to_le_bytes());
         v.extend_from_slice(s.as_bytes());
@@ -975,8 +1041,6 @@ fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
     kv_u32(&mut kv, "nemotron_h.ssm.conv_kernel", 4); n_kv_ent += 1;
     kv_str_arr(&mut kv, "nemotron_h.hybrid.layer_type", &["mamba", "attention", "mlp", "nextn"]); n_kv_ent += 1;
 
-    let tmp = tempfile::tempdir()?;
-    let gguf_path = tmp.path().join("toy_nemotron_h_cluster.gguf");
     {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -1002,9 +1066,81 @@ fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
             let p = data.len().next_multiple_of(align) - data.len();
             buf.resize(buf.len() + p, 0);
         }
-        std::fs::write(&gguf_path, &buf)?;
+        std::fs::write(gguf_path, &buf)?;
     }
+    Ok(())
+}
 
+#[test]
+fn nemotron_h_cuda_kv_snapshot_round_trip() -> anyhow::Result<()> {
+    let Some(dev) = test_device() else { return Ok(()); };
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_nh_snap.gguf");
+    write_toy_nemotron_h_gguf(&gguf_path)?;
+    let g = gguf::Gguf::open(&gguf_path)?;
+    let sc_path = gguf_path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+    let snap = tmp.path().join("nh.kv");
+    let prompt: Vec<u32> = vec![3, 7, 15, 29, 41, 63, 97, 131, 17, 25, 33, 49, 55, 61, 73, 89, 101, 113];
+
+    let mut s1 = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 256, 64, None, true)?;
+    s1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let (_t1, _) = s1.generate_stream(&prompt, 6, None, true, &mut |_| true)?;
+    let saved_hist = s1.tok_hist().to_vec();
+    assert!(s1.save_kv_snapshot()?);
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&[5, 11, 17, 23]);
+    let (ref_t2, st1) = s1.generate_stream(&turn2, 8, None, true, &mut |_| true)?;
+    assert!(
+        st1.cached_tokens >= prompt.len(),
+        "NemotronHCuda Turn-2 MTP should hit PromptEnd anchor (>= {}), got {}",
+        prompt.len(),
+        st1.cached_tokens
+    );
+
+    // Cold Turn-2 MTP reference must match warm-prefix Turn-2 MTP bit-exact!
+    s1.reset()?;
+    let (cold_t2, st_cold) = s1.generate_stream(&turn2, 8, None, true, &mut |_| true)?;
+    assert_eq!(st_cold.cached_tokens, 0);
+    assert_eq!(ref_t2, cold_t2, "NemotronHCuda warm-prefix Turn-2 MTP diverged from cold MTP");
+    drop(s1);
+
+    let mut s2 = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 256, 64, None, true)?;
+    s2.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(s2.restore_kv_snapshot()?);
+    assert_eq!(s2.tok_hist(), saved_hist.as_slice());
+
+    let (got_t2, st2) = s2.generate_stream(&turn2, 8, None, true, &mut |_| true)?;
+    assert_eq!(st2.cached_tokens, st1.cached_tokens);
+    assert_eq!(got_t2, ref_t2, "NemotronHCuda restored Turn-2 MTP output must be bit-exact");
+
+    let mut s_bad = cuda::NemotronHCuda::open_on_device(dev.clone(), &g, &sc, 512, 64, None, true)?;
+    s_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!s_bad.restore_kv_snapshot()?);
+    assert!(s_bad.tok_hist().is_empty());
+
+    std::fs::write(&snap, b"QKC1short")?;
+    assert!(!s2.restore_kv_snapshot()?);
+    assert!(s2.tok_hist().is_empty());
+    eprintln!("NemotronHCuda KV snapshot round-trip (hit={}, 8/8 bit-exact) PASSED!", saved_hist.len());
+    Ok(())
+}
+
+#[test]
+fn nemotron_h_cluster_rdma_tp2_matches_tp1() -> anyhow::Result<()> {
+    if !cuda::runtime::has_cuda_gpu()
+        || cuda::rdma::IbvLib::load().is_err()
+        || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
+    {
+        eprintln!("[skip] nemotron_h_cluster_rdma_tp2_matches_tp1: no CUDA/RoCEv2");
+        return Ok(());
+    }
+    let Some(dev) = test_device() else { return Ok(()); };
+    let tmp = tempfile::tempdir()?;
+    let gguf_path = tmp.path().join("toy_nemotron_h_cluster.gguf");
+    write_toy_nemotron_h_gguf(&gguf_path)?;
     let g = gguf::Gguf::open(&gguf_path)?;
     let sc_path = gguf_path.with_extension("qsc");
     sidecar::build(&g, &sc_path, 4096)?;

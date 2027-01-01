@@ -1437,10 +1437,10 @@ pub struct PcQ4PfInt8 {
     pub pad: u32,
 }
 
-/// Whether `qwen4_prefill_int8_nax.metal` supports this Q8_0 or Q4_0 dense projection on this GPU.
+/// Whether `qwen4_prefill_int8_nax.metal` supports this Q8_0, Q4_0, or Q4_1 dense projection on this GPU.
 /// `kgrp` is `0` (per-row full K) or a group size (e.g. `256` / `512` / `2048`) dividing `k`.
 pub fn mm_prefill_int8_nax_supported(gpu: &Gpu, canon: quant::Canonical, out_mode: u32, rows: u32, k: u32, kgrp: u32) -> bool {
-    matches!(canon, quant::Canonical::Q8 | quant::Canonical::Q4_0)
+    matches!(canon, quant::Canonical::Q8 | quant::Canonical::Q4_0 | quant::Canonical::Q4_1)
         && out_mode <= 2
         && (canon == quant::Canonical::Q8 || out_mode <= 1)
         && rows >= 64
@@ -1449,6 +1449,21 @@ pub fn mm_prefill_int8_nax_supported(gpu: &Gpu, canon: quant::Canonical, out_mod
         && (kgrp == 0 || (kgrp >= 256 && k % kgrp == 0))
         && (out_mode != 2 || kgrp == 0)
         && prefill_nax_ok(gpu)
+}
+
+/// Repack Q4_1 weights `(codes, params)` into per-`kgrp` `int8_t` `(w_i8, w_sc)` (`qwen4_prefill_int8_nax.metal`, kind 0, `SPEC_2 = 2`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_pf_int8_repack_q4_1(
+    gpu: &Gpu,
+    kgrp: u32,
+    codes: &Buf,
+    params: &Buf,
+    w_i8: &Buf,
+    w_sc: &Buf,
+    dummy: &Buf,
+) -> Result<Pipe> {
+    let spec = [(0, 0), (1, 128), (2, 2), (3, kgrp)];
+    require_threads(gpu.new_pipe_sg(QWEN4_PREFILL_INT8_NAX, &[codes, params, w_i8, w_sc, dummy, dummy, dummy, dummy, dummy], 16, 128, &spec, 32)?, "prefill INT8 Q4_1 weight repack")
 }
 
 /// Repack Q4_0 weights `(codes, params)` into per-`kgrp` `int8_t` `(w_i8, w_sc)` (`qwen4_prefill_int8_nax.metal`, kind 0, `SPEC_2 = 1`).
@@ -1971,6 +1986,11 @@ pub fn pipe_q4_mm_acc_grid(
     }
     if cfg!(target_os = "macos") {
         let (wg, sg_m) = match (bm, bn) {
+            // On the base M1, use eight simdgroups for the Q4_1 encoder tile.
+            // Each simdgroup owns half as many output columns; the K loop,
+            // packed weights, and threadgroup-memory tile are unchanged.
+            (64, 64) if fmt == Q4_MM_Q4_1 && x_f16 && out_mode == 1 && !f16_acc
+                && gpu.apple_family() == 7 && gpu.device_name() == "Apple M1" => (256u32, 2u32),
             (128, 256) | (64, 256) => (1024u32, 4u32),
             (128, 128) => (512u32, 4u32),
             (64, 128) => (256u32, 2u32),

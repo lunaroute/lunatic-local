@@ -406,6 +406,57 @@ impl QscLinear {
         Ok(true)
     }
 
+    /// Pre-repack a `Canonical::Nvfp4` weight (`rows % 16 == 0, cols % 64 == 0`) first into
+    /// Blackwell `nvfp4_rep_sm120` layout and then into an `MXFP8` (`E4M3` + `UE8M0`) shadow via
+    /// `qsc_unpack_w_nvfp4_to_mxfp8_sm120` so large-M `QMMA.SF.16832` runs with zero inner-loop
+    /// unpack ALU while small-M can still read 4-bit `nvfp4_rep_sm120` bit-for-bit identically.
+    pub fn enable_nvfp4_mxfp8_sm120(&mut self, ctx: &Context, kernels: &Kernels, stream: &Stream) -> Result<bool> {
+        if self.mxfp8_q8_sm120.is_some()
+            || self.canonical != Canonical::Nvfp4
+            || !kernels.sm.has_nvfp4_hw()
+            || (self.rows & 15) != 0
+            || (self.cols & 63) != 0
+        {
+            return Ok(false);
+        }
+        if !self.nvfp4_rep_sm120 && !self.enable_nvfp4_rep_sm120(ctx, kernels, stream)? {
+            return Ok(false);
+        }
+        let Some(ref src_params) = self.params else {
+            return Ok(false);
+        };
+        let n_tiles16 = self.rows / 16;
+        let n_b64 = self.cols / 64;
+        let w_fp8 = DeviceBuffer::alloc(ctx, n_tiles16 * n_b64 * 1024)?;
+        let ws_ue8 = DeviceBuffer::alloc(ctx, n_tiles16 * n_b64 * 64)?;
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: src_params.ptr(),
+            x: w_fp8.ptr(),
+            x_q8_ds: ws_ue8.ptr(),
+            tensor_sc: 0,
+            out: 0,
+            m: 0,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode: 0,
+            softcap: 0.0,
+            unpadded_n: 0,
+            x_is_q8: 0,
+        };
+        unsafe {
+            kernels.launch(
+                "qsc_unpack_w_nvfp4_to_mxfp8_sm120",
+                &LaunchConfig::new([n_b64 as u32, (n_tiles16 as u32).div_ceil(8), 1], [256, 1, 1], stream),
+                &mut la,
+            )?;
+        }
+        stream.synchronize()?;
+        self.mxfp8_q8_sm120 = Some((w_fp8, ws_ue8));
+        Ok(true)
+    }
+
     /// Repack a `Q8_0` `lm_head` into a `4`-bit `hi4` nibble screen buffer (`rows * cols / 2` bytes extra VRAM)
     /// so greedy decode screens only `hi4` + `f16` scales (`53.1%` of bytes) and rescores survivors bit-exactly
     /// off the original `Q8_0` codes + `f16` scales.
@@ -1016,6 +1067,8 @@ impl QscLinear {
             (Canonical::Q5_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_0_128x128", 128u32, 128u32)),
             (Canonical::Q4_0, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_64x128", 128u32, 64u32)),
             (Canonical::Q4_0, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_0_128x128", 128u32, 128u32)),
+            (Canonical::Q4_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_1_64x128", 128u32, 64u32)),
+            (Canonical::Q4_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q4_1_128x128", 128u32, 128u32)),
             (Canonical::Q5_1, true) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_64x128", 128u32, 64u32)),
             (Canonical::Q5_1, false) if (self.cols & 63) == 0 => Some(("qsc_gemm_imma32_q5_1_128x128", 128u32, 128u32)),
             (Canonical::Iq2Xxs, true) if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq2xxs_64x128", 128u32, 64u32)),
@@ -1055,11 +1108,13 @@ impl QscLinear {
         // Coalesced `BK=128` kernels (`cols % 128 == 0` keeps `n_bk = k / 128` exact).
         let coal = |name: &'static str| Some((name, 16u32));
         match self.canonical {
-            Canonical::Q8 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q8_m8_tc" } else { "qsc_gemm_imma32_q8_m16_tc" }),
+            // `qsc_gemm_imma32_q8_m{8,16}_tc` uses `BK = 256`, so `Q8` requires `cols % 256 == 0`.
+            Canonical::Q8 if (self.cols & 255) == 0 => coal(if m8 { "qsc_gemm_imma32_q8_m8_tc" } else { "qsc_gemm_imma32_q8_m16_tc" }),
             Canonical::Q4K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4k_m8_tc" } else { "qsc_gemm_imma32_q4k_m16_tc" }),
             Canonical::Q5K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5k_m8_tc" } else { "qsc_gemm_imma32_q5k_m16_tc" }),
             Canonical::Q6K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q6k_m8_tc" } else { "qsc_gemm_imma32_q6k_m16_tc" }),
             Canonical::Q4_0 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4_0_m8_tc" } else { "qsc_gemm_imma32_q4_0_m16_tc" }),
+            Canonical::Q4_1 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4_1_m8_tc" } else { "qsc_gemm_imma32_q4_1_m16_tc" }),
             Canonical::Q5_0 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5_0_m8_tc" } else { "qsc_gemm_imma32_q5_0_m16_tc" }),
             Canonical::Q5_1 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5_1_m8_tc" } else { "qsc_gemm_imma32_q5_1_m16_tc" }),
             Canonical::Iq4Nl if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_iq4nl_m8_tc" } else { "qsc_gemm_imma32_iq4nl_m16_tc" }),
@@ -1679,7 +1734,10 @@ impl QscLinear {
                 Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_128x128"),
                 Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q6k_128x128"),
                 Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_128x128"),
+                Canonical::Q4_0 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q4_0_128x128"),
+                Canonical::Q4_1 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q4_1_128x128"),
                 Canonical::Q5_0 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q5_0_128x128"),
+                Canonical::Q5_1 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q5_1_128x128"),
                 Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3s_128x128"),
                 Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3xxs_128x128"),
                 Canonical::Iq4Nl if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_iq4nl_128x128"),
@@ -3208,10 +3266,11 @@ impl QscLinear {
                 Canonical::Q4K if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m16_tc"),
                 Canonical::Q5K if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m16_tc"),
                 Canonical::Q6K if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q6k_m16_tc"),
-                Canonical::Q8 if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q8_m16_tc"),
+                Canonical::Q8 if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q8_m16_tc"),
                 Canonical::Iq4Nl if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m16_tc"),
                 Canonical::Q5_0 if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m16_tc"),
                 Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m16_tc"),
+                Canonical::Q4_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_1_m16_tc"),
                 Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m16_tc"),
                 Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m16_tc"),
                 Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m16_tc"),
@@ -3248,6 +3307,7 @@ impl QscLinear {
                 Canonical::Iq4Nl if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m32_tc"),
                 Canonical::Q5_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m32_tc"),
                 Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m32_tc"),
+                Canonical::Q4_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_1_m32_tc"),
                 Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m32_tc"),
                 Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m32_tc"),
                 Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m32_tc"),
@@ -3399,6 +3459,7 @@ impl QscLinear {
                     Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m8"),
                     Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m8"),
                     Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m8_tc"),
+                    Canonical::Q4_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_1_m8_tc"),
                     Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m8_tc"),
                     Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m8_tc"),
                     Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m8_tc"),
@@ -4672,6 +4733,7 @@ impl QscMoeExperts {
                     Canonical::Q2K if has_imma32 && (meta.hidden & 255) == 0 => "qsc_moe_w13_q2k_imma32",
                     Canonical::Q3K if has_imma32 && (meta.hidden & 255) == 0 => "qsc_moe_w13_q3k_imma32",
                     Canonical::Q6K if has_imma32 && (meta.hidden & 255) == 0 => "qsc_moe_w13_q6k_imma32",
+                    Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.hidden & 63) == 0 && total_pairs <= meta.n_experts * 16 => "qsc_moe_w13_nvfp4_sm120_m32",
                     Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_sm120",
                     Canonical::Nvfp4 if use_hmma && (meta.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
@@ -4697,25 +4759,33 @@ impl QscMoeExperts {
                 Canonical::Q2K if has_imma32 && (meta.inter & 255) == 0 => "qsc_moe_w2_q2k_imma32",
                 Canonical::Q3K if has_imma32 && (meta.inter & 255) == 0 => "qsc_moe_w2_q3k_imma32",
                 Canonical::Q6K if has_imma32 && (meta.inter & 255) == 0 => "qsc_moe_w2_q6k_imma32",
+                Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.inter & 63) == 0 && total_pairs <= meta.n_experts * 16 => "qsc_moe_w2_nvfp4_sm120_m32",
                 Canonical::Nvfp4 if use_sm120_nvfp4 && (meta.inter & 63) == 0 => "qsc_moe_w2_nvfp4_sm120",
                 Canonical::Nvfp4 if use_hmma && (meta.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",
             };
+            let use_sm120_k13 = k13.starts_with("qsc_moe_w13_nvfp4_sm120");
+            let use_sm120_k2 = k2.starts_with("qsc_moe_w2_nvfp4_sm120");
+            let grid_b_eff = if k13.ends_with("_m32") || k2.ends_with("_m32") {
+                total_pairs.clamp(32, meta.n_experts.max(256)) as u32
+            } else {
+                grid_batches
+            };
             // Swapped `[n_tiles, grid_batches, 1]` for `_imma32` and `_sm120` keeps all N-tiles of each expert co-resident in L2!
-            let g13 = if k13.ends_with("_imma32") || k13.ends_with("_sm120") {
-                [n13_tiles, grid_batches, 1]
+            let g13 = if k13.ends_with("_imma32") || use_sm120_k13 {
+                [n13_tiles, grid_b_eff, 1]
             } else {
                 [grid_batches, n13_tiles, 1]
             };
-            let g2 = if k2.ends_with("_imma32") || k2.ends_with("_sm120") {
-                [n2_tiles, grid_batches, 1]
+            let g2 = if k2.ends_with("_imma32") || use_sm120_k2 {
+                [n2_tiles, grid_b_eff, 1]
             } else {
                 [grid_batches, n2_tiles, 1]
             };
-            let b13 = if k13.ends_with("_sm120") { 256u32 } else { 128u32 };
-            let b2 = if k2.ends_with("_sm120") { 256u32 } else { 128u32 };
-            if k13 == "qsc_moe_w13_nvfp4_sm120" {
+            let b13 = if k13 == "qsc_moe_w13_nvfp4_sm120" { 256u32 } else { 128u32 };
+            let b2 = if k2 == "qsc_moe_w2_nvfp4_sm120" { 256u32 } else { 128u32 };
+            if use_sm120_k13 {
                 let m_pad8 = (tokens + 7) & !7;
                 let fp4_bytes = (m_pad8 * (meta.hidden / 2) + 255) & !255;
                 let n_b64_q = meta.hidden / 64;
@@ -4746,7 +4816,7 @@ impl QscMoeExperts {
             unsafe {
                 kernels.launch(k13, &LaunchConfig::new(g13, [b13, 1, 1], stream), &mut ma)?;
             }
-            if k2 == "qsc_moe_w2_nvfp4_sm120" {
+            if use_sm120_k2 {
                 let n_sub16 = (meta.inter / 16) as u32;
                 let q_threads = n_sub16.next_multiple_of(32).clamp(32, 128);
                 unsafe {

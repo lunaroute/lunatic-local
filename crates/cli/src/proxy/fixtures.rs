@@ -31,7 +31,7 @@ impl Drop for ActiveHandler {
     }
 }
 
-enum GgufVal<'a> {
+pub(super) enum GgufVal<'a> {
     Str(&'a str),
     U32(u32),
 }
@@ -49,7 +49,7 @@ fn put_str(v: &mut Vec<u8>, s: &str) {
     v.extend_from_slice(s.as_bytes());
 }
 
-fn write_gguf(path: &Path, kvs: &[(&str, GgufVal<'_>)]) {
+pub(super) fn write_gguf(path: &Path, kvs: &[(&str, GgufVal<'_>)]) {
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     put_u32(&mut hdr, 3);

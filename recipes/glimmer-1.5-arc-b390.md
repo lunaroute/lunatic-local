@@ -163,6 +163,7 @@ the 1.8 GiB drafter + LM-head shortlist at `~79 GB/s`.
   the device-local heap has ≥ 2 GiB spare beyond the extra ~0.14 GiB, else 65,536. On Arc B390
   (A–B–A–B, 5 prompts) 98,304 gives **73 → 69 rounds**, `4.53 → 4.80` tokens/round (+6 %) at about
   the same propose time (`29.9–30.1` vs `27.9–30.1 ms`): **+4–5 % decode**.
+- **Shortlist LM head on Xe:** the 98,304-row `Q4_K` shortlist head (368 MB) now runs the coalesced dp4a `gemv_kq` path on Intel Xe (`coop_mat_i8_xmx`, `nr = 2`; was RDNA-only, so Xe used F16 `qwen4_mm`): propose GPU `32.7 → 31.0 ms` per round with identical rounds/tokens (acceptance unchanged). Rejected on the same prompt: BF16 `conv_proj` GEMV (+1.4 ms), `NR = 4` (+3.5 ms), commit KQ (commit 8.1 → 2.1 ms but acceptance 3.86 → 3.66 tok/round), BF16 `BM = 32` (noise; the ten BF16 conv_proj GEMMs are only ~3.9 ms), `gemm_kq` tile at M = 16 (69.6 ms).
 - **Tried and rejected on Arc B390:** `gemm_kq_xmx` as the verify GEMM (`442`/`395 ms` at M=8/16
   vs `166`/`211` dp4a: its 64-token tile wastes lanes and sustains only ~35 GB/s at small M);
   `LUNATIC_DFLASH2_BS=8` (propose 24 ms but yield −4 %, net slower); `LUNATIC_GLIMMER_TREE=16` as

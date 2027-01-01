@@ -194,12 +194,26 @@ pub struct Resident {
 /// Zero-copy import a `.qsc` sidecar stream (`codes` or `params`) on Metal UMA when 4-byte aligned,
 /// falling back to device allocation + upload when unaligned or on discrete GPUs.
 pub fn upload_sidecar_stream(gpu: &Gpu, sc: &Sidecar, off: u64, bytes: &[u8]) -> Result<Buf> {
+    upload_sidecar_stream_window(gpu, sc, 0..sc.raw_bytes().len() as u64, off, bytes)
+}
+
+/// Like `upload_sidecar_stream`, but bound the Metal parent to an existing
+/// page-aligned byte range of the sidecar. `off` is absolute.
+pub fn upload_sidecar_stream_window(
+    gpu: &Gpu,
+    sc: &Sidecar,
+    window: std::ops::Range<u64>,
+    off: u64,
+    bytes: &[u8],
+) -> Result<Buf> {
     let raw_len = bytes.len() as u64;
     let padded_len = raw_len.next_multiple_of(4).max(4);
-    if raw_len > 0 && (off & 15) == 0 && (off + padded_len) <= sc.raw_bytes().len() as u64 {
-        if let Ok(buf) = gpu.import_from_mmap(sc.raw_bytes(), off, padded_len) {
-            sc.mark_zero_copy_pinned();
-            return Ok(buf);
+    if raw_len > 0 && (off & 15) == 0 && off >= window.start && off + padded_len <= window.end {
+        if let Some(image) = sc.raw_bytes().get(window.start as usize..window.end as usize) {
+            if let Ok(buf) = gpu.import_from_mmap(image, off - window.start, padded_len) {
+                sc.mark_zero_copy_pinned();
+                return Ok(buf);
+            }
         }
     }
     let b = gpu.alloc(padded_len)?;
@@ -758,13 +772,16 @@ pub fn matvec_with_metal_tiles(
     gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
     hy_mt3: bool,
 ) -> Result<(Pipe, MatvecMeta)> {
-    matvec_with_metal_tiles_opts(gpu, sc, plan, x, q8, sa, out, hy_mt3, hy_mt3)
+    matvec_with_metal_tiles_opts(gpu, sc, plan, x, q8, sa, out, hy_mt3, hy_mt3, false)
 }
 
+/// `prefer_one_row` gives the K-quant matvec (`gemv_kq`) one output row per
+/// simdgroup instead of two. The threadgroups are then twice as many and half as
+/// long, so less of a matvec drains before the next dependent dispatch starts.
 #[allow(clippy::too_many_arguments)]
 pub fn matvec_with_metal_tiles_opts(
     gpu: &Gpu, sc: &Sidecar, plan: &Plan, x: &Buf, q8: &Buf, sa: &Buf, out: &Buf,
-    hy_mt3: bool, allow_metal_2row: bool,
+    hy_mt3: bool, allow_metal_2row: bool, prefer_one_row: bool,
 ) -> Result<(Pipe, MatvecMeta)> {
     let e = sc
         .tensor(&plan.name)
@@ -802,6 +819,7 @@ pub fn matvec_with_metal_tiles_opts(
         let hy_q6_512 = cfg!(target_os = "macos") && hy_mt3 && matches!(k, 2048 | 6144) && fmt == 7;
         let nb1_q6 = cfg!(target_os = "macos") && allow_metal_2row && fmt == 7 && k == 256;
         let two_rows = cfg!(target_os = "macos")
+            && !prefer_one_row
             && ((hy_mt3 && matches!(k, 2048 | 6144) && fmt == 5)
                 || (allow_metal_2row && matches!(fmt, 5 | 6) && plan.rows >= 512 && k % 256 == 0));
         let spec5 = if nb1_q6 {
@@ -815,8 +833,9 @@ pub fn matvec_with_metal_tiles_opts(
             0
         };
         let wg = if hy_q6_512 { 512 } else { 256 };
-        let use_specs = hy_q6_512 || nb1_q6 || two_rows || spec5 > 0;
-        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, spec5), (6, two_rows as u32)];
+        let use_specs = hy_q6_512 || nb1_q6 || two_rows || spec5 > 0 || (cfg!(target_os = "macos") && fmt == 5 && wg == 256);
+        // SPEC_7 = 1: 256-thread threadgroups, which the Q4_K block's scale table assumes.
+        let specs = [(0, fmt), (1, plan.cb), (2, plan.pb), (5, spec5), (6, two_rows as u32), (7, (wg == 256) as u32)];
         if hy_q6_512 || nb1_q6 || two_rows {
             groups = plan.rows.div_ceil(16);
         }
@@ -850,6 +869,7 @@ pub fn matvec_with_metal_tiles_opts(
             };
             let nb1_q6 = cfg!(target_os = "macos") && allow_metal_2row && fmt == 7 && k == 256;
             let two_rows = cfg!(target_os = "macos")
+                && !prefer_one_row
                 && allow_metal_2row
                 && matches!(fmt, 5 | 6)
                 && plan.rows >= 512

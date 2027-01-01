@@ -5768,8 +5768,7 @@ impl Qwen35Cuda {
             }
             Ok((out, total_cached))
         };
-        if self.tp_ep.is_some()
-            || self.full_cfg.head_dim != 256
+        if self.full_cfg.head_dim != 256
             || self.full_cfg.d_state != 128
             || prefix.is_empty()
             || suffixes.len() == 1

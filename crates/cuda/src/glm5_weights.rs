@@ -38,10 +38,8 @@ pub struct Glm5HcGpu {
 pub struct Glm5KdaGpu {
     pub n_heads_local: usize,
     pub head_dim: usize,
-    pub q_proj: QscLinear,      // [qkv_local, hidden] bf16
-    pub k_proj: QscLinear,      // [qkv_local, hidden] bf16
-    pub v_proj: QscLinear,      // [qkv_local, hidden] bf16
-    pub o_proj: QscLinear,      // [hidden, qkv_local] bf16
+    pub qkv_proj: QscLinear,    // [3 * qkv_local, hidden] bf16/q8_0 (fused q+k+v)
+    pub o_proj: QscLinear,      // [hidden, qkv_local] bf16/q8_0
     pub conv_w: DeviceBuffer,   // [3 * qkv_local, 4] f32
     pub f_a_proj: QscLinear,    // [head_dim, hidden] bf16 (replicated)
     pub f_b_proj: QscLinear,    // [qkv_local, head_dim] bf16 (sharded)
@@ -99,9 +97,8 @@ pub struct Glm5MoEGpu {
     pub down_codes: DeviceBuffer,
     pub down_params: Option<DeviceBuffer>,
     pub down_scales: DeviceBuffer,
-    pub shared_gate: QscLinear, // [shared_inter_local, hidden] bf16
-    pub shared_up: QscLinear,   // [shared_inter_local, hidden] bf16
-    pub shared_down: QscLinear, // [hidden, shared_inter_local] bf16
+    pub shared_gu: QscLinear,   // [2 * shared_inter_local, hidden] bf16/q8_0 (fused gate+up)
+    pub shared_down: QscLinear, // [hidden, shared_inter_local] bf16/q8_0
 }
 
 pub enum Glm5FfnGpu {
@@ -266,6 +263,31 @@ fn quantize_bf16_to_q8_0_parallel(bf16_bytes: &[u8], nrows: usize, ncols: usize)
         }
     });
     (codes, params)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_fused_bf16_linear(
+    ctx: &CudaContext,
+    st: &Safetensors,
+    names: &[(&str, usize, usize)],
+    col0: usize,
+    ncols: usize,
+    vram: &mut usize,
+) -> Result<QscLinear> {
+    let total_rows: usize = names.iter().map(|&(_, _, nr)| nr).sum();
+    let mut bytes = Vec::with_capacity(total_rows * ncols * 2);
+    for &(name, row0, nrows) in names {
+        let part = slice_bf16_2d(st, name, row0, nrows, col0, ncols)?;
+        bytes.extend_from_slice(&part);
+    }
+    let q = if glm5_dense_q8_enabled() && (ncols & 31) == 0 {
+        let (codes, params) = quantize_bf16_to_q8_0_parallel(&bytes, total_rows, ncols);
+        QscLinear::from_host_streams(ctx, Canonical::Q8, &codes, &params, total_rows, ncols, None)?
+    } else {
+        QscLinear::from_host_streams(ctx, Canonical::Bf16, &bytes, &[], total_rows, ncols, None)?
+    };
+    *vram += q.codes.len() + q.params.as_ref().map_or(0, |p| p.len());
+    Ok(q)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,9 +599,18 @@ impl Glm5Weights {
                     let qkv_loc = nh_loc * hd;
                     let sp = format!("{lp}.self_attn");
 
-                    let q_proj = load_bf16_linear(ctx, &st, &format!("{sp}.q_proj.weight"), qkv0, qkv_loc, 0, d, &mut vram)?;
-                    let k_proj = load_bf16_linear(ctx, &st, &format!("{sp}.k_proj.weight"), qkv0, qkv_loc, 0, d, &mut vram)?;
-                    let v_proj = load_bf16_linear(ctx, &st, &format!("{sp}.v_proj.weight"), qkv0, qkv_loc, 0, d, &mut vram)?;
+                    let qkv_proj = load_fused_bf16_linear(
+                        ctx,
+                        &st,
+                        &[
+                            (&format!("{sp}.q_proj.weight"), qkv0, qkv_loc),
+                            (&format!("{sp}.k_proj.weight"), qkv0, qkv_loc),
+                            (&format!("{sp}.v_proj.weight"), qkv0, qkv_loc),
+                        ],
+                        0,
+                        d,
+                        &mut vram,
+                    )?;
                     let o_proj = load_bf16_linear(ctx, &st, &format!("{sp}.o_proj.weight"), 0, d, qkv0, qkv_loc, &mut vram)?;
 
                     // Conv1d weights: either 3 separate `{q,k,v}_conv1d.weight` or fused `conv1d.weight`
@@ -620,9 +651,7 @@ impl Glm5Weights {
                     Glm5MixerGpu::Kda(Glm5KdaGpu {
                         n_heads_local: nh_loc,
                         head_dim: hd,
-                        q_proj,
-                        k_proj,
-                        v_proj,
+                        qkv_proj,
                         o_proj,
                         conv_w,
                         f_a_proj,
@@ -751,8 +780,17 @@ impl Glm5Weights {
 
                     let shared_inter = cfg.moe_intermediate_size * cfg.n_shared_experts;
                     let (si0, si_loc) = shard.split_range(shared_inter);
-                    let shared_gate = load_bf16_linear(ctx, &st, &format!("{lp}.mlp.shared_experts.gate_proj.weight"), si0, si_loc, 0, d, &mut vram)?;
-                    let shared_up = load_bf16_linear(ctx, &st, &format!("{lp}.mlp.shared_experts.up_proj.weight"), si0, si_loc, 0, d, &mut vram)?;
+                    let shared_gu = load_fused_bf16_linear(
+                        ctx,
+                        &st,
+                        &[
+                            (&format!("{lp}.mlp.shared_experts.gate_proj.weight"), si0, si_loc),
+                            (&format!("{lp}.mlp.shared_experts.up_proj.weight"), si0, si_loc),
+                        ],
+                        0,
+                        d,
+                        &mut vram,
+                    )?;
                     let shared_down = load_bf16_linear(ctx, &st, &format!("{lp}.mlp.shared_experts.down_proj.weight"), 0, d, si0, si_loc, &mut vram)?;
 
                     // Routed experts: detect NVFP4 vs BF16 (per-expert or fused 3D)
@@ -889,8 +927,7 @@ impl Glm5Weights {
                             down_codes: DeviceBuffer::alloc(ctx, 4)?,
                             down_params: None,
                             down_scales: DeviceBuffer::alloc(ctx, 4)?,
-                            shared_gate,
-                            shared_up,
+                            shared_gu,
                             shared_down,
                         })
                     } else if is_nvfp4 {
@@ -954,8 +991,7 @@ impl Glm5Weights {
                             down_codes,
                             down_params: Some(down_params),
                             down_scales,
-                            shared_gate,
-                            shared_up,
+                            shared_gu,
                             shared_down,
                         })
                     } else {
@@ -1018,8 +1054,7 @@ impl Glm5Weights {
                             down_codes,
                             down_params: None,
                             down_scales,
-                            shared_gate,
-                            shared_up,
+                            shared_gu,
                             shared_down,
                         })
                     }

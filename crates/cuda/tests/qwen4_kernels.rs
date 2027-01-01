@@ -275,10 +275,10 @@ fn qwen4_indexer_pools_survive_prefill_and_overlapping_verification() -> Result<
     let pool = DeviceBuffer::alloc(&ctx, POOLS * (D + 2))?;
     let keys = DeviceBuffer::alloc(&ctx, W * D * 2)?;
     let positions = DeviceBuffer::alloc(&ctx, W * 4)?;
-    let slots = DeviceBuffer::alloc(&ctx, W * 5 * 8)?;
+    let slots = DeviceBuffer::alloc(&ctx, W * 8 * 8)?;
     let norm = DeviceBuffer::alloc(&ctx, D * 4)?;
     norm.write(0, bytemuck::cast_slice(&[1.0f32; D]))?;
-    let slot = [0u64, 0, 0, tail.ptr(), pool.ptr()];
+    let slot = [0u64, 0, 0, tail.ptr(), pool.ptr(), 0, 0, 0];
     slots.write(0, bytemuck::cast_slice(&[slot; W]))?;
 
     let run = |pos: usize, rows: usize, keep: usize, batched: bool| -> Result<()> {

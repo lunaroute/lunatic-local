@@ -28,6 +28,143 @@ fn open_or_build(g: &gguf::Gguf, align: u64) -> Result<sidecar::Sidecar> {
     sidecar::Sidecar::open(&sc)
 }
 
+/// Conservative fixed allowance for norm/table/alignment/readout overhead when resolving a
+/// decision model's default context before loading it. The weight estimate already includes every
+/// tensor (including token embeddings and the output head) so file-sidecar import windows and the
+/// in-memory sidecar image are both covered; shrinking this reserve requires a measured import
+/// base rather than the GGUF tensor sum.
+const DECISION_FIT_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Keep estimated (base + workspace) below this percentage of the device working set.
+const DECISION_FIT_MARGIN_PCT: u64 = 95;
+
+/// Measured working set of the device that would run the Decision engine, plus whether that
+/// backend adds int8 XMX workspace scratch. Returns `None` when no Vulkan/Metal device is present
+/// or when CUDA would take the model (the Decision CUDA engine has its own workspace layout).
+/// The CLI default fit uses GGUF/HF weight bytes plus a fixed import/alignment reserve; the hot
+/// pre-allocation guard in `NemotronDecisionGpu` instead uses the measured `gpu.allocated` base
+/// (which includes imported `.qsc` ranges) plus the exact workspace estimate.
+fn decision_device_working_set() -> Option<(u64, bool)> {
+    #[cfg(feature = "cuda")]
+    if let Ok(dev) = cuda::runtime::Device::get(0) {
+        if cuda::runtime::Context::primary(&dev).is_ok() {
+            return None;
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    if let Ok(gpu) = vk::Gpu::new() {
+        let heap = gpu.device_local_heap_bytes();
+        if heap > (1u64 << 30) {
+            return Some((heap, model::nemotron_decision_gpu::workspace_uses_int8(&gpu)));
+        }
+    }
+    None
+}
+
+/// Largest fitting decision context, scanning every distinct workspace-growth cap from the model
+/// max down. The scan is robust to a piecewise workspace estimate (flat vs tiled scratch) where a
+/// monotone binary search could under-select on a tight heap; the 2048 fallback is only an
+/// advertised cap when nothing fits (every later workspace growth is still runtime-guarded and
+/// rejected with a client error before allocation), matching the historical default.
+fn choose_decision_ctx(model_max: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    if fits(model_max) {
+        return model_max;
+    }
+    let step = model::nemotron_decision_gpu::WORKSPACE_GROWTH_QUANTUM;
+    let mut k = model_max / step;
+    while k >= 1 {
+        let ctx = k.saturating_mul(step);
+        if fits(ctx) {
+            return ctx;
+        }
+        k -= 1;
+    }
+    model_max.min(2048)
+}
+
+/// Default `--ctx` for a decision-only model when the caller did not specify one. Returns `None`
+/// for every non-decision path so the historical 2048/32768 defaults stay untouched. The chosen
+/// context is the largest 64-token-multiple that fits the measured working set using the exact
+/// `NdWorkspace` buffer bound for that context; if nothing fits, fall back to the old default.
+fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
+    let (model_max, weights_bytes, n_embd, q_dim, kv_dim, n_ff) = if model.is_dir() {
+        if !model::nemotron_decision_hf::is_nemotron_decision_hf_dir(model) {
+            return Ok(None);
+        }
+        let sum = model::nemotron_decision_hf::summarize_nemotron_decision_hf(model)?;
+        let quant = match std::env::var("LUNATIC_NEMOTRON_DECISION_QUANT") {
+            Ok(v) if !v.trim().is_empty() => model::nemotron_decision_hf::NemotronDecisionQuant::parse(&v)?,
+            _ if bf16 => model::nemotron_decision_hf::NemotronDecisionQuant::Bf16,
+            _ => model::nemotron_decision_hf::NemotronDecisionQuant::Native,
+        };
+        // The HF summary's trunk estimate omits embeddings and the output head, but the cached
+        // sidecar image/import covers them; bound both at 2 bytes per element (BF16) so the
+        // default-context fit does not undercount.
+        let weights_bytes = sum
+            .estimated_weight_bytes(quant)
+            .saturating_add((sum.vocab_size as u64).saturating_mul(sum.n_embd as u64).saturating_mul(4));
+        (
+            sum.ctx_len as usize,
+            weights_bytes,
+            sum.n_embd as usize,
+            (sum.n_head as usize).saturating_mul(sum.head_dim as usize),
+            (sum.n_kv as usize).saturating_mul(sum.head_dim as usize),
+            sum.n_ff as usize,
+        )
+    } else {
+        let Ok(g) = gguf::Gguf::open(model) else {
+            return Ok(None);
+        };
+        if !model::nemotron_decision::is_nemotron_decision_gguf(&g) {
+            return Ok(None);
+        }
+        let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
+        // Count every tensor: a file-sidecar import window can span the whole sidecar image and
+        // the in-memory sidecar also materializes token_embd/output. This matches the measured
+        // base_gpu_bytes guard (which includes imported ranges) rather than the GPU-only weights.
+        let weights_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
+        (
+            cfg.ctx_len as usize,
+            weights_bytes,
+            cfg.n_embd as usize,
+            cfg.q_dim() as usize,
+            cfg.kv_dim() as usize,
+            cfg.n_ff as usize,
+        )
+    };
+    if model_max == 0 {
+        return Ok(None);
+    }
+    let Some((heap, use_i8)) = decision_device_working_set() else {
+        return Ok(None);
+    };
+    let limit = heap.saturating_mul(DECISION_FIT_MARGIN_PCT) / 100;
+    let fits = |ctx: usize| -> bool {
+        let cap_n = model::nemotron_decision_gpu::workspace_growth_cap(ctx, 0);
+        let workspace = model::nemotron_decision_gpu::estimate_workspace_bytes_for_dims(
+            cap_n,
+            model::nemotron_decision_gpu::WORKSPACE_CAP_SEGS,
+            model::nemotron_decision_gpu::WORKSPACE_CAP_B,
+            n_embd,
+            q_dim,
+            kv_dim,
+            n_ff,
+            use_i8,
+        );
+        weights_bytes
+            .saturating_add(workspace)
+            .saturating_add(DECISION_FIT_RESERVE_BYTES)
+            <= limit
+    };
+    let chosen = choose_decision_ctx(model_max, fits);
+    eprintln!(
+        "lunatic-local: decision-only default --ctx {chosen} (model max {model_max}; working set {:.2} GiB, weights {:.2} GiB, {DECISION_FIT_MARGIN_PCT}% margin, reserve {:.2} GiB); pass --ctx to override",
+        heap as f64 / (1024.0 * 1024.0 * 1024.0),
+        weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        DECISION_FIT_RESERVE_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    Ok(Some(chosen as u64))
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage:
@@ -410,6 +547,78 @@ fn main() -> Result<()> {
                     );
                     return Ok(());
                 }
+                if model::nemotron_decision_hf::is_nemotron_decision_hf_dir(model) {
+                    let ctx = flag("--ctx", 32768) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(slots == 1, "Nemotron-3.5-Decision supports only 1 slot (got --slots {slots})");
+                    let quant = if let Some(q) = flag_str("--quant") {
+                        model::nemotron_decision_hf::NemotronDecisionQuant::parse(&q)?
+                    } else if bf16 {
+                        model::nemotron_decision_hf::NemotronDecisionQuant::Bf16
+                    } else {
+                        model::nemotron_decision_hf::NemotronDecisionQuant::from_env()?
+                    };
+                    let sum = model::nemotron_decision_hf::summarize_nemotron_decision_hf(model)?;
+                    let w_gib = sum.estimated_weight_bytes(quant) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let scratch_gib = 0.65;
+                    println!(
+                        "Nemotron-3.5-Decision (HF dir{}): {}\n  layers={} hidden={} ff={} heads={}/{} hd={} ctx_limit={} vocab={}\n  quant={} weights={:.2} GiB kv=0.00 GiB scratch={:.2} GiB total={:.2} GiB (at --ctx {})",
+                        if sum.is_nvfp4 { ", NVFP4+FP8" } else { ", BF16" },
+                        model.display(),
+                        sum.n_layer,
+                        sum.n_embd,
+                        sum.n_ff,
+                        sum.n_head,
+                        sum.n_kv,
+                        sum.head_dim,
+                        sum.ctx_len,
+                        sum.vocab_size,
+                        quant.suffix(),
+                        w_gib,
+                        scratch_gib,
+                        w_gib + scratch_gib,
+                        ctx.min(sum.ctx_len as usize),
+                    );
+                    return Ok(());
+                }
+                if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(model) {
+                    let ctx = flag("--ctx", 32768) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(slots == 1, "pplx-decider-v4 supports only 1 slot (got --slots {slots})");
+                    let quant = if let Some(q) = flag_str("--quant") {
+                        model::pplx_decider_hf::PplxDeciderQuant::parse(&q)?
+                    } else if bf16 {
+                        model::pplx_decider_hf::PplxDeciderQuant::Bf16
+                    } else {
+                        model::pplx_decider_hf::PplxDeciderQuant::from_env()?
+                    };
+                    let sum = model::pplx_decider_hf::inspect_pplx_decider_v4_hf_dir(model)?;
+                    let w_gib = sum.estimated_weight_bytes(quant) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let v_gib = sum.vision_bytes_bf16 as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let scratch_gib = 0.50;
+                    println!(
+                        "pplx-decider-v4 (HF dir): {}\n  layers={} hidden={} ff={} heads={}/{} hd={} ctx_limit={} codes={} temp={:.6}\n  vision={} (max_pixels={}, ~{:.2} GiB lazy)\n  quant={} weights={:.2} GiB kv=0.00 GiB scratch={:.2} GiB total={:.2} GiB (at --ctx {})",
+                        model.display(),
+                        sum.n_layer,
+                        sum.n_embd,
+                        sum.n_ff,
+                        sum.n_head,
+                        sum.n_kv,
+                        sum.head_dim,
+                        sum.ctx_len,
+                        sum.n_codes,
+                        sum.temperature,
+                        sum.has_vision,
+                        sum.max_pixels,
+                        v_gib,
+                        quant.suffix(),
+                        w_gib,
+                        scratch_gib,
+                        w_gib + scratch_gib,
+                        ctx.min(sum.ctx_len as usize),
+                    );
+                    return Ok(());
+                }
                 if model::dory2_hf::is_dory2_hf_dir(model) {
                     let ctx = flag("--ctx", 8192) as usize;
                     let slots = flag("--slots", 1) as usize;
@@ -699,6 +908,56 @@ fn main() -> Result<()> {
                 }
             }
             let g = gguf::Gguf::open(model)?;
+            if model::pplx_decider::is_pplx_decider_v4_gguf(&g) {
+                let ctx = flag("--ctx", 32768) as usize;
+                let slots = flag("--slots", 1) as usize;
+                anyhow::ensure!(slots == 1, "pplx-decider-v4 supports only 1 slot (got --slots {slots})");
+                let cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
+                let q = &cfg.qwen35;
+                let n_ff = match q.ffn {
+                    model::qwen35::Qwen35Ffn::Dense { n_ff } => n_ff,
+                    _ => 0,
+                };
+                let mut gpu_weights = 0u64;
+                for t in &g.tensors {
+                    if t.name == "token_embd.weight" || t.name == "output.weight" || t.name == "readout.weight" {
+                        continue;
+                    }
+                    gpu_weights += t.nbytes;
+                }
+                let scratch_gib = 0.375;
+                let w_gib = gpu_weights as f64 / (1u64 << 30) as f64;
+                let dir = Path::new(model).parent().unwrap_or(Path::new("."));
+                let has_mmproj = std::fs::read_dir(dir)
+                    .map(|it| {
+                        it.filter_map(|e| e.ok()).any(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            n.starts_with("mmproj") && n.ends_with(".gguf")
+                        })
+                    })
+                    .unwrap_or(false);
+                println!(
+                    "pplx-decider-v4 (GGUF): {}\n  layers={} hidden={} ff={} heads={}/{} hd={} ctx_limit={} codes={} temp={:.6} readout={}\n  vision={} (sibling mmproj; max_pixels={})\n  weights={:.2} GiB kv=0.00 GiB scratch={:.2} GiB total={:.2} GiB (at --ctx {})",
+                    model.display(),
+                    q.n_layer(),
+                    q.n_embd,
+                    n_ff,
+                    q.head_count,
+                    q.head_count_kv,
+                    q.head_dim,
+                    q.ctx_len,
+                    cfg.n_codes(),
+                    cfg.temperature,
+                    if cfg.has_compact_readout { "readout.weight" } else { "output.weight rows" },
+                    has_mmproj,
+                    cfg.max_pixels,
+                    w_gib,
+                    scratch_gib,
+                    w_gib + scratch_gib,
+                    ctx.min(q.ctx_len as usize),
+                );
+                return Ok(());
+            }
             if model::dory2::is_dory2_gguf(&g) {
                 let ctx = flag("--ctx", 8192) as usize;
                 let slots = flag("--slots", 1) as usize;
@@ -1206,7 +1465,22 @@ fn main() -> Result<()> {
             } else {
                 serve::http::DEFAULT_TEMPERATURE
             };
-            let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
+            if let Some(q) = flag_str("--quant") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
+                unsafe { std::env::set_var("LUNATIC_PPLX_QUANT", &q) };
+                unsafe { std::env::set_var("LUNATIC_NEMOTRON_DECISION_QUANT", &q) };
+                if q.eq_ignore_ascii_case("q8") || q.eq_ignore_ascii_case("q8_0") {
+                    unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
+                }
+            }
+            let ctx_explicit = flag_opt("--ctx").is_some();
+            let default_ctx = if ctx_explicit {
+                if model_path.is_dir() { 32_768 } else { 2048 }
+            } else {
+                decision_default_ctx(model_path, bf16)?
+                    .unwrap_or(if model_path.is_dir() { 32_768 } else { 2048 })
+            };
             let ctx = flag("--ctx", default_ctx);
             let chunk = flag_opt("--chunk").map(|c| c as usize);
             if let Some(pp) = flag_opt("--pp") {
@@ -1222,12 +1496,26 @@ fn main() -> Result<()> {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
                 unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
             }
-            if let Some(q) = flag_str("--quant") {
+            if let Some(mp) = flag_opt("--max-pixels") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
-                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
-                if q.eq_ignore_ascii_case("q8") || q.eq_ignore_ascii_case("q8_0") {
-                    unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
-                }
+                unsafe { std::env::set_var("LUNATIC_MAX_PIXELS", mp.to_string()) };
+            }
+            let locate_dir = flag_str("--locate");
+            let no_locate = args.iter().any(|a| a == "--no-locate");
+            anyhow::ensure!(
+                !(locate_dir.is_some() && no_locate),
+                "cannot pass both --locate and --no-locate"
+            );
+            if no_locate {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_LOCATE_DIR", "off") };
+            } else if let Some(ref ld) = locate_dir {
+                anyhow::ensure!(
+                    model::pplx_locate::is_locate_adapter_dir(Path::new(ld)),
+                    "--locate path '{ld}' is not a valid pplx-decider-locate-span-v1 directory"
+                );
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_LOCATE_DIR", ld) };
             }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
@@ -1937,5 +2225,26 @@ mod tests {
         let text = dory2_info("toy", &cfg, 4096, Some(1 << 30), &hf_bf16).unwrap();
         assert!(text.contains("1.00 GiB (HF, BF16)"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod decision_ctx_tests {
+    use super::choose_decision_ctx;
+
+    #[test]
+    fn decision_ctx_scan_handles_tight_nonmonotone_heap() {
+        // 2048 (flat scratch) does not fit, 2560 (tiled scratch) fits, and larger caps do not.
+        let fits = |ctx: usize| match ctx {
+            2560 => true,
+            2048 | 3072 | 3584 | 4096 => false,
+            _ => ctx <= 1024,
+        };
+        assert_eq!(choose_decision_ctx(4096, fits), 2560);
+        // No cap fits: keep the historical 2048 default (capped by a smaller model max).
+        assert_eq!(choose_decision_ctx(4096, |_| false), 2048);
+        assert_eq!(choose_decision_ctx(1536, |_| false), 1536);
+        // A fitting model max is returned exactly even when it is not a 512-token multiple.
+        assert_eq!(choose_decision_ctx(3000, |ctx| ctx == 3000), 3000);
     }
 }

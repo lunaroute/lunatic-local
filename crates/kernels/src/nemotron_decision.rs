@@ -5,12 +5,19 @@ use vk::{Buf, Gpu, Pipe};
 
 pub const ND_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_ops.spv"));
 pub const ND_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_attn.spv"));
+pub const PPLX_LORA_B_ADD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pplx_lora_b_add.spv"));
 
 pub const ND_OP_RMSNORM_F16: u32 = 0;
 pub const ND_OP_RES_ADD_RMSNORM_F16: u32 = 1;
 pub const ND_OP_ROPE_QK_F16: u32 = 2;
 pub const ND_OP_SWIGLU_F16: u32 = 3;
 pub const ND_OP_GATHER_NORM_F16: u32 = 4;
+pub const ND_OP_Q35_Q_NORM_MROPE_F16: u32 = 5;
+pub const ND_OP_Q35_KV_NORM_MROPE_F16: u32 = 6;
+pub const ND_OP_Q35_ATTN_GATE_F16: u32 = 7;
+pub const ND_OP_GATHER_PAIR_U32: u32 = 8;
+pub const ND_OP_LORA_ADD: u32 = 9;
+pub const ND_OP_QUANT_Q8_128: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -41,7 +48,15 @@ pub struct PcNdAttn {
 }
 
 pub fn attn_br() -> u32 {
-    if cfg!(target_os = "macos") { 32 } else { 16 }
+    attn_br_for_hd(128)
+}
+
+pub fn attn_br_for_hd(head_dim: u32) -> u32 {
+    if cfg!(target_os = "macos") {
+        if head_dim > 128 { 16 } else { 32 }
+    } else {
+        16
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +72,7 @@ pub fn pipe_nd_op(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
-    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+    if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(ND_OPS_SPV, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 256, &[(0, spec_op)], 32)
     } else {
         gpu.new_pipe(ND_OPS_SPV, &[b0, b1, b2, b3, b4, b5, b6, b7], 32, 256, &[(0, spec_op)])
@@ -73,9 +88,49 @@ pub fn pipe_nd_attn(
     out_f16: &Buf,
     seg_table: &Buf,
 ) -> Result<Pipe> {
-    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
-        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, &[(0, head_dim)], 32)
+    let br = attn_br_for_hd(head_dim);
+    let specs_mac = [(0, head_dim), (1, br)];
+    let specs_vk = [(0, head_dim)];
+    let specs: &[(u32, u32)] = if cfg!(target_os = "macos") { &specs_mac } else { &specs_vk };
+    if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs, 32)
     } else {
-        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, &[(0, head_dim)])
+        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, 256, specs)
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcLoraBAdd {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub x_stride: u32,
+    pub x_col_off: u32,
+    pub y_stride: u32,
+    pub y_col_off: u32,
+    pub pad: u32,
+}
+
+pub fn pipe_pplx_lora_b_add(
+    gpu: &Gpu,
+    out_f16: bool,
+    bm: u32,
+    bn: u32,
+    w_f16: &Buf,
+    x_f16: &Buf,
+    y_out: &Buf,
+) -> Result<(Pipe, u32, u32)> {
+    let (eff_bm, eff_bn, wg) = if cfg!(target_os = "macos") {
+        (bm, bn, 128u32)
+    } else {
+        (32u32, 32u32, 256u32)
+    };
+    let specs = [(0, u32::from(out_f16)), (1, eff_bm), (2, eff_bn)];
+    let pipe = if cfg!(target_os = "macos") {
+        gpu.new_pipe_sg(PPLX_LORA_B_ADD_SPV, &[w_f16, x_f16, y_out], 32, wg, &specs, 32)?
+    } else {
+        gpu.new_pipe(PPLX_LORA_B_ADD_SPV, &[w_f16, x_f16, y_out], 32, wg, &specs)?
+    };
+    Ok((pipe, eff_bm, eff_bn))
 }

@@ -807,8 +807,11 @@ impl VisionEncoderCuda {
 
         let (max_pos, max_rgb_bytes, alloc_pos) = match cfg.arch {
             VisionArch::Qwen3Vl => {
-                let mp = (768 / cfg.patch_size) * (768 / cfg.patch_size);
-                (mp, cfg.max_pixels * 3 + 4096, mp)
+                // Grow on demand up to the projector's `image_max_pixels` (pplx-decider-v4 allows
+                // 1.6 MP = 6,400 patches); existing 768x768 projectors keep their footprint.
+                let base = (768 / cfg.patch_size) * (768 / cfg.patch_size);
+                let mp = (cfg.max_pixels / (cfg.patch_size * cfg.patch_size)).max(base);
+                (mp, cfg.max_pixels * 3 + 4096, base)
             }
             VisionArch::Inkling2v => {
                 let mp = (920 / cfg.patch_size) * (920 / cfg.patch_size) + 1;

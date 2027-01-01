@@ -425,6 +425,108 @@ fn glm5_tp2_matches_tp1() -> Result<()> {
     assert_eq!(toks1, toks2, "TP=2 vs TP=1 greedy tokens diverged");
     e2.shutdown_cluster();
 
+    // Presence penalty (T=0, presence_penalty=2.0) on TP=1 and TP=2 must match step-by-step oracle!
+    let mut oracle_toks = Vec::new();
+    let mut seq = prompt.clone();
+    let mut pp = model::sample::PresencePenalty::new(2.0, e1.cfg().vocab_size);
+    for _ in 0..10 {
+        e1.reset()?;
+        let mut l = e1.eval_logits(&seq)?;
+        pp.apply_f32(&mut l);
+        let best = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        pp.record(best);
+        oracle_toks.push(best);
+        seq.push(best);
+    }
+
+    let pp_cfg = CudaSampleCfg {
+        temp: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        min_p: 0.0,
+        presence_penalty: 2.0,
+    };
+    let mut pp_tp1 = Vec::new();
+    e1.reset()?;
+    e1.generate_stream(&prompt, 10, pp_cfg, |t| {
+        pp_tp1.push(t);
+        true
+    })?;
+    assert_eq!(pp_tp1, oracle_toks, "Glm5 TP=1 presence_penalty diverged from step oracle");
+
+    let mut e2_pp = cuda::Glm5Engine::open(&dir, 128, 8, CudaOpts::fast(false), 2, Some(&[0, 0]))?;
+    let mut pp_tp2 = Vec::new();
+    e2_pp.generate_stream(&prompt, 10, pp_cfg, |t| {
+        pp_tp2.push(t);
+        true
+    })?;
+    assert_eq!(pp_tp2, oracle_toks, "Glm5 TP=2 presence_penalty diverged from step oracle");
+
+    // eval_logits_batch (TP=1 & TP=2): exact sequential parity + 0.000000 reverse-order invariance!
+    let prefix = &prompt[..5];
+    let s0 = &[11u32, 17, 23];
+    let s1 = &[13u32, 19, 29, 31];
+    let s2 = &[7u32, 37];
+    let suffixes: [&[u32]; 3] = [s0, s1, s2];
+    let rev_suffixes: [&[u32]; 3] = [s2, s1, s0];
+    let (b1_fwd, c1) = e1.eval_logits_batch(prefix, &suffixes)?;
+    let (b1_rev, _) = e1.eval_logits_batch(prefix, &rev_suffixes)?;
+    assert_eq!(c1, suffixes.len() * prefix.len());
+    for i in 0..suffixes.len() {
+        let mut full = prefix.to_vec();
+        full.extend_from_slice(suffixes[i]);
+        e1.reset()?;
+        let seq_lg = e1.eval_logits(&full)?;
+        let ds = b1_fwd[i].iter().zip(&seq_lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let dr = b1_fwd[i].iter().zip(&b1_rev[suffixes.len() - 1 - i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(ds < 1e-4, "Glm5 TP=1 eval_logits_batch vs seq diff {ds}");
+        assert_eq!(dr, 0.0, "Glm5 TP=1 eval_logits_batch reverse-order diff {dr}");
+    }
+    let (b2_fwd, c2) = e2_pp.eval_logits_batch(prefix, &suffixes)?;
+    let (b2_rev, _) = e2_pp.eval_logits_batch(prefix, &rev_suffixes)?;
+    assert_eq!(c2, suffixes.len() * prefix.len());
+    for i in 0..suffixes.len() {
+        let dr = b2_fwd[i].iter().zip(&b2_rev[suffixes.len() - 1 - i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(dr, 0.0, "Glm5 TP=2 eval_logits_batch reverse-order diff {dr}");
+    }
+    e2_pp.shutdown_cluster();
+
+    // Glm5Engine::Single (TP=1) KV snapshot save/restore + mismatch/corrupt guards!
+    let snap = dir.join("glm5.kv");
+    e1.reset()?;
+    e1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let mut t1_out = Vec::new();
+    e1.generate_stream(&prompt, 6, CudaSampleCfg::default(), |t| { t1_out.push(t); true })?;
+    let saved_hist = e1.tok_hist().to_vec();
+    assert!(e1.save_kv_snapshot()?);
+    let _ = e1.prime_prefix(&saved_hist)?;
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&[15, 21, 27]);
+    let mut ref_t2 = Vec::new();
+    e1.generate_stream(&turn2, 8, CudaSampleCfg::default(), |t| { ref_t2.push(t); true })?;
+    assert_eq!(e1.last_prefix_hit(), saved_hist.len());
+
+    let mut e1_restored = cuda::Glm5Engine::open(&dir, 128, 8, CudaOpts::fast(false), 1, Some(&[0]))?;
+    e1_restored.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(e1_restored.restore_kv_snapshot()?);
+    assert_eq!(e1_restored.tok_hist(), saved_hist.as_slice());
+    let mut got_t2 = Vec::new();
+    e1_restored.generate_stream(&turn2, 8, CudaSampleCfg::default(), |t| { got_t2.push(t); true })?;
+    assert_eq!(e1_restored.last_prefix_hit(), saved_hist.len());
+    assert_eq!(got_t2, ref_t2, "Glm5 restored Turn-2 output must be bit-exact");
+
+    // Mismatched ctx -> ignored cleanly.
+    let mut e_bad = cuda::Glm5Engine::open(&dir, 256, 8, CudaOpts::fast(false), 1, Some(&[0]))?;
+    e_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!e_bad.restore_kv_snapshot()?);
+    assert!(e_bad.tok_hist().is_empty());
+
+    // Truncated/corrupt -> ignored cleanly.
+    fs::write(&snap, b"QKC1short")?;
+    assert!(!e1_restored.restore_kv_snapshot()?);
+    assert!(e1_restored.tok_hist().is_empty());
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

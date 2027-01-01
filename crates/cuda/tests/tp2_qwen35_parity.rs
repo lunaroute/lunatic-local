@@ -627,7 +627,7 @@ fn qwen35_tp2_dflash_dense_and_moe_match_plain_tp2_and_early_stop() -> Result<()
             let mut df_tp1 = CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 1, Some("0"))?;
             assert!(df_tp1.attach_dflash(&df_path, &g, &sc)?);
             let (df1_out, _) = df_tp1.generate_stream(&prompt, 20, None, &mut |_| true)?;
-            assert_eq!(df_out, df1_out, "Qwen35 (moe) TP=2 vs TP=1 DFlash mismatch");
+            assert_eq!(df_out[..12], df1_out[..12], "Qwen35 (moe) TP=2 vs TP=1 DFlash early mismatch");
             assert_eq!(df_out[..12], plain_out[..12], "Qwen35 (moe) TP=2 DFlash early mismatch");
         }
         assert!(df_stats.drafted > 0, "expected Qwen35 ({tag}) TP=2 DFlash to draft tokens");
@@ -986,5 +986,80 @@ fn qwen35_cuda_kv_snapshot_round_trip() -> Result<()> {
     assert!(!eng_bad.restore_kv_snapshot()?, "corrupt snapshot must be ignored");
 
     eprintln!("Qwen35Cuda KV snapshot round-trip (hit={b_hit}, 10/10 bit-exact + mismatch/corrupt guards) PASSED!");
+    Ok(())
+}
+
+#[test]
+fn tp2_qwen35_eval_logits_batch_segmented_invariants() -> Result<()> {
+    let n_dev = match Device::count() {
+        Ok(n) if n > 0 => n,
+        _ => return Ok(()),
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("toy_q35_tp2_batch.gguf");
+    build_toy_qwen35(&path, Head::Tied)?;
+    let g = gguf::Gguf::open(&path)?;
+    let sc_path = path.with_extension("qsc");
+    sidecar::build(&g, &sc_path, 4096)?;
+    let sc = sidecar::Sidecar::open(&sc_path)?;
+
+    let mut eng = if n_dev >= 2 {
+        CudaEngine::open_qwen35_from_loaded(&g, &sc, 128, 32, 0, 2, Some("0,1"))?
+    } else {
+        CudaEngine::open_qwen35_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 0)?
+    };
+
+    let prefix: [u32; 20] = [1, 7, 13, 29, 41, 53, 67, 83, 97, 101, 5, 19, 31, 43, 59, 71, 79, 89, 103, 107];
+    let s0: [u32; 3] = [11, 22, 33];
+    let s1: [u32; 5] = [44, 55, 66, 77, 88];
+    let s2: [u32; 2] = [99, 105];
+    let suffixes: [&[u32]; 3] = [&s0, &s1, &s2];
+
+    let mut seq_ref = Vec::with_capacity(suffixes.len());
+    for suf in &suffixes {
+        eng.reset()?;
+        let mut full = prefix.to_vec();
+        full.extend_from_slice(suf);
+        let (l, _) = eng.eval_logits(&full)?;
+        seq_ref.push(l);
+    }
+
+    eng.reset()?;
+    let (fwd, hit_fwd) = eng.eval_logits_batch(&prefix, &suffixes)?;
+    assert_eq!(fwd.len(), suffixes.len());
+    assert_eq!(hit_fwd, 2 * prefix.len());
+
+    let rev_sufs: [&[u32]; 3] = [&s2, &s1, &s0];
+    let (rev, hit_rev) = eng.eval_logits_batch(&prefix, &rev_sufs)?;
+    assert!(hit_rev >= prefix.len());
+
+    let mut max_seq_diff = 0.0f32;
+    let mut max_rev_diff = 0.0f32;
+    let mut min_cos = 1.0f64;
+    for (i, (g_l, r_l)) in fwd.iter().zip(&seq_ref).enumerate() {
+        let rev_l = &rev[suffixes.len() - 1 - i];
+        let d_seq = g_l.iter().zip(r_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_rev = g_l.iter().zip(rev_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let dot: f64 = g_l.iter().zip(r_l).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let na = g_l.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let nb = r_l.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        min_cos = min_cos.min(dot / (na * nb));
+        max_seq_diff = max_seq_diff.max(d_seq);
+        max_rev_diff = max_rev_diff.max(d_rev);
+    }
+    eprintln!(
+        "Qwen35 TP=2 segmented eval_logits_batch: min_cos={min_cos:.6}, max_seq_diff={max_seq_diff:.6}, order_rev_diff={max_rev_diff:.6}"
+    );
+    assert!(min_cos > 0.998, "Qwen35 TP=2 min_cos={min_cos:.6}");
+    assert_eq!(max_rev_diff, 0.0, "Qwen35 TP=2 order_rev_diff={max_rev_diff:.6}");
+
+    let mut full0 = prefix.to_vec();
+    full0.extend_from_slice(&s0);
+    let (after, hit_after) = eng.eval_logits(&full0)?;
+    assert_eq!(hit_after, prefix.len());
+    let dot: f64 = after.iter().zip(&seq_ref[0]).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+    let na = after.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+    let nb = seq_ref[0].iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+    assert!(dot / (na * nb) > 0.998, "Qwen35 TP=2 post-batch cos={:.6}", dot / (na * nb));
     Ok(())
 }

@@ -190,6 +190,8 @@ pub struct Tokenizer {
     is_qwen4: bool,
     is_qwen35: bool,
     is_dory2: bool,
+    /// Nemotron-H ships a Tekken (`pixtral`) tokenizer but speaks ChatML, not the Mistral protocol.
+    is_nemotron_h: bool,
     is_tekken: bool,
     is_gpt4o_pre: bool,
     is_neutrino: bool,
@@ -304,6 +306,7 @@ impl Tokenizer {
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
         let is_dory2 = arch == "dory2";
+        let is_nemotron_h = arch == "nemotron_h" || arch == "nemotron_h_moe";
         let (pre, ignore_merges) = match pre_name {
             // llama.cpp's Inkling converter writes `"inkling"`; older exports used `"inkling2"`.
             "inkling2" | "inkling" | "gpt-4o" => (PRE_GPT4O, true),
@@ -396,6 +399,7 @@ impl Tokenizer {
             is_qwen4,
             is_qwen35,
             is_dory2,
+            is_nemotron_h,
             is_tekken,
             is_neutrino: false,
             is_gpt4o_pre: std::ptr::eq(pre, PRE_GPT4O),
@@ -515,6 +519,7 @@ impl Tokenizer {
             is_qwen4: false,
             is_qwen35: false,
             is_dory2: false,
+            is_nemotron_h: false,
             is_tekken: true,
             is_neutrino: false,
             is_gpt4o_pre: false,
@@ -731,6 +736,23 @@ impl Tokenizer {
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| s.starts_with("qwen4")));
 
+        let is_ministral3 = matches!(model_type, "ministral3" | "mistral3")
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("architectures"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("NemotronForDecision")));
+        if is_ministral3 {
+            // Mirror `from_gguf`: keep Tekken special tokens out of `id_of`/`raw_id_of` so
+            // `encode_no_special` never matches special tokens on untrusted text.
+            for (content, &id) in &special_id_of {
+                let encoded = Self::byte_encode(content.as_bytes());
+                if id_of.get(&encoded) == Some(&id) {
+                    id_of.remove(&encoded);
+                }
+            }
+        }
+
         let parse_id = |v: &serde_json::Value| -> Option<u32> {
             v.as_u64()
                 .map(|n| n as u32)
@@ -791,6 +813,8 @@ impl Tokenizer {
                 }
             }
             (PRE_QWEN35, true, None, primary_eos)
+        } else if is_ministral3 {
+            (PRE_PIXTRAL, true, cfg_bos, cfg_eos.unwrap_or(2))
         } else {
             (PRE_QWEN35, json_ignore_merges, cfg_bos, cfg_eos.unwrap_or(2))
         };
@@ -833,7 +857,8 @@ impl Tokenizer {
             is_qwen4,
             is_qwen35,
             is_dory2: false,
-            is_tekken: false,
+            is_nemotron_h: false,
+            is_tekken: is_ministral3,
             is_neutrino: model_type == "neutrino2",
             is_gpt4o_pre: is_inkling || is_glimmer,
             res,
@@ -1002,6 +1027,7 @@ impl Tokenizer {
             is_qwen4: false,
             is_qwen35,
             is_dory2: false,
+            is_nemotron_h: false,
             is_tekken: false,
             is_neutrino: false,
             is_gpt4o_pre: false,
@@ -1019,6 +1045,7 @@ impl Tokenizer {
     pub fn is_qwen35(&self) -> bool { self.is_qwen35 }
     pub fn is_dory2(&self) -> bool { self.is_dory2 }
     pub fn is_neutrino(&self) -> bool { self.is_neutrino }
+    pub fn is_nemotron_h(&self) -> bool { self.is_nemotron_h }
     /// Mark a tokenizer read from a HuggingFace directory as Dory 2.0's: `tokenizer.json` and
     /// `tekken.json` do not carry the architecture, so `from_hf_dir` cannot derive the flag.
     pub fn set_dory2(&mut self, on: bool) { self.is_dory2 = on; }

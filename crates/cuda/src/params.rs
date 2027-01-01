@@ -4103,6 +4103,85 @@ pub struct Glm5MoeReduceArgs {
 }
 const _: () = assert!(std::mem::size_of::<Glm5MoeReduceArgs>() == 40);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5EmbedMmArgs {
+    pub tokens: DPtr,
+    pub embed_w: DPtr,
+    pub mm_embeds: DPtr,
+    pub streams_out: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub vocab_size: i32,
+    pub n_mm: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5EmbedMmArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5VitBiasResArgs {
+    pub bias: DPtr,
+    pub res: DPtr,
+    pub x: DPtr,
+    pub rows: i32,
+    pub dim: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5VitBiasResArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5VitQkRopeArgs {
+    pub qkv: DPtr,
+    pub qkv_bias: DPtr,
+    pub q_norm_w: DPtr,
+    pub k_norm_w: DPtr,
+    pub cos_tbl: DPtr,
+    pub sin_tbl: DPtr,
+    pub q_out: DPtr,
+    pub k_out: DPtr,
+    pub v_out: DPtr,
+    pub n_patches: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5VitQkRopeArgs>() == 88);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5VitAttnArgs {
+    pub q: DPtr,
+    pub k: DPtr,
+    pub v: DPtr,
+    pub out: DPtr,
+    pub n_patches: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5VitAttnArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5ClampedSwigluFusedArgs {
+    pub gu: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub inter: i32,
+    pub limit: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5ClampedSwigluFusedArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5VitGeluArgs {
+    pub x: DPtr,
+    pub n_elems: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5VitGeluArgs>() == 16);
+
 impl_kargs!(
     Glm5EmbedArgs,
     Glm5NormArgs,
@@ -4125,6 +4204,12 @@ impl_kargs!(
     Glm5ArgmaxBatchArgs,
     Glm5MoeSortArgs,
     Glm5MoeReduceArgs,
+    Glm5EmbedMmArgs,
+    Glm5VitBiasResArgs,
+    Glm5VitQkRopeArgs,
+    Glm5VitAttnArgs,
+    Glm5ClampedSwigluFusedArgs,
+    Glm5VitGeluArgs,
     Glm5MhcPrepArgs,
     Glm5MhcCombineArgs,
     Glm5MhcHeadArgs,

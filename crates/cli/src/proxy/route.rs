@@ -232,6 +232,49 @@ pub(super) fn select<'a>(
                         ));
                     }
                 }
+            } else if matches!(path, "/v1/systemone" | "/systemone") {
+                let value: Value = serde_json::from_slice(body).map_err(|e| {
+                    Problem::new(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}"))
+                })?;
+                match value {
+                    Value::Object(map) => json_selector(&map)?,
+                    Value::Array(arr) => {
+                        if arr.is_empty() {
+                            return Err(Problem::new(
+                                StatusCode::BAD_REQUEST,
+                                "batch array must contain at least 1 request".to_string(),
+                            ));
+                        }
+                        let mut sel: Option<String> = None;
+                        for item in &arr {
+                            let map = item.as_object().ok_or_else(|| {
+                                Problem::new(
+                                    StatusCode::BAD_REQUEST,
+                                    "batch array elements must be JSON objects".to_string(),
+                                )
+                            })?;
+                            if let Some(m) = json_selector(map)? {
+                                if let Some(ref prev) = sel {
+                                    if prev != &m {
+                                        return Err(Problem::new(
+                                            StatusCode::BAD_REQUEST,
+                                            format!("conflicting model selectors in batch array: {prev:?} vs {m:?}"),
+                                        ));
+                                    }
+                                } else {
+                                    sel = Some(m);
+                                }
+                            }
+                        }
+                        sel
+                    }
+                    _ => {
+                        return Err(Problem::new(
+                            StatusCode::BAD_REQUEST,
+                            "request body must be a JSON object or non-empty array".to_string(),
+                        ));
+                    }
+                }
             } else {
                 let map = json_object(body)?;
                 json_selector(&map)?
@@ -660,6 +703,29 @@ groups:
         // Malformed SystemOne JSON and multipart framing.
         assert_eq!(
             call(&reg, "/v1/systemone", JSON, b"[]").unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        // Non-empty JSON array batch on /v1/systemone routes cleanly to the selected model.
+        assert_eq!(
+            call(
+                &reg,
+                "/v1/systemone",
+                JSON,
+                br#"[{"model":"flint","state":"a","questions":{}},{"model":"flint","state":"b","questions":{}}]"#,
+            )
+            .unwrap()
+            .id,
+            "flint"
+        );
+        assert_eq!(
+            call(
+                &reg,
+                "/v1/systemone",
+                JSON,
+                br#"[{"model":"flint","state":"a","questions":{}},{"model":"qwen4","state":"b","questions":{}}]"#,
+            )
+            .unwrap_err()
+            .status,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(

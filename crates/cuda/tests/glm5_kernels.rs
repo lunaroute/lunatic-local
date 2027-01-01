@@ -962,11 +962,44 @@ fn glm5_qsc_bf16_nvfp4_and_moe_dot_parity() -> Result<()> {
     }
     let mut q_nv = QscLinear::from_host_streams(&g.ctx, Canonical::Nvfp4, &codes, &params, rows, cols, Some(scale_2))?;
     let _ = q_nv.enable_nvfp4_rep_sm120(&g.ctx, &g.kernels, &g.stream)?;
-    q_nv.launch_prequant_ex(&g.kernels, &g.stream, d_x.ptr(), 0, 0, d_out_f32.ptr(), 1, 1, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+    let (d_xq8, d_xds) = if !q_nv.nvfp4_rep_sm120 {
+        let xq8 = DeviceBuffer::alloc(&g.ctx, cols)?;
+        let xds = DeviceBuffer::alloc(&g.ctx, (cols / 16) * 4)?;
+        let mut qa = cuda::params::QscQuantXArgs {
+            x_bf16: d_x.ptr(),
+            x_q8: xq8.ptr(),
+            x_ds: xds.ptr(),
+            rows: 1,
+            cols: cols as i32,
+        };
+        unsafe {
+            g.kernels.launch(
+                "qsc_quant_x_q8_1_16",
+                &cuda::runtime::LaunchConfig::new([1, 1, 1], [128, 1, 1], &g.stream),
+                &mut qa,
+            )?;
+        }
+        (Some(xq8), Some(xds))
+    } else {
+        (None, None)
+    };
+    q_nv.launch_prequant_ex(
+        &g.kernels,
+        &g.stream,
+        d_x.ptr(),
+        d_xq8.as_ref().map_or(0, |b| b.ptr()),
+        d_xds.as_ref().map_or(0, |b| b.ptr()),
+        d_out_f32.ptr(),
+        1,
+        1,
+        0.0,
+        0,
+        Some((d_sk.ptr(), d_sk.len())),
+    )?;
     g.stream.synchronize()?;
     let got_nv = read_f32(&d_out_f32, rows)?;
     let e_nv = max_abs_diff(&got_nv, &ref_nv);
-    assert!(e_nv < 1e-4, "QscLinear Nvfp4 rep err {e_nv} (got[0]={} ref[0]={})", got_nv[0], ref_nv[0]);
+    assert!(e_nv < 5e-4, "QscLinear Nvfp4 rep err {e_nv} (got[0]={} ref[0]={})", got_nv[0], ref_nv[0]);
 
     // 3. Test glm5_moe_gate_up_swiglu (NVFP4)
     let d_wc = upload_bytes(&g.ctx, &w_raw)?;

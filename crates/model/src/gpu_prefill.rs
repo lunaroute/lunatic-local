@@ -21,9 +21,25 @@ pub enum PfCmd<'a> {
 
 struct MmOp {
     pipe: usize,
+    /// The same multiply with the wide token tile, for chunks of at least `WIDE_BN` tokens.
+    pipe_w: Option<usize>,
     bm: u32,
     rows: u32,
     k: u32,
+}
+
+/// Fewest tokens a chunk must have to use the wide token tile; shorter chunks keep the 64-token tile,
+/// which does less work on a partly empty tile.
+pub const WIDE_BN: u32 = 128;
+
+impl MmOp {
+    /// The pipe for a chunk of `n_tok` tokens and the token tile its `n` grid divides by.
+    fn tile_for(&self, n_tok: u32) -> (usize, u32) {
+        match self.pipe_w {
+            Some(p) if n_tok >= WIDE_BN => (p, WIDE_BN),
+            _ => (self.pipe, 64),
+        }
+    }
 }
 
 const MAX_SPEC_ROWS: usize = 16;
@@ -200,8 +216,30 @@ fn mm_fmt(c: Canonical) -> Result<u32> {
     Ok(kernels::qwen4::canonical_mm_fmt(c))
 }
 
+/// Token tile of the trunk matrix multiplies for long chunks: `WIDE_BN` when
+/// `LUNATIC_PF_TRUNK_BN` is `128`, otherwise the stock 64.
+fn wide_bn_from_env() -> u32 {
+    match std::env::var("LUNATIC_PF_TRUNK_BN").ok().and_then(|v| v.parse::<u32>().ok()) {
+        Some(v) if v == WIDE_BN => WIDE_BN,
+        _ => 64,
+    }
+}
+
 impl GpuPrefill {
     pub fn new(dec: &GpuDecode, g: &Gguf, sc: &Sidecar, gpu: &Gpu, max_batch: usize) -> Result<Self> {
+        Self::with_wide_bn(dec, g, sc, gpu, max_batch, wide_bn_from_env())
+    }
+
+    /// `wide_bn` is the token tile of the trunk matrix multiplies for chunks of at least `WIDE_BN`
+    /// tokens: `WIDE_BN` to use it, anything else to keep the 64-token tile on every chunk.
+    pub fn with_wide_bn(
+        dec: &GpuDecode,
+        g: &Gguf,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        max_batch: usize,
+        wide_bn: u32,
+    ) -> Result<Self> {
         let cfg = &dec.cfg;
         let max_spec = MAX_SPEC_ROWS;
         let bmax = max_batch.max(max_spec);
@@ -265,6 +303,17 @@ impl GpuPrefill {
         }
 
         let i_ones_ws = upload_f32(&mut keep, gpu, &[1.0f32; 4])?;
+
+        // Wide token tile of the trunk matrix multiplies. Each 64-row weight tile is converted back
+        // to 16-bit for every token tile it meets. On the M1 and M2 GPUs that conversion is 38 to 47
+        // percent of the multiply (an M2 Ultra runs the quantized trunk matrices at 8.3 to 11.3
+        // TFLOPS and the same pipe with 16-bit copies of the same weights at 14.0 to 18.6), so a
+        // tile twice as wide halves it per token. Measured on that chip, one dispatch drained,
+        // every trunk matrix of Qwen3.5-4B and 9B at 512 and 4,096 tokens ran 6 to 24 percent
+        // faster with 128 and the whole prefill 4 to 9 percent faster. A chunk shorter than the
+        // tile pays for the empty part (16 tokens: 1.4 to 2.3 times slower drained), so those
+        // keep the 64-token tile.
+        let wide_bn = if wide_bn == WIDE_BN { WIDE_BN } else { 64 };
 
         // M5+ runs the chunkwise delta rule on the Neural Accelerators (qwen4_gdn_nax.metal);
         // older Metal GPUs and Hunyuan keep the portable simdgroup chunk kernel.
@@ -336,24 +385,30 @@ impl GpuPrefill {
             } else {
                 64
             };
-            let p = pipe_q4_mm_acc(
-                gpu,
-                fmt,
-                true,
-                u32::from(out_f16),
-                bm,
-                eff_bn,
-                false,
-                codes,
-                params,
-                &keep[x_idx],
-                &keep[y_idx],
-                aux_in,
-                &keep[i_dummy],
-            )?;
-            let pi = push_pipe(pipes, p);
+            let bn_tile = if bn == 64 { wide_bn } else { eff_bn };
+            let make = |pipes: &mut Vec<Pipe>, bn: u32| -> Result<usize> {
+                let p = pipe_q4_mm_acc(
+                    gpu,
+                    fmt,
+                    true,
+                    u32::from(out_f16),
+                    bm,
+                    bn,
+                    false,
+                    codes,
+                    params,
+                    &keep[x_idx],
+                    &keep[y_idx],
+                    aux_in,
+                    &keep[i_dummy],
+                )?;
+                Ok(push_pipe(pipes, p))
+            };
+            let pipe_w = if bn == 64 && bn_tile != 64 { Some(make(pipes, bn_tile)?) } else { None };
+            let pipe = if pipe_w.is_some() { make(pipes, 64)? } else { make(pipes, bn_tile)? };
             Ok(MmOp {
-                pipe: pi,
+                pipe,
+                pipe_w,
                 bm,
                 rows: plan.rows,
                 k: plan.weights_per_row,
@@ -457,13 +512,21 @@ impl GpuPrefill {
                             4,
                         )
                     };
-                    Some((MmOp { pipe: p64, bm: 64, rows: tot_rows, k }, [(p4, bm4), (p8, bm8), (p16, 32)]))
+                    let p_wide = if wide_bn != 64 {
+                        Some(push_pipe(
+                            &mut pipes,
+                            pipe_q4_mm_acc(gpu, fmt, true, 1, 64, wide_bn, false, &keep[ci], &keep[pi], &keep[i_x_f16], &keep[i_gate], tab, &keep[i_dummy])?,
+                        ))
+                    } else {
+                        None
+                    };
+                    Some((MmOp { pipe: p64, pipe_w: p_wide, bm: 64, rows: tot_rows, k }, [(p4, bm4), (p8, bm8), (p16, 32)]))
                 }
                 _ => None,
             };
 
             let (mm_ffn_gate, mm_ffn_up, fused_fg_tiers) = if let Some((gu_op, gu_tiers)) = fused_gu {
-                (gu_op, MmOp { pipe: 0, bm: 64, rows: 0, k: 0 }, Some(gu_tiers))
+                (gu_op, MmOp { pipe: 0, pipe_w: None, bm: 64, rows: 0, k: 0 }, Some(gu_tiers))
             } else {
                 (
                     make_mm_opt(&mut pipes, &keep, &g_name, i_x_f16, i_gate, true, false)?,
@@ -792,7 +855,6 @@ impl GpuPrefill {
             let chunk_len = (tokens.len() - offset).min(self.max_batch);
             let is_last_chunk = offset + chunk_len == tokens.len();
             let n_tok = chunk_len as u32;
-            let gy = n_tok.div_ceil(64);
 
             let mut h_host = vec![0f32; chunk_len * e];
             for (ti, &tok) in tokens[offset..offset + chunk_len].iter().enumerate() {
@@ -811,7 +873,8 @@ impl GpuPrefill {
             };
             let add_mm = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, bool), mm: &MmOp, bar: bool| {
                 let pc = PcQ4Mm { m: mm.rows, n: n_tok, k: mm.k, split_k: 1, hc: 0 };
-                add_pf(mm.pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(64), gy, bar);
+                let (pipe, bn) = mm.tile_for(n_tok);
+                add_pf(pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(mm.bm), n_tok.div_ceil(bn), bar);
             };
 
             for (li, layer) in self.layers.iter().enumerate() {
@@ -1099,7 +1162,6 @@ impl GpuPrefill {
         gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
 
         let n_tok = sub_n as u32;
-        let gy = n_tok.div_ceil(64);
         let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.layers.len() * 14 + 64);
         let mut cmds: Vec<(bool, usize, usize, u32, u32, u32, bool)> = Vec::with_capacity(self.layers.len() * 14 + 64);
 
@@ -1110,7 +1172,8 @@ impl GpuPrefill {
         };
         let add_mm = |add_pf: &mut dyn FnMut(usize, Vec<u8>, u32, u32, u32, bool), mm: &MmOp, bar: bool| {
             let pc = PcQ4Mm { m: mm.rows, n: n_tok, k: mm.k, split_k: 1, hc: 0 };
-            add_pf(mm.pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(64), gy, 1, bar);
+            let (pipe, bn) = mm.tile_for(n_tok);
+            add_pf(pipe, bytemuck::bytes_of(&pc).to_vec(), mm.rows.div_ceil(mm.bm), n_tok.div_ceil(bn), 1, bar);
         };
 
         for (li, layer) in self.layers.iter().enumerate() {

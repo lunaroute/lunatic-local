@@ -45,6 +45,46 @@ Mean HTTP wall ms across four fresh processes (same code path). Each served `/v1
 | `/v1/decisions` | 503 | 1,421 | 1,512 | 444 | 1,543 |
 | `/v1/systemone` | 401 | 1,336 | 1,337 | 397 | 1,324 |
 
+**Intel Xe `SWAP_GRID` (#430 follow-up, 2027-01-01):** the `qwen4_mm` dense projections now
+dispatch token-tile-major on `coop_mat_i8_xmx` (`LUNATIC_DECIDER_SWAP=0` opts out; bit-identical
+answers): 3-question warm `959–1,290 → 822–974 ms`, 628-token 1-question `1,827–2,352 → 1,606–1,646 ms`.
+**Intel Xe int8 XMX dense GEMMs (2027-01-01):** the same seven per-layer projections now run
+`gemm_kq_xmx` (t64, token-tile-major grid) with per-32-block Q8 activations (`VIT_OP_QUANT_Q8` after
+each RMSNorm and SwiGLU) for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` weights with `k % 256 == 0`
+(`LUNATIC_DECIDER_INT8=0` opts out; the HF `NVFP4` dir has no int8 XMX format and stays on `qwen4_mm`).
+The tile stays 64×64 for every batch size, so Q=1 vs Q=3 remains exact (`<= 1e-6`).
+**Watchdog-sized submissions (2027-01-01):** the Vulkan `mistral3` engine used to record the whole
+34-layer forward into one command buffer and submit it as a single job. On this `power_saving` iGPU
+the Xe job watchdog kills any submission over ~5 s with `The logical device has been lost`, so long
+contexts broke: a 1,628-token state (10,000 chars) returned HTTP 500 in 5.4 s, while 729 / 1,028 /
+1,329-token states were fine at 1.7 / 3.0 / 4.6 s (the same failure also hit `LUNATIC_DECIDER_INT8=0`
+and predates the int8 path). `NdWorkspace::submit` now records the forward with `record_chain` in
+32-dispatch chunks (`submit_chain`, one queue submit per chunk with a continuation barrier, 9→18
+chunks for 546 steps); 1,628-token and 2,228-token states now succeed at `6.5–6.7 s` and
+`11.3–11.7 s`, warm short requests are unchanged (`423–440 ms`), and the exact Q=1/Q=3 invariance test
+still passes. Paired A–B–A–B
+`/v1/systemone` medians (2 alternating server pairs, 4 requests per point): GGUF `Q4_K_M` tiny 127-tok
+`243 → 173 ms` (`1.40×`), short 3-question `877 → 681 ms` (`1.29×`), 628-token state (506 tok)
+`1,253 → 1,019 ms` (`1.23×`). W8A8 shifts probabilities ~1–2 points (`urgent 0.126 → 0.106`, `team
+support 0.99926 → 0.99927`, same top answers); real-checkpoint GPU-vs-CPU parity `cos=0.999999
+mad=0.074` with int8 vs `cos=1.000000 mad=0.029` opt-out (same argmax), so the test's Xe int8 tolerance
+is `cos > 0.9995, mad < 0.15`. Design, measurements, proxy-mode verification and the watchdog fix:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](../../docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
+**HF safetensors dir:** `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`model.safetensors` 7.09 GB +
+`config.json` + `tokenizer.json`) imports once into `.lunatic-nemotron-decision-v1-native.{gguf,qsc}`
+(2.15 + 5.05 GB) and serves on `vulkan (nemotron-decision)`: `info --ctx 4096` → `34 layers, hidden 4096,
+ff 14336, heads 32/8 hd 128, ctx_limit 131072, vocab 131072, quant=native weights=4.71 GiB`; 3-question
+warm `920 ms` (`1,292 ms` with `LUNATIC_DECIDER_SWAP=0`), 628-token `1,748 ms`, answers match the GGUF
+Q4_K_M within quantization noise (`dup 0.99913` vs `0.99907`, `billing 0.9988` vs `0.9987`, `urgency 1.94`
+vs `1.92`). Real 8B GPU-vs-CPU parity on Arc (`NEMOTRON_DECISION_GGUF=<gguf> cargo test --release --locked
+--features vulkan -p model --test nemotron_decision nemotron_decision_real_8b_gpu_vs_cpu_parity -- --ignored`):
+`cos=1.000000 mad=0.029469` with `LUNATIC_DECIDER_INT8=0` (`cos=0.999999 mad=0.074` with the default int8 XMX dense GEMM). The Perplexity `pplx-decider-v4` models on the same Vulkan stack are
+covered in [`recipes/pplx-decider/pplx-decider-arc-b390.md`](../pplx-decider/pplx-decider-arc-b390.md).
+**AMD Strix Point (Radeon 890M RADV)** runs the same GGUF and HF NVFP4 checkpoints with `qwen4_mm`
+`SWAP_GRID` and int8 `gemm_kq_wmma` (row-major) plus token-scaled `record_chain` submissions so
+amdgpu's 2 s ring timeout no longer wedges >256-token requests — see
+[`recipes/pplx-decider/pplx-decider-rdna35.md`](../pplx-decider/pplx-decider-rdna35.md).
+
 ## Nemotron-3.5-Lightning-30B-A3B (IQ4_XS, inline MTP)
 
 `nemotron_h_moe`: 52 trunk blocks + inline `blk.52.nextn.*` MTP (53 blocks in the file), 128 experts top-6, hidden 2688, expert FF 1856; `bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf` (`17.62 GiB`; experts `IQ4_NL`/`Q4_0`, dense `IQ4_XS`/`IQ4_NL`/`Q5_K`/`Q8_0`). Runs on the same Vulkan `nemotron_h` engine on Intel XMX with **no kernel change**; `Q4_K_M` (`23.5 GiB`) does not fit this 23.16 GiB heap, the `IQ4_XS` quant does.

@@ -7,7 +7,9 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPEC_OP = 255u;
 
 layout(binding = 0) buffer B0f { float f[]; } b0f;
+layout(binding = 0) buffer B0u { uint u[]; } b0u;
 layout(binding = 1) buffer B1f { float f[]; } b1f;
+layout(binding = 1) buffer B1u { uint u[]; } b1u;
 layout(binding = 2) buffer B2f { float f[]; } b2f;
 layout(binding = 2) buffer B2u { uint  u[]; } b2u;
 layout(binding = 3) buffer B3f { float f[]; } b3f;
@@ -34,8 +36,15 @@ const uint ND_OP_RES_ADD_RMSNORM_F16 = 1u;
 const uint ND_OP_ROPE_QK_F16         = 2u;
 const uint ND_OP_SWIGLU_F16          = 3u;
 const uint ND_OP_GATHER_NORM_F16     = 4u;
+const uint ND_OP_Q35_Q_NORM_MROPE_F16  = 5u;
+const uint ND_OP_Q35_KV_NORM_MROPE_F16 = 6u;
+const uint ND_OP_Q35_ATTN_GATE_F16     = 7u;
+const uint ND_OP_GATHER_PAIR_U32       = 8u;
+const uint ND_OP_LORA_ADD              = 9u;
+const uint ND_OP_QUANT_Q8_128          = 10u;
 
 shared float sm0[8];
+shared float sm_rope[256];
 
 float warp_sum(float v) {
     v += subgroupShuffleXor(v, 16u);
@@ -177,6 +186,171 @@ void main() {
             b3u.u[r * n2 + p] = packHalf2x16(vec2(y0, y1));
             b4f.f[r * n + i]      = y0;
             b4f.f[r * n + i + 1u] = y1;
+        }
+        return;
+    }
+
+    if (op == ND_OP_Q35_Q_NORM_MROPE_F16) {
+        uint h = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint n_head = pc.a0;
+        uint hd = pc.a1;
+        uint n_rot = pc.a2;
+        uint hd2 = hd >> 1u;
+        uint qg_base = (tok * n_head + h) * (2u * hd);
+
+        float qv = (t < hd) ? b0f.f[qg_base + t] : 0.0;
+        float ss = warp_sum(qv * qv);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(hd) + pc.f0);
+        if (t < hd) { qv = qv * sc * b1f.f[t]; }
+        if (t < n_rot) { sm_rope[t] = qv; }
+        barrier();
+
+        if (t < n_rot) {
+            uint half_r = n_rot >> 1u;
+            uint pair = (t < half_r) ? t : (t - half_r);
+            uint s1_lim = ((pc.a3 >> 8u) & 0xFFu) * 3u;
+            uint s2_lim = ((pc.a3 >> 16u) & 0xFFu) * 3u;
+            uint r = pair % 3u;
+            uint pt = b2u.u[tok * 3u + 0u];
+            uint py = b2u.u[tok * 3u + 1u];
+            uint px = b2u.u[tok * 3u + 2u];
+            uint p = (r == 1u && pair < s1_lim) ? py : ((r == 2u && pair < s2_lim) ? px : pt);
+            float freq = pow(pc.f1, -2.0 * float(pair) / float(n_rot));
+            float ang = float(p) * freq;
+            float c = cos(ang);
+            float s = sin(ang);
+            float x0 = sm_rope[pair];
+            float x1 = sm_rope[pair + half_r];
+            qv = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        float qv_hi = subgroupShuffleXor(qv, 1u);
+        float gv = (t < hd) ? b0f.f[qg_base + hd + t] : 0.0;
+        float gv_hi = subgroupShuffleXor(gv, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            uint ooff = (tok * n_head + h) * hd2 + (t >> 1u);
+            b3u.u[ooff] = packHalf2x16(vec2(qv, qv_hi));
+            b4u.u[ooff] = packHalf2x16(vec2(gv, gv_hi));
+        }
+        return;
+    }
+
+    if (op == ND_OP_Q35_KV_NORM_MROPE_F16) {
+        uint kh = gl_WorkGroupID.x;
+        uint tok = gl_WorkGroupID.y;
+        uint n_kv = pc.a0;
+        uint hd = pc.a1;
+        uint n_rot = pc.a2;
+        uint hd2 = hd >> 1u;
+        uint base = (tok * n_kv + kh) * hd;
+
+        float kv = (t < hd) ? b0f.f[base + t] : 0.0;
+        float ss = warp_sum(kv * kv);
+        if (lane == 0u) { sm0[warp] = ss; }
+        barrier();
+        float sc = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(hd) + pc.f0);
+        if (t < hd) { kv = kv * sc * b2f.f[t]; }
+        if (t < n_rot) { sm_rope[t] = kv; }
+        barrier();
+
+        if (t < n_rot) {
+            uint half_r = n_rot >> 1u;
+            uint pair = (t < half_r) ? t : (t - half_r);
+            uint s1_lim = ((pc.a3 >> 8u) & 0xFFu) * 3u;
+            uint s2_lim = ((pc.a3 >> 16u) & 0xFFu) * 3u;
+            uint r = pair % 3u;
+            uint pt = b3u.u[tok * 3u + 0u];
+            uint py = b3u.u[tok * 3u + 1u];
+            uint px = b3u.u[tok * 3u + 2u];
+            uint p = (r == 1u && pair < s1_lim) ? py : ((r == 2u && pair < s2_lim) ? px : pt);
+            float freq = pow(pc.f1, -2.0 * float(pair) / float(n_rot));
+            float ang = float(p) * freq;
+            float c = cos(ang);
+            float s = sin(ang);
+            float x0 = sm_rope[pair];
+            float x1 = sm_rope[pair + half_r];
+            kv = (t < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        float kv_hi = subgroupShuffleXor(kv, 1u);
+        float vv = (t < hd) ? b1f.f[base + t] : 0.0;
+        float vv_hi = subgroupShuffleXor(vv, 1u);
+        if (t < hd && (t & 1u) == 0u) {
+            uint ooff = (tok * n_kv + kh) * hd2 + (t >> 1u);
+            b4u.u[ooff] = packHalf2x16(vec2(kv, kv_hi));
+            b5u.u[ooff] = packHalf2x16(vec2(vv, vv_hi));
+        }
+        return;
+    }
+
+    if (op == ND_OP_QUANT_Q8_128) {
+        uint K = pc.a0;
+        uint n_tok = pc.a1;
+        uint nb = K >> 7u;
+        uint gid = gl_WorkGroupID.x * 256u + t;
+        if (gid >= n_tok * nb * 2u) { return; }
+        uint blk_id = gid >> 1u;
+        uint half_sel = gid & 1u;
+        uint m = blk_id / nb;
+        uint blk = blk_id - m * nb;
+        uint base = m * (K >> 1u) + blk * 64u + half_sel * 32u;
+        uint r[32];
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            r[j] = b0u.u[base + j];
+            vec2 hv = unpackHalf2x16(r[j]);
+            amax = max(amax, max(abs(hv.x), abs(hv.y)));
+        }
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        uint cbase = ((blk * 2u + half_sel) * n_tok + m) * 16u;
+        for (uint w = 0u; w < 16u; ++w) {
+            vec2 h0 = unpackHalf2x16(r[w * 2u]);
+            vec2 h1 = unpackHalf2x16(r[w * 2u + 1u]);
+            uint packed = 0u;
+            packed |= (uint(clamp(int(round(h0.x * inv)), -127, 127)) & 0xFFu);
+            packed |= (uint(clamp(int(round(h0.y * inv)), -127, 127)) & 0xFFu) << 8u;
+            packed |= (uint(clamp(int(round(h1.x * inv)), -127, 127)) & 0xFFu) << 16u;
+            packed |= (uint(clamp(int(round(h1.y * inv)), -127, 127)) & 0xFFu) << 24u;
+            b1u.u[cbase + w] = packed;
+        }
+        if (half_sel == 0u) { b2f.f[blk * n_tok + m] = amax / 127.0; }
+        return;
+    }
+
+    if (op == ND_OP_Q35_ATTN_GATE_F16) {
+        uint p = gl_WorkGroupID.x * 256u + t;
+        if (p >= pc.a0) { return; }
+        vec2 a = unpackHalf2x16(b0u.u[p]);
+        vec2 g = unpackHalf2x16(b1u.u[p]);
+        vec2 y = a / (vec2(1.0) + exp(-g));
+        b2u.u[p] = packHalf2x16(y);
+        return;
+    }
+
+    if (op == ND_OP_GATHER_PAIR_U32) {
+        uint r = gl_WorkGroupID.y;
+        uint tok = b4u.u[r];
+        uint i = gl_WorkGroupID.x * 256u + t;
+        if (i < pc.a0) { b1u.u[r * pc.a0 + i] = b0u.u[tok * pc.a0 + i]; }
+        if (i < pc.a1) { b3u.u[r * pc.a1 + i] = b2u.u[tok * pc.a1 + i]; }
+        return;
+    }
+
+    if (op == ND_OP_LORA_ADD) {
+        uint c = gl_WorkGroupID.x * 256u + t;
+        if (c >= pc.a0) { return; }
+        uint tok = gl_WorkGroupID.y;
+        uint oidx = tok * pc.a1 + pc.a2 + c;
+        if (pc.a3 == 0u) {
+            b0f.f[oidx] += pc.f0 * b1f.f[tok * pc.a0 + c];
+        } else {
+            uint didx = (tok * pc.a0 + c) * 2u;
+            vec2 y = unpackHalf2x16(b0u.u[oidx]);
+            y.x += pc.f0 * b1f.f[didx];
+            y.y += pc.f0 * b1f.f[didx + 1u];
+            b0u.u[oidx] = packHalf2x16(y);
         }
         return;
     }

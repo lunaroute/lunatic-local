@@ -230,3 +230,45 @@ fn submit_runs_gated_async_chains_tail_and_preserves_allocators() -> anyhow::Res
     gpu.settle_async()?;
     Ok(())
 }
+
+/// macOS drops `MTLResidencySet::requestResidency` after ~2 seconds if not renewed; when the
+/// residency set is kept detached from `MTL4CommandQueue`, the 500 ms keep-alive heartbeat must
+/// keep buffers resident past the 2-second boundary without GPU page faults, and device teardown
+/// must cancel the timer cleanly.
+#[test]
+fn metal4_residency_survives_past_two_seconds() -> anyhow::Result<()> {
+    let Ok(gpu) = vk::Gpu::new() else {
+        eprintln!("skipping: no Metal GPU");
+        return Ok(());
+    };
+    let [src, mid, dst] = [gpu.alloc(BYTES)?, gpu.alloc(BYTES)?, gpu.alloc(BYTES)?];
+    let cmd = gpu.record_items(&[
+        Item::Fill(&src, 0, BYTES, 0x1357_9BDF, true),
+        Item::Copy(&src, 0, &mid, 0, BYTES),
+        Item::Copy(&mid, 0, &dst, 0, BYTES),
+    ])?;
+    let mut got = vec![0u32; WORDS];
+
+    gpu.submit_recorded(&cmd)?;
+    gpu.read_buf(&dst, bytemuck::cast_slice_mut(&mut got))?;
+    assert!(got.iter().all(|&v| v == 0x1357_9BDF), "initial pass mismatch");
+
+    // Sleep past macOS's ~2 s requestResidency expiry window so the 500 ms heartbeat is exercised.
+    std::thread::sleep(std::time::Duration::from_millis(2600));
+
+    let zero = vec![0u32; WORDS];
+    gpu.write_buf(&src, bytemuck::cast_slice(&zero))?;
+    gpu.write_buf(&mid, bytemuck::cast_slice(&zero))?;
+    gpu.write_buf(&dst, bytemuck::cast_slice(&zero))?;
+
+    gpu.submit_recorded(&cmd)?;
+    gpu.read_buf(&dst, bytemuck::cast_slice_mut(&mut got))?;
+    assert!(got.iter().all(|&v| v == 0x1357_9BDF), "post-2.6s pass mismatch (residency lapsed)");
+
+    drop(cmd);
+    drop(dst);
+    drop(mid);
+    drop(src);
+    drop(gpu);
+    Ok(())
+}

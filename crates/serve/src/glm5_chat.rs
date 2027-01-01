@@ -173,6 +173,89 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<Glm5ToolCall>) {
     (visible, calls)
 }
 
+/// Incremental streaming filter for GLM-5 `<tool_call>...</tool_call>` blocks.
+///
+/// Emits normal text immediately while holding back only any trailing partial prefix
+/// of `"<tool_call>"` (at most 10 bytes). Complete `<tool_call>...</tool_call>` blocks
+/// are parsed into structured `(name, arguments_json)` calls.
+#[derive(Default)]
+pub struct Glm5ToolStreamFilter {
+    buf: String,
+    in_call: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Glm5StreamOut {
+    Text(String),
+    ToolCall(Glm5ToolCall),
+}
+
+impl Glm5ToolStreamFilter {
+    pub fn push(&mut self, chunk: &str) -> Vec<Glm5StreamOut> {
+        const OPEN: &str = "<tool_call>";
+        const CLOSE: &str = "</tool_call>";
+        self.buf.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            if !self.in_call {
+                if let Some(pos) = self.buf.find(OPEN) {
+                    if pos > 0 {
+                        out.push(Glm5StreamOut::Text(self.buf[..pos].to_string()));
+                    }
+                    self.buf.drain(..pos + OPEN.len());
+                    self.in_call = true;
+                    continue;
+                }
+                // Keep any trailing suffix that could be a prefix of "<tool_call>"
+                let mut keep = 0usize;
+                let max_k = self.buf.len().min(OPEN.len() - 1);
+                for k in (1..=max_k).rev() {
+                    if self.buf.is_char_boundary(self.buf.len() - k)
+                        && OPEN.starts_with(&self.buf[self.buf.len() - k..])
+                    {
+                        keep = k;
+                        break;
+                    }
+                }
+                let emit_len = self.buf.len() - keep;
+                if emit_len > 0 {
+                    out.push(Glm5StreamOut::Text(self.buf[..emit_len].to_string()));
+                    self.buf.drain(..emit_len);
+                }
+                break;
+            } else if let Some(end) = self.buf.find(CLOSE) {
+                let body = self.buf[..end].to_string();
+                self.buf.drain(..end + CLOSE.len());
+                self.in_call = false;
+                if let Some((name, args)) = parse_glm5_tool_call_inner(&body) {
+                    out.push(Glm5StreamOut::ToolCall(Glm5ToolCall {
+                        name,
+                        arguments_json: Value::Object(args).to_string(),
+                    }));
+                }
+                continue;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<Glm5StreamOut> {
+        let mut out = Vec::new();
+        if !self.buf.is_empty() {
+            let rem = std::mem::take(&mut self.buf);
+            if self.in_call {
+                out.push(Glm5StreamOut::Text(format!("<tool_call>{rem}")));
+                self.in_call = false;
+            } else {
+                out.push(Glm5StreamOut::Text(rem));
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +297,29 @@ mod tests {
         assert_eq!(v["days"], 3);
         assert_eq!(calls[1].name, "ping");
         assert_eq!(calls[1].arguments_json, "{}");
+    }
+
+    #[test]
+    fn streaming_filter_splits_text_and_bpe_fragmented_tool_calls() {
+        let mut f = Glm5ToolStreamFilter::default();
+        let mut texts = String::new();
+        let mut calls = Vec::new();
+        for piece in ["Hel", "lo <to", "ol_call>get_", "weather<arg_key>city</arg_key>", "<arg_value>Tokyo</arg_value></tool_", "call> done"] {
+            for ev in f.push(piece) {
+                match ev {
+                    Glm5StreamOut::Text(s) => texts.push_str(&s),
+                    Glm5StreamOut::ToolCall(c) => calls.push(c),
+                }
+            }
+        }
+        for ev in f.finish() {
+            if let Glm5StreamOut::Text(s) = ev {
+                texts.push_str(&s);
+            }
+        }
+        assert_eq!(texts, "Hello  done");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments_json, r#"{"city":"Tokyo"}"#);
     }
 }

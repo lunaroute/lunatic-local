@@ -381,6 +381,15 @@ const METAL_AND_VULKAN_HW: &[&str] = &[
     "intel-arc",
 ];
 
+/// `pplx-decider-v4` targets: Metal / Vulkan plus the native CUDA engine on DGX Spark (`GB10`).
+const PPLX_DECIDER_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+    "nvidia-dgx-spark",
+];
+
 // Qwen3.8-Flash-Next uses 512 experts / top-10 / n_ff 640, which `Qwen4Gpu` rejects on Linux
 // Vulkan (256 experts / top-8 / FFN multiple of 256). Apple Metal and CUDA load it, so AMD is
 // excluded until the Vulkan MoE kernels are widened.
@@ -1399,6 +1408,86 @@ pub const MODELS: &[ModelSpec] = &[
                 min_tp: 1,
                 hardware_ids: ALL_HW,
                 notes: "highest Brier/accuracy 8-bit",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "pplx-decider-v1.3",
+        name: "Perplexity Decider v1.3 (27B)",
+        kind: ModelKind::Llm,
+        arch: "pplx-decider-v4",
+        params: "27B hybrid GDN + noncausal decision encoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.75,
+        replicated_weight_frac: 0.05,
+        supports_vision: true,
+        supports_tp: false,
+        features: "decision-only protocol v4 (/v1/systemone, /v1/decisions), noul/choice/score up to 255 options, 1.6 MP vision, HF safetensors (--quant bf16|q8_0|q4_1) & GGUF",
+        quants: &[
+            QuantEntry {
+                name: "Q8_0",
+                weights_gib: 28.5,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: PPLX_DECIDER_HW,
+                notes: "closest to BF16 reference (~28.5 GiB via GGUF or HF --quant q8_0)",
+            },
+            QuantEntry {
+                name: "Q4_1 / IQ4_XS",
+                weights_gib: 16.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: PPLX_DECIDER_HW,
+                notes: "fits 24–36 GiB Macs/APUs via GGUF or HF --quant q4_1",
+            },
+            QuantEntry {
+                name: "BF16",
+                weights_gib: 49.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: PPLX_DECIDER_HW,
+                notes: "lossless reference weights from HF directory (64+ GiB RAM)",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "pplx-decider-flash-v1.3",
+        name: "Perplexity Decider Flash v1.3 (5B)",
+        kind: ModelKind::Llm,
+        arch: "pplx-decider-v4",
+        params: "5B hybrid GDN + noncausal decision encoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.50,
+        replicated_weight_frac: 0.05,
+        supports_vision: true,
+        supports_tp: false,
+        features: "decision-only protocol v4 (/v1/systemone, /v1/decisions), noul/choice/score up to 255 options, 1.6 MP vision, HF safetensors (--quant bf16|q8_0|q4_1) & GGUF",
+        quants: &[
+            QuantEntry {
+                name: "Q8_0",
+                weights_gib: 5.2,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: PPLX_DECIDER_HW,
+                notes: "recommended fast decision model (~5.2 GiB via GGUF or HF --quant q8_0)",
+            },
+            QuantEntry {
+                name: "Q4_1 / IQ4_XS",
+                weights_gib: 2.9,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: PPLX_DECIDER_HW,
+                notes: "compact 4-bit (~2.9 GiB via GGUF or HF --quant q4_1)",
+            },
+            QuantEntry {
+                name: "BF16",
+                weights_gib: 9.7,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: PPLX_DECIDER_HW,
+                notes: "lossless reference weights from HF directory (16+ GiB RAM)",
             },
         ],
     },
@@ -2517,9 +2606,25 @@ mod tests {
             assert!(any_tp2, "arch {arch} must have a TP=2-capable model on nvidia-dgx-spark");
         }
 
-        for arch in ["dory2", "hunyuan-dense", "mistral3"] {
+        for arch in ["dory2", "hunyuan-dense", "mistral3", "pplx-decider-v4"] {
             let any_tp = MODELS.iter().any(|m| m.arch == arch && m.supports_tp);
             assert!(!any_tp, "arch {arch} must stay TP=1 only");
+        }
+    }
+
+    #[test]
+    fn catalog_lists_pplx_decider_v13_and_flash_on_metal_vulkan_and_dgx_spark() {
+        for id in ["pplx-decider-v1.3", "pplx-decider-flash-v1.3"] {
+            let m = MODELS.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(m.arch, "pplx-decider-v4");
+            assert_eq!(m.kv_bytes_per_tok, 0.0);
+            assert!(m.supports_vision);
+            for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-dgx-spark"] {
+                assert!(
+                    m.quants.iter().any(|q| q.hardware_ids.contains(&hw)),
+                    "{id} missing quant for {hw}"
+                );
+            }
         }
     }
 }

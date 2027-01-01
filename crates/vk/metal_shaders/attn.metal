@@ -219,17 +219,8 @@ kernel void main0(
                 }
             }
 
-            // Wait for warp 0 to finish softmax before loading the V tile.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Rescale the output tiles by per-row alpha and load V into sh_kv.
-            float a_r0 = sh_alpha[q0 + tr0];
-            float a_r1 = sh_alpha[q0 + tr1];
-            #pragma unroll
-            for (uint d8 = 0u; d8 < tiles; ++d8) {
-                o_acc[d8].thread_elements()[0] *= a_r0;
-                o_acc[d8].thread_elements()[1] *= a_r1;
-            }
+            // QK's barrier released sh_kv. V staging does not touch the
+            // softmax scratch, so one barrier can publish both results.
             for (uint idx4 = t; idx4 < 16u * (FA_HD / 4u); idx4 += 256u) {
                 uint vr = idx4 / (FA_HD / 4u);
                 uint vc = (idx4 % (FA_HD / 4u)) * 4u;
@@ -241,6 +232,14 @@ kernel void main0(
                 *reinterpret_cast<threadgroup half4*>(sh_kv + vr * STRIDE_H + vc) = vv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float a_r0 = sh_alpha[q0 + tr0];
+            float a_r1 = sh_alpha[q0 + tr1];
+            #pragma unroll
+            for (uint d8 = 0u; d8 < tiles; ++d8) {
+                o_acc[d8].thread_elements()[0] *= a_r0;
+                o_acc[d8].thread_elements()[1] *= a_r1;
+            }
 
             // 4. P @ V: each warp owns half of the head's output channels.
             simdgroup_half8x8 mp0, mp1;

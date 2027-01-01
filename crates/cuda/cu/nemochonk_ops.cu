@@ -3676,7 +3676,8 @@ extern "C" __global__ void __launch_bounds__(128) nc_moe_mxfp4_decode(NcMoeMxfp4
         __half h = __float2half_rn(x_src[i]);
         sm_x[i] = *(const uint16_t*)&h;
 #else
-        sm_x[i] = lf_f32_to_bf16(x_src[i]);
+        bf16_t b = lf_f32_to_bf16(x_src[i]);
+        sm_x[i] = *(const uint16_t*)&b;
 #endif
     }
     __syncthreads();

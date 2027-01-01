@@ -1,14 +1,18 @@
 //! Batched XMX / Wave32 cooperative matrix prefill for Qwen 3.5, 3.6 & 3.8
 //! (`qwen35` dense and `qwen35moe` MoE) on Vulkan (`PF_CHUNK <= 2048`).
 //!
-//! Uses Xe2/Xe3 8x16x16 XMX or RDNA 16x16x16 WMMA for dense projections (`qwen4_mm.comp`),
+//! Uses Xe2/Xe3 8x16x16 XMX or RDNA 16x16x16 WMMA for dense projections (`qwen4_mm.comp`); on
+//! Intel Xe dense weights in Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS run the int8 8x16x32 XMX `gemm_kq_xmx`
+//! (`gemm_kq_q6k_xmx`) with per-32-block Q8 activations (`LUNATIC_DENSE_Q8=0` opts out),
 //! chunkwise parallel Gated DeltaNet (`qwen4_gdn_chunk.comp`), causal FlashAttention-2
 //! (`qwen4_qsa_fa.comp`, dense `SPARSE=0`, F16 or Q8_0 KV), and grouped MoE (`qwen4_moe_mm.comp`),
 //! with a zero-VRAM `gemv.comp` (`gl_WorkGroupID.y = n`) fallback for rare Unsloth Dynamic
 //! quantizations (`IQ3_S`, `IQ3_XXS`, `IQ2_*`, `Q3_K`, `Q2_K`, `IQ4_NL`).
 
 use anyhow::Result;
+use kernels::inkling::{pipe_gemm_kq, pipe_gemm_kq_xmx_t128, PcGemm};
 use kernels::qwen4::*;
+use kernels::vision::{pipe_vit_op, VIT_OP_QUANT_Q8};
 use quant::Canonical;
 use vk::{Buf, Gpu, Item, Pipe};
 
@@ -23,6 +27,11 @@ pub(crate) const PF_MAX_SEGS: usize = 256;
 
 fn mm_fmt(c: Canonical) -> Option<u32> {
     Some(canonical_mm_fmt(c))
+}
+
+/// Quantizations the Intel Xe int8 XMX prefill GEMM (`gemm_kq_xmx` / `gemm_kq_q6k_xmx`) accepts.
+fn q8_canon(c: Canonical) -> bool {
+    matches!(c, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K | Canonical::Q8 | Canonical::Iq4Xs)
 }
 
 fn moe_fmt(c: Canonical) -> Result<u32> {
@@ -55,6 +64,15 @@ enum PfStep {
         bn_sm: u32,
         bm_lg: u32,
         bn_lg: u32,
+        bar: bool,
+    },
+    /// Intel Xe int8 XMX dense GEMM (`gemm_kq_xmx` / `gemm_kq_q6k_xmx`): Q8 activations,
+    /// F32 `[n][m]` output, `t64` / `t128` token tile and token-tile-major grid above 64 tokens.
+    MmI8 {
+        pi64: usize,
+        pi128: usize,
+        m: u32,
+        k: u32,
         bar: bool,
     },
     /// Exotic UD quant fallback via batched `gemv.comp` (gy = n tokens, 0 extra VRAM!)
@@ -200,6 +218,11 @@ impl Qwen35Prefill {
         let mut pipes: Vec<Pipe> = Vec::new();
         let dummy = &keep[i_dummy];
         let tab = &keep[i_tab];
+        // Intel Xe int8 XMX dense prefill: Q8 activations + `gemm_kq_xmx` instead of F16 `qwen4_mm`
+        // (kernel A/B on the dense Qwen3.5/3.8 shapes 1.1-2.6x; `LUNATIC_DENSE_Q8=0` opts out).
+        let xe_q8 = !cfg!(target_os = "macos")
+            && gpu.coop_mat_i8_xmx
+            && std::env::var("LUNATIC_DENSE_Q8").map(|v| v != "0").unwrap_or(true);
 
         // Frame: [pos0, live_slot, n_state_slots, chunk_n | flags, mrope_flag, n_segs, seg_table_off, _,
         //         (t,y,x)*n_cap, (seg_off, seg_len, 0, 0)*PF_MAX_SEGS]
@@ -221,6 +244,11 @@ impl Qwen35Prefill {
         let i_med0_f16 = alloc_bytes(&mut bufs, gpu, (med0_f16_elems * 2) as u64)?;
         // Optional F32 unpack scratch for exotic-quant `ssm_out` / `attn_output` / `ffn_down`
         let i_med0_f32 = alloc_f32(&mut bufs, gpu, n_cap * val_dim.max(nh * hd).max(n_ff_dense))?;
+        let med0_max = val_dim.max(nh * hd).max(n_ff_dense).max(k_exp * n_ff_exp);
+        let i_cur_q8 = alloc_bytes(&mut bufs, gpu, if xe_q8 { (n_cap * e.max(4)) as u64 } else { 4 })?;
+        let i_cur_sa = alloc_f32(&mut bufs, gpu, if xe_q8 { n_cap * (e / 32).max(1) } else { 1 })?;
+        let i_med_q8 = alloc_bytes(&mut bufs, gpu, if xe_q8 { (n_cap * med0_max.max(4)) as u64 } else { 4 })?;
+        let i_med_sa = alloc_f32(&mut bufs, gpu, if xe_q8 { n_cap * (med0_max / 32).max(1) } else { 1 })?;
         let i_sub_out = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_z_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * val_dim * 2) as u64)?;
         let i_k_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(2 * n_ff_sh))?;
@@ -257,11 +285,36 @@ impl Qwen35Prefill {
         let swap_mm = !cfg!(target_os = "macos")
             && gpu.coop_mat_i8_xmx
             && std::env::var("LUNATIC_PREFILL_SWAP").map(|v| v != "0").unwrap_or(true);
+        let q_cur: Option<(&Buf, &Buf)> = xe_q8.then(|| (&bufs[i_cur_q8], &bufs[i_cur_sa]));
+        let q_med: Option<(&Buf, &Buf)> = xe_q8.then(|| (&bufs[i_med_q8], &bufs[i_med_sa]));
+        // Quantize an F16 activation buffer to per-32-block int8 (`VIT_OP_QUANT_Q8`: the layout
+        // `gemm_kq_xmx` consumes: int8 codes + f32 block scales).
+        let mut add_q8 = |steps: &mut Vec<PfStep>,
+                          pipes: &mut Vec<Pipe>,
+                          f16_idx: usize,
+                          q8_idx: usize,
+                          sa_idx: usize,
+                          k: usize|
+         -> Result<()> {
+            let pi = push_pipe(
+                pipes,
+                pipe_vit_op(gpu, VIT_OP_QUANT_Q8, &bufs[f16_idx], &bufs[q8_idx], &bufs[sa_idx], dummy, dummy, dummy, dummy, dummy)?,
+            );
+            steps.push(PfStep::Op {
+                pi,
+                push: q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0),
+                gx: 1,
+                gy_is_n: true,
+                bar: true,
+            });
+            Ok(())
+        };
         let add_dense = |steps: &mut Vec<PfStep>,
                          pipes: &mut Vec<Pipe>,
                          w: &DenseW,
                          x_f16_buf: &Buf,
                          x_f32_buf: &Buf,
+                         x_q8: Option<(&Buf, &Buf)>,
                          x_needs_unpack: bool,
                          y_buf: &Buf,
                          y_tmp_f32: &Buf,
@@ -272,6 +325,27 @@ impl Qwen35Prefill {
                          bn_lg: u32,
                          bar: bool|
          -> Result<()> {
+            let int8_ok = xe_q8
+                && w.k % 256 == 0
+                && x_q8.is_some()
+                && q8_canon(w.canon);
+            if int8_ok {
+                let (qi, si) = x_q8.unwrap();
+                // `gemm_kq_xmx` writes F32 only: when the consumer wants packed F16, write F32 into
+                // the temp buffer and pack with `PF_OP_F32_TO_F16` (same as the gemv fallback).
+                let dst = if out_f16 { y_tmp_f32 } else { y_buf };
+                let p64 = push_pipe(pipes, pipe_gemm_kq(gpu, w.canon, &keep[w.ci], &keep[w.pi], qi, si, dst)?);
+                let p128 = match pipe_gemm_kq_xmx_t128(gpu, w.canon, &keep[w.ci], &keep[w.pi], qi, si, dst)? {
+                    Some(p) => push_pipe(pipes, p),
+                    None => p64,
+                };
+                steps.push(PfStep::MmI8 { pi64: p64, pi128: p128, m: w.rows, k: w.k, bar });
+                if out_f16 {
+                    let p_pk = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_F32_TO_F16, y_tmp_f32, y_buf, dummy, dummy, dummy, dummy)?);
+                    steps.push(PfStep::PairsOp { pi: p_pk, per_tok_pairs: w.rows / 2, unpack_f16: 0, bar: true });
+                }
+                return Ok(());
+            }
             if let Some(fmt) = mm_fmt(w.canon) {
                 let (bm_sm, bn_sm, bm_lg, bn_lg) = if cfg!(target_os = "macos") {
                     (bm_sm.min(64), bn_sm.min(64), bm_lg.min(64), bn_lg.min(64))
@@ -333,8 +407,8 @@ impl Qwen35Prefill {
          -> Result<()> {
             match ffn_w {
                 Q35FfnW::Dense { w_gate, w_up, w_down } => {
-                    add_dense(steps, pipes, w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_big0], &bufs[i_big0], false, 128, 128, 128, 128, true)?;
-                    add_dense(steps, pipes, w_up, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_big1], &bufs[i_big1], false, 128, 128, 128, 128, false)?;
+                    add_dense(steps, pipes, w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_big0], &bufs[i_big0], false, 128, 128, 128, 128, true)?;
+                    add_dense(steps, pipes, w_up, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_big1], &bufs[i_big1], false, 128, 128, 128, 128, false)?;
                     let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big0], &bufs[i_big1], &bufs[i_med0_f16], dummy, dummy, dummy)?);
                     steps.push(PfStep::Op {
                         pi: p_sw,
@@ -343,7 +417,10 @@ impl Qwen35Prefill {
                         gy_is_n: true,
                         bar: true,
                     });
-                    add_dense(steps, pipes, w_down, &bufs[i_med0_f16], &bufs[i_med0_f32], true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
+                    if xe_q8 && q8_canon(w_down.canon) {
+                        add_q8(steps, pipes, i_med0_f16, i_med_q8, i_med_sa, n_ff_dense)?;
+                    }
+                    add_dense(steps, pipes, w_down, &bufs[i_med0_f16], &bufs[i_med0_f32], q_med, true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
                 }
                 Q35FfnW::Moe {
                     w_router,
@@ -357,13 +434,13 @@ impl Qwen35Prefill {
                         Qwen35Ffn::Moe { expert_weights_scale, .. } => expert_weights_scale,
                         _ => 1.0,
                     };
-                    add_dense(steps, pipes, w_router, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_router], &bufs[i_router], false, 64, 64, 64, 128, true)?;
+                    add_dense(steps, pipes, w_router, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_router], &bufs[i_router], false, 64, 64, 64, 128, true)?;
                     if let Some(sh) = shexp {
                         if let Some(ref w_gu) = sh.w_gate_up {
-                            add_dense(steps, pipes, w_gu, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
+                            add_dense(steps, pipes, w_gu, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
                         } else {
-                            add_dense(steps, pipes, &sh.w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
-                            add_dense(steps, pipes, &sh.w_up, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
+                            add_dense(steps, pipes, &sh.w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
+                            add_dense(steps, pipes, &sh.w_up, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
                         }
                     }
                     let p_top = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_ROUTER_TOP8, 1, &bufs[i_router], dummy, dummy, &bufs[i_exp_ids], &bufs[i_exp_rw], dummy)?);
@@ -389,7 +466,7 @@ impl Qwen35Prefill {
                     let p_sort = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_MOE_SORT_TILES, &bufs[i_exp_ids], &bufs[i_sslots], &bufs[i_inj_inv], &bufs[i_ttab], dummy, dummy)?);
                     steps.push(PfStep::MoeSort { pi: p_sort, k_exp: k_exp as u32, n_exp: n_exp as u32, inv_off, bar: true });
                     if let Some(sh) = shexp {
-                        add_dense(steps, pipes, &sh.w_down, &bufs[i_sh_mid_f16], &bufs[i_med0_f32], true, &bufs[i_sub_out], &bufs[i_sub_out], false, 64, 64, 64, 128, false)?;
+                        add_dense(steps, pipes, &sh.w_down, &bufs[i_sh_mid_f16], &bufs[i_med0_f32], None, true, &bufs[i_sub_out], &bufs[i_sub_out], false, 64, 64, 64, 128, false)?;
                     }
 
                     // Grouped MoE XMX/Metal CoopMat: 3 tiers on Metal (`BN = 16 / 32 / 64`), 2 tiers on Vulkan (`BN = 32 / 64`)!
@@ -499,6 +576,15 @@ impl Qwen35Prefill {
         for (il, blk) in blocks.iter().enumerate() {
             // 1. Attention RMSNorm (fuses previous dense block's FFN residual add when il > 0 && !is_moe!)
             let add_prev = il > 0 && !is_moe;
+            let mix_q8 = xe_q8
+                && match &blk.mixer {
+                    Q35MixerW::Gdn { w_qkv, w_gate, w_ba, .. } => {
+                        q8_canon(w_qkv.canon) || q8_canon(w_gate.canon) || q8_canon(w_ba.canon)
+                    }
+                    Q35MixerW::Attn { w_q, w_k, w_v, .. } => {
+                        q8_canon(w_q.canon) || q8_canon(w_k.canon) || q8_canon(w_v.canon)
+                    }
+                };
             let mixer_needs_f32 = match &blk.mixer {
                 Q35MixerW::Gdn { w_qkv, w_gate, w_ba, .. } => {
                     mm_fmt(w_qkv.canon).is_none() || mm_fmt(w_gate.canon).is_none() || mm_fmt(w_ba.canon).is_none()
@@ -518,6 +604,9 @@ impl Qwen35Prefill {
                 gy_is_n: true,
                 bar: il > 0,
             });
+            if mix_q8 {
+                add_q8(&mut trunk_steps, &mut pipes, i_cur_f16, i_cur_q8, i_cur_sa, e)?;
+            }
 
             // The fused residual add is complete: i_pf_h now holds layer il's raw input.
             layer_inputs.push(trunk_steps.len());
@@ -525,9 +614,9 @@ impl Qwen35Prefill {
             // 2. Mixer (GDN or Full Attention) -> writes `i_sub_out [N, E]`
             match &blk.mixer {
                 Q35MixerW::Gdn { gdn_idx, w_qkv, w_gate, w_ba, i_ssm_conv, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out } => {
-                    add_dense(&mut trunk_steps, &mut pipes, w_qkv, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_big0], &bufs[i_big1], true, 128, 128, 128, 128, true)?;
-                    add_dense(&mut trunk_steps, &mut pipes, w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_z_f16], &bufs[i_big2], true, 128, 128, 128, 128, false)?;
-                    add_dense(&mut trunk_steps, &mut pipes, w_ba, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_ba], &bufs[i_ba], false, 64, 64, 64, 128, false)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_qkv, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_big0], &bufs[i_big1], true, 128, 128, 128, 128, true)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_gate, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_z_f16], &bufs[i_big2], true, 128, 128, 128, 128, false)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_ba, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_ba], &bufs[i_ba], false, 64, 64, 64, 128, false)?;
 
                     let layer_conv_off = *gdn_idx * (conv_dim * 3) as u32;
                     let p_cs = push_pipe(
@@ -574,13 +663,16 @@ impl Qwen35Prefill {
                         gy_is_n: true,
                         bar: true,
                     });
+                    if xe_q8 && q8_canon(w_out.canon) {
+                        add_q8(&mut trunk_steps, &mut pipes, i_med0_f16, i_med_q8, i_med_sa, val_dim)?;
+                    }
 
-                    add_dense(&mut trunk_steps, &mut pipes, w_out, &bufs[i_med0_f16], &bufs[i_med0_f32], true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_out, &bufs[i_med0_f16], &bufs[i_med0_f32], q_med, true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
                 }
                 Q35MixerW::Attn { attn_idx, w_q, w_k, w_v, i_qk_norms, w_out } => {
-                    add_dense(&mut trunk_steps, &mut pipes, w_q, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_big0], &bufs[i_big0], false, 128, 128, 128, 128, true)?;
-                    add_dense(&mut trunk_steps, &mut pipes, w_k, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
-                    add_dense(&mut trunk_steps, &mut pipes, w_v, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_q, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_big0], &bufs[i_big0], false, 128, 128, 128, 128, true)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_k, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_v, &bufs[i_cur_f16], &bufs[i_cur_f32], q_cur, false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
 
                     let p_prep = push_pipe(
                         &mut pipes,
@@ -611,8 +703,11 @@ impl Qwen35Prefill {
                         pipe_q4_qsa_fa_opt(gpu, kv_q8, false, &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_med0_f16], &bufs[i_pf_frame], dummy, dummy)?,
                     );
                     trunk_steps.push(PfStep::Fa { pi: p_fa, attn_idx: *attn_idx, bar: true });
+                    if xe_q8 && q8_canon(w_out.canon) {
+                        add_q8(&mut trunk_steps, &mut pipes, i_med0_f16, i_med_q8, i_med_sa, nh * hd)?;
+                    }
 
-                    add_dense(&mut trunk_steps, &mut pipes, w_out, &bufs[i_med0_f16], &bufs[i_med0_f32], true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
+                    add_dense(&mut trunk_steps, &mut pipes, w_out, &bufs[i_med0_f16], &bufs[i_med0_f32], q_med, true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
                 }
             }
 
@@ -632,6 +727,22 @@ impl Qwen35Prefill {
                 gy_is_n: true,
                 bar: true,
             });
+            let ffn_post_q8 = xe_q8
+                && match &blk.ffn {
+                    Q35FfnW::Dense { w_gate, w_up, .. } => q8_canon(w_gate.canon) || q8_canon(w_up.canon),
+                    Q35FfnW::Moe { w_router, shexp, .. } => {
+                        q8_canon(w_router.canon)
+                            || shexp.as_ref().is_some_and(|sh| {
+                                sh.w_gate_up.as_ref().map_or(
+                                    q8_canon(sh.w_gate.canon) || q8_canon(sh.w_up.canon),
+                                    |w| q8_canon(w.canon),
+                                )
+                            })
+                    }
+                };
+            if ffn_post_q8 {
+                add_q8(&mut trunk_steps, &mut pipes, i_cur_f16, i_cur_q8, i_cur_sa, e)?;
+            }
 
             // 4. FFN (Dense SwiGLU or MoE + Shared Expert)
             append_ffn(&mut trunk_steps, &mut pipes, il, &blk.ffn, &bufs[i_pf_h])?;
@@ -672,7 +783,7 @@ impl Qwen35Prefill {
                 gy_is_n: true,
                 bar: true,
             });
-            add_dense(&mut mtp_steps, &mut pipes, &m.w_eh_proj, &bufs[i_cur_f16], &bufs[i_med0_f32], true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
+            add_dense(&mut mtp_steps, &mut pipes, &m.w_eh_proj, &bufs[i_cur_f16], &bufs[i_med0_f32], None, true, &bufs[i_sub_out], &bufs[i_sub_out], false, 128, 128, 128, 128, true)?;
             // Norm `i_sub_out` (`eh_proj` out) -> `i_cur_f16` (only need K/V append for MTP KV warm-up!)
             let mtp_kv_needs_f32 = mm_fmt(m.w_k.canon).is_none() || mm_fmt(m.w_v.canon).is_none();
             let p_man = push_pipe(
@@ -686,9 +797,9 @@ impl Qwen35Prefill {
                 gy_is_n: true,
                 bar: true,
             });
-            add_dense(&mut mtp_steps, &mut pipes, &m.w_q, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_big0], &bufs[i_big0], false, 128, 128, 128, 128, true)?;
-            add_dense(&mut mtp_steps, &mut pipes, &m.w_k, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
-            add_dense(&mut mtp_steps, &mut pipes, &m.w_v, &bufs[i_cur_f16], &bufs[i_cur_f32], false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
+            add_dense(&mut mtp_steps, &mut pipes, &m.w_q, &bufs[i_cur_f16], &bufs[i_cur_f32], None, false, &bufs[i_big0], &bufs[i_big0], false, 128, 128, 128, 128, true)?;
+            add_dense(&mut mtp_steps, &mut pipes, &m.w_k, &bufs[i_cur_f16], &bufs[i_cur_f32], None, false, &bufs[i_k_in], &bufs[i_k_in], false, 64, 64, 64, 128, false)?;
+            add_dense(&mut mtp_steps, &mut pipes, &m.w_v, &bufs[i_cur_f16], &bufs[i_cur_f32], None, false, &bufs[i_v_in], &bufs[i_v_in], false, 64, 64, 64, 128, false)?;
             let p_qprep = push_pipe(
                 &mut pipes,
                 pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[m.i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
@@ -1054,6 +1165,17 @@ impl Qwen35Prefill {
                         let (gx, gy) = if self.swap_mm { (n32.div_ceil(bn), m.div_ceil(bm)) } else { (m.div_ceil(bm), n32.div_ceil(bn)) };
                         cur_meta.push((pi, gx, gy, 1, *bar));
                     }
+                    PfStep::MmI8 { pi64, pi128, m, k, bar } => {
+                        let use128 = n32 > 64 && pi128 != pi64;
+                        let tile = if use128 { 128u32 } else { 64u32 };
+                        let swap = self.swap_mm && n32 > 64;
+                        let nt = n32.div_ceil(tile);
+                        let nr = m.div_ceil(64);
+                        let (gx, gy) = if swap { (nt, nr) } else { (nr, nt) };
+                        let pc = PcGemm { n_rows: *m, n_blocks: *k / 256, n_tok: n32, pad: u32::from(swap) };
+                        cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        cur_meta.push((if use128 { *pi128 } else { *pi64 }, gx, gy, 1, *bar));
+                    }
                     PfStep::GemvFallback { pi, push, gx, bar } => {
                         cur_pushes.push(push.clone());
                         cur_meta.push((*pi, *gx, n32, 1, *bar));
@@ -1127,6 +1249,17 @@ impl Qwen35Prefill {
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     let (gx, gy) = if self.swap_mm { (n32.div_ceil(bn), m.div_ceil(bm)) } else { (m.div_ceil(bm), n32.div_ceil(bn)) };
                     meta.push((pi, gx, gy, 1, *bar));
+                }
+                PfStep::MmI8 { pi64, pi128, m, k, bar } => {
+                    let use128 = n32 > 64 && pi128 != pi64;
+                    let tile = if use128 { 128u32 } else { 64u32 };
+                    let swap = self.swap_mm && n32 > 64;
+                    let nt = n32.div_ceil(tile);
+                    let nr = m.div_ceil(64);
+                    let (gx, gy) = if swap { (nt, nr) } else { (nr, nt) };
+                    let pc = PcGemm { n_rows: *m, n_blocks: *k / 256, n_tok: n32, pad: u32::from(swap) };
+                    pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                    meta.push((if use128 { *pi128 } else { *pi64 }, gx, gy, 1, *bar));
                 }
                 PfStep::GemvFallback { pi, push, gx, bar } => {
                     pushes.push(push.clone());

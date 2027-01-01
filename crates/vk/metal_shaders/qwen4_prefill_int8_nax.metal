@@ -37,7 +37,7 @@ constexpr constant uint TM       = 64u;
 struct Pc { uint M; uint N; uint K; uint pad; };
 
 #if SPEC_0 == 0
-// Vectorized Q8_0 (SPEC_2==0) or Q4_0 (SPEC_2==1) -> per-KGRP int8_t weight repack.
+// Vectorized Q8_0 (SPEC_2==0), Q4_0 (SPEC_2==1), or Q4_1 (SPEC_2==2) -> per-KGRP int8_t weight repack.
 // Grid: [(M * n_grp).div_ceil(4), 1, 1], 128 threads (4 simdgroups, 1 simdgroup per (row, grp)).
 kernel void main0(
     device const uchar* codes [[buffer(0)]],
@@ -62,7 +62,36 @@ kernel void main0(
 
     const uint b0 = (g * grp_sz) / 32u;
     const uint b_cnt = grp_sz / 32u;
-#if SPEC_2 == 1
+#if SPEC_2 == 2
+    // Q4_1: params are (half d, half m) per 32-element block; values are m + q * d for q in [0, 15].
+    device const half2* dm_buf = reinterpret_cast<device const half2*>(w_sc);
+    float amax = 0.0f;
+    for (uint b = lane; b < b_cnt; b += 32u) {
+        const float2 dm = float2(dm_buf[ulong(row) * nb32 + b0 + b]);
+        amax = max(amax, max(fabs(dm.y), fabs(dm.y + 15.0f * dm.x)));
+    }
+    amax = simd_max(amax);
+    const float sc_out = amax * (1.0f / 127.0f);
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0u) { out_sc[ulong(row) * n_grp + g] = sc_out; }
+
+    device const uchar* src_base = codes + ulong(row) * (K >> 1u) + b0 * 16u;
+    device int8_t* dst_base = out_i8 + ulong(row) * K + b0 * 32u;
+    const uint n_c4 = b_cnt * 4u;
+    for (uint i = lane; i < n_c4; i += 32u) {
+        const uint b = i >> 2u;
+        const uint j4 = (i & 3u) * 4u;
+        const float2 dm = float2(dm_buf[ulong(row) * nb32 + b0 + b]);
+        const float d_inv = dm.x * inv;
+        const float m_inv = dm.y * inv;
+        const uchar4 raw = *reinterpret_cast<device const uchar4*>(src_base + b * 16u + j4);
+        const float4 vlo = fma(float4(raw & 0x0Fu), d_inv, m_inv);
+        const float4 vhi = fma(float4(raw >> 4u),   d_inv, m_inv);
+        *reinterpret_cast<device char4*>(dst_base + b * 32u + j4)       = char4(clamp(int4(rint(vlo)), -127, 127));
+        *reinterpret_cast<device char4*>(dst_base + b * 32u + 16u + j4) = char4(clamp(int4(rint(vhi)), -127, 127));
+    }
+    return;
+#elif SPEC_2 == 1
     float amax = 0.0f;
     for (uint b = lane; b < b_cnt; b += 32u) {
         amax = max(amax, fabs(float(w_sc[ulong(row) * nb32 + b0 + b])));

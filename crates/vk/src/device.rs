@@ -764,6 +764,10 @@ impl Gpu {
         Err(anyhow!("subview mmap import only supported on Metal UMA"))
     }
 
+    pub fn import_from_mmap_span(&self, mmap_bytes: &[u8], sub_off: u64, sub_len: u64) -> Result<Buf> {
+        self.import_from_mmap(mmap_bytes, sub_off, sub_len)
+    }
+
     pub fn note_buf_hotness(&self, _touches: &[(&Buf, u32)], _decay_shift: u32) {}
 }
 

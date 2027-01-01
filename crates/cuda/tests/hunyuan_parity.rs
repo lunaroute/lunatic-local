@@ -483,3 +483,48 @@ fn hunyuan_prefix_cache_and_batch_parity() -> Result<()> {
     assert!(eng.eval_logits_batch(prefix, &[&[]]).is_err());
     Ok(())
 }
+
+#[test]
+fn hunyuan_cuda_kv_snapshot_round_trip() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let (g, sc) = build_toy_hunyuan(tmp.path(), true, false)?;
+    let snap = tmp.path().join("hunyuan.kv");
+    let turn1: Vec<u32> = (0..18u32).map(|i| 1 + (i * 5) % 120).collect();
+    let suffix: Vec<u32> = vec![4, 9, 14, 19];
+
+    let mut r1 = cuda::HunyuanCuda::open_default(&g, &sc, 256, 32, Some(0))?;
+    r1.set_kv_snapshot_path(Some(snap.clone()))?;
+    let (_t1, _) = r1.generate_stream(&turn1, 6, None, &mut |_| true)?;
+    let saved_hist = r1.tok_hist().to_vec();
+    assert!(r1.save_kv_snapshot()?);
+
+    let mut turn2 = saved_hist.clone();
+    turn2.extend_from_slice(&suffix);
+    let (ref_out, _) = r1.generate_stream(&turn2, 8, None, &mut |_| true)?;
+
+    let mut r2 = cuda::HunyuanCuda::open_default(&g, &sc, 256, 32, Some(0))?;
+    r2.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(r2.restore_kv_snapshot()?);
+    assert_eq!(r2.tok_hist(), saved_hist.as_slice());
+
+    let (got_out, st) = r2.generate_stream(&turn2, 8, None, &mut |_| true)?;
+    assert_eq!(st.cached_tokens, saved_hist.len());
+    assert_eq!(got_out, ref_out, "HunyuanCuda restored Turn-2 output must be bit-exact");
+
+    // Mismatched ctx -> ignored cleanly.
+    let mut r_bad = cuda::HunyuanCuda::open_default(&g, &sc, 512, 32, Some(0))?;
+    r_bad.set_kv_snapshot_path(Some(snap.clone()))?;
+    assert!(!r_bad.restore_kv_snapshot()?);
+    assert!(r_bad.tok_hist().is_empty());
+
+    // Truncated/corrupt -> ignored cleanly.
+    std::fs::write(&snap, b"QKC1short")?;
+    assert!(!r2.restore_kv_snapshot()?);
+    assert!(r2.tok_hist().is_empty());
+
+    eprintln!("HunyuanCuda KV snapshot round-trip (hit={}, 8/8 bit-exact) PASSED!", saved_hist.len());
+    Ok(())
+}

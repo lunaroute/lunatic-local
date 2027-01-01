@@ -1999,6 +1999,7 @@ Dense `NVFP4` GGUFs run on the Arc B390 through the same Wave32/XMX `qwen35` Vul
 - The `FreedomAISVR` 9B file carries no `.scale` companions (implicit 1.0); llama.cpp refuses it ("tensor … of type nvfp4 requires a weight scale"), our engine applies 1.0 and answers coherently. The same vendor's 4B NVFP4 file does the same at `43.9 tok/s` decode / `1,101 tok/s` prefill.
 - **`/v1/systemone` on the 9B NVFP4** (`noul` + `choice` + `score`): `0.64 s` cold, `0.33 s` repeat (prefix reuse), identical answers (`is_duplicate 0.993579`, `owner billing 0.99861`, `urgency score 1.993087`).
 - **MTP:** the 9B's inline `blk.*.nextn.*` block is loaded on Vulkan: greedy text identical with and without MTP, and on the Arc the toggle is speed-neutral (`--n-draft 1` `47.1`, default `47.2`, `--no-draft` `47.3 ms/tok`). The 27B auto-discovers the external `mtp-Qwen3.8-27B-Q8_0.gguf` donor (same rule as CUDA: `*mtp*.gguf` sibling / `MTP/`, `blk.*.nextn.eh_proj.weight` dims `[2·e, e]`; its 15 `blk.64.*` block tensors are `0.42 GiB` of Q8_0 — the donor's `token_embd`/`output` are never uploaded — plus the `65,536`-row Q4_K draft LM head copy `0.18 GiB` built from the trunk `output.weight`; `info` now includes both and prints an `mtp` line, 27B `--ctx 4096`: `18.53 → 19.13 GiB` total) and MTP is on by default (`--no-draft` opts out). Dense NVFP4 verify at `m = 2 / 4` reads the weights once (`GEMV_NVFP4_ID_SPV` `M = 1` + `EXTRA_ROWS`, Flint's pattern, grid `y = 1`): `verify_us` `285 -> 186 ms`, so the 27B goes from `5.5-5.6` to `8.8-10.5 tok/s` (`1.62x` on the 3-activities prompt, `1.84x` on the counting prompt where the 1-token draft was accepted 100% of the time). Worst case is bounded: at 0% acceptance a round costs the 7 ms draft plus the 186 ms verify (`193 ms/tok`), ~5% slower than `--no-draft` — still a sound default given the measured acceptance. Donors are tried in sorted order (`discover_qwen35_external_mtp_candidates`): one that fails to open, is not a dense FFN block (`blk.{mi}.ffn_gate.weight` missing) or cannot be sidecar-packed is skipped with a warning and the next `*mtp*.gguf` candidate is tried; with no usable donor the model runs plain `M=1`. `info`'s `external_mtp_footprint` applies the same dense-FFN check. External donors are Linux Vulkan only (the Metal path is unchanged).
+- **Int8 XMX dense prefill:** on Intel Xe dense `Qwen35Prefill` projections with Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS weights run `gemm_kq_xmx` (t64/t128 + token-tile-major grid; per-32-block Q8 activations; `LUNATIC_DENSE_Q8=0` opts out) instead of F16 `qwen4_mm`: kernel A/B 1.09–2.58× across 9 Qwen3.5-4B/9B/3.8-27B shapes (max rel diff `3.4–4.4e-3`); fresh-prompt prefill `Qwen3.5-4B-Q4_K_M` 474→347 ms (1.36×), `Qwen3.5-9B-Q4_K_M` 984–1027→642–707 ms (1.45–1.53×), `Qwen3.8-27B-UD-IQ4_XS` 3,397–3,486→1,740–1,867 ms (1.87–1.95×); 3/4 64-token prompts byte-identical to F16, one diverges after 141 chars.
 - **Prefill `SWAP_GRID` on Intel Xe:** `Qwen35Prefill` dense GEMMs now dispatch token-tile-major on `coop_mat_i8_xmx` (`LUNATIC_PREFILL_SWAP=0` opts out), keeping one weight block in L2 across its N tiles: `qwen4_mm` F16 kernel A/B 5120×6656×483 5.64–5.91 → 3.85–3.87 ms (1.45–1.54×), 5120×6656×256 2.72–2.80 → 2.21–2.66 ms (1.05–1.23×), 19968×6656×512 1.04–1.12×, 6656×19968×512 1.02×; end to end `Qwen3.5-4B-MTP-NVFP4` (1024-token chunks, fresh ~800-token prompt A–B–A–B) 0.41–0.48 s vs 0.43–0.52 s (~5–8 % faster, identical text); `Qwen3.8-27B-NVFP4` unchanged (128-token chunks are one 128-token tile; swap is a no-op).
 - **Head-to-head vs `llama.cpp` Vulkan** (`b50-e339c7d` `llama-server`, same GGUF, same GPU, raw `/completion`, `temperature: 0`, `ctx 4096`; 494-token prompt for prefill, 64 greedy tokens for decode; ours from the `lunatic: done` log line, llama.cpp from its `timings`):
 
@@ -2116,6 +2117,74 @@ Four split-K slices were slower (296.9 ms) because LayerNorm's partial-sum add g
 
 **AMD kernels:** `diar_attn_wmma.comp` is a Wave32 16×16×16 WMMA FlashAttention (two 32-lane waves per workgroup, 32 queries per workgroup, query tiles hoisted out of the key loop, skipped accumulator rescale when the softmax peak is unchanged, and `a3` key-count masking for the padded last frame); `nemotron3_diar_ops.comp` covers RoPE, GELU, head, upsampler and a register-cached LayerNorm. `qwen4_mm` gains four specializations (with matching XMX variants covered by `nemotron3_diar_ops`): `DIAR_GELU` (FC1 fused bias+GELU after F16 rounding, stored through `float16_t` so it stays bit-identical to the separate bias/GELU dispatch on RADV, whose `packHalf2x16` truncates), `DIAR_RESIDUAL` (F32 `o_proj`/`fc2` epilogue adds the previous residual and bias so LayerNorm reads only `h`), `DIAR_QKV_ROPE` (shared-memory head exchange; applies RoPE to Q/K and writes Q/K/V directly in `[head, token, 64]`, bit-identical to the plain GEMM plus `DIAR_OP_QKV_ROPE_SPLIT`), and the `SWAP_GRID` layout switch. Metal dispatches are unchanged.
 
+### Pure decision models on Arc B390 (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+[Perplexity Decider v1.3 / Flash v1.3 and Nemotron-3.5-Decision-8B on Intel Arc B390](../recipes/pplx-decider/pplx-decider-arc-b390.md),
+verified 2027-01-01 on the same Core Ultra X7 358H / Arc B390 (ANV Vulkan, 23.16 GiB heap). Both Vulkan
+decision engines now honour `qwen4_mm` `SWAP_GRID` on Xe (`LUNATIC_DECIDER_SWAP=0` opts out; answers
+bit-identical): `pplx-decider-flash-v1.3` GGUF (`vblanco` Q8_0 5.16 GB + `mmproj` BF16; the Perplexity
+HF repos are private) 3-question warm `336–365 → 226–229 ms` (~1.5×), 628-token 1-question `529–576 →
+397–400 ms`, `isolated` mode `144 ms`, 1.59 MP vision `5.15 s` (640×488 `0.83 s`), 6,226 input tokens
+across 3 separate sequences `7.8 s`; plain IQ4_XS (`strangelab` 2.91 GB) `391–393 → 382–384 ms`.
+`Nemotron-3.5-Decision-8B`: GGUF `Q4_K_M` 3-question `959–1,290 → 822–974 ms`, 628-token `1,827–2,352 →
+1,606–1,646 ms`; HF `nvidia/...-NVFP4` dir (`--quant native`) `920 ms` / `1,748 ms`, answers match the
+GGUF within quantization noise, real 8B GPU-vs-CPU parity `cos 1.000000 mad 0.029469` (`LUNATIC_DECIDER_INT8=0`).
+Both engines' dense `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` projections then move onto int8 XMX `gemm_kq_xmx`
+(t64, token-tile-major grid, per-32-block Q8 activations; `LUNATIC_DECIDER_INT8=0` opts out), verified
+with paired A–B–A–B `/v1/systemone` medians: pplx flash `Q8_0` 3-question `220 → 188 ms` / 628-tok
+`352 → 313 ms`, `IQ4_XS` `376 → 192 ms` / `553 → 311 ms` (tiny 1-question `151 → 73 ms`), Nemotron
+Decision 8B `Q4_K_M` 3-question `877 → 681 ms` / 506-tok `1,253 → 1,019 ms`; W8A8 shifts probabilities
+≤2 points (same top answers; real 8B parity `cos 0.999999 mad 0.074`, Q=1 vs Q=3 invariance kept).
+The Vulkan `mistral3` engine's whole-forward single submission also exceeded the Xe ~5 s job watchdog
+on long contexts (1,628-token state: HTTP 500 `logical device was lost` at 5.4 s); it now records a
+`record_chain` of 32-dispatch chunks and serves 1,628 / 2,228-token states in 6.5 / 11.4 s with warm
+short requests unchanged (`~440 ms`). Proxy mode on Arc was verified with both decision families in an
+`exclusive_pool` (cold loads 1.0–2.9 s, stops 0.1 s, warm `/v1/systemone` 190–205 ms pplx / 660–850 ms
+Nemotron, pplx JSON-array batches, pplx vision via JSON base64, live-response drain on switch; Nemotron
+rejects array batches upstream with 400 — pplx-decider-only feature). Design and measurements:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
+All `pplx_decider`,
+`pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
+are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on
+this 97 %-full disk).
+
+### Pure decision models on AMD Strix Point (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+[Perplexity Decider v1.3 / Flash v1.3 and Nemotron-3.5-Decision-8B on AMD Strix Point](../recipes/pplx-decider/pplx-decider-rdna35.md),
+verified 2026-12-31 on AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1, Mesa 26.3.1, Vulkan 1.4.363,
+60.43 GiB UMA, 36.29 GiB GPU heap, `--features vulkan`). Both engines use `qwen4_mm` `SWAP_GRID` for
+their F16 fallbacks (`LUNATIC_DECIDER_SWAP=0` opts out) and int8 cooperative-matrix dense GEMMs with
+per-32-block Q8 activations (`LUNATIC_DECIDER_INT8=0` opts out): Intel Xe `gemm_kq_xmx` and AMD RDNA
+3/3.5 `gemm_kq_wmma` (row-major — its non-swap path keeps the GRP=2 L2 swizzle). On RDNA the engines
+also repack all int8-canonical dense weights at load into tile-packed per-128-block int8 codes + f32
+scales for `gemm_decider_i8_128.comp` (64×128 tile, `BK=64`, 256 threads, single-buffered 21 KB LDS
+with register prefetch → 2 WGs/CU and ~14.5 TF/s out of the 20.8 TF/s pure-WMMA roof; coalesced
+`ND_OP_QUANT_Q8_128` activations; automatic when heap headroom >= 1 GiB, `LUNATIC_DECIDER_B256=0`
+opts out; adds ~0.8–2.6 s load). Both engines also split their per-request dispatch list into token-scaled
+`record_chain` submissions (`batch = clamp(32*1024/n_tok, 16, 128)`) so an AMD Strix forward no longer
+exceeds amdgpu's 2 s compute ring timeout — before this, >256 tokens per request returned a stale/zero
+answer and wedged the next request with `ring comp_1.0.1 timeout` (Intel's 5 s job timeout had hidden
+it). `pplx_decider`/`pipe_nd_op`/`pipe_nd_attn` also use RDNA's native Wave64 subgroup instead of
+forcing Wave32 (the kernels' 32-lane `warp_sum` stays valid). `pplx-decider-flash-v1.3` (public GGUF
+conversions): Q8_0 3-question warm **250 ms** (`342 ms` with `LUNATIC_DECIDER_B256=0`, `431 ms` with
+`LUNATIC_DECIDER_INT8=0`), 1,151-token state **904 ms** (`1,273 ms` / `1,578 ms`), 3,307-token state
+**2,909 ms** (was `4,304 ms` at 3,013 tok), 1.59 MP vision `1.68 s` warm / `3.22 s` cold, `isolated` `221 ms`;
+IQ4_XS 3-question **248 ms** (`366 ms` / `385 ms`; pre-`SWAP_GRID` baseline `716 ms`), 1,151-token state
+**913 ms** (`1,309 ms` / `1,517 ms`). `Nemotron-3.5-Decision-8B` Q4_K_M (`b256` on all dense layers):
+4-question 587-token request **787 ms** (`1,163 ms` with `B256=0`, `1,981 ms` with
+`INT8=0`; Intel Xe non-int8 `877 ms`), 1,231-token **2,104 ms** (`5,139 ms` for 1,146 tok with `INT8=0`),
+2,896-token `10.9 s` (pre-packed-64×128); HF NVFP4 directory (`--quant native`,
+imports once to `.lunatic-nemotron-decision-v1-native.{gguf,qsc}`) 599-token 4-question `1,889 ms`.
+Real 8B GPU-vs-CPU parity `cos 0.999980 mad 0.095572` with `b256` (`cos 1.000000 mad 0.029489` with
+`LUNATIC_DECIDER_INT8=0`), same argmax; probabilities track the Intel non-int8 reference within ~1
+point (`duplicate 0.998804`, `outage 0.999115`, `owner billing 0.998641`, `urgency high ~0.973`),
+Q=1 vs Q=3 exact invariance kept. Kernel A/B (`decider_dense_gemm_bench`): F16 `qwen4_mm` swap vs
+int8 `gemm_kq_wmma`, n=288/700: pplx `q 8192×2560` `2.12 → 1.58 ms` (1.34×), `qkv_gate` `3.12 → 2.37 ms`
+(1.32×), `ff_gate/up` `2.37 → 1.85 ms` (1.28×), `ff_down` `2.79 → 2.87 ms`, Nemotron `q 4096×4096`
+`1.94 → 1.74 ms` (1.11×), `ff_gate/up` 14336×4096 `5.57 → 4.28 ms` (1.30×), `ff_down` 4096×14336
+`7.77 → 4.61 ms` (1.69×) / n=700 `17.75 → 9.69 ms` (1.83×); F16 `qwen4_mm` row-major is 2–4× slower
+than `SWAP_GRID` on RDNA.
+
 ### Nemotron on Arc B390
 
 [Nano and Decision protocol, checkpoints and raw measurements](../recipes/nemotron-3.5/nemotron-3.5-arc-b390.md). At 32K capacity, Nemotron-3-Nano-4B Q4_K_M Responses decode improved from 32.80 to 35.36 tok/s for sampled coding and 31.53 to 34.81 for sampled prose. Each short case matched text, token counts and prefix reuse across four processes. The greedy control was noisy; no greedy or long-context speed claim. Decision-8B Q4_K_M used the unchanged bidirectional scoring path: warm `/v1/decisions` averaged 444 ms for one question and 1,543 ms for four. All per-question probabilities matched after reversal.
@@ -2170,7 +2239,7 @@ Xe DFlash-2 matched all 1,473 Xe plain output IDs. Against llama.cpp, the first 
 | Months of the year (23) | 6.1 | **36.3** | 6.0× |
 
 - **Five-prompt wall 49.99 s → 18.51 s (2.70×)**; 69 rounds × **4.80 tokens/round**, propose `29.6 ms` + verify `165.4 ms` + tap commit `~7 ms` ≈ 202 ms per round (the M=8 verify reads the 15.7 GiB trunk once at ~95 GB/s = the DRAM ceiling; the drafter propose reads the 1.8 GiB drafter + LM-head shortlist at ~79 GB/s). `LUNATIC_GLIMMER_TREE=16`: 23.57 s (5.53 tok/round, propose 29.4 + verify 235.2 ms); `LUNATIC_GLIMMER_TREE=0` linear: 24.55 s (counting 52.7 tok/s, prose 8.5).
-- **Xe tuning:** the drafter's 16-token propose runs canonical Q4_K through dp4a `gemm_kq` (`Q4_OP_F16_TO_Q8`, `nr = 2`) rather than `qwen4_mm` fmt 24 (`Q4_MM_Q4K_UNIFORM`, kept for Metal): propose `44–53 → 29 ms` (~38 → ~79 GB/s). `LUNATIC_GLIMMER_NR` defaults to `1` on Xe for the 8-token verify (`167` vs `188 ms` at 2; ~95 GB/s) and stays `2` for the 16-token verify. The LM-head shortlist default is now heap-aware (`LUNATIC_DFLASH2_VOCAB` overrides): 98,304 rows when the heap has ≥ 2 GiB spare beyond the extra ~0.14 GiB — A–B–A–B on Arc B390: **73 → 69 rounds**, 4.53 → 4.80 tokens/round, **+4–5 % decode** — else 65,536. Rejected on Arc: `gemm_kq_xmx` verify (442/395 ms at M=8/16 vs 166/211 dp4a), `LUNATIC_DFLASH2_BS=8` (propose 24 ms, yield −4 %), tree-16 default (verify 235 vs 165 ms). Draft output texts are identical across these tunings.
+- **Xe tuning:** the drafter's 16-token propose runs canonical Q4_K through the coalesced dp4a `gemv_kq` (`Q4_OP_F16_TO_Q8`, `nr = 2`) rather than `qwen4_mm`, and the 98,304-row `Q4_K` shortlist LM head now uses the same path on Xe (`coop_mat_i8_xmx`; propose GPU `32.7 → 31.0 ms`, acceptance unchanged). Rejected there: BF16 conv_proj GEMV (+1.4 ms), `NR = 4` (+3.5 ms), commit KQ (commit 8.1 → 2.1 ms but acceptance −5 %), `gemm_kq` at M = 16 (69.6 ms) fmt 24 (`Q4_MM_Q4K_UNIFORM`, kept for Metal): propose `44–53 → 29 ms` (~38 → ~79 GB/s). `LUNATIC_GLIMMER_NR` defaults to `1` on Xe for the 8-token verify (`167` vs `188 ms` at 2; ~95 GB/s) and stays `2` for the 16-token verify. The LM-head shortlist default is now heap-aware (`LUNATIC_DFLASH2_VOCAB` overrides): 98,304 rows when the heap has ≥ 2 GiB spare beyond the extra ~0.14 GiB — A–B–A–B on Arc B390: **73 → 69 rounds**, 4.53 → 4.80 tokens/round, **+4–5 % decode** — else 65,536. Rejected on Arc: `gemm_kq_xmx` verify (442/395 ms at M=8/16 vs 166/211 dp4a), `LUNATIC_DFLASH2_BS=8` (propose 24 ms, yield −4 %), tree-16 default (verify 235 vs 165 ms). Draft output texts are identical across these tunings.
 - **Greedy parity vs `--no-draft`:** 4/5 prompts byte-identical; the code prompt flips one near-tie in its last sentence after 470 matching characters (EOS 9 tokens later) — identical for tree 8, tree 16 and linear, i.e. the `M = 8/16` Xe `gemm_kq` reduction order vs the `M = 1` loop (the CUDA `sm_86` caveat). The counting prompt matched all 120 tokens.
 - **Sampled `temperature: 0.6`:** **23.8 tok/s** vs 6.7 plain (code prompt, 64 tokens); fixed seed deterministic (same reply twice, another seed differs).
 - **Prefill with the drafter:** fresh-prompt TTFT 0.55–1.1 s vs 0.5–0.7 s plain (drafter reset 4–9 ms, shortlist observe 4 ms warm / 29–38 ms cold, tap commit 23–53 ms per 256-token chunk; iGPU clock noise ±10–15 %). Two-turn chat reuses the prefix with the drafter (`cached_tokens` 73/92, `prefix-hit`); an identical repeated prompt re-prefills (`anchor-gap`, `cached_tokens` 0/60 vs 59/60 `--no-draft`). `LUNATIC_GLIMMER_DFLASH_TIMING=1` logs the prefill/commit and per-round timings.
@@ -2683,6 +2752,28 @@ links, Metal head discovery, memory budgets, accuracy and observed greedy output
 
 Proxy round trip Qwen4 → Qwen3.8-27B → Qwen4: evicting Qwen4 (including the dump) took 0.38 s, the switch back loaded weights in 5.9 s plus a 115 ms restore, and the next turn reused the full prefix where a cold switch-back re-prefilled 7.7K tokens in 14.4 s. Restoring is as fast as the in-process warm turn (1.39 s vs 1.35 s at 8K, 1.33 s vs 1.32 s at 32K). Restoring from a snapshot twice into fresh state, or running the same cold prefill twice, differs by up to 0.25 max logit on this Vulkan backend (the kernels are not run-to-run deterministic), so the parity oracle is the byte-exact bank / pool / anchor comparison in `kv_snapshot_round_trip_is_byte_exact` (`LUNATIC_TEST_MODEL=<qwen4 gguf> cargo test --release --locked -p model --lib kv_snapshot -- --ignored --nocapture --test-threads=1`), not greedy text.
 
+### KV Cache Snapshot on Intel Arc B390 (Vulkan Xe3)
+
+Same `--kv-snapshot` / proxy `kv_cache_dir` + `kv_cache: true` path, verified on the Intel Arc B390
+iGPU (23.16 GiB heap, `/dev/shm`). Method: `python3 scripts/bench_kv_snapshot.py --port N --tokens N
+--max-tokens 16 --restart --snapshot /dev/shm/<file>.kv` against a standalone `serve --kv-snapshot`
+server (the initial server must already carry the flag so `SIGTERM` dumps it), and the same script
+with `--model qwen9b --switch-model hy-mt3` against a proxy whose two models sit in separate groups
+of one `exclusive_pool`.
+
+| Engine / checkpoint | Conversation | Cold turn 1 | Dump at `SIGTERM` | Restore at start | Next turn after restart / switch-back |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Qwen35Gpu` (banked), `Qwen3.5-9B-MTP-NVFP4`, `--ctx 16384` | 7,781 tok → 7,850 live, 4 anchors | 13.44 s | `251.7 MiB` (263,964,872 B), exit `0.22–0.31 s` | `111.8 ms` (restart→ready `2.21 s`) | `cached_tokens=7834`, `first_ms=12 ms`, 0.47 s, text MATCH |
+| Proxy `exclusive_pool` `qwen9b ↔ hy-mt3` | 7,834-tok turn 2 | 13.28–13.55 s | group stop `0.22 s` (`qwen9b.kv` 251.7 MiB) | reload `1.97 s` incl. restore (`hy-mt3` load `0.97 s`) | `cached_tokens=7834`, 2.61 s incl. reload, parity MATCH |
+| `Dory2Gpu` (`D2KS`), `Dory2.0-4B-BF16`, `--ctx 8192` | 2,858 tok, `loops=2`, 3 anchors | — | `220.1 MiB`, exit `0.26 s` | `127.1 ms` (restart→ready `6.82 s`) | `cached_tokens=2841/2843`, `first_ms=163 ms`, parity MATCH |
+
+Round-trip tests on Xe: `dory2_and_flint_kv_snapshot_round_trip`, `glimmer_gpu_kv_snapshot_round_trip`,
+`nemotron_h_kv_snapshot_round_trip`, `qwen4_q4km::kv_snapshot_round_trip_restores_prefix_and_logits`,
+`moe_nvfp4_vk::qwen35moe_kv_snapshot_round_trip_banked_and_batched` (now tolerates the Xe GDN
+chunk-boundary drift like macOS: snapshot == in-memory prefix reuse exactly; cold 45-token prefill vs
+39+6 differs at step 3 on the random-weight toy) and `hunyuan_vulkan_kv_snapshot_round_trip`
+(`HY_MT3_GGUF`, 22 tokens `1.4 MiB`, `4.8 ms` / `0.8 ms`).
+
 ### KV Cache Snapshot Across Restarts on NVIDIA DGX Spark (`--kv-snapshot`, Qwen4-35B-A3B GGUF and HF `NVFP4` on `GB10` CUDA)
 
 The CUDA Qwen4 engines persist a conversation the same way the Metal/Vulkan engine does: `serve --kv-snapshot <file>` (proxy: `kv_cache_dir` + `kv_cache: true`) dumps the live conversation at `SIGTERM` and reloads it at startup, so a restarted server or a model switched back in an `exclusive_pool` skips the cold re-prefill. GGUF `qwen4`/`qwen4exp` dumps the linear live cache (`[0..len)` trunk + MTP KV rows, index pool and tails, live GDN/conv/PLE-conv state) plus up to 3 anchors; HF `NVFP4`/`FP8` dumps slot 0's K/V/scale rows, index pool and the two prompt-cache checkpoints (chunk-aligned boundary and prompt end). Files are a CUDA-only `QKC1` container validated against the model file, `--ctx`, KV quantization, layer count, KV geometry and drafter presence; a mismatched, truncated or missing file is a cold start. Restored anchors carry no DFlash-2 KV copy, so the engine resets the drafter for that restore (lossless). Method: `python3 scripts/bench_kv_snapshot.py --port 8081 --tokens 8000 --restart --snapshot /dev/shm/q4.kv` against a standalone server (`--ctx 16384`, DFlash-2 drafter auto-discovered, snapshot on `/dev/shm`, temperature 0), turn 2 re-sent first after the restart; parity = the greedy text of turn 2 after the restart against the un-interrupted run.
@@ -2907,6 +2998,19 @@ one CUDA graph per rank, TP=2 rank 1 skips head/draft ops).
   neutrino_kernels` (scalar references + TP=2 exchange round-trip), and with `NEUTRINO_MODEL_DIR`:
   `--test neutrino_cuda -- --ignored --nocapture` (TP=1 greedy, TP=2 parity, decode benchmark).
   `0` `ptxas` spills on `sm_86`/`sm_120a`/`sm_121a`.
+
+### Dedicated Decision Encoders on NVIDIA DGX Spark (`GB10`, `sm_121a` CUDA: `pplx-decider-v4` & `Nemotron-3.5-Decision-8B-NVFP4`)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5x, CUDA 13.0, `0` `ptxas` stack spills in `pplx_decider.cu`, `nemotron_decision.cu`, and `qsc_gemm_imma.cu`), loopback HTTP `/v1/systemone` & `/v1/decisions` medians. Both engines use Blackwell `QMMA.SF.16832` (`MXFP8` on `Q8_0` and pre-unpacked `NVFP4` weights), fused warp-level MXFP8 producers (`pplx_res_add_rmsnorm_mxfp8` with BF16 intra-forward `d_h`, `pplx_swiglu_bf16_mxfp8`, `pplx_gdn_norm_gate_bf16`), fused `[2*n_ff, e]` `w_gate_up`, BF16 intermediates, GPU `pplx_embed_lookup`, and final-layer readout pruning (`prune_last`). Full recipes: [`recipes/pplx-decider/pplx-decider-dgx-spark.md`](../recipes/pplx-decider/pplx-decider-dgx-spark.md) and [`recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md`](../recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md#nemotron-35-decision-8b-nvfp4-mistral3-bidirectional-encoder-on-dgx-spark-gb10).
+
+| Model / Quant | `1Q` short | `3Q` ticket | `Q=8` medium | `Q=4` long | Shared-state / alt mode | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`pplx-decider-flash-v1.3` (`q8_0`, MXFP8)** | **`27.2 ms`** (81t) | **`37.8 ms`** (360t) | **`375.4 ms`** (`12,211 tok/s`, 4.6Kt) | **`2,179 ms`** (`11,068 tok/s`, 24.1Kt) | `isolated`: **`74.5 / 558.5 ms`** | `1.7–3.4×` over IMMA32 baseline; 1280×720 JPEG `567 / 178 ms` cold/warm; `/v1/decisions` `33.8 ms` |
+| **`pplx-decider-flash-v1.3` (`q4_1`, IMMA32)** | **`27.3 ms`** | `61.5 ms` | `734.1 ms` (`6,244 tok/s`) | `4,400 ms` (`5,481 tok/s`) | — | Native `Q4_1` `IMMA32` (`128x128`/`64x128`/`m{8,16,32}_tc`), `2.2–2.75×` over `64x32` fallback |
+| **`pplx-decider-flash-v1.3` (`bf16`, HMMA)** | `76.0 ms` | `94.0 ms` | `831.6 ms` (`5,512 tok/s`) | `5,280 ms` (`4,568 tok/s`) | — | Lossless reference weights (`q8_0` MXFP8 ticket probs within `0.0006`) |
+| **`Nemotron-3.5-Decision-8B-NVFP4` (MXFP8)** | **`48.6 ms`** (141t) | **`81.9 ms`** (560t) | **`675.7 ms`** (`7,791 tok/s`, 5.3Kt) | **`1,877 ms`** (`6,947 tok/s`, 13.0Kt) | `state_sees_no_questions`: **`57.1 / 177.7 / 522.4 ms`** | **`2.6–7.2×`** over IMMA32 Split-K (`124.8 / 360.1 / 3,302 / 13,429 ms`), **`BAT = 0.00000000`** |
+
+- **Proxy mode (`lunatic-local proxy`):** both HF directories run co-resident unpooled on GB10 (~25 GiB combined: `pplx-flash` `40.7 ms`, `nemotron-decision` `85.6 ms`, `pplx-flash` 2-request JSON-array `/v1/systemone` `62.4 ms`, 4 concurrent requests `176.6 ms`) or in an `exclusive_pool` (`0.46 s` drain + `3.9–5.5 s` switch); chat endpoints reject pre-load in `0.3 ms`.
 
 ### Upstream `llama.cpp` baseline
 

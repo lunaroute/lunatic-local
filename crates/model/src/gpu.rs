@@ -60,6 +60,10 @@ pub struct GpuDecode {
     pub(crate) gdn_f16: bool,
     reset_idx: Vec<(usize, usize)>, // (keep index, BYTES) of per-sequence state
     matvec_pipes: Vec<usize>,
+    /// pipe index of `matvecs[i]`
+    matvec_pipe_of: Vec<usize>,
+    /// non-elementwise pipe index -> reserved op class id (avoids collisions with elementwise op ids)
+    pipe_op_override: std::collections::HashMap<usize, u32>,
     pub(crate) matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
     pub(crate) scale: f32,
     pub(crate) vocab: u32,
@@ -68,12 +72,37 @@ pub struct GpuDecode {
     pub debug_max_steps: Option<usize>,
     /// debug: time only the matvec dispatches (garbage output, valid timing)
     pub debug_only_matvecs: bool,
+    /// debug: omit every non-matvec dispatch whose first push word (elementwise
+    /// op id; `u32::MAX` for the dynamic rope/KV/attend pushes) is listed here.
+    /// Ablation timing only: the remaining graph runs on stale activations.
+    pub debug_skip_ops: Vec<u32>,
+    /// debug: put the buffer barrier before every dispatch, including between
+    /// consecutive matvecs. Timing only: prices the drain bubble at a barrier.
+    pub debug_force_barriers: bool,
     lane_plan: Vec<std::sync::Arc<cpu_lane::Wave>>,
     /// (out keep-idx, wave parity) -> staging keep-idx (CPU-written rows)
     staging_of: std::collections::HashMap<(usize, usize), usize>,
     pub(crate) role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
     /// Host-side embedding rows drawn from the resident sidecar image, avoiding GGUF page faults.
     pub(crate) emb_reader: sidecar::RowReader,
+}
+
+/// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
+/// kept disjoint from `kernels::elementwise::*` op IDs.
+pub const OP_DELTA: u32 = 1000;
+pub const OP_ATTEND_FUSED: u32 = 1001;
+pub const OP_ARGMAX_STAGE1: u32 = 1002;
+pub const OP_ARGMAX_STAGE2: u32 = 1003;
+pub const OP_CONSUME: u32 = 1004;
+pub const OP_DYN: u32 = u32::MAX;
+
+/// First push word of an elementwise dispatch: the elementwise op id. A dynamic
+/// (rope / KV append / attend) push has no word in the step list and reads as `OP_DYN`.
+fn push_op(push: &[u8]) -> u32 {
+    match push.get(..4) {
+        Some(w) => u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
+        None => OP_DYN,
+    }
 }
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
@@ -136,7 +165,7 @@ fn lane_consumes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool>(
+fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool, const ONE_ROW: bool>(
     gpu: &Gpu,
     sc: &Sidecar,
     keep: &[Buf],
@@ -151,7 +180,7 @@ fn add_matvec<const HY_MT3: bool, const TWO_ROWS: bool>(
 ) -> Result<()> {
     let plan = kernels::Resident::plan(sc, name)?;
     let (pipe, meta) = kernels::matvec_with_metal_tiles_opts(
-        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3, TWO_ROWS,
+        gpu, sc, &plan, &keep[x], &keep[xq], &keep[xsa], &keep[out], HY_MT3, TWO_ROWS, ONE_ROW,
     )?;
     mv_idx.insert(name.to_string(), push_pipe(pipes, pipe));
     metas.push(meta);
@@ -312,10 +341,20 @@ impl GpuDecode {
         let mut attn_prep_idx = HashMap::new();
         let mut attend_fused_idx = HashMap::new();
         let allow_2row = cfg!(target_os = "macos") && share == 0.0;
-        let add_matvec = match (cfg.hunyuan, allow_2row) {
-            (true, _) => add_matvec::<true, true>,
-            (false, true) => add_matvec::<false, true>,
-            (false, false) => add_matvec::<false, false>,
+        // One row per simdgroup in the K-quant matvec pays only where it was paired-measured:
+        // an M1, an M2 Ultra and an M5 Ultra, each with a hidden size up to 2560 (Qwen3.5-0.8B
+        // and 4B: M2 Ultra -8.4 and -5.4 percent, M1 -2.1 and -3.6, M5 Ultra -2.9 and -5.2
+        // percent). An M2 Air measured slower with one row, an M4 Max was within noise, and the
+        // 9B (hidden size 4096) was slower on an M5 Ultra. Every other GPU keeps two rows.
+        let one_row = allow_2row
+            && !cfg.hunyuan
+            && cfg.n_embd <= 2560
+            && matches!(gpu.device_name().as_str(), "Apple M1" | "Apple M2 Ultra" | "Apple M5 Ultra");
+        let add_matvec = match (cfg.hunyuan, allow_2row, one_row) {
+            (true, _, _) => add_matvec::<true, true, false>,
+            (false, true, true) => add_matvec::<false, true, true>,
+            (false, true, false) => add_matvec::<false, true, false>,
+            (false, false, _) => add_matvec::<false, false, false>,
         };
         let mut conv_ab_idx = HashMap::new();
         let mut append_idx = HashMap::new();
@@ -1026,6 +1065,16 @@ impl GpuDecode {
             None
         };
 
+        let mut pipe_op_override = std::collections::HashMap::new();
+        pipe_op_override.insert(delta, OP_DELTA);
+        pipe_op_override.insert(p_am1, OP_ARGMAX_STAGE1);
+        pipe_op_override.insert(p_am2, OP_ARGMAX_STAGE2);
+        for &pi in attend_fused_idx.values() {
+            pipe_op_override.insert(pi, OP_ATTEND_FUSED);
+        }
+        for &pi in consume_pi_of.values() {
+            pipe_op_override.insert(pi, OP_CONSUME);
+        }
         let graph = GpuDecode {
             cfg: cfg.clone(),
             v,
@@ -1039,6 +1088,8 @@ impl GpuDecode {
             cmd_m1,
             reset_idx,
             matvec_pipes: mv_idx.values().copied().collect(),
+            matvec_pipe_of: matvecs.iter().map(|m| mv_idx[&m.name]).collect(),
+            pipe_op_override,
             keep,
             kv_idx,
             i_ssm,
@@ -1050,6 +1101,8 @@ impl GpuDecode {
             ctx,
             debug_max_steps: None,
             debug_only_matvecs: false,
+            debug_skip_ops: Vec::new(),
+            debug_force_barriers: false,
             lane,
             lane_plan,
             staging_of: staging_of.clone(),
@@ -1070,7 +1123,11 @@ impl GpuDecode {
         }
 
         if let Some(ref cmd) = self.cmd_m1 {
-            if self.debug_max_steps.is_none() && !self.debug_only_matvecs {
+            if self.debug_max_steps.is_none()
+                && !self.debug_only_matvecs
+                && self.debug_skip_ops.is_empty()
+                && !self.debug_force_barriers
+            {
                 let pos_arr = [pos, 0u32, 0u32, 0u32];
                 gpu.write_buf(&self.keep[self.i_pos_buf], bytemuck::cast_slice(&pos_arr))?;
                 let secs = gpu.submit_recorded(cmd)?;
@@ -1112,6 +1169,9 @@ impl GpuDecode {
         let limit = self.debug_max_steps.unwrap_or(self.steps.len());
         let mut items: Vec<vk::Item> = Vec::with_capacity(limit + 4);
         let mut prev_was_mv = false;
+        let skip = |pi: usize, push: &[u8]| {
+            !self.debug_skip_ops.is_empty() && self.debug_skip_ops.contains(&self.step_op(pi, push))
+        };
         for s in self.steps.iter().take(limit) {
             match s {
                 Step::Fixed(pi, push, groups) => {
@@ -1119,22 +1179,31 @@ impl GpuDecode {
                     if self.debug_only_matvecs && !is_mv {
                         continue;
                     }
+                    if !is_mv && skip(*pi, push) {
+                        continue;
+                    }
                     // Consecutive matvecs in `GpuDecode` always read the same activation plane
                     // and write disjoint role buffers (`ffn_gate`+`ffn_up`, `attn_k`+`attn_v`, `ssm_*`),
                     // so omitting the barrier between them eliminates ~100+ wave-drain bubbles/token!
-                    let bar = !(is_mv && prev_was_mv);
+                    let bar = self.debug_force_barriers || !(is_mv && prev_was_mv);
                     items.push(vk::Item::Dispatch2(&self.pipes[*pi], push, *groups, 1, bar));
                     prev_was_mv = is_mv;
                 }
                 Step::FixedNoBar(pi, push, groups) => {
-                    if self.debug_only_matvecs {
+                    if self.debug_only_matvecs || skip(*pi, push) {
                         continue;
                     }
-                    items.push(vk::Item::Dispatch2(&self.pipes[*pi], push, *groups, 1, false));
+                    items.push(vk::Item::Dispatch2(
+                        &self.pipes[*pi],
+                        push,
+                        *groups,
+                        1,
+                        self.debug_force_barriers,
+                    ));
                     prev_was_mv = false;
                 }
                 Step::Dyn(pi, groups, _, _) => {
-                    if self.debug_only_matvecs {
+                    if self.debug_only_matvecs || self.debug_skip_ops.contains(&OP_DYN) {
                         continue;
                     }
                     items.push(vk::Item::Dispatch(&self.pipes[*pi], &dyn_pushes[di], *groups));
@@ -1189,6 +1258,58 @@ impl GpuDecode {
 
     pub fn steps(&self) -> usize {
         self.steps.len()
+    }
+
+    /// debug: one row per matvec, in graph order: (tensor name, groups, tensor bytes)
+    pub fn matvec_shapes(&self, sc: &Sidecar) -> Vec<(String, u32, u64)> {
+        self.matvecs
+            .iter()
+            .map(|m| {
+                let bytes = kernels::Resident::plan(sc, &m.name).map(|p| p.bytes).unwrap_or(0);
+                (m.name.clone(), m.groups, bytes)
+            })
+            .collect()
+    }
+
+    /// debug: seconds for one dispatch of matvec `i`, the best of `rounds`
+    /// submissions of `iters` back-to-back dispatches. `barrier` puts the buffer
+    /// barrier between them, so they drain one by one as in the decode graph.
+    pub fn bench_matvec(&self, gpu: &Gpu, i: usize, iters: u32, rounds: u32, barrier: bool) -> Result<f64> {
+        let m = self.matvecs.get(i).context("matvec index")?;
+        let pipe = &self.pipes[*self.matvec_pipe_of.get(i).context("matvec pipe")?];
+        let items: Vec<vk::Item> = (0..iters).map(|_| vk::Item::Dispatch2(pipe, &m.push, m.groups, 1, barrier)).collect();
+        let _ = gpu.run_items(&items, 2)?;
+        let mut best = f64::MAX;
+        for _ in 0..rounds {
+            best = best.min(gpu.run_items(&items, 1)?);
+        }
+        Ok(best / iters as f64)
+    }
+
+    fn step_op(&self, pi: usize, push: &[u8]) -> u32 {
+        self.pipe_op_override
+            .get(&pi)
+            .copied()
+            .unwrap_or_else(|| push_op(push))
+    }
+
+    /// debug: one row per dispatch in token order: (is_matvec, pipe index,
+    /// op class id: elementwise op id, `OP_*` for non-elementwise shaders, or
+    /// `OP_DYN`, groups). Feeds the per-op ablation arms of `perf_graph --breakdown`.
+    pub fn step_table(&self) -> Vec<(bool, usize, u32, u32)> {
+        self.steps
+            .iter()
+            .map(|s| match s {
+                Step::Fixed(pi, push, g) | Step::FixedNoBar(pi, push, g) => (
+                    self.is_matvec_pipe(*pi),
+                    *pi,
+                    self.step_op(*pi, push),
+                    *g,
+                ),
+                Step::Dyn(pi, g, _, _) => (false, *pi, OP_DYN, *g),
+                Step::CpuWave(_) | Step::CopySsm(..) | Step::CopyConv(..) => (false, usize::MAX, OP_DYN, 0),
+            })
+            .collect()
     }
 
     /// The residual stream buffer, for parity debugging.
@@ -3493,5 +3614,29 @@ impl GpuDecode {
             rope_pos += 1;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod op_class_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_op_classes_are_unique_and_disjoint_from_elementwise() {
+        let reserved = [
+            OP_DELTA,
+            OP_ATTEND_FUSED,
+            OP_ARGMAX_STAGE1,
+            OP_ARGMAX_STAGE2,
+            OP_CONSUME,
+            OP_DYN,
+        ];
+        let mut uniq = std::collections::HashSet::new();
+        for op in reserved {
+            assert!(uniq.insert(op), "duplicate reserved op id {op}");
+            assert!(op > elementwise::PF_PACK_TAP_F16, "reserved op {op} collides with elementwise range");
+        }
+        assert_eq!(push_op(&[]), OP_DYN);
+        assert_eq!(push_op(&elementwise::ADD_RMS_NORM_QUANT.to_le_bytes()), elementwise::ADD_RMS_NORM_QUANT);
     }
 }

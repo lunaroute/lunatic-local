@@ -1,6 +1,7 @@
 #version 450
-// Portable Vulkan Bidirectional Segment FlashAttention-2 for Nemotron 3.5 Decision 8B.
-// Grid: (max_q_tiles, n_head, n_segs), WG=256 (8 logical 32-lane warps, BR=16, BC=32).
+// Portable Vulkan Bidirectional Segment FlashAttention-2 for Nemotron 3.5 Decision 8B (HD=128)
+// and Perplexity `pplx-decider-v4` (HD=256).
+// Grid: (max_q_tiles, n_head, n_segs), WG=256 (8 logical 32-lane warps, BR=16, BC=16).
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
@@ -22,10 +23,10 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint BR = 16u;
-const uint BC = 32u;
+const uint BC = 16u;
 
-shared uint sh_K[BC][64];
-shared uint sh_V[BC][64];
+shared uint sh_K[BC][128];
+shared uint sh_V[BC][128];
 
 float warp_sum(float v) {
     v += subgroupShuffleXor(v, 16u);
@@ -33,15 +34,6 @@ float warp_sum(float v) {
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
-    return v;
-}
-
-float warp_max(float v) {
-    v = max(v, subgroupShuffleXor(v, 16u));
-    v = max(v, subgroupShuffleXor(v, 8u));
-    v = max(v, subgroupShuffleXor(v, 4u));
-    v = max(v, subgroupShuffleXor(v, 2u));
-    v = max(v, subgroupShuffleXor(v, 1u));
     return v;
 }
 
@@ -62,17 +54,18 @@ void main() {
     if (q_start >= seg_q_end) { return; }
 
     uint hd2 = HD >> 1u;
+    uint n_p = (hd2 + 31u) >> 5u;
     uint kvh = h / (pc.n_head / pc.n_kv);
 
-    // Each 32-lane warp owns 2 query tokens (t0, t1); lane owns 2 packed half2 pairs = 4 dims/iter (for HD<=128, up to 2 pairs/lane).
+    // Each 32-lane warp owns 2 query tokens (t0, t1); lane owns up to 4 packed half2 pairs (HD<=256).
     uint t0 = q_start + warp * 2u;
     uint t1 = t0 + 1u;
     bool v0 = (t0 < seg_q_end);
     bool v1 = (t1 < seg_q_end);
 
-    vec2 q0[2] = vec2[2](vec2(0.0), vec2(0.0));
-    vec2 q1[2] = vec2[2](vec2(0.0), vec2(0.0));
-    for (uint p = 0u; p < 2u; ++p) {
+    vec2 q0[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+    vec2 q1[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+    for (uint p = 0u; p < n_p; ++p) {
         uint col2 = p * 32u + lane;
         if (col2 < hd2) {
             if (v0) { q0[p] = unpackHalf2x16(b0u.u[(t0 * pc.n_head + h) * hd2 + col2]) * pc.scale; }
@@ -82,8 +75,8 @@ void main() {
 
     float m0 = -3.4e38, l0 = 0.0;
     float m1 = -3.4e38, l1 = 0.0;
-    vec2 o0[2] = vec2[2](vec2(0.0), vec2(0.0));
-    vec2 o1[2] = vec2[2](vec2(0.0), vec2(0.0));
+    vec2 o0[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+    vec2 o1[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
 
     for (uint span = 0u; span < 2u; ++span) {
         uint ks_beg = b4u.u[seg_off + 2u + span * 2u];
@@ -104,7 +97,7 @@ void main() {
 
             for (uint c = 0u; c < k_len; ++c) {
                 float d0 = 0.0, d1 = 0.0;
-                for (uint p = 0u; p < 2u; ++p) {
+                for (uint p = 0u; p < n_p; ++p) {
                     uint col2 = p * 32u + lane;
                     if (col2 < hd2) {
                         vec2 kv = unpackHalf2x16(sh_K[c][col2]);
@@ -121,7 +114,7 @@ void main() {
                     float w = exp(d0 - m_new);
                     l0 = l0 * a + w;
                     m0 = m_new;
-                    for (uint p = 0u; p < 2u; ++p) {
+                    for (uint p = 0u; p < n_p; ++p) {
                         uint col2 = p * 32u + lane;
                         if (col2 < hd2) {
                             o0[p] = o0[p] * a + unpackHalf2x16(sh_V[c][col2]) * w;
@@ -134,7 +127,7 @@ void main() {
                     float w = exp(d1 - m_new);
                     l1 = l1 * a + w;
                     m1 = m_new;
-                    for (uint p = 0u; p < 2u; ++p) {
+                    for (uint p = 0u; p < n_p; ++p) {
                         uint col2 = p * 32u + lane;
                         if (col2 < hd2) {
                             o1[p] = o1[p] * a + unpackHalf2x16(sh_V[c][col2]) * w;
@@ -148,7 +141,7 @@ void main() {
 
     float inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
     float inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
-    for (uint p = 0u; p < 2u; ++p) {
+    for (uint p = 0u; p < n_p; ++p) {
         uint col2 = p * 32u + lane;
         if (col2 < hd2) {
             if (v0) { b3u.u[(t0 * pc.n_head + h) * hd2 + col2] = packHalf2x16(o0[p] * inv0); }

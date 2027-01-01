@@ -66,7 +66,7 @@ pub(super) struct DiarHost {
 
 enum Facts {
     Text(TextFacts),
-    Decision { trained_ctx: u32 },
+    Decision { trained_ctx: u32, supports_vision: bool, supports_locate: bool },
     Asr(lunatic_asr::ModelInfo),
     Tts(lunatic_tts::ModelInfo),
     SpeakerEmbedding(SpeakerModelInfo),
@@ -638,6 +638,38 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
                 trained_ctx,
             }));
         }
+        if model::nemotron_decision_hf::is_nemotron_decision_hf_dir(path) {
+            let sum = model::nemotron_decision_hf::summarize_nemotron_decision_hf(path)
+                .with_context(|| format!("{field}: inspect Nemotron-3.5-Decision HF dir {}", path.display()))?;
+            return Ok(Facts::Decision {
+                trained_ctx: sum.ctx_len,
+                supports_vision: false,
+                supports_locate: false,
+            });
+        }
+        if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(path) {
+            let cfg_val = std::fs::read_to_string(path.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let trained_ctx = cfg_val
+                .as_ref()
+                .and_then(|v| {
+                    v.pointer("/text_config/max_position_embeddings")
+                        .or_else(|| v.get("max_position_embeddings"))
+                        .and_then(|x| x.as_u64())
+                })
+                .unwrap_or(262_144) as u32;
+            let no_mm = model.args.iter().any(|a| a == "--no-mmproj");
+            let has_mm = !no_mm
+                && (model.args.iter().any(|a| a == "--mmproj")
+                    || cfg_val.as_ref().and_then(|v| v.get("vision_config")).is_some());
+            let no_loc = model.args.iter().any(|a| a == "--no-locate");
+            let has_loc = cfg!(feature = "vulkan")
+                && !no_loc
+                && (model.args.iter().any(|a| a == "--locate")
+                    || model::pplx_locate::discover_locate_dir(path).is_some());
+            return Ok(Facts::Decision { trained_ctx, supports_vision: has_mm, supports_locate: has_loc });
+        }
         if let Some((kind, trained_ctx)) = inspect_hf_dir(path, &field)? {
             let (dialect, is_qwen4, supports_tools) = match kind {
                 HfKind::Qwen4 => (serve::ModelDialect::Qwen, true, true),
@@ -656,7 +688,7 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         ensure!(model.ctx.is_none(), "models.{id}.ctx: ASR models do not accept a context length");
         return Ok(Facts::Asr(info));
     }
-    let (meta, _tensors, _data_start) = gguf::Gguf::open_header_only(path)
+    let (meta, tensors, _data_start) = gguf::Gguf::open_header_only(path)
         .with_context(|| format!("{field}: invalid GGUF header"))?;
     let arch = meta
         .get_str("general.architecture")
@@ -664,7 +696,44 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         .to_string();
     match arch.as_str() {
         "mistral3" if meta.get_str("mistral3.decision.type") == Some("nvidia-nemotron-decision") => {
-            Ok(Facts::Decision { trained_ctx: meta.get_u32("mistral3.context_length").unwrap_or(131_072) })
+            Ok(Facts::Decision {
+                trained_ctx: meta.get_u32("mistral3.context_length").unwrap_or(131_072),
+                supports_vision: false,
+                supports_locate: false,
+            })
+        }
+        "qwen35"
+            if meta.get_str("qwen35.decision.type") == Some("pplx-decider-v4")
+                || (meta.get_bool("qwen35.attention.causal") == Some(false)
+                    && (tensors.iter().any(|t| t.name == "readout.weight")
+                        || meta
+                            .get_str("qwen35.decision.type")
+                            .is_some_and(|s| s.starts_with("pplx-decider")))) =>
+        {
+            let no_mm = model.args.iter().any(|a| a == "--no-mmproj");
+            let has_mm = !no_mm
+                && (model.args.iter().any(|a| a == "--mmproj")
+                    || path
+                        .parent()
+                        .and_then(|d| std::fs::read_dir(d).ok())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|e| {
+                            let n = e.file_name();
+                            let s = n.to_string_lossy();
+                            s.starts_with("mmproj") && s.ends_with(".gguf")
+                        }));
+            let no_loc = model.args.iter().any(|a| a == "--no-locate");
+            let has_loc = cfg!(feature = "vulkan")
+                && !no_loc
+                && (model.args.iter().any(|a| a == "--locate")
+                    || model::pplx_locate::discover_locate_dir(path).is_some());
+            Ok(Facts::Decision {
+                trained_ctx: meta.get_u32("qwen35.context_length").unwrap_or(262_144),
+                supports_vision: has_mm,
+                supports_locate: has_loc,
+            })
         }
         "qwen4exp" | "qwen4" => {
             let trained_ctx = meta
@@ -852,6 +921,13 @@ fn build_argv(id: &str, model: &Model, ctx: Option<u32>) -> Result<Vec<String>> 
                 "{field}.args: {flag} path '{}' does not exist",
                 resolved.display()
             );
+            if flag == "--locate" {
+                ensure!(
+                    model::pplx_locate::is_locate_adapter_dir(&resolved),
+                    "{field}.args: --locate path '{}' is not a valid pplx-decider-locate-span-v1 directory",
+                    resolved.display()
+                );
+            }
         }
         args[i + 1] = resolved.to_string_lossy().into_owned();
     }
@@ -879,6 +955,7 @@ fn build_cold(
                 dialect: text.dialect,
                 is_qwen4: text.is_qwen4,
                 supports_vision: false,
+                supports_locate: false,
                 supports_tools: text.supports_tools,
                 supports_presence_penalty: cfg!(feature = "vulkan") && !cfg!(feature = "cuda"),
                 decision_only: false,
@@ -887,7 +964,7 @@ fn build_cold(
             entry["status"] = json!({ "value": "unloaded" });
             entry
         }
-        Facts::Decision { trained_ctx } => {
+        Facts::Decision { trained_ctx, supports_vision, supports_locate } => {
             let (ctx, slots) = text_ctx(model);
             let mut entry = serve::http::format_model_entry(serve::http::ModelMetadata {
                 model_name: id,
@@ -897,7 +974,8 @@ fn build_cold(
                 num_slots: slots,
                 dialect: serve::ModelDialect::NemotronDecision,
                 is_qwen4: false,
-                supports_vision: false,
+                supports_vision: *supports_vision,
+                supports_locate: *supports_locate,
                 supports_tools: false,
                 supports_presence_penalty: false,
                 decision_only: true,
@@ -1768,5 +1846,101 @@ groups:
                 .to_string();
             assert!(err.contains("--peer") && err.contains(expect), "{name}: unexpected error {err}");
         }
+    }
+
+    #[test]
+    fn pplx_decider_v4_gguf_and_hf_dir_resolve_as_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_p = dir.path().join("pplx-v4.gguf");
+        fixtures::write_gguf(
+            &gguf_p,
+            &[
+                ("general.architecture", fixtures::GgufVal::Str("qwen35")),
+                ("qwen35.decision.type", fixtures::GgufVal::Str("pplx-decider-v4")),
+                ("qwen35.context_length", fixtures::GgufVal::U32(262_144)),
+            ],
+        );
+
+        // Finding #7: community non-causal qwen35 GGUF with readout.weight (no qwen35.decision.type)
+        let gguf_comm = dir.path().join("pplx-v4-comm.gguf");
+        {
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(b"GGUF");
+            hdr.extend_from_slice(&3u32.to_le_bytes());
+            hdr.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor: readout.weight
+            hdr.extend_from_slice(&3u64.to_le_bytes()); // 3 kvs
+            let put_s = |v: &mut Vec<u8>, s: &str| {
+                v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                v.extend_from_slice(s.as_bytes());
+            };
+            put_s(&mut hdr, "general.architecture");
+            hdr.extend_from_slice(&8u32.to_le_bytes());
+            put_s(&mut hdr, "qwen35");
+            put_s(&mut hdr, "qwen35.attention.causal");
+            hdr.extend_from_slice(&7u32.to_le_bytes());
+            hdr.push(0);
+            put_s(&mut hdr, "qwen35.context_length");
+            hdr.extend_from_slice(&4u32.to_le_bytes());
+            hdr.extend_from_slice(&262_144u32.to_le_bytes());
+            // tensor descriptor: readout.weight [8, 4] F32
+            put_s(&mut hdr, "readout.weight");
+            hdr.extend_from_slice(&2u32.to_le_bytes());
+            hdr.extend_from_slice(&8u64.to_le_bytes());
+            hdr.extend_from_slice(&4u64.to_le_bytes());
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            hdr.extend_from_slice(&0u64.to_le_bytes());
+            while hdr.len() % 32 != 0 { hdr.push(0); }
+            hdr.extend_from_slice(&vec![0u8; 8 * 4 * 4]);
+            std::fs::write(&gguf_comm, hdr).unwrap();
+        }
+
+        let hf_dir = dir.path().join("pplx-v4-hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+        std::fs::write(
+            hf_dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","text_config":{"max_position_embeddings":262144}}"#,
+        )
+        .unwrap();
+        std::fs::write(hf_dir.join("decision_config.json"), r#"{"temperature":1.226388}"#).unwrap();
+        std::fs::write(
+            hf_dir.join("joint_config.json"),
+            r#"{"version":4,"template":"joint-chunked-readout-v1"}"#,
+        )
+        .unwrap();
+        std::fs::write(hf_dir.join("readout.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+
+        let yaml = format!(
+            "models:\n  p_gguf: {{path: {}}}\n  p_comm: {{path: {}}}\n  p_hf: {{path: {}, args: [\"--quant\", \"q8_0\"]}}\ngroups:\n  g: {{models: [p_gguf, p_comm, p_hf]}}\n",
+            gguf_p.display(),
+            gguf_comm.display(),
+            hf_dir.display()
+        );
+        let reg = inspect_yaml(dir.path(), &yaml, host(true, &[], None)).unwrap();
+        for id in ["p_gguf", "p_comm", "p_hf"] {
+            let surfaces = reg.entries[id].cold["surfaces"].as_array().unwrap();
+            assert_eq!(surfaces, &vec![serde_json::json!("decisions"), serde_json::json!("systemone")]);
+        }
+
+        // Nemotron-3.5-Decision HF safetensors directory resolves cold as Decision
+        let nd_hf = dir.path().join("nemotron-decision-hf");
+        std::fs::create_dir_all(&nd_hf).unwrap();
+        std::fs::write(
+            nd_hf.join("config.json"),
+            r#"{"architectures":["NemotronForDecision"],"model_type":"ministral3","is_causal":false,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"max_position_embeddings":262144,"model_max_length":131072}"#,
+        )
+        .unwrap();
+        std::fs::write(nd_hf.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(nd_hf.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+        let yaml_nd = format!(
+            "models:\n  nd_hf: {{path: {}, args: [\"--quant\", \"q4_1\"]}}\ngroups:\n  g: {{models: [nd_hf]}}\n",
+            nd_hf.display()
+        );
+        let reg_nd = inspect_yaml(dir.path(), &yaml_nd, host(true, &[], None)).unwrap();
+        assert_eq!(
+            reg_nd.entries["nd_hf"].cold["surfaces"],
+            serde_json::json!(["decisions", "systemone"])
+        );
+        assert_eq!(reg_nd.entries["nd_hf"].cold["vision"], false);
+        assert_eq!(reg_nd.entries["nd_hf"].cold["capabilities"]["locate"]["supported"], false);
     }
 }
