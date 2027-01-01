@@ -5337,20 +5337,32 @@ impl Engine {
         } = &mut self.backend
         {
             let layout = model::nemotron_decision::DecisionAttnLayoutKind::from_env();
-            let (input_ids, pos_ids, segs, readouts) =
-                model::nemotron_decision::pack_decision_batch(layout, state_ids, suffixes);
-            let logits = engine.eval_readout_candidate_logits(
-                gpu,
-                &input_ids,
-                &pos_ids,
-                &segs,
-                &readouts,
-                label_weights_f32,
-                label_token_ids.len(),
-            )?;
+            let cuts = if layout == model::nemotron_decision::DecisionAttnLayoutKind::StateSeesOwnQuestion {
+                engine.plan_isolated_question_groups(gpu, state_ids.len(), suffixes, self.max_model_len as usize)?
+            } else {
+                Vec::new()
+            };
+            let mut logits = Vec::new();
+            let mut n_tokens = 0;
+            let mut start = 0;
+            for end in cuts.into_iter().chain(std::iter::once(suffixes.len())) {
+                let (input_ids, pos_ids, segs, readouts) =
+                    model::nemotron_decision::pack_decision_batch(layout, state_ids, &suffixes[start..end]);
+                let group_logits = engine.eval_readout_candidate_logits(
+                    gpu, &input_ids, &pos_ids, &segs, &readouts,
+                    label_weights_f32, label_token_ids.len(),
+                )?;
+                if start == 0 {
+                    logits = group_logits;
+                } else {
+                    logits.extend(group_logits);
+                }
+                start = end;
+                n_tokens += input_ids.len();
+            }
             return Ok((
                 logits,
-                input_ids.len(),
+                n_tokens,
                 engine.cfg.temp_choice,
                 engine.cfg.temp_score,
                 engine.cfg.temp_noul,
