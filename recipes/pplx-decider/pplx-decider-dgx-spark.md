@@ -78,6 +78,11 @@ two-range segments, tail tiles and `n_kv < n_head`.
 
 ## Limits
 
+- The 27B (`pplx-decider-v1.3`) was not measured here (its weights were not downloaded). The
+  engine covers its geometry through the same code paths the synthetic toy and the 5B exercise
+  (48 GDN + 16 attention layers, `E = 5120`, 24H/4KV at `head_dim = 256`); `--quant bf16`
+  (~54 GiB) fits the 128 GiB UMA, `--quant q8_0` (~27 GiB) and `q4_1` (~15 GiB) with room to spare.
+
 - `locate` span extraction (`--locate`) is Metal/Vulkan-only; on CUDA the server logs a note
   and serves decisions without it.
 - `prune_last` (last-layer K/V over all tokens but Q only at readout rows) is not implemented;
