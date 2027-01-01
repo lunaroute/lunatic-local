@@ -28,9 +28,12 @@ fn open_or_build(g: &gguf::Gguf, align: u64) -> Result<sidecar::Sidecar> {
     sidecar::Sidecar::open(&sc)
 }
 
-/// Conservative fixed allowance for sidecar alignment, label rows, command/readout scratch, and
-/// driver reservations when resolving a decision model's default context before loading it.
-const DECISION_FIT_RESERVE_BYTES: u64 = 384 * 1024 * 1024;
+/// Conservative fixed allowance for norm/table/alignment/readout overhead when resolving a
+/// decision model's default context before loading it. The weight estimate already includes every
+/// tensor (including token embeddings and the output head) so file-sidecar import windows and the
+/// in-memory sidecar image are both covered; shrinking this reserve requires a measured import
+/// base rather than the GGUF tensor sum.
+const DECISION_FIT_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
 /// Keep estimated (base + workspace) below this percentage of the device working set.
 const DECISION_FIT_MARGIN_PCT: u64 = 95;
 
@@ -93,9 +96,15 @@ fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
             _ if bf16 => model::nemotron_decision_hf::NemotronDecisionQuant::Bf16,
             _ => model::nemotron_decision_hf::NemotronDecisionQuant::Native,
         };
+        // The HF summary's trunk estimate omits embeddings and the output head, but the cached
+        // sidecar image/import covers them; bound both at 2 bytes per element (BF16) so the
+        // default-context fit does not undercount.
+        let weights_bytes = sum
+            .estimated_weight_bytes(quant)
+            .saturating_add((sum.vocab_size as u64).saturating_mul(sum.n_embd as u64).saturating_mul(4));
         (
             sum.ctx_len as usize,
-            sum.estimated_weight_bytes(quant),
+            weights_bytes,
             sum.n_embd as usize,
             (sum.n_head as usize).saturating_mul(sum.head_dim as usize),
             (sum.n_kv as usize).saturating_mul(sum.head_dim as usize),
@@ -109,12 +118,10 @@ fn decision_default_ctx(model: &Path, bf16: bool) -> Result<Option<u64>> {
             return Ok(None);
         }
         let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
-        let weights_bytes: u64 = g
-            .tensors
-            .iter()
-            .filter(|t| !matches!(t.name.as_str(), "token_embd.weight" | "output.weight" | "readout.weight"))
-            .map(|t| t.nbytes)
-            .sum();
+        // Count every tensor: a file-sidecar import window can span the whole sidecar image and
+        // the in-memory sidecar also materializes token_embd/output. This matches the measured
+        // base_gpu_bytes guard (which includes imported ranges) rather than the GPU-only weights.
+        let weights_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
         (
             cfg.ctx_len as usize,
             weights_bytes,
