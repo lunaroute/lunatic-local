@@ -1,11 +1,11 @@
 //! Lean CUDA driver, memory, stream, module, ELF cubin registry, and CUDA Graph wrappers.
 
 use crate::params::KernelArgs;
-use crate::{BUILD_SM, CUBINS, CUBINS_EXTRA, CUBIN_TABLES, EXTRA_SM};
-use anyhow::{anyhow, bail, Result};
+use crate::{BUILD_SM, CUBIN_TABLES, CUBINS, CUBINS_EXTRA, EXTRA_SM};
+use anyhow::{Result, anyhow, bail};
 use cudarc::driver::sys;
 use std::collections::HashMap;
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
@@ -33,7 +33,10 @@ pub fn init() -> Result<()> {
 pub(crate) struct CtxGuard(());
 impl CtxGuard {
     pub(crate) fn push(ctx: sys::CUcontext) -> Result<Self> {
-        check(unsafe { sys::cuCtxPushCurrent_v2(ctx) }, "cuCtxPushCurrent_v2")?;
+        check(
+            unsafe { sys::cuCtxPushCurrent_v2(ctx) },
+            "cuCtxPushCurrent_v2",
+        )?;
         Ok(Self(()))
     }
 }
@@ -44,7 +47,7 @@ impl Drop for CtxGuard {
     }
 }
 
-pub use crate::host::{available_host_memory, parse_unbounded_cgroup_v2, Sm};
+pub use crate::host::{Sm, available_host_memory, parse_unbounded_cgroup_v2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -56,7 +59,10 @@ impl Device {
     pub fn count() -> Result<usize> {
         init()?;
         let mut count = 0i32;
-        check(unsafe { sys::cuDeviceGetCount(&mut count) }, "cuDeviceGetCount")?;
+        check(
+            unsafe { sys::cuDeviceGetCount(&mut count) },
+            "cuDeviceGetCount",
+        )?;
         Ok(count.max(0) as usize)
     }
 
@@ -66,7 +72,10 @@ impl Device {
             bail!("CUDA device ordinal {ordinal} out of range (count {count})");
         }
         let mut raw: sys::CUdevice = 0;
-        check(unsafe { sys::cuDeviceGet(&mut raw, ordinal as i32) }, "cuDeviceGet")?;
+        check(
+            unsafe { sys::cuDeviceGet(&mut raw, ordinal as i32) },
+            "cuDeviceGet",
+        )?;
         Ok(Self { ordinal, raw })
     }
 
@@ -80,9 +89,14 @@ impl Device {
 
     pub fn name(&self) -> Result<String> {
         let mut buf = [0 as std::ffi::c_char; 256];
-        check(unsafe { sys::cuDeviceGetName(buf.as_mut_ptr(), 256, self.raw) }, "cuDeviceGetName")?;
+        check(
+            unsafe { sys::cuDeviceGetName(buf.as_mut_ptr(), 256, self.raw) },
+            "cuDeviceGetName",
+        )?;
         buf[255] = 0;
-        Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+        Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned())
     }
 
     pub fn pci_bus_id(&self) -> Result<String> {
@@ -92,12 +106,17 @@ impl Device {
             "cuDeviceGetPCIBusId",
         )?;
         buf[buf.len() - 1] = 0;
-        Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+        Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned())
     }
 
     fn attr(&self, a: sys::CUdevice_attribute) -> Result<i32> {
         let mut v = 0i32;
-        check(unsafe { sys::cuDeviceGetAttribute(&mut v, a, self.raw) }, "cuDeviceGetAttribute")?;
+        check(
+            unsafe { sys::cuDeviceGetAttribute(&mut v, a, self.raw) },
+            "cuDeviceGetAttribute",
+        )?;
         Ok(v)
     }
 
@@ -122,13 +141,18 @@ impl Device {
     }
 
     pub fn l2_cache_bytes(&self) -> Result<usize> {
-        Ok(self.attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?.max(0) as usize)
+        Ok(self
+            .attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?
+            .max(0) as usize)
     }
 
     /// Queries total device memory via `cuDeviceTotalMem_v2` without creating or retaining a CUDA context.
     pub fn total_mem(&self) -> Result<usize> {
         let mut bytes = 0usize;
-        check(unsafe { sys::cuDeviceTotalMem_v2(&mut bytes, self.raw) }, "cuDeviceTotalMem_v2")?;
+        check(
+            unsafe { sys::cuDeviceTotalMem_v2(&mut bytes, self.raw) },
+            "cuDeviceTotalMem_v2",
+        )?;
         Ok(bytes)
     }
 
@@ -199,13 +223,21 @@ pub struct Context {
 impl Context {
     pub fn primary(dev: &Device) -> Result<Self> {
         let mut raw: sys::CUcontext = std::ptr::null_mut();
-        check(unsafe { sys::cuDevicePrimaryCtxRetain(&mut raw, dev.raw) }, "cuDevicePrimaryCtxRetain")?;
+        check(
+            unsafe { sys::cuDevicePrimaryCtxRetain(&mut raw, dev.raw) },
+            "cuDevicePrimaryCtxRetain",
+        )?;
         check(unsafe { sys::cuCtxSetCurrent(raw) }, "cuCtxSetCurrent")?;
-        Ok(Self { inner: Arc::new(CtxInner { raw, dev: *dev }) })
+        Ok(Self {
+            inner: Arc::new(CtxInner { raw, dev: *dev }),
+        })
     }
 
     pub fn bind(&self) -> Result<()> {
-        check(unsafe { sys::cuCtxSetCurrent(self.inner.raw) }, "cuCtxSetCurrent")
+        check(
+            unsafe { sys::cuCtxSetCurrent(self.inner.raw) },
+            "cuCtxSetCurrent",
+        )
     }
 
     pub fn raw(&self) -> sys::CUcontext {
@@ -219,7 +251,10 @@ impl Context {
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         let _g = CtxGuard::push(self.inner.raw)?;
         let (mut free, mut total) = (0usize, 0usize);
-        check(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
+        check(
+            unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) },
+            "cuMemGetInfo_v2",
+        )?;
         Ok((free, total))
     }
 
@@ -248,7 +283,9 @@ impl Context {
         let _g = CtxGuard::push(self.inner.raw)?;
         let r = unsafe { sys::cuCtxEnablePeerAccess(peer.inner.raw, 0) };
         match r {
-            sys::CUresult::CUDA_SUCCESS | sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => Ok(true),
+            sys::CUresult::CUDA_SUCCESS | sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => {
+                Ok(true)
+            }
             sys::CUresult::CUDA_ERROR_PEER_ACCESS_UNSUPPORTED => Ok(false),
             other => {
                 check(other, "cuCtxEnablePeerAccess")?;
@@ -270,19 +307,35 @@ impl Stream {
     pub fn new(ctx: &Context, priority: i32) -> Result<Self> {
         let _g = CtxGuard::push(ctx.raw())?;
         let (mut least, mut greatest) = (0i32, 0i32);
-        check(unsafe { sys::cuCtxGetStreamPriorityRange(&mut least, &mut greatest) }, "cuCtxGetStreamPriorityRange")?;
+        check(
+            unsafe { sys::cuCtxGetStreamPriorityRange(&mut least, &mut greatest) },
+            "cuCtxGetStreamPriorityRange",
+        )?;
         let p = priority.clamp(greatest.min(least), least.max(greatest));
         let mut raw: sys::CUstream = std::ptr::null_mut();
         check(
-            unsafe { sys::cuStreamCreateWithPriority(&mut raw, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, p) },
+            unsafe {
+                sys::cuStreamCreateWithPriority(
+                    &mut raw,
+                    sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
+                    p,
+                )
+            },
             "cuStreamCreateWithPriority",
         )?;
-        Ok(Self { raw, ctx: ctx.clone(), qsc_strip: std::sync::Mutex::new(None) })
+        Ok(Self {
+            raw,
+            ctx: ctx.clone(),
+            qsc_strip: std::sync::Mutex::new(None),
+        })
     }
 
     pub fn synchronize(&self) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuStreamSynchronize(self.raw) }, "cuStreamSynchronize")
+        check(
+            unsafe { sys::cuStreamSynchronize(self.raw) },
+            "cuStreamSynchronize",
+        )
     }
 
     pub fn context(&self) -> &Context {
@@ -310,7 +363,10 @@ impl Stream {
         let alloc_bytes = min_bytes.max(10 * 1024 * 1024);
         let _g = CtxGuard::push(self.ctx.raw())?;
         let mut ptr: u64 = 0;
-        check(unsafe { sys::cuMemAlloc_v2(&mut ptr, alloc_bytes) }, "cuMemAlloc_v2(qsc_strip)")?;
+        check(
+            unsafe { sys::cuMemAlloc_v2(&mut ptr, alloc_bytes) },
+            "cuMemAlloc_v2(qsc_strip)",
+        )?;
         *guard = Some((ptr, alloc_bytes));
         Ok(ptr)
     }
@@ -334,11 +390,19 @@ pub fn memset_zero_async(ptr: u64, bytes: usize, stream: &Stream) -> Result<()> 
         return Ok(());
     }
     let _g = CtxGuard::push(stream.context().raw())?;
-    check(unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, stream.raw()) }, "cuMemsetD8Async")
+    check(
+        unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, stream.raw()) },
+        "cuMemsetD8Async",
+    )
 }
 
 /// Async Device-to-Pinned-Host DMA copy using the hardware Copy Engine (`cuMemcpyDtoHAsync_v2`).
-pub unsafe fn copy_dtoh_raw_async(dst_host: *mut u8, src_dev: u64, bytes: usize, stream: &Stream) -> Result<()> {
+pub unsafe fn copy_dtoh_raw_async(
+    dst_host: *mut u8,
+    src_dev: u64,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
@@ -350,13 +414,20 @@ pub unsafe fn copy_dtoh_raw_async(dst_host: *mut u8, src_dev: u64, bytes: usize,
 }
 
 /// Async Pinned-Host-to-Device DMA copy using the hardware Copy Engine (`cuMemcpyHtoDAsync_v2`).
-pub unsafe fn copy_htod_raw_async(dst_dev: u64, src_host: *const u8, bytes: usize, stream: &Stream) -> Result<()> {
+pub unsafe fn copy_htod_raw_async(
+    dst_dev: u64,
+    src_host: *const u8,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
     let _g = CtxGuard::push(stream.context().raw())?;
     check(
-        unsafe { sys::cuMemcpyHtoDAsync_v2(dst_dev, src_host as *const c_void, bytes, stream.raw()) },
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(dst_dev, src_host as *const c_void, bytes, stream.raw())
+        },
         "cuMemcpyHtoDAsync_v2",
     )
 }
@@ -407,12 +478,23 @@ unsafe impl Sync for DeviceBuffer {}
 impl DeviceBuffer {
     pub fn alloc(ctx: &Context, bytes: usize) -> Result<Self> {
         if bytes == 0 {
-            return Ok(Self { ptr: 0, len: 0, ctx: ctx.clone() });
+            return Ok(Self {
+                ptr: 0,
+                len: 0,
+                ctx: ctx.clone(),
+            });
         }
         let _g = CtxGuard::push(ctx.raw())?;
         let mut ptr: sys::CUdeviceptr = 0;
-        check(unsafe { sys::cuMemAlloc_v2(&mut ptr, bytes) }, "cuMemAlloc_v2")?;
-        Ok(Self { ptr, len: bytes, ctx: ctx.clone() })
+        check(
+            unsafe { sys::cuMemAlloc_v2(&mut ptr, bytes) },
+            "cuMemAlloc_v2",
+        )?;
+        Ok(Self {
+            ptr,
+            len: bytes,
+            ctx: ctx.clone(),
+        })
     }
 
     pub fn ptr(&self) -> u64 {
@@ -432,8 +514,14 @@ impl DeviceBuffer {
             return Ok(());
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuMemsetD8_v2(self.ptr, 0, self.len) }, "cuMemsetD8_v2")?;
-        check(unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) }, "cuStreamSynchronize")
+        check(
+            unsafe { sys::cuMemsetD8_v2(self.ptr, 0, self.len) },
+            "cuMemsetD8_v2",
+        )?;
+        check(
+            unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) },
+            "cuStreamSynchronize",
+        )
     }
 
     pub fn zero_async(&self, stream: &Stream) -> Result<()> {
@@ -441,7 +529,10 @@ impl DeviceBuffer {
             return Ok(());
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuMemsetD8Async(self.ptr, 0, self.len, stream.raw()) }, "cuMemsetD8Async")
+        check(
+            unsafe { sys::cuMemsetD8Async(self.ptr, 0, self.len, stream.raw()) },
+            "cuMemsetD8Async",
+        )
     }
 
     pub fn write(&self, off: usize, src: &[u8]) -> Result<()> {
@@ -452,8 +543,20 @@ impl DeviceBuffer {
             return Ok(());
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuMemcpyHtoD_v2(self.ptr + off as u64, src.as_ptr() as *const c_void, src.len()) }, "cuMemcpyHtoD_v2")?;
-        check(unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) }, "cuStreamSynchronize")
+        check(
+            unsafe {
+                sys::cuMemcpyHtoD_v2(
+                    self.ptr + off as u64,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                )
+            },
+            "cuMemcpyHtoD_v2",
+        )?;
+        check(
+            unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) },
+            "cuStreamSynchronize",
+        )
     }
 
     pub fn write_async(&self, off: usize, src: &[u8], stream: &Stream) -> Result<()> {
@@ -464,16 +567,32 @@ impl DeviceBuffer {
     ///
     /// # Safety
     /// `src` must be valid for reads of `len` bytes until the copy completes on `stream` (or immediately if pinned).
-    pub unsafe fn write_from_ptr_async(&self, off: usize, src: *const u8, len: usize, stream: &Stream) -> Result<()> {
+    pub unsafe fn write_from_ptr_async(
+        &self,
+        off: usize,
+        src: *const u8,
+        len: usize,
+        stream: &Stream,
+    ) -> Result<()> {
         if off.checked_add(len).is_none_or(|e| e > self.len) {
-            bail!("DeviceBuffer::write_from_ptr_async {off}+{len} > {}", self.len);
+            bail!(
+                "DeviceBuffer::write_from_ptr_async {off}+{len} > {}",
+                self.len
+            );
         }
         if len == 0 {
             return Ok(());
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(
-            unsafe { sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()) },
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    self.ptr + off as u64,
+                    src as *const c_void,
+                    len,
+                    stream.raw(),
+                )
+            },
             "cuMemcpyHtoDAsync_v2",
         )
     }
@@ -486,7 +605,16 @@ impl DeviceBuffer {
             return Ok(());
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, self.ptr + off as u64, dst.len()) }, "cuMemcpyDtoH_v2")
+        check(
+            unsafe {
+                sys::cuMemcpyDtoH_v2(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr + off as u64,
+                    dst.len(),
+                )
+            },
+            "cuMemcpyDtoH_v2",
+        )
     }
 }
 
@@ -523,7 +651,11 @@ impl PinnedStaging {
             unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, sys::CU_MEMHOSTALLOC_PORTABLE) },
             "cuMemHostAlloc",
         )?;
-        Ok(Self { host_ptr: host_ptr as *mut u8, len, ctx: ctx.clone() })
+        Ok(Self {
+            host_ptr: host_ptr as *mut u8,
+            len,
+            ctx: ctx.clone(),
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -558,7 +690,11 @@ unsafe impl Sync for HostMappedBuffer {}
 
 impl HostMappedBuffer {
     pub fn alloc_zeroed(ctx: &Context, len: usize) -> Result<Self> {
-        Self::alloc_zeroed_flags(ctx, len, sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE)
+        Self::alloc_zeroed_flags(
+            ctx,
+            len,
+            sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE,
+        )
     }
 
     /// GPU-to-GPU write-combined mapped host memory (`CU_MEMHOSTALLOC_WRITECOMBINED`) — unsnooped PCIe posted writes; never read from CPU.
@@ -573,7 +709,10 @@ impl HostMappedBuffer {
         let alloc_len = len.max(256);
         let _g = CtxGuard::push(ctx.raw())?;
         let mut host_ptr: *mut c_void = std::ptr::null_mut();
-        check(unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) }, "cuMemHostAlloc")?;
+        check(
+            unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) },
+            "cuMemHostAlloc",
+        )?;
         unsafe {
             std::ptr::write_bytes(host_ptr as *mut u8, 0, alloc_len);
         }
@@ -598,13 +737,20 @@ impl HostMappedBuffer {
         let _g = CtxGuard::push(ctx.raw())?;
         let mut host_ptr: *mut c_void = std::ptr::null_mut();
         let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
-        check(unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) }, "cuMemHostAlloc")?;
+        check(
+            unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, flags) },
+            "cuMemHostAlloc",
+        )?;
         unsafe {
             if !src.is_empty() {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr as *mut u8, src.len());
             }
             if alloc_len > src.len() {
-                std::ptr::write_bytes((host_ptr as *mut u8).add(src.len()), 0, alloc_len - src.len());
+                std::ptr::write_bytes(
+                    (host_ptr as *mut u8).add(src.len()),
+                    0,
+                    alloc_len - src.len(),
+                );
             }
         }
         let mut dev_ptr: sys::CUdeviceptr = 0;
@@ -819,7 +965,12 @@ pub fn host_prefix_cache_budget_bytes_net(world_size: usize, unique_pinned_bytes
     .into_iter()
     .filter(|&b| b > 0)
     .min();
-    compute_host_prefix_cache_budget_from_envelope(envelope, explicit_mb, world_size, unique_pinned_bytes)
+    compute_host_prefix_cache_budget_from_envelope(
+        envelope,
+        explicit_mb,
+        world_size,
+        unique_pinned_bytes,
+    )
 }
 
 pub(crate) fn compute_host_prefix_cache_budget_from_envelope(
@@ -884,7 +1035,11 @@ fn read_linux_mem_total_bytes() -> usize {
     };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            {
                 return kb.saturating_mul(1024);
             }
         }
@@ -898,7 +1053,11 @@ fn read_linux_mem_available_bytes() -> usize {
     };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            {
                 return kb.saturating_mul(1024);
             }
         }
@@ -966,9 +1125,15 @@ pub(crate) fn cgroup_headroom_from_stats(limit: usize, usage: usize, reclaimable
 
 /// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
 /// (zero CUDA context creation on excluded GPUs; honors `--devices` / `LUNATIC_DEVICES`).
-pub fn min_device_total_vram_bytes_pp_tp(pp_size: usize, tp_size: usize, explicit_devices: Option<&str>) -> usize {
+pub fn min_device_total_vram_bytes_pp_tp(
+    pp_size: usize,
+    tp_size: usize,
+    explicit_devices: Option<&str>,
+) -> usize {
     let devs: Vec<Device> = if pp_size > 1 {
-        let Ok(stages) = crate::tp::resolve_pp_tp_devices(pp_size, tp_size.max(1), explicit_devices) else {
+        let Ok(stages) =
+            crate::tp::resolve_pp_tp_devices(pp_size, tp_size.max(1), explicit_devices)
+        else {
             return 0;
         };
         stages.into_iter().flatten().collect()
@@ -1093,7 +1258,10 @@ pub fn copy_dtod_async(dst: u64, src: u64, bytes: usize, stream: &Stream) -> Res
         return Ok(());
     }
     let _g = CtxGuard::push(stream.context().raw())?;
-    check(unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream.raw()) }, "cuMemcpyDtoDAsync_v2")
+    check(
+        unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream.raw()) },
+        "cuMemcpyDtoDAsync_v2",
+    )
 }
 
 pub fn copy_uva_async(dst: u64, src: u64, bytes: usize, stream: &Stream) -> Result<()> {
@@ -1101,7 +1269,10 @@ pub fn copy_uva_async(dst: u64, src: u64, bytes: usize, stream: &Stream) -> Resu
         return Ok(());
     }
     let _g = CtxGuard::push(stream.context().raw())?;
-    check(unsafe { sys::cuMemcpyAsync(dst, src, bytes, stream.raw()) }, "cuMemcpyAsync")
+    check(
+        unsafe { sys::cuMemcpyAsync(dst, src, bytes, stream.raw()) },
+        "cuMemcpyAsync",
+    )
 }
 
 struct ModInner {
@@ -1129,18 +1300,35 @@ impl Module {
             bail!("empty cubin image");
         }
         let mut aligned = vec![0u64; image.len().div_ceil(8) + 1];
-        unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), aligned.as_mut_ptr() as *mut u8, image.len()) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                image.as_ptr(),
+                aligned.as_mut_ptr() as *mut u8,
+                image.len(),
+            )
+        };
         let _g = CtxGuard::push(ctx.raw())?;
         let mut raw: sys::CUmodule = std::ptr::null_mut();
-        check(unsafe { sys::cuModuleLoadData(&mut raw, aligned.as_ptr() as *const c_void) }, "cuModuleLoadData")?;
-        Ok(Self { inner: Arc::new(ModInner { raw, ctx: ctx.clone() }) })
+        check(
+            unsafe { sys::cuModuleLoadData(&mut raw, aligned.as_ptr() as *const c_void) },
+            "cuModuleLoadData",
+        )?;
+        Ok(Self {
+            inner: Arc::new(ModInner {
+                raw,
+                ctx: ctx.clone(),
+            }),
+        })
     }
 
     pub fn function(&self, name: &str) -> Result<Function> {
         let cname = CString::new(name)?;
         let _g = CtxGuard::push(self.inner.ctx.raw())?;
         let mut raw: sys::CUfunction = std::ptr::null_mut();
-        check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
+        check(
+            unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) },
+            name,
+        )?;
         let needs_100k_smem = name.starts_with("qsc_gemm_hmma_bf16_")
             || name.starts_with("qsc_gemm_imma32_")
             || name.starts_with("qsc_gemm_mxfp8_")
@@ -1165,6 +1353,7 @@ impl Module {
             || name.starts_with("vit_gemm_hmma_")
             || name.starts_with("vit_fa_hmma_")
             || name.starts_with("nd_seg_fa_hmma_")
+            || name.starts_with("pplx_seg_fa_hmma_")
             || name.starts_with("vi_gemm_tf32_")
             || name.starts_with("c2_bf16_gemm_")
             || name == "fl_attn_prefill_tc"
@@ -1193,7 +1382,10 @@ impl Module {
                 )
             };
         }
-        Ok(Function { raw, _mod: self.inner.clone() })
+        Ok(Function {
+            raw,
+            _mod: self.inner.clone(),
+        })
     }
 }
 
@@ -1264,10 +1456,15 @@ impl Event {
         let _g = CtxGuard::push(ctx.raw())?;
         let mut raw: sys::CUevent = std::ptr::null_mut();
         check(
-            unsafe { sys::cuEventCreate(&mut raw, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) },
+            unsafe {
+                sys::cuEventCreate(&mut raw, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32)
+            },
             "cuEventCreate",
         )?;
-        Ok(Self { raw, ctx: ctx.clone() })
+        Ok(Self {
+            raw,
+            ctx: ctx.clone(),
+        })
     }
 
     pub fn new_timed(ctx: &Context) -> Result<Self> {
@@ -1277,29 +1474,44 @@ impl Event {
             unsafe { sys::cuEventCreate(&mut raw, sys::CUevent_flags::CU_EVENT_DEFAULT as u32) },
             "cuEventCreate(timed)",
         )?;
-        Ok(Self { raw, ctx: ctx.clone() })
+        Ok(Self {
+            raw,
+            ctx: ctx.clone(),
+        })
     }
 
     pub fn elapsed_ms(&self, start: &Event) -> Result<f32> {
         let _g = CtxGuard::push(self.ctx.raw())?;
         let mut ms = 0.0f32;
-        check(unsafe { sys::cuEventElapsedTime_v2(&mut ms, start.raw, self.raw) }, "cuEventElapsedTime_v2")?;
+        check(
+            unsafe { sys::cuEventElapsedTime_v2(&mut ms, start.raw, self.raw) },
+            "cuEventElapsedTime_v2",
+        )?;
         Ok(ms)
     }
 
     pub fn record(&self, stream: &Stream) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuEventRecord(self.raw, stream.raw()) }, "cuEventRecord")
+        check(
+            unsafe { sys::cuEventRecord(self.raw, stream.raw()) },
+            "cuEventRecord",
+        )
     }
 
     pub fn wait_on(&self, stream: &Stream) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuStreamWaitEvent(stream.raw(), self.raw, 0) }, "cuStreamWaitEvent")
+        check(
+            unsafe { sys::cuStreamWaitEvent(stream.raw(), self.raw, 0) },
+            "cuStreamWaitEvent",
+        )
     }
 
     pub fn synchronize(&self) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuEventSynchronize(self.raw) }, "cuEventSynchronize")
+        check(
+            unsafe { sys::cuEventSynchronize(self.raw) },
+            "cuEventSynchronize",
+        )
     }
 }
 
@@ -1322,7 +1534,14 @@ pub struct LaunchConfig<'a> {
 
 impl<'a> LaunchConfig<'a> {
     pub fn new(grid: [u32; 3], block: [u32; 3], stream: &'a Stream) -> Self {
-        Self { grid, block, cluster: None, smem: 0, pdl: false, stream }
+        Self {
+            grid,
+            block,
+            cluster: None,
+            smem: 0,
+            pdl: false,
+            stream,
+        }
     }
 }
 
@@ -1342,7 +1561,11 @@ pub fn has_cuda_gpu() -> bool {
 }
 
 pub fn kernel_names_from_elf(image: &[u8]) -> Result<Vec<String>> {
-    if image.len() < 0x40 || image[..4] != [0x7f, b'E', b'L', b'F'] || image[4] != 2 || image[5] != 1 {
+    if image.len() < 0x40
+        || image[..4] != [0x7f, b'E', b'L', b'F']
+        || image[4] != 2
+        || image[5] != 1
+    {
         bail!("invalid ELF64 LE cubin");
     }
     let u16_at = |o: usize| u16::from_le_bytes(image[o..o + 2].try_into().unwrap()) as usize;
@@ -1379,8 +1602,13 @@ pub struct Kernels {
     funcs: HashMap<String, Function>,
 }
 
-pub fn cubins_for_arch(arch: &str) -> Option<(&'static str, &'static [(&'static str, &'static [u8])])> {
-    if let Some(&(a, tbl)) = CUBIN_TABLES.iter().find(|&&(a, tbl)| a == arch && !tbl.is_empty()) {
+pub fn cubins_for_arch(
+    arch: &str,
+) -> Option<(&'static str, &'static [(&'static str, &'static [u8])])> {
+    if let Some(&(a, tbl)) = CUBIN_TABLES
+        .iter()
+        .find(|&&(a, tbl)| a == arch && !tbl.is_empty())
+    {
         return Some((a, tbl));
     }
     if BUILD_SM == arch && !CUBINS.is_empty() {
@@ -1396,7 +1624,10 @@ pub fn cubins_for_arch(arch: &str) -> Option<(&'static str, &'static [(&'static 
         _ => &[],
     };
     for &fb in fallbacks {
-        if let Some(&(a, tbl)) = CUBIN_TABLES.iter().find(|&&(a, tbl)| a == fb && !tbl.is_empty()) {
+        if let Some(&(a, tbl)) = CUBIN_TABLES
+            .iter()
+            .find(|&&(a, tbl)| a == fb && !tbl.is_empty())
+        {
             return Some((a, tbl));
         }
     }
@@ -1417,22 +1648,34 @@ impl Kernels {
         let mut funcs = HashMap::new();
         for &(stem, bytes) in table {
             let names = kernel_names_from_elf(bytes)?;
-            let m = Module::from_cubin(ctx, bytes).map_err(|e| anyhow!("load cubin {stem}: {e}"))?;
+            let m =
+                Module::from_cubin(ctx, bytes).map_err(|e| anyhow!("load cubin {stem}: {e}"))?;
             for name in names {
                 let f = m.function(&name)?;
                 if sm.has_clusters() {
                     let _ = f.allow_nonportable_cluster();
                 }
                 // `q4_gdn_prefill_chunk32` uses static shared arrays and launches with zero dynamic bytes.
-                if name.starts_with("ink2_rows_gemm_nt") || name.starts_with("ink2_rows_gemv_") || name == "nc_dsa_topk_merge" {
-                    let _ = f.set_max_dyn_smem(98_304).or_else(|_| f.set_max_dyn_smem(65_536));
+                if name.starts_with("ink2_rows_gemm_nt")
+                    || name.starts_with("ink2_rows_gemv_")
+                    || name == "nc_dsa_topk_merge"
+                {
+                    let _ = f
+                        .set_max_dyn_smem(98_304)
+                        .or_else(|_| f.set_max_dyn_smem(65_536));
                 }
                 funcs.insert(name, f);
             }
             modules.push(m);
         }
         let sm_count = ctx.device().sm_count().unwrap_or(82).max(1) as u32;
-        Ok(Self { ctx: ctx.clone(), sm, sm_count, _modules: modules, funcs })
+        Ok(Self {
+            ctx: ctx.clone(),
+            sm,
+            sm_count,
+            _modules: modules,
+            funcs,
+        })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -1447,21 +1690,34 @@ impl Kernels {
     }
 
     pub fn function(&self, name: &str) -> Result<&Function> {
-        self.funcs.get(name).ok_or_else(|| anyhow!("missing CUDA kernel {name}"))
+        self.funcs
+            .get(name)
+            .ok_or_else(|| anyhow!("missing CUDA kernel {name}"))
     }
 
     /// Returns a hardware-guaranteed co-resident CTA count (`sm_count * min(max_active_blocks, cap_per_sm)`).
     pub fn persistent_cta_grid(&self, name: &str, block_size: u32, cap_per_sm: u32) -> Result<u32> {
         let sms = self.ctx.device().sm_count()?.max(1) as u32;
-        let max_b = self.function(name)?.max_active_blocks_per_sm(block_size, 0)?;
+        let max_b = self
+            .function(name)?
+            .max_active_blocks_per_sm(block_size, 0)?;
         Ok((sms * max_b.min(cap_per_sm.max(1))).max(1))
     }
 
     /// # Safety
     /// Caller guarantees `args` pointers are valid on `self.ctx` for the duration of kernel execution / graph replay.
-    pub unsafe fn launch<A: KernelArgs>(&self, name: &str, cfg: &LaunchConfig, args: &mut A) -> Result<()> {
+    pub unsafe fn launch<A: KernelArgs>(
+        &self,
+        name: &str,
+        cfg: &LaunchConfig,
+        args: &mut A,
+    ) -> Result<()> {
         if cfg.grid.contains(&0) || cfg.block.contains(&0) {
-            bail!("zero grid/block dim for {name}: grid={:?} block={:?}", cfg.grid, cfg.block);
+            bail!(
+                "zero grid/block dim for {name}: grid={:?} block={:?}",
+                cfg.grid,
+                cfg.block
+            );
         }
         let f = self.function(name)?;
         let mut attrs = Vec::with_capacity(2);
@@ -1486,12 +1742,21 @@ impl Kernels {
             blockDimZ: cfg.block[2],
             sharedMemBytes: cfg.smem,
             hStream: cfg.stream.raw(),
-            attrs: if attrs.is_empty() { std::ptr::null_mut() } else { attrs.as_mut_ptr() },
+            attrs: if attrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                attrs.as_mut_ptr()
+            },
             numAttrs: attrs.len() as u32,
         };
         let _g = CtxGuard::push(self.ctx.raw())?;
         let mut params = [args as *mut A as *mut c_void];
-        check(unsafe { sys::cuLaunchKernelEx(&raw_cfg, f.raw, params.as_mut_ptr(), std::ptr::null_mut()) }, name)
+        check(
+            unsafe {
+                sys::cuLaunchKernelEx(&raw_cfg, f.raw, params.as_mut_ptr(), std::ptr::null_mut())
+            },
+            name,
+        )
     }
 }
 
@@ -1515,17 +1780,32 @@ impl Graph {
     pub fn begin_capture_relaxed(stream: &Stream) -> Result<Capture<'_>> {
         let _g = CtxGuard::push(stream.context().raw())?;
         check(
-            unsafe { sys::cuStreamBeginCapture_v2(stream.raw(), sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED) },
+            unsafe {
+                sys::cuStreamBeginCapture_v2(
+                    stream.raw(),
+                    sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+                )
+            },
             "cuStreamBeginCapture_v2",
         )?;
-        Ok(Capture { stream, done: false, _thread: PhantomData })
+        Ok(Capture {
+            stream,
+            done: false,
+            _thread: PhantomData,
+        })
     }
 
     pub fn instantiate(&self, flags: u64) -> Result<GraphExec> {
         let _g = CtxGuard::push(self.ctx.raw())?;
         let mut raw: sys::CUgraphExec = std::ptr::null_mut();
-        check(unsafe { sys::cuGraphInstantiateWithFlags(&mut raw, self.raw, flags) }, "cuGraphInstantiateWithFlags")?;
-        Ok(GraphExec { raw, ctx: self.ctx.clone() })
+        check(
+            unsafe { sys::cuGraphInstantiateWithFlags(&mut raw, self.raw, flags) },
+            "cuGraphInstantiateWithFlags",
+        )?;
+        Ok(GraphExec {
+            raw,
+            ctx: self.ctx.clone(),
+        })
     }
 }
 
@@ -1547,7 +1827,11 @@ impl Capture<'_> {
             }
             return Err(e);
         }
-        Ok(Graph { raw, _root: Arc::new(GraphRoot(raw)), ctx: self.stream.context().clone() })
+        Ok(Graph {
+            raw,
+            _root: Arc::new(GraphRoot(raw)),
+            ctx: self.stream.context().clone(),
+        })
     }
 }
 
@@ -1556,7 +1840,10 @@ impl Drop for Capture<'_> {
         if !self.done {
             if let Ok(_g) = CtxGuard::push(self.stream.context().raw()) {
                 let mut raw: sys::CUgraph = std::ptr::null_mut();
-                if unsafe { sys::cuStreamEndCapture(self.stream.raw(), &mut raw) } == sys::CUresult::CUDA_SUCCESS && !raw.is_null() {
+                if unsafe { sys::cuStreamEndCapture(self.stream.raw(), &mut raw) }
+                    == sys::CUresult::CUDA_SUCCESS
+                    && !raw.is_null()
+                {
                     let _ = unsafe { sys::cuGraphDestroy(raw) };
                 }
             }
@@ -1574,12 +1861,18 @@ unsafe impl Sync for GraphExec {}
 impl GraphExec {
     pub fn upload(&self, s: &Stream) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuGraphUpload(self.raw, s.raw()) }, "cuGraphUpload")
+        check(
+            unsafe { sys::cuGraphUpload(self.raw, s.raw()) },
+            "cuGraphUpload",
+        )
     }
 
     pub fn launch(&self, s: &Stream) -> Result<()> {
         let _g = CtxGuard::push(self.ctx.raw())?;
-        check(unsafe { sys::cuGraphLaunch(self.raw, s.raw()) }, "cuGraphLaunch")
+        check(
+            unsafe { sys::cuGraphLaunch(self.raw, s.raw()) },
+            "cuGraphLaunch",
+        )
     }
 }
 
@@ -1605,11 +1898,17 @@ mod tests {
         );
         // Tight 256 MiB cgroup envelope must not clamp UP to 512 MiB!
         assert!(
-            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), None, 1, 0) <= (128 << 20)
+            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), None, 1, 0)
+                <= (128 << 20)
         );
         // Explicit LUNATIC_HOST_CACHE_MB overrides envelope cleanly and divides evenly across ranks.
         assert_eq!(
-            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), Some(1024), 4, 500 << 20),
+            compute_host_prefix_cache_budget_from_envelope(
+                Some(256 << 20),
+                Some(1024),
+                4,
+                500 << 20
+            ),
             (1024 << 20) / 4
         );
     }
@@ -1664,11 +1963,19 @@ mod tests {
     fn cgroup_headroom_subtracts_reclaimable_file_cache() {
         const GIB: usize = 1usize << 30;
         // 85 GiB cgroup filled with 80 GiB of reclaimable file cache + 4 GiB anon => 81 GiB headroom.
-        assert_eq!(cgroup_headroom_from_stats(85 * GIB, 84 * GIB, 80 * GIB), 81 * GIB);
+        assert_eq!(
+            cgroup_headroom_from_stats(85 * GIB, 84 * GIB, 80 * GIB),
+            81 * GIB
+        );
         // Unlimited cgroup v1 sentinel (>= 2^62) reports 0 (no limit).
-        assert_eq!(cgroup_headroom_from_stats(1usize << 62, 10 * GIB, 5 * GIB), 0);
+        assert_eq!(
+            cgroup_headroom_from_stats(1usize << 62, 10 * GIB, 5 * GIB),
+            0
+        );
         // Reclaimable > usage saturates cleanly at full limit.
-        assert_eq!(cgroup_headroom_from_stats(64 * GIB, 4 * GIB, 8 * GIB), 64 * GIB);
+        assert_eq!(
+            cgroup_headroom_from_stats(64 * GIB, 4 * GIB, 8 * GIB),
+            64 * GIB
+        );
     }
 }
-
