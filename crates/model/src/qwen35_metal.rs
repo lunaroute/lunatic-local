@@ -51,6 +51,34 @@ const BANK_GROW_STRIDE: usize = 512;
 const PF_CHUNK: usize = 512;
 const DEFAULT_MAX_BANKS: usize = 8;
 const MAX_TOTAL_ANCHORS: usize = 16;
+/// Upper bound on the GPU memory held by saved conversations, whatever the working set leaves free.
+const HISTORY_BANK_BUDGET_MAX: usize = 8 << 30;
+
+/// GPU memory the saved-conversation banks may hold: one third of the working set the model
+/// leaves free, capped at `HISTORY_BANK_BUDGET_MAX`. A bank holds the conversation's attention
+/// KV (32 KB per token for Qwen3.5-4B), so the earlier 1 GiB ceiling stopped saving conversations
+/// past about 32K tokens on a 24 GiB Mac and every later turn re-prefilled the whole conversation.
+/// The budget never exceeds the one-third share: on a tight heap it can fall below four
+/// recurrent states, and `GpuHistoryCache::make_room` then keeps the anchors that fit.
+fn history_bank_budget(free_est: usize) -> usize {
+    (free_est / 3).min(HISTORY_BANK_BUDGET_MAX)
+}
+
+/// The engine's bank budget: `LUNATIC_BANK_BUDGET_MB` sets it in MiB (for A/B runs; a value that
+/// does not fit is ignored), otherwise [history_bank_budget] of the free working set. The budget
+/// is soft, as before: `sync_bank_anchor` checks a growth plus its anchors against it, so a bank
+/// grown in steps, or the pinned bank that `make_room` keeps, can end above it. A budget of 0
+/// leaves every request working and saves nothing.
+fn bank_budget(free_est: usize) -> usize {
+    bank_budget_of(free_est, std::env::var("LUNATIC_BANK_BUDGET_MB").ok().as_deref())
+}
+
+fn bank_budget_of(free_est: usize, override_mb: Option<&str>) -> usize {
+    override_mb
+        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .unwrap_or_else(|| history_bank_budget(free_est))
+}
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
@@ -548,13 +576,10 @@ impl Qwen35MetalEngine {
         );
         let max_banks = if single_bank { 1 } else { DEFAULT_MAX_BANKS };
         let max_anchors = if single_bank { 4 } else { MAX_TOTAL_ANCHORS };
-        let ssm_b = dec.keep[dec.i_ssm].size as usize;
         let heap = gpu.device_local_heap_bytes() as usize;
         let model_est = sc.raw_bytes().len();
         let free_est = heap.saturating_sub(model_est);
-        // Scale GPU history bank budget automatically across 16 GiB .. 512+ GiB UMA (`>= 3` recurrent anchors guaranteed).
-        let min_budget = (ssm_b * 4).max(128 << 20);
-        let max_budget = (free_est / 3).clamp(min_budget, 1024 << 20);
+        let max_budget = bank_budget(free_est);
 
         let this = Self {
             cfg,
@@ -2490,7 +2515,61 @@ impl Qwen35MetalEngine {
 
 #[cfg(test)]
 mod history_cache_tests {
-    use super::{GpuHistoryBank, GpuHistoryCache};
+    use super::{bank_budget_of, history_bank_budget, GpuHistoryBank, GpuHistoryCache};
+
+    #[test]
+    fn bank_budget_follows_the_free_working_set() {
+        let mib = 1usize << 20;
+        // One row of a Qwen3.5-4B conversation bank: 8 attention layers, 4 KV heads of 256, K and V, FP16.
+        let kv_row = 8 * 4 * 256 * 2 * 2;
+        let old_ceiling = 1024 * mib;
+        // A 24 GiB Mac with a 2.5 GiB model leaves about 15.2 GiB free: a third is about 5 GiB.
+        let budget = history_bank_budget((15 * 1024 + 200) * mib);
+        assert_eq!(budget, (15 * 1024 + 200) * mib / 3);
+        // 32K rows fit under the old ceiling; 38K and 131K rows did not, so those conversations
+        // were never saved and the next turn re-prefilled them.
+        assert!(32 * 1024 * kv_row <= old_ceiling);
+        assert!(38 * 1024 * kv_row > old_ceiling);
+        assert!(131 * 1024 * kv_row > old_ceiling);
+        assert!(38 * 1024 * kv_row <= budget);
+        assert!(131 * 1024 * kv_row <= budget);
+        // A machine that leaves a lot free is capped.
+        assert_eq!(history_bank_budget(300 << 30), 8 << 30);
+        // A tight heap never gives more than its one-third share, even below four recurrent states.
+        assert_eq!(history_bank_budget(450 * mib), 150 * mib);
+        assert_eq!(history_bank_budget(0), 0);
+    }
+
+    #[test]
+    fn zero_budget_evicts_down_to_the_pinned_bank_and_never_panics() {
+        let mut cache = GpuHistoryCache::new(4, 4, 0);
+        for id in 1..=3u32 {
+            cache.banks.push(GpuHistoryBank {
+                tokens: vec![id],
+                cap_rows: 1,
+                kv_pages: Vec::new(),
+                anchors: Vec::new(),
+                kv_bytes: 1,
+                last_used_tick: u64::from(id),
+            });
+        }
+        cache.recompute_bytes();
+        // Growth that no budget can pay for: the other banks go, the pinned one stays.
+        assert_eq!(cache.make_room(1, false, 2), 0);
+        assert_eq!(cache.banks.len(), 1);
+        assert_eq!(cache.banks[0].tokens, [3]);
+        assert_eq!(cache.make_room(1, false, 0), 0);
+        assert_eq!(cache.banks.len(), 1);
+        assert_eq!(cache.make_room(0, true, 0), 0);
+        assert_eq!(cache.banks.len(), 1);
+        assert_eq!(bank_budget_of(0, Some("0")), 0);
+        assert_eq!(bank_budget_of((15 * 1024 + 200) * 1024 * 1024, Some("1024")), 1024 << 20);
+        // A value that does not fit, or is not a number, leaves the formula in charge.
+        assert_eq!(bank_budget_of(3 << 30, Some("18446744073709551616")), history_bank_budget(3 << 30));
+        assert_eq!(bank_budget_of(3 << 30, Some("huge")), history_bank_budget(3 << 30));
+        assert_eq!(bank_budget_of(3 << 30, Some("99999999999999999999")), history_bank_budget(3 << 30));
+        assert_eq!(bank_budget_of(3 << 30, Some("17592186044416")), history_bank_budget(3 << 30)); // 2^44 MiB overflows
+    }
 
     #[test]
     fn bank_eviction_tracks_the_pinned_conversation() {

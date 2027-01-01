@@ -606,6 +606,161 @@ fn nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path() 
     Ok(())
 }
 
+/// The 16-bit weight copies of the dense projections (`LUNATIC_DEC_F16`, PR 465) on a request
+/// long enough to read them (at least `DECISION_F16_MIN_TOKENS` tokens): the readout logits must
+/// be those of the quantized kernel, bit for bit, on the Q8 synthetic checkpoint (the decode
+/// path of the dequantizing dispatch that the Q4_K_M measurements did not cover). The flag is
+/// inherited at startup in a child process, so no test changes the environment.
+#[test]
+fn nemotron_decision_dense_copies_match_the_quantized_kernel_at_1024_tokens() -> Result<()> {
+    const CHILD: &str = "LUNATIC_TEST_DEC_F16_FLAG_CHILD";
+    let flag = std::env::var_os(CHILD);
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    if flag.is_none() && !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("f16_copies.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+
+    // 1,050 state tokens and a 5-token question: 1,055 packed rows, above the copy floor and
+    // above the 1,024-row workspace cap at which the copy scratch is reserved.
+    let state: Vec<u32> = (0..1050).map(|i| (i % 50) as u32 + 1).collect();
+    let qa: Vec<u32> = vec![10, 11, 12, 13, 14];
+    let (ids, pos, segs, ro) = pack_decision_batch(DecisionAttnLayoutKind::StateSeesOwnQuestion, &state, &[&qa]);
+    assert!(ids.len() as u32 > model::nemotron_decision_gpu::DECISION_F16_MIN_TOKENS);
+
+    let wants_copies = flag.as_deref() == Some(std::ffi::OsStr::new("1"));
+    if flag.is_some() {
+        assert_eq!(
+            model::nemotron_decision_gpu::decision_f16_copies(&gpu),
+            wants_copies,
+            "the child did not get the copy setting it was started for"
+        );
+    }
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    let logits = engine.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &ro)?;
+    let words: Vec<f32> = logits.iter().flat_map(|r| r.iter().copied()).collect();
+    assert!(!words.is_empty() && words.iter().all(|v| v.is_finite()));
+
+    let out_env = "LUNATIC_TEST_DEC_F16_OUT";
+    if flag.is_none() {
+        let child = |on: bool| -> Result<Vec<f32>> {
+            let out = tempfile::NamedTempFile::new()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "nemotron_decision_dense_copies_match_the_quantized_kernel_at_1024_tokens"])
+                .env("LUNATIC_DEC_F16", if on { "1" } else { "0" })
+                .env(CHILD, if on { "1" } else { "0" })
+                .env(out_env, out.path())
+                .status()?;
+            assert!(status.success(), "the child run with copies {} failed", if on { "on" } else { "off" });
+            let bytes = std::fs::read(out.path())?;
+            Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let quantized = child(false)?;
+        let copies = child(true)?;
+        assert_eq!(quantized.len(), copies.len(), "the two children returned different readout sizes");
+        assert!(!quantized.is_empty());
+        let diff = max_abs_diff(&quantized, &copies);
+        eprintln!("dense copies against the quantized kernel at {} rows: max_abs_diff={diff}", ids.len());
+        assert!(diff == 0.0, "dense copies against the quantized kernel max_abs_diff={diff}");
+        return Ok(());
+    }
+    if let Some(out) = std::env::var_os(out_env) {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in &words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        std::fs::write(out, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The 16-bit weight copies of the dense projections (`LUNATIC_DEC_F16`, PR 465) on the tiled
+/// workspace (PR 460): a request of 2,049 rows, one full tile and a one-row tail. The full tile
+/// reads the copies (its 1,024 rows are the floor) and the tail keeps the quantized pipes, and the
+/// readout logits must be those of the all-quantized kernel bit for bit on the Q8 synthetic
+/// checkpoint. The flag is inherited at startup in a child process, so no test changes the
+/// environment.
+#[test]
+fn nemotron_decision_dense_copies_match_the_quantized_kernel_in_tiles() -> Result<()> {
+    const CHILD: &str = "LUNATIC_TEST_DEC_F16_FLAG_CHILD";
+    let flag = std::env::var_os(CHILD);
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    if flag.is_none() && !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("f16_copies.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+
+    // 2,044 state tokens and a 5-token question: 2,049 packed rows, which the workspace serves in
+    // tiles of 1,024 rows plus a one-row tail; the tail keeps the quantized pipe.
+    let state: Vec<u32> = (0..2044).map(|i| (i % 50) as u32 + 1).collect();
+    let qa: Vec<u32> = vec![10, 11, 12, 13, 14];
+    let (ids, pos, segs, ro) = pack_decision_batch(DecisionAttnLayoutKind::StateSeesOwnQuestion, &state, &[&qa]);
+    assert!(ids.len() as u32 > model::nemotron_decision_gpu::DECISION_F16_MIN_TOKENS);
+
+    let wants_copies = flag.as_deref() == Some(std::ffi::OsStr::new("1"));
+    if flag.is_some() {
+        assert_eq!(
+            model::nemotron_decision_gpu::decision_f16_copies(&gpu),
+            wants_copies,
+            "the child did not get the copy setting it was started for"
+        );
+    }
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    let logits = engine.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &ro)?;
+    let words: Vec<f32> = logits.iter().flat_map(|r| r.iter().copied()).collect();
+    assert!(!words.is_empty() && words.iter().all(|v| v.is_finite()));
+
+    let out_env = "LUNATIC_TEST_DEC_F16_OUT";
+    if flag.is_none() {
+        let child = |on: bool| -> Result<Vec<f32>> {
+            let out = tempfile::NamedTempFile::new()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "nemotron_decision_dense_copies_match_the_quantized_kernel_in_tiles"])
+                .env("LUNATIC_DEC_F16", if on { "1" } else { "0" })
+                .env(CHILD, if on { "1" } else { "0" })
+                .env(out_env, out.path())
+                .status()?;
+            assert!(status.success(), "the child run with copies {} failed", if on { "on" } else { "off" });
+            let bytes = std::fs::read(out.path())?;
+            Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let quantized = child(false)?;
+        let copies = child(true)?;
+        assert_eq!(quantized.len(), copies.len(), "the two children returned different readout sizes");
+        assert!(!quantized.is_empty());
+        let diff = max_abs_diff(&quantized, &copies);
+        eprintln!("dense copies against the quantized kernel at {} rows: max_abs_diff={diff}", ids.len());
+        assert!(diff == 0.0, "dense copies against the quantized kernel max_abs_diff={diff}");
+        return Ok(());
+    }
+    if let Some(out) = std::env::var_os(out_env) {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in &words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        std::fs::write(out, &bytes)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> {
     let Some(gpu) = hardware_gpu() else {
@@ -634,6 +789,55 @@ fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> 
     assert_eq!(expected_cap, 512);
     let expected = estimate_workspace_bytes(&gpu, &cfg, expected_cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B);
     assert_eq!(after - before, expected, "workspace estimate must match gpu.allocated delta");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn nemotron_decision_tiled_workspace_preserves_cross_tile_attention() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tiled.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 16_384)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    let layout = DecisionAttnLayoutKind::StateSeesOwnQuestion;
+    let state: Vec<_> = (0..1022).map(|i| (i % 60) + 1).collect();
+    let qa = [3, 5, 7, 11, 13];
+    let qb = [4, 9, 16, 25, 1, 2];
+    let mut eval = |suffixes: &[&[u32]]| {
+        let (ids, mut pos, segs, readouts) = pack_decision_batch(layout, &state, suffixes);
+        for p in &mut pos {
+            *p += cfg.rope_orig_ctx.saturating_sub(850);
+        }
+        engine.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &readouts)
+    };
+
+    // Each segment crosses the 1,024-row tile inside a packed request,
+    // but evaluating each question alone uses the flat workspace.
+    let a = eval(&[&qa])?;
+    let b = eval(&[&qb])?;
+    let before = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let packed = eval(&[&qa, &qb])?;
+    let after = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = model::nemotron_decision_gpu::workspace_growth_cap(state.len() * 2 + qa.len() + qb.len(), 0);
+    let expected = model::nemotron_decision_gpu::estimate_workspace_bytes(
+        &gpu, &cfg, cap, model::nemotron_decision_gpu::WORKSPACE_CAP_SEGS, model::nemotron_decision_gpu::WORKSPACE_CAP_B,
+    );
+    assert_eq!(after - before, expected, "fit guard must count the actual tiled workspace");
+    assert_eq!(packed[0], a[0]);
+    assert_eq!(packed[1], b[0]);
+    // Same graph shape, but changed token/position/segment contents on replay.
+    let reversed = eval(&[&qb, &qa])?;
+    assert_eq!(reversed[0], b[0]);
+    assert_eq!(reversed[1], a[0]);
+    assert_eq!(eval(&[&qa])?, a);
     Ok(())
 }
 
