@@ -686,6 +686,10 @@ pub struct DeltaPush {
 // ===================== attention decode =====================
 
 pub const ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn.spv"));
+#[cfg(target_os = "macos")]
+pub const ATTN_NAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn_nax.spv"));
+#[cfg(not(target_os = "macos"))]
+pub const ATTN_NAX_SPV: &[u8] = &[];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -736,6 +740,20 @@ pub fn attn_pipe_pos(
     pos_buf: &Buf,
 ) -> Result<Pipe> {
     gpu.new_pipe(ATTN_SPV, &[a, b, k, v, out, scores, pos_buf], std::mem::size_of::<AttnPush>() as u32, 256, &[])
+}
+
+/// M5+ NAX causal GQA prefill probe (macOS). Same bindings and push layout as `attn_pipe_pos`.
+pub fn attn_nax_pipe(
+    gpu: &Gpu,
+    a: &Buf,
+    b: &Buf,
+    k: &Buf,
+    v: &Buf,
+    out: &Buf,
+    scores: &Buf,
+    pos_buf: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe(ATTN_NAX_SPV, &[a, b, k, v, out, scores, pos_buf], std::mem::size_of::<AttnPush>() as u32, 256, &[])
 }
 
 /// A generic-f32 GEMV bound to caller-owned input/output buffers: the decode

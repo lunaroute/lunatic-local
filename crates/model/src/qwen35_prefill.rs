@@ -109,6 +109,7 @@ enum PfStep {
     },
     Fa {
         pi: usize,
+        nax_pi: Option<usize>,
         attn_idx: u32,
         bar: bool,
     },
@@ -214,6 +215,11 @@ impl Qwen35Prefill {
             }
         };
 
+        let qsa_nax = cfg!(target_os = "macos")
+            && std::env::var("LUNATIC_QSA_NAX").as_deref() == Ok("1")
+            && !kv_q8
+            && hd == 256
+            && gpu.apple_family() >= 10;
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
         let dummy = &keep[i_dummy];
@@ -702,7 +708,15 @@ impl Qwen35Prefill {
                         &mut pipes,
                         pipe_q4_qsa_fa_opt(gpu, kv_q8, false, &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_med0_f16], &bufs[i_pf_frame], dummy, dummy)?,
                     );
-                    trunk_steps.push(PfStep::Fa { pi: p_fa, attn_idx: *attn_idx, bar: true });
+                    let nax_pi = if qsa_nax {
+                        Some(push_pipe(
+                            &mut pipes,
+                            pipe_q4_qsa_fa_nax(gpu, &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_med0_f16], &bufs[i_pf_frame])?,
+                        ))
+                    } else {
+                        None
+                    };
+                    trunk_steps.push(PfStep::Fa { pi: p_fa, nax_pi, attn_idx: *attn_idx, bar: true });
                     if xe_q8 && q8_canon(w_out.canon) {
                         add_q8(&mut trunk_steps, &mut pipes, i_med0_f16, i_med_q8, i_med_sa, nh * hd)?;
                     }
@@ -1206,7 +1220,7 @@ impl Qwen35Prefill {
                         cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
                         cur_meta.push((*pi, nv, 2, if is_seg { n_segs } else { 1 }, *bar));
                     }
-                    PfStep::Fa { pi, attn_idx, bar } => {
+                    PfStep::Fa { pi, nax_pi, attn_idx, bar } => {
                         let pc = PcQ4QsaFa {
                             layer: *attn_idx,
                             ctx: self.ctx,
@@ -1217,10 +1231,17 @@ impl Qwen35Prefill {
                             mask_stride: 0,
                             tmask_stride: 0,
                         };
-                        let gx = if is_seg { max_seg_len.div_ceil(32) } else { n32.div_ceil(32) };
+                        let use_nax = !is_seg && nax_pi.is_some();
+                        let gx = if is_seg {
+                            max_seg_len.div_ceil(32)
+                        } else if use_nax {
+                            n32.div_ceil(16)
+                        } else {
+                            n32.div_ceil(32)
+                        };
                         let gz = if is_seg { n_segs } else { 1 };
                         cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                        cur_meta.push((*pi, gx, nh, gz, *bar));
+                        cur_meta.push((if use_nax { nax_pi.unwrap() } else { *pi }, gx, nh, gz, *bar));
                     }
                     PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                         cur_pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));
@@ -1291,7 +1312,7 @@ impl Qwen35Prefill {
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     meta.push((*pi, nv, 2, if is_seg { n_segs } else { 1 }, *bar));
                 }
-                PfStep::Fa { pi, attn_idx, bar } => {
+                PfStep::Fa { pi, nax_pi, attn_idx, bar } => {
                     let pc = PcQ4QsaFa {
                         layer: *attn_idx,
                         ctx: self.ctx,
@@ -1302,10 +1323,17 @@ impl Qwen35Prefill {
                         mask_stride: 0,
                         tmask_stride: 0,
                     };
-                    let gx = if is_seg { max_seg_len.div_ceil(32) } else { n32.div_ceil(32) };
+                    let use_nax = !is_seg && nax_pi.is_some();
+                    let gx = if is_seg {
+                        max_seg_len.div_ceil(32)
+                    } else if use_nax {
+                        n32.div_ceil(16)
+                    } else {
+                        n32.div_ceil(32)
+                    };
                     let gz = if is_seg { n_segs } else { 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, gx, nh, gz, *bar));
+                    meta.push((if use_nax { nax_pi.unwrap() } else { *pi }, gx, nh, gz, *bar));
                 }
                 PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                     pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));

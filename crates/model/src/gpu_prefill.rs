@@ -150,6 +150,7 @@ enum PfLayer {
         p_q_prep: usize,
         p_k_prep: usize,
         p_attend: usize,
+        p_attend_nax: Option<usize>,
         mm_out: MmOp,
         p_post_norm: usize,
         mm_ffn_gate: MmOp,
@@ -798,6 +799,30 @@ impl GpuPrefill {
                             attn_pipe(gpu, &keep[i_qg], &keep[i_v], &dec.keep[ikv], &dec.keep[ivv], &keep[i_mid16], &keep[i_frame])?
                         },
                     );
+                    let nax_env = std::env::var("LUNATIC_ATTN_NAX").ok();
+                    let nax_default = gpu.apple_family() >= 10
+                        && gpu.device_name() == "Apple M5 Ultra";
+                    let p_attend_nax = if !cfg.hunyuan
+                        && cfg.head_dim == 256
+                        && nax_env.as_deref() != Some("0")
+                        && (nax_default || nax_env.as_deref() == Some("1"))
+                    {
+                        Some(push_pipe(
+                            &mut pipes,
+                            kernels::attn_nax_pipe(
+                                gpu,
+                                &keep[i_qg],
+                                &keep[i_v],
+                                &dec.keep[ikv],
+                                &dec.keep[ivv],
+                                &keep[i_mid16],
+                                &keep[i_frame],
+                                &keep[i_frame],
+                            )?,
+                        ))
+                    } else {
+                        None
+                    };
                     let mm_out = make_mm_opt(&mut pipes, &keep, &format!("blk.{il}.attn_output.weight"), i_mid16, i_y, true, false, Some((&mut f16_keep, &mut f16_scratch)))?;
 
                     let (mm_fg_s, mm_fu_s) = if let Some(gu_t) = fused_fg_tiers {
@@ -826,6 +851,7 @@ impl GpuPrefill {
                         p_q_prep,
                         p_k_prep,
                         p_attend,
+                        p_attend_nax,
                         mm_out,
                         p_post_norm,
                         mm_ffn_gate,
@@ -1086,6 +1112,7 @@ impl GpuPrefill {
                         p_q_prep,
                         p_k_prep,
                         p_attend,
+                        p_attend_nax,
                         mm_out,
                         p_post_norm,
                         mm_ffn_gate,
@@ -1139,8 +1166,21 @@ impl GpuPrefill {
                             scale: dec.scale,
                             meta: n_tok,
                         };
-                        let att_gx = if hd == 256 || cfg.hunyuan { n_tok.div_ceil(32) * nh } else { n_tok * nh };
-                        add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);
+                        let use_nax = relocated == 0 && p_attend_nax.is_some();
+                        let att_gx = if use_nax {
+                            n_tok.div_ceil(16) * nh
+                        } else if hd == 256 || cfg.hunyuan {
+                            n_tok.div_ceil(32) * nh
+                        } else {
+                            n_tok * nh
+                        };
+                        add_pf(
+                            if use_nax { (*p_attend_nax).unwrap() } else { *p_attend },
+                            bytemuck::bytes_of(&ap).to_vec(),
+                            att_gx,
+                            1,
+                            true,
+                        );
                         project(mm_out, spec_mm.mm_out_s, true, &mut add_pf);
 
                         add_pf(*p_post_norm, elementwise::push(elementwise::PF_RMS_NORM_F16, e as u32, eps, 0.0, 1, 1, 0), n_tok, 1, true);
@@ -1375,6 +1415,7 @@ impl GpuPrefill {
                     p_q_prep,
                     p_k_prep,
                     p_attend,
+                    p_attend_nax: _,
                     mm_out,
                     p_post_norm,
                     mm_ffn_gate,
@@ -1653,6 +1694,7 @@ impl GpuPrefill {
                     p_q_prep,
                     p_k_prep,
                     p_attend,
+                    p_attend_nax: _,
                     mm_out,
                     p_post_norm,
                     mm_ffn_gate,
