@@ -2547,8 +2547,7 @@ mod history_cache_tests {
             cache.banks.push(GpuHistoryBank {
                 tokens: vec![id],
                 cap_rows: 1,
-                kv_bufs: Vec::new(),
-                df_kv_bufs: Vec::new(),
+                kv_pages: Vec::new(),
                 anchors: Vec::new(),
                 kv_bytes: 1,
                 last_used_tick: u64::from(id),
