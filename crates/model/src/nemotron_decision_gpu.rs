@@ -5,6 +5,7 @@
 //! multi-segment bidirectional FlashAttention-2 (`nemotron_decision_attn`).
 
 use crate::flint::read_weight_scale_scalar;
+use crate::moe_stream::HostEmbTable;
 use crate::nemotron_decision::{yarn_inv_freqs, DecisionSegment, NemotronDecisionConfig};
 use anyhow::{bail, Context, Result};
 use gguf::Gguf;
@@ -619,7 +620,7 @@ pub struct NemotronDecisionGpu {
     i_inv_freq: usize,
     i_out_norm: usize,
     yarn_attn_factor: f32,
-    emb_bytes: Vec<u8>,
+    emb_bytes: HostEmbTable,
     emb_canon: Canonical,
     emb_row_bytes: usize,
     emb_scale: f32,
@@ -653,7 +654,7 @@ impl NemotronDecisionGpu {
             Canonical::from_ggml(emb_t.ty.context("unknown token_embd type")?).context("unmapped token_embd type")?;
         let n_embd = cfg.n_embd as usize;
         let emb_row_bytes = (n_embd / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_bytes = HostEmbTable::load(g, "token_embd.weight", true)?;
         let emb_scale = read_weight_scale_scalar(g, "token_embd.weight")?;
 
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
@@ -753,26 +754,34 @@ impl NemotronDecisionGpu {
         }
 
         let n_embd = self.cfg.n_embd as usize;
-        let mut h_init = vec![0.0f32; n_tok * n_embd];
-        for (i, &tid) in input_ids.iter().enumerate() {
-            let r = tid as usize;
-            if (r + 1) * self.emb_row_bytes > self.emb_bytes.len() {
-                bail!("input_id {tid} out of vocabulary bounds");
-            }
-            let dst = &mut h_init[i * n_embd..(i + 1) * n_embd];
-            dequant_row(
-                self.emb_canon,
-                &self.emb_bytes[r * self.emb_row_bytes..(r + 1) * self.emb_row_bytes],
-                dst,
-            );
-            if self.emb_scale != 1.0 {
-                for v in dst.iter_mut() {
-                    *v *= self.emb_scale;
+        // Dequantize into a bounded host chunk and upload it straight into the existing F32 GPU
+        // activation buffer; avoid an n_tok * n_embd host allocation (512 MiB at 32K tokens).
+        const EMBED_UPLOAD_CHUNK: usize = 256;
+        let emb = self.emb_bytes.as_bytes();
+        let mut h_chunk = vec![0.0f32; EMBED_UPLOAD_CHUNK.min(n_tok) * n_embd];
+        for (chunk_idx, ids) in input_ids.chunks(EMBED_UPLOAD_CHUNK).enumerate() {
+            let dst = &mut h_chunk[..ids.len() * n_embd];
+            for (i, &tid) in ids.iter().enumerate() {
+                let r = tid as usize;
+                if (r + 1) * self.emb_row_bytes > emb.len() {
+                    bail!("input_id {tid} out of vocabulary bounds");
+                }
+                let row = &mut dst[i * n_embd..(i + 1) * n_embd];
+                dequant_row(
+                    self.emb_canon,
+                    &emb[r * self.emb_row_bytes..(r + 1) * self.emb_row_bytes],
+                    row,
+                );
+                if self.emb_scale != 1.0 {
+                    for v in row.iter_mut() {
+                        *v *= self.emb_scale;
+                    }
                 }
             }
+            let byte_off = (chunk_idx * EMBED_UPLOAD_CHUNK * n_embd * std::mem::size_of::<f32>()) as u64;
+            gpu.write_buf_at(&self.ws.bufs[self.ws.i_h], byte_off, bytemuck::cast_slice(dst))?;
         }
 
-        gpu.write_buf(&self.ws.bufs[self.ws.i_h], bytemuck::cast_slice(&h_init))?;
         gpu.write_buf(&self.ws.bufs[self.ws.i_pos], bytemuck::cast_slice(position_ids))?;
         gpu.write_buf(&self.ws.bufs[self.ws.i_segs], bytemuck::cast_slice(segments))?;
         gpu.write_buf(&self.ws.bufs[self.ws.i_ro_pos], bytemuck::cast_slice(readout_positions))?;
