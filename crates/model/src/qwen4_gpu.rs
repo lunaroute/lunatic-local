@@ -95,6 +95,12 @@ const KV_SNAPSHOT_MAGIC: u32 = 0x3152_4B51; // "QKR1"
 const KV_SNAPSHOT_VERSION: u32 = 2;
 const KV_SNAPSHOT_MAX_ANCHORS: usize = 3;
 
+/// PLE f32 hot-row cache request for medium-headroom mmap hosts. `PleTable` rounds slots down to a
+/// power of two, so 64 MiB requests 32 MiB of f32 rows on Qwen4's 128-wide PLE (M4 measurement:
+/// peak footprint 14,202.5 → 13,964.5 MB, 32K prefill 1259.7 → 1258.9 tok/s, short decode flat vs
+/// 512). Tight-RAM hosts still clamp to their 160 MiB pread cache; >=96 GiB hosts still boost to 2 GiB.
+const QWEN4_PLE_CACHE_MIB: usize = 64;
+
 /// `(model file name hash, size, mtime)`: rejects a snapshot written for a different model file.
 fn kv_snapshot_ident(path: &Path) -> [u64; 3] {
     let md = std::fs::metadata(path).ok();
@@ -2628,7 +2634,7 @@ impl Qwen4Gpu {
             };
             let pt = PleTable::open_for_trunk(
                 &p,
-                512,
+                QWEN4_PLE_CACHE_MIB,
                 gpu_trunk_bytes
                     .saturating_add(est_kv_total_bytes)
                     .saturating_add(est_moe_pool_bytes),
