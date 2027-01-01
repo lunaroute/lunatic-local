@@ -125,11 +125,6 @@ impl Gpu {
         self.alloc_mapped(size, false)
     }
 
-    /// The Metal backend names the GPU ("Apple M2 Ultra"); Vulkan has no equivalent name to match.
-    pub fn device_name(&self) -> String {
-        String::new()
-    }
-
     /// GPU-written storage only: CPU reads from UMA write-combined mappings (Intel ANV & AMD RADV) are slow.
     pub fn alloc_readback(&self, size: u64) -> Result<Buf> {
         let uma_igpu = matches!(self.props.vendor_id, 0x8086 | 0x1002)
