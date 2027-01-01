@@ -47,18 +47,20 @@ M4 Max 36 GiB, file sidecar, final tiled + workspace-shrink branch:
 | State | Cold build | Q1 hit | Q8 hit | Peak footprint | Steady vmmap | IOAccelerator |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 32,520 | 159.8 s | 0.52 s | 3.65 s | 6.47 GB | 4.7–4.8 GiB | 4.5–4.6 GiB |
-| 65,029 | 545.1 s | 0.88 s | 6.40 s | 12.60 GB | 9.0–9.1 GiB | 8.8–9.0 GiB |
-| 100,351 | 1210.5 s | 1.26 s | 9.50 s | 19.32 GB | 13.8 GiB | 13.6–13.7 GiB |
+| 65,029 | 545.1 s (fresh 552.7) | 0.88 s | 6.40 s | 12.60 GB | 9.0–9.1 GiB | 8.8–9.0 GiB |
+| 100,351 | 1210.5 s (fresh 1233.0) | 1.26 s | 9.50 s | 19.32 GB | 13.8 GiB | 13.6–13.7 GiB |
 
 Fresh 32K tiled baseline: Q1 162.0 s, Q8 164.7 s, steady 1.8 GiB, peak vmmap 3.4 GiB, IOAccel
 1.6 GiB. File-backed clean `.qsc` 5.4G mapped (mincore 5.76 GB), GGUF mincore 87 MB, swapouts 0.
 Cache build replaces the ~1.4 GiB capture workspace with the 4.22 GiB exact K/V cache plus ~0.13
 GiB suffix combined-K/V scratch; hits keep only cache + suffix workspace.
 
-At 64K swapouts stayed 0 and `.qsc`/GGUF mincore stayed 5.76 GB/72 MB. At 100K writable swapped
-out was 68–73 MB (nonzero); `.qsc` mincore resident fell from 5.76 GB to 4.89 GB under pressure
-and GGUF mincore from 71.9 MB to 5.7 MB. Report file-backed resident separately; do not claim it
-was freed DRAM.
+Fresh 64K: 552.7 s, steady 3.2 GiB, peak 3.5 GiB, IOAccel 3.0 GiB, swapouts 0, `.qsc` 5.76 GB /
+GGUF 20 MB. Fresh 100K: 1233.0 s, steady 4.7 GiB, peak 5.0 GiB, IOAccel 4.4 GiB, swapouts 0,
+`.qsc` 5.76 GB / GGUF 20 MB. Cached 64K swapouts stayed 0; at 100K writable swapped out was
+68–73 MB (nonzero), `.qsc` mincore resident fell from 5.76 GB to 4.89 GB under pressure and GGUF
+mincore from 20 MB fresh to 5.7 MB. Report file-backed resident separately; do not claim it was
+freed DRAM.
 
 ## Independent Apple7 verification
 
