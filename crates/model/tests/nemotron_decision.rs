@@ -515,6 +515,107 @@ fn nemotron_decision_single_vs_batched_exact_invariance() -> Result<()> {
 }
 
 
+#[test]
+#[cfg(target_os = "macos")]
+fn nemotron_decision_shared_state_cache_is_bit_identical_and_evicts() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cache.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    let state: Vec<u32> = (0..36).map(|i| (i % 20) as u32 + 1).collect();
+    let qa: Vec<u32> = (0..4).map(|i| 30 + i as u32).collect();
+    let qb: Vec<u32> = (0..6).map(|i| 40 + i as u32).collect();
+    let bits_eq = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+
+    let (ids, pos, segs, ros) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesNoQuestions, &state, &[&qa, &qb]);
+    engine.set_state_cache_enabled(false);
+    let fresh = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    engine.set_state_cache_enabled(true);
+    let first = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    let second = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    assert!(bits_eq(&fresh, &first), "cache build output differs from fresh shared pass");
+    assert!(bits_eq(&fresh, &second), "cache hit output differs from fresh shared pass");
+    assert_eq!(engine.state_cache_stats(), (1, 1));
+
+    // Same state with a different question set must hit and stay bit-identical.
+    let (ids2, pos2, segs2, ros2) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesNoQuestions, &state, &[&qb]);
+    let q_other = engine.eval_readout_hidden(&gpu, &ids2, &pos2, &segs2, &ros2)?;
+    assert_eq!(engine.state_cache_stats(), (2, 1));
+
+    // Identical state tokens with different state positions must miss and match a fresh pass.
+    let mut pos_shift = pos2.clone();
+    for p in &mut pos_shift[..state.len()] {
+        *p += 1000;
+    }
+    let q_shift = engine.eval_readout_hidden(&gpu, &ids2, &pos_shift, &segs2, &ros2)?;
+    assert_eq!(engine.state_cache_stats(), (2, 2));
+    engine.set_state_cache_enabled(false);
+    let fresh2 = engine.eval_readout_hidden(&gpu, &ids2, &pos2, &segs2, &ros2)?;
+    let fresh_shift = engine.eval_readout_hidden(&gpu, &ids2, &pos_shift, &segs2, &ros2)?;
+    assert!(bits_eq(&fresh2, &q_other), "different-question cache hit differs from fresh");
+    assert!(bits_eq(&fresh_shift, &q_shift), "position-mismatched cache miss differs from fresh");
+
+    // Default layout must never use the cache and must evict an existing shared entry.
+    engine.set_state_cache_enabled(true);
+    let (ids_d, pos_d, segs_d, ros_d) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesOwnQuestion, &state, &[&qb]);
+    let _ = engine.eval_readout_hidden(&gpu, &ids_d, &pos_d, &segs_d, &ros_d)?;
+    assert_eq!(engine.state_cache_stats(), (2, 2));
+    let state2: Vec<u32> = (0..36).map(|i| (i % 23) as u32 + 2).collect();
+    let (ids3, pos3, segs3, ros3) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesNoQuestions, &state2, &[&qb]);
+    let _ = engine.eval_readout_hidden(&gpu, &ids3, &pos3, &segs3, &ros3)?;
+    assert_eq!(engine.state_cache_stats(), (2, 3));
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn nemotron_decision_shared_state_cache_tiled_paths_are_bit_identical() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cache_tiled.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+    // >2048 tokens force tiled capture and combined-KV suffix workspaces on macOS.
+    let state: Vec<u32> = (0..2200).map(|i| (i % 19) as u32 + 1).collect();
+    let qa: Vec<u32> = (0..1100).map(|i| 5 + (i % 17) as u32).collect();
+    let qb: Vec<u32> = (0..1300).map(|i| 25 + (i % 23) as u32).collect();
+    let (ids, pos, segs, ros) =
+        pack_decision_batch(DecisionAttnLayoutKind::StateSeesNoQuestions, &state, &[&qa, &qb]);
+    let bits_eq = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    engine.set_state_cache_enabled(false);
+    let fresh = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    engine.set_state_cache_enabled(true);
+    let first = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    let hit = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ros)?;
+    assert!(bits_eq(&fresh, &first), "tiled cache build differs from fresh");
+    assert!(bits_eq(&fresh, &hit), "tiled cache hit differs from fresh");
+    assert_eq!(engine.state_cache_stats(), (1, 1));
+    Ok(())
+}
+
 /// The accelerator path of the attention (shader specialization 2, `LUNATIC_DEC_ATTN=1`) on a
 /// request whose segments are short, adjacent and of unequal length on the same head: its
 /// readout logits must agree with the tile path's within the order-of-sums difference. The
