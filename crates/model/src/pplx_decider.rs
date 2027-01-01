@@ -1014,10 +1014,10 @@ pub fn gen_f32_vec(n: usize, seed: u64, base: f32, amp: f32) -> Vec<f32> {
 }
 
 pub struct TensorDef {
-    name: String,
-    dims: Vec<u64>,
-    ty: u32,
-    bytes: Vec<u8>,
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ty: u32,
+    pub bytes: Vec<u8>,
 }
 
 pub fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
