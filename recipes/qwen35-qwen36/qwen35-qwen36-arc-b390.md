@@ -299,6 +299,32 @@ curl -s http://127.0.0.1:8080/v1/systemone \
   0.41–0.48 s vs 0.43–0.52 s (**~5–8 % faster**, identical greedy text); `Qwen3.8-27B-NVFP4` is
   unchanged because its 128-token chunks are a single 128-token tile (swap is a no-op there).
 
+## Dense prefill on int8 XMX (`gemm_kq_xmx`, verified 2026-12-31)
+
+`Qwen35Prefill` ran every dense GEMM through F16 `qwen4_mm` (8×16×16 XMX). On Intel Xe
+(`coop_mat_i8_xmx`) dense projections whose weights are Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS now
+quantize the activation to per-32-block int8 (`VIT_OP_QUANT_Q8`, plus a `PF_OP_F32_TO_F16` pack
+for the two F16-output GDN conv projections) and dispatch `gemm_kq_xmx` / `gemm_kq_q6k_xmx`
+(t64 / t128 above 64 tokens, token-tile-major grid); NVFP4 / F16 / exotic dense weights stay on
+`qwen4_mm` (`LUNATIC_DENSE_Q8=0` opts out).
+
+- Kernel A/B (`dense_prefill_q4k_int8_vs_f16_bench`, alternating rounds): int8 wins on all 9 dense
+  Qwen3.5-4B / 9B / 3.8-27B shapes: `17408×5120×128` 5.36 → 2.08 ms (**2.58×**), `5120×17408×128`
+  3.92 → 2.12 (1.85×), `5120×5120×128` 1.17 → 0.77 (1.53×), `17408×5120×256` 5.56 → 2.77 (2.01×),
+  `12288×4096×512` 5.52 → 3.72 (1.49×), `4096×12288×512` 9.30 → 5.01 (1.86×), `9216×2560×1024`
+  6.72 → 4.76 (1.41×), `2560×9216×1024` 9.86 → 6.82 (1.45×), `2560×2560×1024` 2.74 → 2.42 (1.13×);
+  max rel diff vs F16 `3.4–4.4e-3` (Q8 activation quantization).
+- End to end (`serve --ctx 2048/4096`, fresh prompts, `max_tokens: 1`, A–B–B–A with server
+  restarts): `Qwen3.5-4B-Q4_K_M` (~464 tok) 474/473 → **347/348 ms (1.36×)**; `Qwen3.5-9B-Q4_K_M`
+  (~464 tok, 128-token chunks) 1027/984 → **707/642 ms (1.45–1.53×)**;
+  `Qwen3.8-27B-UD-IQ4_XS` (342 tok, 128-token chunks) 3,486/3,397 → **1,867/1,740 ms
+  (1.87–1.95×)**.
+- Numerics: 3 of 4 64-token greedy prompts byte-identical to the F16 path, one diverged after 141
+  common chars (near-tie under ~1e-2 logit noise). Tests adjusted for the W8A8 noise on Xe:
+  `all_engines_batch_parity` dense Qwen35 seq tolerance 2e-2 (was 5e-3); the `moe_nvfp4_vk`
+  batched snapshot test keeps its exact snapshot == in-memory checks and skips the cold-token
+  check on Xe (the toy's F8_E4M3→Q8_0 dense weights now run the int8 path).
+
 ## MoE NVFP4 on Arc B390 (verified 2026-12-29)
 
 `Qwen3.5/3.6` MoE and `Qwen4` NVFP4 GGUF support (#295) runs on Intel Arc XMX too: the NVFP4 expert

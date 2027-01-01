@@ -565,3 +565,92 @@ fn gemm_kq_q8_xmx_vs_q8_bench() {
         );
     }
 }
+
+/// Dense prefill GEMM A/B on Intel Xe: F16 `qwen4_mm` (128x128, token-tile-major grid — what
+/// `Qwen35Prefill` uses) vs int8 XMX `gemm_kq_xmx` (Q4_K, t64 / t128, swap grid), on the dense
+/// Qwen3.5-4B (2560x9216), 9B (4096x12288) and 3.8-27B (5120x17408) shapes at their prefill
+/// chunk sizes. Alternating rounds because the GPU power profile drifts.
+#[test]
+#[ignore]
+fn dense_prefill_q4k_int8_vs_f16_bench() {
+    use kernels::inkling::{GEMM_KQ_XMX_T128_SPV, pipe_gemm_kq_xmx_t128};
+    use kernels::qwen4::{pipe_q4_mm_acc_grid, PcQ4Mm, Q4_MM_Q4K};
+    use std::time::Instant;
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coop_mat_i8_xmx {
+        eprintln!("skipping: no Intel XMX int8 cooperative matrix (8x16x32 S8->S32)");
+        return;
+    }
+    let iters = 5u32;
+    for &(m, k, n) in &[
+        (17408usize, 5120usize, 128usize),
+        (5120, 17408, 128),
+        (5120, 5120, 128),
+        (17408, 5120, 256),
+        (12288, 4096, 512),
+        (4096, 12288, 512),
+        (9216, 2560, 1024),
+        (2560, 9216, 1024),
+        (2560, 2560, 1024),
+    ] {
+        let xf: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.05).collect();
+        let x16: Vec<u16> = xf.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let bx16 = gpu.alloc((x16.len() * 2) as u64).unwrap();
+        gpu.write_buf(&bx16, bytemuck::cast_slice(&x16)).unwrap();
+        let (codes, params) = q4k_rows(m, k);
+        let bc = gpu.alloc((codes.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bc, &codes).unwrap();
+        let bp = gpu.alloc((params.len() as u64).max(4)).unwrap();
+        gpu.write_buf(&bp, &params).unwrap();
+        let ba = gpu.alloc((n * k) as u64).unwrap();
+        let bs = gpu.alloc((n * (k / 32) * 4) as u64).unwrap();
+        let by_f16 = gpu.alloc((n * m * 4) as u64).unwrap();
+        let by_i64 = gpu.alloc((n * m * 4) as u64).unwrap();
+        let by_i128 = gpu.alloc((n * m * 4) as u64).unwrap();
+        let dummy = gpu.alloc(16).unwrap();
+        let pq = pipe_vit_op(&gpu, VIT_OP_QUANT_Q8, &bx16, &ba, &bs, &dummy, &dummy, &dummy, &dummy, &dummy).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&pq, &q4_op_push(VIT_OP_QUANT_Q8, k as u32, 0, 0, 0, 0, 0.0, 0.0), 1, n as u32, true)], 1).unwrap();
+        let p_f16 = pipe_q4_mm_acc_grid(&gpu, Q4_MM_Q4K, true, 0, 128, 128, false, true, &bc, &bp, &bx16, &by_f16, &dummy, &dummy).unwrap();
+        let p_i64 = pipe_gemm_kq(&gpu, quant::Canonical::Q4K, &bc, &bp, &ba, &bs, &by_i64).unwrap();
+        let p_i128 = pipe_gemm_kq_xmx_t128(&gpu, quant::Canonical::Q4K, &bc, &bp, &ba, &bs, &by_i128).unwrap().unwrap();
+        let _ = GEMM_KQ_XMX_T128_SPV;
+        let mr = (m as u32).div_ceil(128);
+        let mut run = |p: &vk::Pipe, out: &vk::Buf, kind: u8, tile: u32| -> (f64, Vec<f32>) {
+            let cmd = match kind {
+                0 => {
+                    let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: 1 };
+                    gpu.record_items(&[Item::Dispatch3(p, bytemuck::bytes_of(&pc), (n as u32).div_ceil(128), mr, 1, true)]).unwrap()
+                }
+                _ => {
+                    let pc = PcGemm { n_rows: m as u32, n_blocks: (k / 256) as u32, n_tok: n as u32, pad: 1 };
+                    gpu.record_items(&[Item::Dispatch3(p, bytemuck::bytes_of(&pc), (n as u32).div_ceil(tile), (m as u32).div_ceil(64), 1, true)]).unwrap()
+                }
+            };
+            for _ in 0..2 { gpu.submit_recorded(&cmd).unwrap(); }
+            let t = Instant::now();
+            for _ in 0..iters { gpu.submit_recorded(&cmd).unwrap(); }
+            let secs = t.elapsed().as_secs_f64() / iters as f64;
+            let mut v = vec![0f32; n * m];
+            gpu.submit_recorded(&cmd).unwrap();
+            gpu.read_buf(out, bytemuck::cast_slice_mut(&mut v)).unwrap();
+            (secs, v)
+        };
+        let (f0, fref) = run(&p_f16, &by_f16, 0, 128);
+        let (a0, v64) = run(&p_i64, &by_i64, 1, 64);
+        let (b0, v128) = run(&p_i128, &by_i128, 1, 128);
+        let (b1, _) = run(&p_i128, &by_i128, 1, 128);
+        let (a1, _) = run(&p_i64, &by_i64, 1, 64);
+        let (f1, _) = run(&p_f16, &by_f16, 0, 128);
+        let sf = (f0 + f1) / 2.0;
+        let s64 = (a0 + a1) / 2.0;
+        let s128 = (b0 + b1) / 2.0;
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        let scale = fref.iter().fold(0f32, |a, &v| a.max(v.abs())).max(1e-6);
+        let rel = |v: &[f32]| fref.iter().zip(v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+        eprintln!(
+            "Q4_K {m:5}x{k:5}x{n:4}: F16 {:.2} ms ({:.2} TF/s) | i8-t64 {:.2} ms ({:.2} TF/s; {:.2}x) | i8-t128 {:.2} ms ({:.2} TF/s; {:.2}x) | relerr {:.1e}/{:.1e}",
+            sf * 1e3, flops / sf / 1e12, s64 * 1e3, flops / s64 / 1e12, sf / s64,
+            s128 * 1e3, flops / s128 / 1e12, sf / s128, rel(&v64), rel(&v128)
+        );
+    }
+}

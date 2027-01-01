@@ -335,10 +335,13 @@ fn qwen35_dense_eval_logits_batch_parity_order_and_interleave() -> Result<()> {
         assert_eq!(hit_fwd, suffixes.len() * prefix.len());
         let (bat_rev, hit_rev) = q35.eval_logits_batch(&gpu, &prefix, &rev_suffixes)?;
         assert_eq!(hit_rev, suffixes.len() * prefix.len());
+        // Intel Xe runs dense prefill on int8 XMX (`gemm_kq_xmx`) with Q8 activations: the chunk
+        // split of a batched suffix adds ~1e-2 logit noise on this random-weight toy.
+        let seq_tol = if gpu.coop_mat_i8_xmx { 2e-2 } else { 5e-3 };
         for (i, suf) in suffixes.iter().enumerate() {
             let d_seq = max_abs_diff(&seq_ref[i], &bat_fwd[i]);
             let d_ord = max_abs_diff(&bat_fwd[i], &bat_rev[suffixes.len() - 1 - i]);
-            assert!(d_seq < 5e-3, "Qwen35Gpu dense suf[{i}] (len={}) seq diff={d_seq}", suf.len());
+            assert!(d_seq < seq_tol, "Qwen35Gpu dense suf[{i}] (len={}) seq diff={d_seq}", suf.len());
             assert_eq!(argmax(&seq_ref[i]), argmax(&bat_fwd[i]));
             assert!(d_ord < 1e-6, "Qwen35Gpu dense suf[{i}] order diff={d_ord}");
         }
