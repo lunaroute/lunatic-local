@@ -68,8 +68,8 @@ inline float sum4_i8(int a) {
     return (float(ab.x) + float(ab.y)) + (float(ab.z) + float(ab.w));
 }
 
-#if SPEC_0 == 5u && SPEC_3 == 1u
-// Q4_K with one activation row: this lane's two 8-weight dot products. A weight is a 4-bit integer
+#if (SPEC_0 == 5u || SPEC_0 == 6u) && SPEC_3 == 1u
+// K-quant with one activation row: this lane's two 8-weight dot products. The weight is an integer
 // and a staged activation an 8-bit integer, so every product and partial sum is an exact integer
 // and the result equals the float4 route bit for bit. Two weights are converted at a time from
 // 16-bit lanes (nibbles 0 and 2 of a byte quad, then 1 and 3), so the staged activations are
@@ -91,6 +91,29 @@ inline void kq4_dot(uint2 qw, threadgroup const half2* sh_af, uint sb_t, uint sb
     dot_lo = (pl1.x + pl1.y) + (pl2.x + pl2.y);
     dot_hi = (ph1.x + ph1.y) + (ph2.x + ph2.y);
 }
+
+#if SPEC_0 == 6u
+// Q5_K: low nibbles and the separate high-bit plane form 5-bit non-negative weights; same exact
+// integer dot route as Q4_K. Activations are converted once per tile row pair; only the weight
+// lanes are re-paired into 16-bit conversions.
+inline void kq5_dot(uint2 qw, uint2 hw, uint sb_lo, uint sb_hi,
+                    float2 alA, float2 alB, float2 alC, float2 alD,
+                    float2 ahA, float2 ahB, float2 ahC, float2 ahD,
+                    thread float& dot_lo, thread float& dot_hi) {
+    uint2 wl = (qw & 0x0F0F0F0Fu) | (((hw >> sb_lo) & 0x01010101u) << 4u);
+    uint2 wh = ((qw >> 4u) & 0x0F0F0F0Fu) | (((hw >> sb_hi) & 0x01010101u) << 4u);
+    float2 lA = float2(as_type<ushort2>(wl.x & 0x00FF00FFu)), lB = float2(as_type<ushort2>((wl.x >> 8u) & 0x00FF00FFu));
+    float2 lC = float2(as_type<ushort2>(wl.y & 0x00FF00FFu)), lD = float2(as_type<ushort2>((wl.y >> 8u) & 0x00FF00FFu));
+    float2 hA = float2(as_type<ushort2>(wh.x & 0x00FF00FFu)), hB = float2(as_type<ushort2>((wh.x >> 8u) & 0x00FF00FFu));
+    float2 hC = float2(as_type<ushort2>(wh.y & 0x00FF00FFu)), hD = float2(as_type<ushort2>((wh.y >> 8u) & 0x00FF00FFu));
+    float2 pl0 = fma(lC, alC, lA * alA);
+    float2 pl1 = fma(lD, alD, lB * alB);
+    float2 ph0 = fma(hC, ahC, hA * ahA);
+    float2 ph1 = fma(hD, ahD, hB * ahB);
+    dot_lo = (pl0.x + pl0.y) + (pl1.x + pl1.y);
+    dot_hi = (ph0.x + ph0.y) + (ph1.x + ph1.y);
+}
+#endif
 #endif
 
 kernel void main0(
@@ -122,16 +145,17 @@ kernel void main0(
     #if SPEC_0 == 5u || SPEC_0 == 6u
     threadgroup float sh_sum[SH_SB];
     #endif
-    #if SPEC_0 == 5u && SPEC_3 == 1u
-    // The faster Q4_K block (see `kq4_dot`). SPEC_7 = 1 declares 256-thread threadgroups, which
-    // the scale table's layout assumes; a caller that does not declare it keeps the stock block.
-    // Rows of at most five blocks with one row per simdgroup gain nothing from the pair
-    // conversions (measured, 1024 to 2560 columns on an M2 Ultra: 0 to +8 percent slower); every
-    // other single-row shape measured is 2.5 to 4 percent faster.
-    constexpr bool KQ4_FAST  = (SPEC_7 != 0u) && ((KQ_TWO != 0u) || (SPEC_5 == 0u) || (SPEC_5 >= 6u));
+    #if (SPEC_0 == 5u || SPEC_0 == 6u) && SPEC_3 == 1u
+    // The faster Q4_K/Q5_K block (see `kq4_dot`/`kq5_dot`). SPEC_7 = 1 declares 256-thread
+    // threadgroups, which the scale table's layout assumes; a caller that does not declare it
+    // keeps the stock block. Rows of at most five blocks with one row per simdgroup gain nothing
+    // from the pair conversions (measured, 1024 to 2560 columns on an M2 Ultra: 0 to +8 percent
+    // slower); every other single-row shape measured is 2.5 to 4 percent faster.
+    constexpr bool KQ_FAST   = (SPEC_7 != 0u) && ((KQ_TWO != 0u) || (SPEC_5 == 0u) || (SPEC_5 >= 6u));
+    constexpr bool KQ5_FAST  = KQ_FAST && (SPEC_0 == 5u || KQ_TWO != 0u);
     // With one row per simdgroup the table costs as much residency as it saves, so it is built
     // only for the two-row tile.
-    constexpr bool KQ_SC     = (KQ4_FAST && KQ_TWO != 0u);
+    constexpr bool KQ_SC     = KQ5_FAST && (KQ_TWO != 0u);
     constexpr uint SC_ROWS   = 8u * (KQ_TWO != 0u ? 2u : 1u);
     constexpr uint SC_BLOCKS = (SPEC_5 != 0u && SPEC_5 < TILE_K) ? SPEC_5 : TILE_K;
     // The 8 scales and 8 mins of every block of this threadgroup's rows, unpacked from 6-bit
@@ -220,7 +244,7 @@ kernel void main0(
                 #endif
             }
         }
-        #if SPEC_0 == 5u && SPEC_3 == 1u
+        #if (SPEC_0 == 5u || SPEC_0 == 6u) && SPEC_3 == 1u
         if (KQ_SC) {
             for (uint job = tid; job < SC_ROWS * tile_blks; job += tgsz.x) {
                 uint jr = job / tile_blks, jb = job - jr * tile_blks;
@@ -304,7 +328,7 @@ kernel void main0(
                     uint dl_ml_r1_lo = 0u, dl_ml_r1_hi = 0u; (void)dl_ml_r1_lo; (void)dl_ml_r1_hi;
                     #if SPEC_0 == 5u
 #if SPEC_3 == 1u
-                    if (KQ4_FAST) {
+                    if (KQ_FAST) {
                         constexpr uint KQ_ROWS = (KQ_TWO != 0u) ? 2u : 1u;
                         uint row_in_tg = warp * KQ_ROWS;
                         uint k_sb_lo = pair * 2u, k_sb_hi = k_sb_lo + 1u;
@@ -405,6 +429,66 @@ kernel void main0(
                     }
 #endif
 #elif SPEC_0 == 6u
+#if SPEC_3 == 1u
+                    if (KQ5_FAST) {
+                        constexpr uint KQ_ROWS = (KQ_TWO != 0u) ? 2u : 1u;
+                        uint row_in_tg = warp * KQ_ROWS;
+                        uint k_sb_lo = pair * 2u, k_sb_hi = k_sb_lo + 1u;
+                        uint sb_t = tb * 8u;
+                        uint sc0_lo = sc_lo, sc0_hi = sc_hi, mn0_lo = mn_lo, mn0_hi = mn_hi;
+                        if (KQ_SC) {
+                            uint ti = (row_in_tg * SC_BLOCKS + tb) * 16u;
+                            sc0_lo = sh_sc[ti + k_sb_lo]; sc0_hi = sh_sc[ti + k_sb_hi];
+                            mn0_lo = sh_sc[ti + 8u + k_sb_lo]; mn0_hi = sh_sc[ti + 8u + k_sb_hi];
+                        }
+                        float dl_lo = d * float(sc0_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn0_lo)) : 0.0f;
+                        float dl_hi = d * float(sc0_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn0_hi)) : 0.0f;
+                        uint a2_lo = (sb_t + k_sb_lo) * SB_STRIDE + qlane * 4u;
+                        uint a2_hi = a2_lo + SB_STRIDE;
+                        half2 l0 = sh_af[a2_lo + 0u], l1 = sh_af[a2_lo + 1u], l2 = sh_af[a2_lo + 2u], l3 = sh_af[a2_lo + 3u];
+                        half2 h0 = sh_af[a2_hi + 0u], h1 = sh_af[a2_hi + 1u], h2 = sh_af[a2_hi + 2u], h3 = sh_af[a2_hi + 3u];
+                        float2 alA = float2(l0.x, l1.x), alB = float2(l0.y, l1.y);
+                        float2 alC = float2(l2.x, l3.x), alD = float2(l2.y, l3.y);
+                        float2 ahA = float2(h0.x, h1.x), ahB = float2(h0.y, h1.y);
+                        float2 ahC = float2(h2.x, h3.x), ahD = float2(h2.y, h3.y);
+                        uint c_u32 = cbase_u32 + b * 40u;
+                        uint2 qw = *reinterpret_cast<device const uint2*>(codes + c_u32 + 8u + sub16 * 2u);
+                        uint2 hw = *reinterpret_cast<device const uint2*>(codes + c_u32 + qlane * 2u);
+                        float sa_lo = sh_sa[sb_t + k_sb_lo], sa_hi = sh_sa[sb_t + k_sb_hi];
+                        float sum_lo = sh_sum[sb_t + k_sb_lo], sum_hi = sh_sum[sb_t + k_sb_hi];
+                        float dot_lo, dot_hi;
+                        kq5_dot(qw, hw, k_sb_lo, k_sb_hi, alA, alB, alC, alD, ahA, ahB, ahC, ahD, dot_lo, dot_hi);
+                        acc[0] = fma(sa_lo, fma(dl_lo, dot_lo, -ml_lo * sum_lo), acc[0]);
+                        acc[0] = fma(sa_hi, fma(dl_hi, dot_hi, -ml_hi * sum_hi), acc[0]);
+                        #if KQ_TWO != 0u
+                        if (has1) {
+                            uint4 pv1 = *reinterpret_cast<device const uint4*>(params + pbase1_u32 + b * 4u);
+                            uint sc_lo1, sc_hi1, mn_lo1, mn_hi1;
+                            if (KQ_SC) {
+                                uint ti1 = ((row_in_tg + 1u) * SC_BLOCKS + tb) * 16u;
+                                sc_lo1 = sh_sc[ti1 + k_sb_lo]; sc_hi1 = sh_sc[ti1 + k_sb_hi];
+                                mn_lo1 = sh_sc[ti1 + 8u + k_sb_lo]; mn_hi1 = sh_sc[ti1 + 8u + k_sb_hi];
+                            } else {
+                                uint scales1 = pair < 2u ? pv1.y : (pv1.w & 0x0f0f0f0fu) | ((pv1.y >> 2u) & 0x30303030u);
+                                uint mins1   = pair < 2u ? pv1.z : ((pv1.w >> 4u) & 0x0f0f0f0fu) | ((pv1.z >> 2u) & 0x30303030u);
+                                uint sh1 = (pair & 1u) * 16u;
+                                sc_lo1 = (scales1 >> sh1) & 63u; sc_hi1 = (scales1 >> (sh1 + 8u)) & 63u;
+                                mn_lo1 = (mins1 >> sh1) & 63u; mn_hi1 = (mins1 >> (sh1 + 8u)) & 63u;
+                            }
+                            half2 d_dm1 = as_type<half2>(pv1.x);
+                            float d1 = float(d_dm1.x), dmin1 = float(d_dm1.y);
+                            float dl1_lo = d1 * float(sc_lo1), ml1_lo = (qlane == 0u) ? (dmin1 * float(mn_lo1)) : 0.0f;
+                            float dl1_hi = d1 * float(sc_hi1), ml1_hi = (qlane == 0u) ? (dmin1 * float(mn_hi1)) : 0.0f;
+                            uint c1_u32 = cbase1_u32 + b * 40u;
+                            uint2 qw1 = *reinterpret_cast<device const uint2*>(codes + c1_u32 + 8u + sub16 * 2u);
+                            uint2 hw1 = *reinterpret_cast<device const uint2*>(codes + c1_u32 + qlane * 2u);
+                            kq5_dot(qw1, hw1, k_sb_lo, k_sb_hi, alA, alB, alC, alD, ahA, ahB, ahC, ahD, dot_lo, dot_hi);
+                            acc1[0] = fma(sa_lo, fma(dl1_lo, dot_lo, -ml1_lo * sum_lo), acc1[0]);
+                            acc1[0] = fma(sa_hi, fma(dl1_hi, dot_hi, -ml1_hi * sum_hi), acc1[0]);
+                        }
+                        #endif
+                    } else {
+#endif
                     float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
                     float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint sb_lo = pair * 2u, sb_hi = sb_lo + 1u;
@@ -459,6 +543,9 @@ kernel void main0(
                         }
                         #endif
                     }
+#if SPEC_3 == 1u
+                    }
+#endif
                     #else
                     uint pb = pbase + b * PB;
                     device const char* ps8 = reinterpret_cast<device const char*>(params) + pb + half128 * 8u + h16;

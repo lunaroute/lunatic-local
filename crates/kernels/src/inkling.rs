@@ -259,6 +259,11 @@ pub fn pipe_kq_contig_m_spec_rows(
     {
         spec.push((6, 1));
     }
+    if cfg!(target_os = "macos") {
+        // 256-thread threadgroups; enables the Q4_K/Q5_K shared scale table/fast block for
+        // one-row decode callers outside GpuDecode too. SPEC_3 > 1 stays on the stock block.
+        spec.push((7, 1));
+    }
     gpu.new_pipe(
         crate::KQ_SPV,
         &[codes, params, q8, sa, out, out, out, out, out, out, out, out],

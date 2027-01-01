@@ -835,3 +835,53 @@ fn qwen4_phase2_fused_hc_indirect_moe_and_two_row_parity() {
         assert_eq!(o_stat, o_ind, "DispatchIndirect MoE output must be bit-identical to static Dispatch2!");
     }
 }
+
+#[test]
+fn gemv_kq_fast_path_bit_parity() {
+    let Some(gpu) = try_gpu() else { return };
+    for (canon, fmt, cb, pb, kq_two) in [
+        (Canonical::Q4K, 5u32, 128u32, 16u32, true),
+        (Canonical::Q5K, 6u32, 160u32, 16u32, true),
+    ] {
+        for &(rows, k, spec5) in &[(513usize, 2560usize, 10u32), (257usize, 9216usize, 0u32)] {
+            let nb = k / 256;
+            let bb = canon.block_bytes() as usize;
+            let mut raw = det_bytes(rows * nb * bb, 0x5151 + (canon as u64) * 13 + k as u64);
+            sanitize_halves(&mut raw);
+            let (codes, params) = split_streams(canon, &raw);
+            let bc = buf_bytes(&gpu, &codes);
+            let bp = buf_bytes(&gpu, &params);
+            let xs = make_acts(1, k, 37);
+            let (q8, sa) = pack_q8_batch(&xs);
+            let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+            let bs = buf_f32(&gpu, &sa);
+            let bo_s = buf_f32(&gpu, &vec![0.0; rows]);
+            let bo_f = buf_f32(&gpu, &vec![0.0; rows]);
+            let specs = |fast: u32| {
+                [(0, fmt), (1, cb), (2, pb), (5, spec5), (6, kq_two as u32), (7, fast)]
+            };
+            let ps = gpu
+                .new_pipe(kernels::KQ_SPV, &[&bc, &bp, &bq, &bs, &bo_s], 8, 256, &specs(0))
+                .unwrap();
+            let pf = gpu
+                .new_pipe(kernels::KQ_SPV, &[&bc, &bp, &bq, &bs, &bo_f], 8, 256, &specs(1))
+                .unwrap();
+            let pc = PcL4t { n_rows: rows as u32, n_blocks: nb as u32 };
+            let groups = if kq_two { (rows as u32).div_ceil(16) } else { (rows as u32).div_ceil(8) };
+            gpu.run_items(
+                &[
+                    Item::Dispatch(&ps, bytemuck::bytes_of(&pc), groups),
+                    Item::Dispatch(&pf, bytemuck::bytes_of(&pc), groups),
+                ],
+                1,
+            )
+            .unwrap();
+            let gs = read_f32(&gpu, &bo_s, rows);
+            let gf = read_f32(&gpu, &bo_f, rows);
+            let diff = gs.iter().zip(&gf).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(diff, 0, "KQ fast path differs from stock for {canon:?} rows={rows} k={k}: {diff} words");
+            let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[0]);
+            assert_rel_close(&gf, &want, 1e-4, &format!("gemv_kq fast {canon:?} rows={rows} k={k}"));
+        }
+    }
+}
