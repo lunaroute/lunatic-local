@@ -71,7 +71,8 @@ fn dflash_penalty_keeps_only_the_injected_prefix() -> Result<()> {
     ensure!(e.has_dflash() && e.cache.max_banks >= 2, "need DFlash and multiple banks");
     let tok = tokenizer::Tokenizer::from_gguf(&g)?;
     let text = tok.tokenize_protocol_segment(include_str!("../../../LICENSE"))?;
-    let a = &text[..128];
+    let prompt = text[..128].repeat(5);
+    let a = prompt.as_slice();
     let b = &text[256..416];
     const N: usize = 17;
     let penalty = SampleCfg { temp: 0.6, presence_penalty: 0.75, ..Default::default() };
@@ -104,11 +105,93 @@ struct GpuRecAnchor {
 struct GpuHistoryBank {
     tokens: Vec<u32>,
     cap_rows: usize,
-    kv_bufs: Vec<(Buf, Buf)>,
-    df_kv_bufs: Vec<(Buf, Buf)>,
+    kv_pages: Vec<Buf>,
     anchors: Vec<GpuRecAnchor>,
     kv_bytes: usize,
     last_used_tick: u64,
+}
+
+#[derive(Clone, Copy)]
+struct HistoryKvLayout {
+    trunk_planes: usize,
+    trunk_row: usize,
+    draft_planes: usize,
+    draft_row: usize,
+}
+
+impl HistoryKvLayout {
+    fn planes(self) -> impl Iterator<Item = HistoryKvPlane> {
+        (0..self.trunk_planes + self.draft_planes).map(move |i| {
+            if i < self.trunk_planes {
+                HistoryKvPlane { offset_per_row: i * self.trunk_row, row_bytes: self.trunk_row }
+            } else {
+                HistoryKvPlane {
+                    offset_per_row: self.trunk_planes * self.trunk_row
+                        + (i - self.trunk_planes) * self.draft_row,
+                    row_bytes: self.draft_row,
+                }
+            }
+        })
+    }
+
+    fn bytes_per_row(self) -> usize {
+        self.trunk_planes * self.trunk_row + self.draft_planes * self.draft_row
+    }
+}
+
+struct HistoryKvPlane {
+    offset_per_row: usize,
+    row_bytes: usize,
+}
+
+impl GpuHistoryBank {
+    fn grow_kv(&mut self, gpu: &Gpu, need_cap: usize, bytes_per_row: usize) -> Result<()> {
+        let old_pages = self.kv_pages.len();
+        for row0 in (self.cap_rows..need_cap).step_by(BANK_GROW_STRIDE) {
+            let rows = (need_cap - row0).min(BANK_GROW_STRIDE);
+            match gpu.alloc((rows * bytes_per_row).max(16) as u64) {
+                Ok(buf) => self.kv_pages.push(buf),
+                Err(err) => {
+                    self.kv_pages.truncate(old_pages);
+                    return Err(err);
+                }
+            }
+        }
+        self.cap_rows = need_cap;
+        self.kv_bytes = need_cap * bytes_per_row;
+        Ok(())
+    }
+
+    /// Backup pages store one contiguous run per K/V plane. Only the backup is
+    /// paged; attention still reads the original flat live buffers.
+    fn kv_copies<'a>(
+        &'a self,
+        plane: HistoryKvPlane,
+        rows: std::ops::Range<usize>,
+        flat: &'a Buf,
+        store: bool,
+        items: &mut Vec<Item<'a>>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let first = rows.start / BANK_GROW_STRIDE;
+        let last = (rows.end - 1) / BANK_GROW_STRIDE;
+        for (i, page) in self.kv_pages[first..=last].iter().enumerate() {
+            let base = (first + i) * BANK_GROW_STRIDE;
+            let page_rows = (self.cap_rows - base).min(BANK_GROW_STRIDE);
+            let start = rows.start.max(base);
+            let end = rows.end.min(base + page_rows);
+            let page_off = (plane.offset_per_row * page_rows + (start - base) * plane.row_bytes) as u64;
+            let flat_off = (start * plane.row_bytes) as u64;
+            let bytes = ((end - start) * plane.row_bytes) as u64;
+            items.push(if store {
+                Item::Copy(flat, flat_off, page, page_off, bytes)
+            } else {
+                Item::Copy(page, page_off, flat, flat_off, bytes)
+            });
+        }
+    }
 }
 
 struct GpuHistoryCache {
@@ -514,7 +597,6 @@ impl Qwen35MetalEngine {
         };
         let t0 = Instant::now();
         let row_b = self.kv_row_bytes();
-        let n_attn = self.dec.kv_idx.len();
 
         if self.cfg.hunyuan {
             let src_tokens = self
@@ -564,7 +646,7 @@ impl Qwen35MetalEngine {
             .enumerate()
             .filter(|(_, b)| {
                 b.tokens.len() >= prefix_cache::MIN_ANCHOR_LEN
-                    && b.kv_bufs.len() == n_attn
+                    && !b.kv_pages.is_empty()
                     && !b.anchors.is_empty()
             })
             .max_by_key(|(_, b)| (b.last_used_tick, b.tokens.len()))
@@ -575,13 +657,7 @@ impl Qwen35MetalEngine {
         };
         let bank = &self.cache.banks[bi];
         let len = bank.tokens.len().min(bank.cap_rows);
-        let (n_df, df_row_b) = match &self.dflash {
-            Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
-            None => (0, 0),
-        };
-        if bank.df_kv_bufs.len() != n_df {
-            return Ok(false);
-        }
+        let layout = self.history_kv_layout();
         let mut by_len: Vec<usize> = bank
             .anchors
             .iter()
@@ -615,7 +691,7 @@ impl Qwen35MetalEngine {
         let ssm_b = self.ssm_byte_len();
         let conv_b = self.conv_byte_len();
         let kv_layer_b = len * row_b;
-        let df_layer_b = len * df_row_b;
+        let df_layer_b = len * layout.draft_row;
         let stage_b = kv_layer_b.max(df_layer_b).max(ssm_b).max(conv_b).max(16) as u64;
         let stage = gpu.alloc_readback(stage_b)?;
         let mut buf = vec![0u8; stage.size as usize];
@@ -629,19 +705,14 @@ impl Qwen35MetalEngine {
         out.write_all(&(len as u64).to_le_bytes())?;
         out.write_all(&(picked.len() as u64).to_le_bytes())?;
         out.write_all(bytemuck::cast_slice(&bank.tokens[..len]))?;
-        for (bk, bv) in &bank.kv_bufs {
-            for b in [bk, bv] {
-                gpu.run_items(&[Item::Copy(b, 0, &stage, 0, kv_layer_b as u64)], 1)?;
-                gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_b])?;
-                out.write_all(&buf[..kv_layer_b])?;
-            }
-        }
-        for (bk, bv) in &bank.df_kv_bufs {
-            for b in [bk, bv] {
-                gpu.run_items(&[Item::Copy(b, 0, &stage, 0, df_layer_b as u64)], 1)?;
-                gpu.read_buf_at(&stage, 0, &mut buf[..df_layer_b])?;
-                out.write_all(&buf[..df_layer_b])?;
-            }
+        let mut copies = Vec::with_capacity(bank.kv_pages.len());
+        for plane in layout.planes() {
+            let bytes = len * plane.row_bytes;
+            bank.kv_copies(plane, 0..len, &stage, false, &mut copies);
+            gpu.run_items(&copies, 1)?;
+            copies.clear();
+            gpu.read_buf_at(&stage, 0, &mut buf[..bytes])?;
+            out.write_all(&buf[..bytes])?;
         }
         for &ai in &picked {
             let a = &bank.anchors[ai];
@@ -772,31 +843,29 @@ impl Qwen35MetalEngine {
         let stage_b = kv_layer_b.max(df_layer_b).max(ssm_b).max(conv_b).max(16) as u64;
         let stage = gpu.alloc_readback(stage_b)?;
 
-        let mut kv_bufs = Vec::with_capacity(n_attn);
-        for _ in 0..n_attn {
-            let bk = gpu.alloc((cap_rows * row_b) as u64)?;
-            let bv = gpu.alloc((cap_rows * row_b) as u64)?;
-            for b in [&bk, &bv] {
-                gpu.write_buf_at(&stage, 0, &bytes[off..off + kv_layer_b])?;
-                gpu.run_items(&[Item::Copy(&stage, 0, b, 0, kv_layer_b as u64)], 1)?;
-                off += kv_layer_b;
-            }
-            kv_bufs.push((bk, bv));
-        }
-        let mut df_kv_bufs = Vec::with_capacity(n_df);
-        for _ in 0..n_df {
-            let bk = gpu.alloc((cap_rows * df_row_b) as u64)?;
-            let bv = gpu.alloc((cap_rows * df_row_b) as u64)?;
-            for b in [&bk, &bv] {
-                gpu.write_buf_at(&stage, 0, &bytes[off..off + df_layer_b])?;
-                gpu.run_items(&[Item::Copy(&stage, 0, b, 0, df_layer_b as u64)], 1)?;
-                off += df_layer_b;
-            }
-            df_kv_bufs.push((bk, bv));
-        }
         self.cache.tick += 1;
         let tick = self.cache.tick;
-        let mut anchors = Vec::with_capacity(n_anc);
+        let mut bank = GpuHistoryBank {
+            tokens,
+            cap_rows: 0,
+            kv_pages: Vec::new(),
+            anchors: Vec::with_capacity(n_anc),
+            kv_bytes: 0,
+            last_used_tick: tick,
+        };
+        let layout = self.history_kv_layout();
+        bank.grow_kv(gpu, cap_rows, layout.bytes_per_row())?;
+        {
+            let mut copies = Vec::with_capacity(bank.kv_pages.len());
+            for plane in layout.planes() {
+                let plane_bytes = len * plane.row_bytes;
+                gpu.write_buf_at(&stage, 0, &bytes[off..off + plane_bytes])?;
+                bank.kv_copies(plane, 0..len, &stage, true, &mut copies);
+                gpu.run_items(&copies, 1)?;
+                copies.clear();
+                off += plane_bytes;
+            }
+        }
         for _ in 0..n_anc {
             let alen = read_u64(&bytes, &mut off).unwrap_or(0) as usize;
             if alen == 0 || alen > len {
@@ -811,7 +880,7 @@ impl Qwen35MetalEngine {
             gpu.write_buf_at(&stage, 0, &bytes[off..off + conv_b])?;
             gpu.run_items(&[Item::Copy(&stage, 0, &conv, 0, conv_b as u64)], 1)?;
             off += conv_b;
-            anchors.push(GpuRecAnchor {
+            bank.anchors.push(GpuRecAnchor {
                 len: alen,
                 ssm,
                 conv,
@@ -821,7 +890,7 @@ impl Qwen35MetalEngine {
             });
         }
         if let Some(df) = &mut self.dflash {
-            let sl_copies = df.runner.stage_shortlist_tokens(&tokens);
+            let sl_copies = df.runner.stage_shortlist_tokens(&bank.tokens);
             if !sl_copies.is_empty() {
                 let mut pcmds = Vec::with_capacity(sl_copies.len() * 2);
                 df.runner.append_shortlist_copies(&self.dec, &sl_copies, &mut pcmds);
@@ -837,16 +906,7 @@ impl Qwen35MetalEngine {
                 }
             }
         }
-        let kv_bytes = cap_rows * (n_attn * 2 * row_b + n_df * 2 * df_row_b);
-        self.cache.banks = vec![GpuHistoryBank {
-            tokens,
-            cap_rows,
-            kv_bufs,
-            df_kv_bufs,
-            anchors,
-            kv_bytes,
-            last_used_tick: tick,
-        }];
+        self.cache.banks = vec![bank];
         self.cache.recompute_bytes();
         self.active_bank = None;
         self.live_tokens.clear();
@@ -937,6 +997,32 @@ impl Qwen35MetalEngine {
         (self.cfg.head_count_kv as usize) * (self.cfg.head_dim as usize) * 2
     }
 
+    fn history_kv_layout(&self) -> HistoryKvLayout {
+        let (draft_planes, draft_row) = self.dflash.as_ref().map_or((0, 0), |df| {
+            (df.runner.cfg.n_layer * 2, df.runner.kv_row_bytes())
+        });
+        HistoryKvLayout {
+            trunk_planes: self.dec.kv_idx.len() * 2,
+            trunk_row: self.kv_row_bytes(),
+            draft_planes,
+            draft_row,
+        }
+    }
+
+    fn history_kv_copies<'a>(
+        &'a self,
+        bank: &'a GpuHistoryBank,
+        rows: std::ops::Range<usize>,
+        store: bool,
+        items: &mut Vec<Item<'a>>,
+    ) {
+        let trunk = self.dec.kv_idx.iter().flat_map(|&(k, v)| [&self.dec.keep[k], &self.dec.keep[v]]);
+        let draft = self.dflash.iter().flat_map(|df| df.runner.kv_bufs()).flat_map(|(k, v)| [k, v]);
+        for (buf, plane) in trunk.chain(draft).zip(self.history_kv_layout().planes()) {
+            bank.kv_copies(plane, rows.clone(), buf, store, items);
+        }
+    }
+
     /// Ensure an active `GpuHistoryBank` is selected for a fresh cold sequence starting from position 0.
     fn select_or_create_cold_bank(&mut self) -> usize {
         self.synced_rows = 0;
@@ -946,8 +1032,7 @@ impl Qwen35MetalEngine {
             self.cache.banks.push(GpuHistoryBank {
                 tokens: Vec::new(),
                 cap_rows: 0,
-                kv_bufs: Vec::new(),
-                df_kv_bufs: Vec::new(),
+                kv_pages: Vec::new(),
                 anchors: Vec::new(),
                 kv_bytes: 0,
                 last_used_tick: t,
@@ -989,13 +1074,7 @@ impl Qwen35MetalEngine {
         }
         let ssm_b = self.ssm_byte_len();
         let conv_b = self.conv_byte_len();
-        let row_b = self.kv_row_bytes();
-        let n_attn = self.dec.kv_idx.len();
-        let (n_df, df_row_b) = match &self.dflash {
-            Some(df) => (df.runner.cfg.n_layer, df.runner.kv_row_bytes()),
-            None => (0, 0),
-        };
-        let per_row_total = n_attn * 2 * row_b + n_df * 2 * df_row_b;
+        let per_row_total = self.history_kv_layout().bytes_per_row();
 
         let rows = tokens.len().div_ceil(BANK_GROW_STRIDE).saturating_mul(BANK_GROW_STRIDE).min(ctx_cap);
         // Replayed rows can differ from the interior of a longer bank. Skip
@@ -1047,41 +1126,9 @@ impl Qwen35MetalEngine {
             self.cache.recompute_bytes();
         }
 
-        // Grow bank KV buffers on demand in `BANK_GROW_STRIDE` (`512`-row) increments via GPU-to-GPU blit.
+        // Grow the backup without reallocating or copying already saved rows.
         if need_cap > self.cache.banks[bi].cap_rows {
-            let mut new_kv = Vec::with_capacity(n_attn);
-            for _ in 0..n_attn {
-                let kb = gpu.alloc((need_cap * row_b).max(16) as u64)?;
-                let vb = gpu.alloc((need_cap * row_b).max(16) as u64)?;
-                new_kv.push((kb, vb));
-            }
-            let mut new_df_kv = Vec::with_capacity(n_df);
-            for _ in 0..n_df {
-                let kb = gpu.alloc((need_cap * df_row_b).max(16) as u64)?;
-                let vb = gpu.alloc((need_cap * df_row_b).max(16) as u64)?;
-                new_df_kv.push((kb, vb));
-            }
-            let keep_rows = common;
-            if keep_rows > 0 && !self.cache.banks[bi].kv_bufs.is_empty() {
-                let cp_b = (keep_rows * row_b) as u64;
-                let df_cp_b = (keep_rows * df_row_b) as u64;
-                let mut grow_items = Vec::with_capacity((n_attn + n_df) * 2);
-                for ((old_k, old_v), (nk, nv)) in self.cache.banks[bi].kv_bufs.iter().zip(&new_kv) {
-                    grow_items.push(Item::Copy(old_k, 0, nk, 0, cp_b));
-                    grow_items.push(Item::Copy(old_v, 0, nv, 0, cp_b));
-                }
-                if df_cp_b > 0 {
-                    for ((old_k, old_v), (nk, nv)) in self.cache.banks[bi].df_kv_bufs.iter().zip(&new_df_kv) {
-                        grow_items.push(Item::Copy(old_k, 0, nk, 0, df_cp_b));
-                        grow_items.push(Item::Copy(old_v, 0, nv, 0, df_cp_b));
-                    }
-                }
-                let _ = gpu.run_items(&grow_items, 1)?;
-            }
-            self.cache.banks[bi].kv_bufs = new_kv;
-            self.cache.banks[bi].df_kv_bufs = new_df_kv;
-            self.cache.banks[bi].cap_rows = need_cap;
-            self.cache.banks[bi].kv_bytes = need_cap * per_row_total;
+            self.cache.banks[bi].grow_kv(gpu, need_cap, per_row_total)?;
             self.cache.recompute_bytes();
         }
 
@@ -1106,7 +1153,13 @@ impl Qwen35MetalEngine {
 
         // Single GPU-to-GPU blit submission: delta KV `[common .. tokens.len())` + recurrent `(ssm, conv)`!
         let delta_rows = tokens.len().saturating_sub(common);
-        let mut items: Vec<Item> = Vec::with_capacity(2 + if delta_rows > 0 { (n_attn + n_df) * 2 } else { 0 });
+        let layout = self.history_kv_layout();
+        let delta_pages = if delta_rows == 0 {
+            0
+        } else {
+            tokens.len().div_ceil(BANK_GROW_STRIDE) - common / BANK_GROW_STRIDE
+        };
+        let mut items = Vec::with_capacity(2 + delta_pages * (layout.trunk_planes + layout.draft_planes));
         {
             let bank = &self.cache.banks[bi];
             let anchor = &bank.anchors[ai];
@@ -1125,20 +1178,7 @@ impl Qwen35MetalEngine {
                 conv_b as u64,
             ));
             if delta_rows > 0 {
-                let off = (common * row_b) as u64;
-                let len = (delta_rows * row_b) as u64;
-                for (&(ik, iv), (bk, bv)) in self.dec.kv_idx.iter().zip(&bank.kv_bufs) {
-                    items.push(Item::Copy(&self.dec.keep[ik], off, bk, off, len));
-                    items.push(Item::Copy(&self.dec.keep[iv], off, bv, off, len));
-                }
-                if let Some(df) = &self.dflash {
-                    let df_off = (common * df_row_b) as u64;
-                    let df_len = (delta_rows * df_row_b) as u64;
-                    for ((sk, sv), (bk, bv)) in df.runner.kv_bufs().into_iter().zip(&bank.df_kv_bufs) {
-                        items.push(Item::Copy(sk, df_off, bk, df_off, df_len));
-                        items.push(Item::Copy(sv, df_off, bv, df_off, df_len));
-                    }
-                }
+                self.history_kv_copies(bank, common..tokens.len(), true, &mut items);
             }
         }
         if let Err(err) = gpu.run_items(&items, 1) {
@@ -1204,17 +1244,16 @@ impl Qwen35MetalEngine {
             let skip_kv = self.active_bank == Some(bi) && a_len <= self.synced_rows.min(common_live);
             let ssm_b = self.ssm_byte_len() as u64;
             let conv_b = self.conv_byte_len() as u64;
-            let row_b = self.kv_row_bytes();
-            let df_row_b = self.dflash.as_ref().map_or(0, |d| d.runner.kv_row_bytes());
 
             let saved_logits = {
                 let bank = &self.cache.banks[bi];
                 let anchor = &bank.anchors[ai];
+                let layout = self.history_kv_layout();
                 let mut items: Vec<Item> = Vec::with_capacity(
                     2 + if skip_kv {
                         0
                     } else {
-                        (self.dec.kv_idx.len() + bank.df_kv_bufs.len()) * 2
+                        a_len.div_ceil(BANK_GROW_STRIDE) * (layout.trunk_planes + layout.draft_planes)
                     },
                 );
                 items.push(Item::Copy(
@@ -1232,18 +1271,7 @@ impl Qwen35MetalEngine {
                     conv_b,
                 ));
                 if !skip_kv && a_len > 0 {
-                    let kv_len = (a_len * row_b) as u64;
-                    for (&(ik, iv), (bk, bv)) in self.dec.kv_idx.iter().zip(&bank.kv_bufs) {
-                        items.push(Item::Copy(bk, 0, &self.dec.keep[ik], 0, kv_len));
-                        items.push(Item::Copy(bv, 0, &self.dec.keep[iv], 0, kv_len));
-                    }
-                    if let Some(df) = &self.dflash {
-                        let df_len = (a_len * df_row_b) as u64;
-                        for ((dk, dv), (bk, bv)) in df.runner.kv_bufs().into_iter().zip(&bank.df_kv_bufs) {
-                            items.push(Item::Copy(bk, 0, dk, 0, df_len));
-                            items.push(Item::Copy(bv, 0, dv, 0, df_len));
-                        }
-                    }
+                    self.history_kv_copies(bank, 0..a_len, false, &mut items);
                 }
                 if let Err(err) = gpu.run_items(&items, 1) {
                     self.invalidate_live();
@@ -2433,8 +2461,7 @@ mod history_cache_tests {
                 cache.banks.push(GpuHistoryBank {
                     tokens: vec![id],
                     cap_rows: 1,
-                    kv_bufs: Vec::new(),
-                    df_kv_bufs: Vec::new(),
+                    kv_pages: Vec::new(),
                     anchors: Vec::new(),
                     kv_bytes: 1,
                     last_used_tick: u64::from(id),
