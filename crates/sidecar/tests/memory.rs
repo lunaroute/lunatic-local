@@ -86,7 +86,7 @@ fn truncated_source_is_an_error_not_zeros() {
 /// The default mode. Elsewhere `open_or_build` always uses the file.
 #[test]
 #[cfg(target_os = "macos")]
-fn auto_writes_a_file_only_when_memory_is_short() {
+fn auto_prefers_file_and_falls_back_to_memory() {
     use sidecar::{open_or_build, Room};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("m.gguf");
@@ -94,19 +94,49 @@ fn auto_writes_a_file_only_when_memory_is_short() {
     let g = gguf::Gguf::open(&path).unwrap();
     let qsc = path.with_extension("qsc");
     let roomy = Room { working_set: 32 << 30, total_ram: 48 << 30, reserved: 0, drafter: 0 };
-    let tight = Room { total_ram: 8 << 30, ..roomy };
 
-    assert!(open_or_build(&g, 16_384, roomy).unwrap().in_memory());
-    assert!(!qsc.exists());
-    assert!(!open_or_build(&g, 16_384, tight).unwrap().in_memory());
-    let written = std::fs::read(&qsc).unwrap();
+    // Roomy disk: build the reclaimable file image once, then reuse it.
+    assert!(!open_or_build(&g, 16_384, roomy).unwrap().in_memory());
+    assert!(qsc.is_file());
     assert!(!open_or_build(&g, 16_384, roomy).unwrap().in_memory(), "a valid file is reused");
 
-    // A stale file is ignored, not deleted or rewritten.
+    // A stale file is atomically rebuilt in Auto mode.
     let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
-    assert!(open_or_build(&g, 16_384, roomy).unwrap().in_memory());
-    assert!(std::fs::read(&qsc).unwrap() == written);
+    assert!(!open_or_build(&g, 16_384, roomy).unwrap().in_memory());
+    assert!(!Sidecar::inspect(&qsc).unwrap().needs_rebuild(&g));
+
+    // An unwritable sidecar target (directory at the .qsc path) falls back to memory.
+    let path2 = tmp.path().join("n.gguf");
+    make_gguf(&path2, &[("blk.0.ffn_up.weight", &[256, 64], 12, bytes(2, 64 * 144))]);
+    let g2 = gguf::Gguf::open(&path2).unwrap();
+    let qsc2 = path2.with_extension("qsc");
+    std::fs::create_dir(&qsc2).unwrap();
+    assert!(open_or_build(&g2, 16_384, roomy).unwrap().in_memory());
+    assert!(qsc2.is_dir());
+}
+
+/// Concurrent launches build to unique temp paths and atomically publish one valid sidecar.
+#[test]
+fn concurrent_file_builds_leave_one_valid_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("m.gguf");
+    make_gguf(&path, &[("blk.0.ffn_up.weight", &[256, 512], 12, bytes(5, 512 * 144))]);
+    let qsc = path.with_extension("qsc");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let g = gguf::Gguf::open(&path).unwrap();
+                sidecar::build(&g, &qsc, 16_384).unwrap();
+            });
+        }
+    });
+    assert!(Sidecar::open(&qsc).is_ok());
+    let names: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "leftover temp files: {names:?}");
 }
 
 /// `LUNATIC_TEST_GGUF=/path/model.gguf`, with a fresh `model.qsc` beside it.

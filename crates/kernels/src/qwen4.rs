@@ -1933,6 +1933,16 @@ pub fn pipe_q4_mm_acc(
     pipe_q4_mm_acc_grid(gpu, fmt, x_f16, out_mode, bm, bn, f16_acc, false, codes, params, x, y, aux_in, aux_out)
 }
 
+/// `out_mode` of `qwen4_mm` that dequantizes a tensor's rows into plain 16-bit weights at `y`
+/// (row-major `[rows][k]`, the layout of the F16 weight format); one threadgroup per 64 rows.
+pub const Q4_MM_OUT_DEQ_F16: u32 = 4;
+
+/// Metal only: dequantize `codes` and `params` (a tensor of `rows` by `k` weights) into the
+/// 16-bit buffer `out`, in one dispatch of `rows / 64` threadgroups.
+pub fn pipe_q4_dequant_f16(gpu: &Gpu, fmt: u32, codes: &Buf, params: &Buf, tab: &Buf, out: &Buf, dummy: &Buf) -> Result<Pipe> {
+    pipe_q4_mm_acc(gpu, fmt, true, Q4_MM_OUT_DEQ_F16, 64, 64, false, codes, params, dummy, out, tab, dummy)
+}
+
 /// `pipe_q4_mm_acc` with `SWAP_GRID`: dispatch as `(n_tiles, m_tiles, 1)` so every N tile of one
 /// weight block runs consecutively and reuses it from L2 (Wave32 WMMA only; ignored elsewhere).
 #[allow(clippy::too_many_arguments)]
@@ -1986,6 +1996,11 @@ pub fn pipe_q4_mm_acc_grid(
     }
     if cfg!(target_os = "macos") {
         let (wg, sg_m) = match (bm, bn) {
+            // On the base M1, use eight simdgroups for the Q4_1 encoder tile.
+            // Each simdgroup owns half as many output columns; the K loop,
+            // packed weights, and threadgroup-memory tile are unchanged.
+            (64, 64) if fmt == Q4_MM_Q4_1 && x_f16 && out_mode == 1 && !f16_acc
+                && gpu.apple_family() == 7 && gpu.device_name() == "Apple M1" => (256u32, 2u32),
             (128, 256) | (64, 256) => (1024u32, 4u32),
             (128, 128) => (512u32, 4u32),
             (64, 128) => (256u32, 2u32),

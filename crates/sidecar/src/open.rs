@@ -5,11 +5,13 @@ use crate::read::Sidecar;
 use crate::write::{build, image_bytes};
 use anyhow::{bail, ensure, Result};
 use gguf::Gguf;
+use std::path::Path;
 
 /// `--sidecar` / `LUNATIC_SIDECAR`. Only macOS honours it; elsewhere the image is always a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidecarMode {
-    /// Use a fresh `.qsc` if there is one, else memory when the model fits comfortably, else a file.
+    /// Prefer a fresh `.qsc` or build one when the volume has room; fall back to an
+    /// in-memory layout if the model fits but the directory is tight or read-only.
     Auto,
     /// Lay the weights out in memory, ignoring any `.qsc`.
     Memory,
@@ -70,6 +72,43 @@ impl Room {
     }
 }
 
+/// Free bytes on the filesystem holding `path`'s directory, if it can be queried.
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let frsize = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize } as u64;
+    Some((st.f_bavail as u64).saturating_mul(frsize))
+}
+
+fn build_memory(g: &Gguf, align: u64, started: std::time::Instant) -> Result<Sidecar> {
+    let sc = build_in_memory(g, align)?;
+    eprintln!(
+        "lunatic-local: laid out {:.2} GiB of weights in memory in {:.1}s, no .qsc written ({})",
+        sc.raw_bytes().len() as f64 / (1u64 << 30) as f64,
+        started.elapsed().as_secs_f64(),
+        g.path.display()
+    );
+    Ok(sc)
+}
+
+fn build_file(g: &Gguf, align: u64, path: &Path, started: std::time::Instant) -> Result<Sidecar> {
+    eprintln!("building sidecar {} (one pass over the weights)...", path.display());
+    let h = build(g, path, align)?;
+    eprintln!(
+        "built: {} tensors, align {} in {:.1}s",
+        h.tensors.len(),
+        h.align,
+        started.elapsed().as_secs_f64()
+    );
+    Sidecar::open(path)
+}
+
 /// Open the weight image of a model that stays resident, building it where [`SidecarMode`] says.
 /// Never deletes a `.qsc`, and overwrites a stale one only when the image goes to a file.
 pub fn open_or_build(g: &Gguf, align: u64, room: Room) -> Result<Sidecar> {
@@ -88,39 +127,42 @@ fn place(g: &Gguf, align: u64, room: Room) -> Result<Sidecar> {
     {
         return Sidecar::open(&path);
     }
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let started = std::time::Instant::now();
-    let in_memory = match mode {
-        SidecarMode::File => false,
-        SidecarMode::Auto => room.fits_in_memory(image_bytes(g, align)?),
+    let image = image_bytes(g, align)?;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    match mode {
         SidecarMode::Memory => {
-            let image = image_bytes(g, align)?;
             ensure!(
                 image <= room.working_set,
                 "--sidecar memory: {:.2} GiB of weights exceed the {:.2} GiB GPU working set; use --sidecar file",
                 gib(image),
                 gib(room.working_set)
             );
-            true
+            build_memory(g, align, started)
         }
-    };
-    if in_memory {
-        // Engines also copy the embedding table straight from the GGUF mapping, which the uncached
-        // reads below leave cold. Paging it in on demand would take seconds.
-        g.advise_willneed("token_embd.weight");
-        let sc = build_in_memory(g, align)?;
-        eprintln!(
-            "lunatic-local: laid out {:.2} GiB of weights in memory in {:.1}s, no .qsc written ({})",
-            gib(sc.raw_bytes().len() as u64),
-            started.elapsed().as_secs_f64(),
-            g.path.display()
-        );
-        return Ok(sc);
+        SidecarMode::File => build_file(g, align, &path, started),
+        SidecarMode::Auto => {
+            let fits = room.fits_in_memory(image);
+            // A file-backed `.qsc` is clean, reclaimable memory and is reused by later
+            // launches. Prefer it when the directory has room; fall back to the anonymous
+            // layout only when the volume is tight/read-only or the build fails.
+            let disk_ok = free_bytes(&path)
+                .is_some_and(|free| free >= image.saturating_add(image.max(1 << 30)));
+            if fits && !disk_ok {
+                return build_memory(g, align, started);
+            }
+            match build_file(g, align, &path, started) {
+                Ok(sc) => Ok(sc),
+                Err(e) if fits => {
+                    eprintln!(
+                        "lunatic-local: sidecar file unavailable ({e:#}); using in-memory weights instead"
+                    );
+                    build_memory(g, align, started)
+                }
+                Err(e) => Err(e),
+            }
+        }
     }
-    eprintln!("building sidecar {} (one pass over the weights)...", path.display());
-    let h = build(g, &path, align)?;
-    eprintln!("built: {} tensors, align {} in {:.1}s", h.tensors.len(), h.align, started.elapsed().as_secs_f64());
-    Sidecar::open(&path)
 }
 
 #[cfg(test)]

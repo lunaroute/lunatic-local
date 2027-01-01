@@ -10,7 +10,10 @@ use model::nemotron_decision::{
     pack_decision_batch, DecisionAttnLayoutKind, DecisionSegment, NemotronDecisionConfig,
     NemotronDecisionCpu,
 };
-use model::nemotron_decision_gpu::{read_decision_output_rows, NemotronDecisionGpu};
+use model::nemotron_decision_gpu::{
+    estimate_workspace_bytes, read_decision_output_rows, workspace_growth_cap, NemotronDecisionGpu,
+    WORKSPACE_CAP_B, WORKSPACE_CAP_SEGS,
+};
 use quant::Canonical;
 use sidecar::Sidecar;
 use std::path::Path;
@@ -177,12 +180,17 @@ fn push_quant_weight(
 }
 
 fn build_synth_decision_gguf(path: &Path, quant: Canonical, attn_temp_scale: f32) -> Result<()> {
+    build_synth_decision_gguf_with(path, quant, attn_temp_scale, 64)
+}
+
+/// As [`build_synth_decision_gguf`], with the attention head size chosen: 64, or 128, the head
+/// size the Decision engine's accelerator path is written for.
+fn build_synth_decision_gguf_with(path: &Path, quant: Canonical, attn_temp_scale: f32, head_dim: u32) -> Result<()> {
     let n_layer = 2u32;
     let d = 256u64;
     let n_ff = 512u64;
     let n_head = 4u32;
     let n_kv = 2u32;
-    let head_dim = 64u32;
     let vocab = 64u32;
 
     let mut kvs = Vec::new();
@@ -297,6 +305,22 @@ fn hardware_gpu() -> Option<Gpu> {
     Some(g)
 }
 
+/// Int8 cooperative-matrix dense-GEMM path (`gemm_kq_xmx` on Xe / `gemm_kq_wmma` on RDNA,
+/// per-32-block Q8 activations).
+fn decider_int8_active(gpu: &Gpu) -> bool {
+    (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
+        && !cfg!(target_os = "macos")
+        && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true)
+}
+
+/// RDNA per-128-block int8 fast path (`gemm_decider_i8_128`; also requires the heap budget).
+fn decider_b256_active(gpu: &Gpu) -> bool {
+    gpu.coop_mat_i8_rdna3
+        && !cfg!(target_os = "macos")
+        && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true)
+        && std::env::var("LUNATIC_DECIDER_B256").map(|v| v != "0").unwrap_or(true)
+}
+
 #[test]
 fn nemotron_decision_multi_quant_and_layouts_gpu_vs_cpu() -> Result<()> {
     let Some(gpu) = hardware_gpu() else {
@@ -319,7 +343,21 @@ fn nemotron_decision_multi_quant_and_layouts_gpu_vs_cpu() -> Result<()> {
     let q2: Vec<u32> = vec![40, 41, 42, 43, 45, 46];
     let suffixes: [&[u32]; 3] = [&q0, &q1, &q2];
 
+    let int8_on = decider_int8_active(&gpu);
     for (qi, &quant) in quants.iter().enumerate() {
+        // int8-activation cooperative-matrix GEMM applies to the affine per-32-block formats; its
+        // ~1e-2 activation-quantization noise needs a looser GPU-vs-CPU logit tolerance.
+        let w8a8 = int8_on
+            && matches!(quant, Canonical::Q8 | Canonical::Q4K | Canonical::Q6K | Canonical::Iq4Xs);
+        let b256 = decider_b256_active(&gpu)
+            && matches!(quant, Canonical::Q8 | Canonical::Q4K | Canonical::Q6K | Canonical::Iq4Xs);
+        let (min_cos, max_mad) = if b256 {
+            (0.995, 0.8)
+        } else if w8a8 {
+            (0.9995, 0.15)
+        } else {
+            (0.9999, 5e-2)
+        };
         let gguf_path = dir.path().join(format!("dec_{qi}.gguf"));
         build_synth_decision_gguf(&gguf_path, quant, 0.1)?;
         let g = Gguf::open(&gguf_path)?;
@@ -343,7 +381,7 @@ fn nemotron_decision_multi_quant_and_layouts_gpu_vs_cpu() -> Result<()> {
                 let cos = cosine(gl, cl);
                 let mad = max_abs_diff(gl, cl);
                 assert!(
-                    cos > 0.9999 && mad < 5e-2,
+                    cos > min_cos && mad < max_mad,
                     "quant={quant:?} layout={layout:?} row={r}: cos={cos:.6}, max_abs_diff={mad:.6}"
                 );
             }
@@ -476,6 +514,129 @@ fn nemotron_decision_single_vs_batched_exact_invariance() -> Result<()> {
     Ok(())
 }
 
+
+/// The accelerator path of the attention (shader specialization 2, `LUNATIC_DEC_ATTN=1`) on a
+/// request whose segments are short, adjacent and of unequal length on the same head: its
+/// readout logits must agree with the tile path's within the order-of-sums difference. The
+/// flag is inherited at startup in a child process, so no test changes the environment.
+#[test]
+fn nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path() -> Result<()> {
+    const CHILD: &str = "LUNATIC_TEST_DEC_ATTN_FLAG_CHILD";
+    let flag = std::env::var_os(CHILD);
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    // The accelerator path exists only on a device with the accelerators; elsewhere this
+    // test would compare the tile path with itself.
+    if !gpu.has_nax() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("adj_segs.gguf");
+    build_synth_decision_gguf_with(&path, Canonical::Q8, 0.1, 128)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let wants_accel = flag.as_deref() == Some(std::ffi::OsStr::new("1"));
+    if flag.is_some() {
+        assert_eq!(
+            kernels::nemotron_decision::attn_long_context(&gpu, cfg.head_dim),
+            wants_accel,
+            "the child did not get the attention path it was started for"
+        );
+    }
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+
+    // A 16-token state with a 5-token and a 13-token question: two adjacent segments of
+    // unequal length, neither a multiple of the 32-row tile.
+    let state: Vec<u32> = (0..16).map(|i| (i % 50) as u32 + 1).collect();
+    let qa: Vec<u32> = vec![10, 11, 12, 13, 14];
+    let qb: Vec<u32> = (0..13).map(|i| (i % 40) as u32 + 2).collect();
+    let (ids, pos, segs, ro) = pack_decision_batch(DecisionAttnLayoutKind::StateSeesOwnQuestion, &state, &[&qa, &qb]);
+    assert!(ids.len() <= 64, "the packed request should stay short");
+    let run = |engine: &mut NemotronDecisionGpu| -> Result<Vec<Vec<f32>>> {
+        Ok(engine.eval_readout_full_logits(&gpu, &g, &ids, &pos, &segs, &ro)?.into_iter().map(|r| r.to_vec()).collect())
+    };
+
+    if flag.is_none() {
+        let child = |on: bool| -> Result<Vec<Vec<f32>>> {
+            let out = tempfile::NamedTempFile::new()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "nemotron_decision_accelerator_path_adjacent_short_segments_match_tile_path"])
+                .env("LUNATIC_DEC_ATTN", if on { "1" } else { "0" })
+                // The length limit is fixed for the child, so an inherited lower limit cannot make
+                // the "on" child take the tile path and the comparison pass vacuously.
+                .env("LUNATIC_DEC_ATTN_MAX_TOKENS", "32768")
+                .env(CHILD, if on { "1" } else { "0" })
+                .env("LUNATIC_TEST_DEC_ATTN_OUT", out.path())
+                .status()?;
+            assert!(status.success(), "the child run with the path {} failed", if on { "on" } else { "off" });
+            let bytes = std::fs::read(out.path())?;
+            let words: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let per = words.len() / 2;
+            assert!(per > 0 && words.len() == 2 * per, "the child wrote {} floats, not two equal readouts", words.len());
+            Ok(vec![words[..per].to_vec(), words[per..].to_vec()])
+        };
+        let tile = child(false)?;
+        let accel = child(true)?;
+        assert_eq!(tile.len(), 2);
+        assert!(tile.iter().all(|r| !r.is_empty()));
+        let mut max_diff = 0.0f32;
+        for (a, b) in tile.iter().zip(&accel) {
+            max_diff = max_diff.max(max_abs_diff(a, b));
+            assert!(cosine(a, b) > 0.999_9, "accelerator and tile readouts disagree: cosine {}", cosine(a, b));
+        }
+        eprintln!("adjacent short segments: accelerator against tile readout max_abs_diff={max_diff:.6}");
+        assert!(max_diff <= 0.05, "accelerator against tile readout max_abs_diff={max_diff}");
+        return Ok(());
+    }
+
+    let logits = run(&mut engine)?;
+    let mut bytes = Vec::new();
+    for row in &logits {
+        for &v in row {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    if let Some(out) = std::env::var_os("LUNATIC_TEST_DEC_ATTN_OUT") {
+        std::fs::write(out, &bytes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nemotron_decision_workspace_estimate_matches_allocated_delta() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ws_estimate.gguf");
+    build_synth_decision_gguf(&path, Canonical::Q8, 0.1)?;
+    let g = Gguf::open(&path)?;
+    let cfg = NemotronDecisionConfig::from_gguf(&g)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let mut engine = NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+
+    // `gpu.allocated` is cumulative: `release` frees the old buffers, then the growth build
+    // allocates the new workspace, so the delta equals the new workspace's exact size.
+    let before = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let ids: Vec<u32> = (0..301).map(|i| (i % 50) as u32 + 1).collect();
+    let pos: Vec<u32> = (0..301).collect();
+    let segs = vec![DecisionSegment::new(0, 301, 0, 301, 0, 0)];
+    let ro = vec![300u32];
+    let _ = engine.eval_readout_hidden(&gpu, &ids, &pos, &segs, &ro)?;
+    let after = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+    let expected_cap = workspace_growth_cap(301, 256);
+    assert_eq!(expected_cap, 512);
+    let expected = estimate_workspace_bytes(&gpu, &cfg, expected_cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B);
+    assert_eq!(after - before, expected, "workspace estimate must match gpu.allocated delta");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires real NVIDIA-Nemotron-3.5-Decision-8B-Q8_0.gguf weight file"]
 fn nemotron_decision_real_8b_gpu_vs_cpu_parity() -> Result<()> {
@@ -524,7 +685,18 @@ fn nemotron_decision_real_8b_gpu_vs_cpu_parity() -> Result<()> {
     let g_arg = gl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
     let c_arg = cl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
     assert_eq!(g_arg, c_arg, "argmax mismatch between GPU and CPU on real 8B Q8_0");
-    assert!(cos > 0.999 && mad < 5e-2, "real 8B Q8_0 parity exceeded threshold: cos={cos:.6} mad={mad:.6}");
+    // The int8 activation path adds ~1e-2 logit noise vs the F32 oracle.
+    let (min_cos, max_mad) = if decider_b256_active(&gpu) {
+        (0.995, 0.8)
+    } else if decider_int8_active(&gpu) {
+        (0.9995, 0.15)
+    } else {
+        (0.999, 5e-2)
+    };
+    assert!(
+        cos > min_cos && mad < max_mad,
+        "real 8B Q8_0 parity exceeded threshold: cos={cos:.6} mad={mad:.6}"
+    );
     Ok(())
 }
 

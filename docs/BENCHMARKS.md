@@ -2128,10 +2128,62 @@ HF repos are private) 3-question warm `336–365 → 226–229 ms` (~1.5×), 628
 across 3 separate sequences `7.8 s`; plain IQ4_XS (`strangelab` 2.91 GB) `391–393 → 382–384 ms`.
 `Nemotron-3.5-Decision-8B`: GGUF `Q4_K_M` 3-question `959–1,290 → 822–974 ms`, 628-token `1,827–2,352 →
 1,606–1,646 ms`; HF `nvidia/...-NVFP4` dir (`--quant native`) `920 ms` / `1,748 ms`, answers match the
-GGUF within quantization noise, real 8B GPU-vs-CPU parity `cos 1.000000 mad 0.029469`. All `pplx_decider`,
+GGUF within quantization noise, real 8B GPU-vs-CPU parity `cos 1.000000 mad 0.029469` (`LUNATIC_DECIDER_INT8=0`).
+Both engines' dense `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` projections then move onto int8 XMX `gemm_kq_xmx`
+(t64, token-tile-major grid, per-32-block Q8 activations; `LUNATIC_DECIDER_INT8=0` opts out), verified
+with paired A–B–A–B `/v1/systemone` medians: pplx flash `Q8_0` 3-question `220 → 188 ms` / 628-tok
+`352 → 313 ms`, `IQ4_XS` `376 → 192 ms` / `553 → 311 ms` (tiny 1-question `151 → 73 ms`), Nemotron
+Decision 8B `Q4_K_M` 3-question `877 → 681 ms` / 506-tok `1,253 → 1,019 ms`; W8A8 shifts probabilities
+≤2 points (same top answers; real 8B parity `cos 0.999999 mad 0.074`, Q=1 vs Q=3 invariance kept).
+The Vulkan `mistral3` engine's whole-forward single submission also exceeded the Xe ~5 s job watchdog
+on long contexts (1,628-token state: HTTP 500 `logical device was lost` at 5.4 s); it now records a
+`record_chain` of 32-dispatch chunks and serves 1,628 / 2,228-token states in 6.5 / 11.4 s with warm
+short requests unchanged (`~440 ms`). Proxy mode on Arc was verified with both decision families in an
+`exclusive_pool` (cold loads 1.0–2.9 s, stops 0.1 s, warm `/v1/systemone` 190–205 ms pplx / 660–850 ms
+Nemotron, pplx JSON-array batches, pplx vision via JSON base64, live-response drain on switch; Nemotron
+rejects array batches upstream with 400 — pplx-decider-only feature). Design and measurements:
+[`docs/superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md`](superpowers/specs/2027-01-01-arc-b390-decision-engines-proxy-watchdog.md).
+All `pplx_decider`,
 `pplx_locate`, `nemotron_decision` and `pplx_decider_serve` tests pass on Arc (`locate` adapter weights
 are not publicly redistributable — synthetic tests only; the 27B pplx checkpoint was not downloaded on
 this 97 %-full disk).
+
+### Pure decision models on AMD Strix Point (`pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+[Perplexity Decider v1.3 / Flash v1.3 and Nemotron-3.5-Decision-8B on AMD Strix Point](../recipes/pplx-decider/pplx-decider-rdna35.md),
+verified 2026-12-31 on AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1, Mesa 26.3.1, Vulkan 1.4.363,
+60.43 GiB UMA, 36.29 GiB GPU heap, `--features vulkan`). Both engines use `qwen4_mm` `SWAP_GRID` for
+their F16 fallbacks (`LUNATIC_DECIDER_SWAP=0` opts out) and int8 cooperative-matrix dense GEMMs with
+per-32-block Q8 activations (`LUNATIC_DECIDER_INT8=0` opts out): Intel Xe `gemm_kq_xmx` and AMD RDNA
+3/3.5 `gemm_kq_wmma` (row-major — its non-swap path keeps the GRP=2 L2 swizzle). On RDNA the engines
+also repack all int8-canonical dense weights at load into tile-packed per-128-block int8 codes + f32
+scales for `gemm_decider_i8_128.comp` (64×128 tile, `BK=64`, 256 threads, single-buffered 21 KB LDS
+with register prefetch → 2 WGs/CU and ~14.5 TF/s out of the 20.8 TF/s pure-WMMA roof; coalesced
+`ND_OP_QUANT_Q8_128` activations; automatic when heap headroom >= 1 GiB, `LUNATIC_DECIDER_B256=0`
+opts out; adds ~0.8–2.6 s load). Both engines also split their per-request dispatch list into token-scaled
+`record_chain` submissions (`batch = clamp(32*1024/n_tok, 16, 128)`) so an AMD Strix forward no longer
+exceeds amdgpu's 2 s compute ring timeout — before this, >256 tokens per request returned a stale/zero
+answer and wedged the next request with `ring comp_1.0.1 timeout` (Intel's 5 s job timeout had hidden
+it). `pplx_decider`/`pipe_nd_op`/`pipe_nd_attn` also use RDNA's native Wave64 subgroup instead of
+forcing Wave32 (the kernels' 32-lane `warp_sum` stays valid). `pplx-decider-flash-v1.3` (public GGUF
+conversions): Q8_0 3-question warm **250 ms** (`342 ms` with `LUNATIC_DECIDER_B256=0`, `431 ms` with
+`LUNATIC_DECIDER_INT8=0`), 1,151-token state **904 ms** (`1,273 ms` / `1,578 ms`), 3,307-token state
+**2,909 ms** (was `4,304 ms` at 3,013 tok), 1.59 MP vision `1.68 s` warm / `3.22 s` cold, `isolated` `221 ms`;
+IQ4_XS 3-question **248 ms** (`366 ms` / `385 ms`; pre-`SWAP_GRID` baseline `716 ms`), 1,151-token state
+**913 ms** (`1,309 ms` / `1,517 ms`). `Nemotron-3.5-Decision-8B` Q4_K_M (`b256` on all dense layers):
+4-question 587-token request **787 ms** (`1,163 ms` with `B256=0`, `1,981 ms` with
+`INT8=0`; Intel Xe non-int8 `877 ms`), 1,231-token **2,104 ms** (`5,139 ms` for 1,146 tok with `INT8=0`),
+2,896-token `10.9 s` (pre-packed-64×128); HF NVFP4 directory (`--quant native`,
+imports once to `.lunatic-nemotron-decision-v1-native.{gguf,qsc}`) 599-token 4-question `1,889 ms`.
+Real 8B GPU-vs-CPU parity `cos 0.999980 mad 0.095572` with `b256` (`cos 1.000000 mad 0.029489` with
+`LUNATIC_DECIDER_INT8=0`), same argmax; probabilities track the Intel non-int8 reference within ~1
+point (`duplicate 0.998804`, `outage 0.999115`, `owner billing 0.998641`, `urgency high ~0.973`),
+Q=1 vs Q=3 exact invariance kept. Kernel A/B (`decider_dense_gemm_bench`): F16 `qwen4_mm` swap vs
+int8 `gemm_kq_wmma`, n=288/700: pplx `q 8192×2560` `2.12 → 1.58 ms` (1.34×), `qkv_gate` `3.12 → 2.37 ms`
+(1.32×), `ff_gate/up` `2.37 → 1.85 ms` (1.28×), `ff_down` `2.79 → 2.87 ms`, Nemotron `q 4096×4096`
+`1.94 → 1.74 ms` (1.11×), `ff_gate/up` 14336×4096 `5.57 → 4.28 ms` (1.30×), `ff_down` 4096×14336
+`7.77 → 4.61 ms` (1.69×) / n=700 `17.75 → 9.69 ms` (1.83×); F16 `qwen4_mm` row-major is 2–4× slower
+than `SWAP_GRID` on RDNA.
 
 ### Nemotron on Arc B390
 
@@ -2946,6 +2998,31 @@ one CUDA graph per rank, TP=2 rank 1 skips head/draft ops).
   neutrino_kernels` (scalar references + TP=2 exchange round-trip), and with `NEUTRINO_MODEL_DIR`:
   `--test neutrino_cuda -- --ignored --nocapture` (TP=1 greedy, TP=2 parity, decode benchmark).
   `0` `ptxas` spills on `sm_86`/`sm_120a`/`sm_121a`.
+
+### Dedicated Decision Encoders on NVIDIA DGX Spark (`GB10`, `sm_121a` CUDA: `pplx-decider-v4` & `Nemotron-3.5-Decision-8B-NVFP4`)
+
+Measured on **`sparky1`** (`1× NVIDIA GB10`, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5x, CUDA 13.0, `0` `ptxas` stack spills in `pplx_decider.cu`, `nemotron_decision.cu`, and `qsc_gemm_imma.cu`), loopback HTTP `/v1/systemone` & `/v1/decisions` medians. Both engines use Blackwell `QMMA.SF.16832` (`MXFP8` on `Q8_0` and pre-unpacked `NVFP4` weights), fused warp-level MXFP8 producers (`pplx_res_add_rmsnorm_mxfp8` with BF16 intra-forward `d_h`, `pplx_swiglu_bf16_mxfp8`, `pplx_gdn_norm_gate_bf16`), fused `[2*n_ff, e]` `w_gate_up`, BF16 intermediates, GPU `pplx_embed_lookup`, and final-layer readout pruning (`prune_last`). Full recipes: [`recipes/pplx-decider/pplx-decider-dgx-spark.md`](../recipes/pplx-decider/pplx-decider-dgx-spark.md) and [`recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md`](../recipes/nemotron-3.5/nemotron-3.5-dgx-spark.md#nemotron-35-decision-8b-nvfp4-mistral3-bidirectional-encoder-on-dgx-spark-gb10).
+
+| Model / Quant | `1Q` short | `3Q` ticket | `Q=8` medium | `Q=4` long | Shared-state / alt mode | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`pplx-decider-flash-v1.3` (`q8_0`, MXFP8)** | **`27.2 ms`** (81t) | **`37.8 ms`** (360t) | **`375.4 ms`** (`12,211 tok/s`, 4.6Kt) | **`2,179 ms`** (`11,068 tok/s`, 24.1Kt) | `isolated`: **`74.5 / 558.5 ms`** | `1.7–3.4×` over IMMA32 baseline; 1280×720 JPEG `567 / 178 ms` cold/warm; `/v1/decisions` `33.8 ms` |
+| **`pplx-decider-flash-v1.3` (`q4_1`, IMMA32)** | **`27.3 ms`** | `61.5 ms` | `734.1 ms` (`6,244 tok/s`) | `4,400 ms` (`5,481 tok/s`) | — | Native `Q4_1` `IMMA32` (`128x128`/`64x128`/`m{8,16,32}_tc`), `2.2–2.75×` over `64x32` fallback |
+| **`pplx-decider-flash-v1.3` (`bf16`, HMMA)** | `76.0 ms` | `94.0 ms` | `831.6 ms` (`5,512 tok/s`) | `5,280 ms` (`4,568 tok/s`) | — | Lossless reference weights (`q8_0` MXFP8 ticket probs within `0.0006`) |
+| **`Nemotron-3.5-Decision-8B-NVFP4` (MXFP8)** | **`48.6 ms`** (141t) | **`81.9 ms`** (560t) | **`675.7 ms`** (`7,791 tok/s`, 5.3Kt) | **`1,877 ms`** (`6,947 tok/s`, 13.0Kt) | `state_sees_no_questions`: **`57.1 / 177.7 / 522.4 ms`** | **`2.6–7.2×`** over IMMA32 Split-K (`124.8 / 360.1 / 3,302 / 13,429 ms`), **`BAT = 0.00000000`** |
+
+- **Proxy mode (`lunatic-local proxy`):** both HF directories run co-resident unpooled on GB10 (~25 GiB combined: `pplx-flash` `40.7 ms`, `nemotron-decision` `85.6 ms`, `pplx-flash` 2-request JSON-array `/v1/systemone` `62.4 ms`, 4 concurrent requests `176.6 ms`) or in an `exclusive_pool` (`0.46 s` drain + `3.9–5.5 s` switch); chat endpoints reject pre-load in `0.3 ms`.
+
+### Dedicated Decision Encoders on NVIDIA RTX 3090 (`sm_86` Ampere CUDA: `pplx-decider-v4` & `Nemotron-3.5-Decision-8B`)
+
+Measured on `1× NVIDIA GeForce RTX 3090` (`sm_86`, 82 SMs, 24 GiB GDDR6X, 936 GB/s, CUDA 13.5, `0` `ptxas` stack spills in `pplx_decider.cu` and `nemotron_decision.cu`), loopback HTTP `/v1/systemone` & `/v1/decisions` medians. `PplxDeciderCuda` packs quantized weights into per-channel `int8` (`W8A8` `IMMA.16832`, 3-stage XOR-swizzled `cp.async`, `2 CTAs/SM`, folded RMSNorm + 1-pass `pplx_res_add_rmsnorm_w8a8`, fused `pplx_gdn_norm_gate_w8a8`, `pplx_swiglu_bf16_w8a8`, and 256-thread `BQ = 128, BK = 16` `pplx_seg_fa_hmma_d256` with `__any_sync` skip-rescale; `LUNATIC_NO_PPLX_W8A8=1` opt-out), pinning the RTX 3090 at `348 W / 350 W TDP` and beating DGX Spark (`GB10`) across every workload. `NemotronDecisionCuda` defaults to lossless `BF16` `HMMA.16816` (`14.06 GiB`, `cos = 0.999996`, `BAT = 0.00000000`; `LUNATIC_NO_ND_BF16=1` opt-out to `4.61 GiB` `QscLinear`, `LUNATIC_ND_W8A8=1` opt-in for `7.2 GiB` folded-norm `W8A8`). Full recipes: [`recipes/pplx-decider/pplx-decider-rtx3090.md`](../recipes/pplx-decider/pplx-decider-rtx3090.md) and [`recipes/nemotron-3.5/nemotron-3.5-rtx3090.md`](../recipes/nemotron-3.5/nemotron-3.5-rtx3090.md).
+
+| Model / Mode | `1Q` short | `3Q` ticket | `Q=8` medium | `Q=4` long | Shared-state / alt mode | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`pplx-decider-flash-v1.3` (`Q8_0`, W8A8)** | **`13.8 ms`** | **`27.5 ms`** | **`365.9 ms`** (`12,528 tok/s`, 4.6Kt) | **`2,150 ms`** (`11,220 tok/s`, 24.1Kt) | `isolated`: **`19.0 / 72.5 / 562.3 ms`** | **`1.37–1.90×`** over `Q8_0` IMMA32 baseline (`18.8 / 41.8 / 696 / 3,728 ms`); 1280×720 JPEG `123.0 ms` warm (`1.66×`); `~5.0 GiB` VRAM |
+| **`Nemotron-3.5-Decision-8B` (`Q4_K_M`, BF16 HMMA)** | **`54.4 ms`** | **`102.2 ms`** | **`1,305 ms`** (5.3Kt) | **`3,343 ms`** (13.0Kt) | `state_sees_no_questions`: **`90.2 / 283.4 / 880.1 ms`** | **`1.34–1.49×`** over `Q4_K_M` IMMA32 (`58.7 / 136.5 / 1,946 / 4,763 ms`), **`cos = 0.999996`**, **`BAT = 0.00000000`**; `14.06 GiB` VRAM |
+| **`Nemotron-3.5-Decision-8B` (`LUNATIC_ND_W8A8=1`)** | **`30.2 ms`** | **`61.5 ms`** | **`709.7 ms`** | **`1,957 ms`** | `state_sees_no_questions`: **`48.3 / 161.6 / 531.2 ms`** | Opt-in folded-norm `W8A8` (`7.2 GiB` VRAM, **`2.74×`** over baseline, **`BAT = 0.00000000`**, `cos = 0.9974`) |
+
+- **Proxy mode (`lunatic-local proxy`):** `pplx-decider-flash-v1.3` (`W8A8`, `~5.0 GiB`) and `Nemotron-3.5-Decision-8B` (`BF16 HMMA`, `~14.4 GiB`) run co-resident unpooled on a single 24 GiB RTX 3090 (`18,926 MiB` used, `5,220 MiB` free): `pplx-flash` `27.8 ms` 3Q warm / `45.9 ms` 2-request JSON-array `/v1/systemone` / `68.8 ms` warm 1280×720 JPEG, `nemotron-decision` `93.8 ms` 3Q warm.
 
 ### Upstream `llama.cpp` baseline
 

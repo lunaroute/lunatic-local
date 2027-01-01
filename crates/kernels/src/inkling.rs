@@ -13,6 +13,7 @@ pub const GEMM_Q8_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8
 pub const GEMM_Q8_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_wmma.spv"));
 pub const GEMM_KQ_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq.spv"));
 pub const GEMM_KQ_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_wmma.spv"));
+pub const GEMM_DECIDER_I8_128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_decider_i8_128.spv"));
 pub const GEMM_KQ_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx.spv"));
 pub const GEMM_KQ_XMX_T128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_xmx_t128.spv"));
 pub const GEMM_KQ_Q6K_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_kq_q6k_xmx.spv"));
@@ -360,6 +361,28 @@ pub fn pipe_gemm_kq(
     } else {
         gpu.new_pipe(GEMM_KQ_SPV, &[codes, params, q8, sa, out], 16, 256, &[(0, fmt), (1, cb), (2, pb)])
     }
+}
+
+/// RDNA 3/3.5 decision-engine 128-block int8 WMMA GEMM (`gemm_decider_i8_128.comp`).
+/// Bindings: int8 weight codes `[row][k]`, f32 weight scales `[row][k/128]`, int8 activations
+/// `[tok][k]`, f32 activation scales `[tok][k/128]`, f32 output `[tok][n_rows]`.
+/// Push: `PcGemm { n_rows, n_blocks: k/128, n_tok, pad }`.
+pub fn pipe_gemm_decider_i8_128(
+    gpu: &Gpu,
+    codes: &Buf,
+    wscale: &Buf,
+    q8: &Buf,
+    ascale: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        GEMM_DECIDER_I8_128_SPV,
+        &[codes, wscale, q8, ascale, out],
+        16,
+        256,
+        &[],
+        Some(32),
+    )
 }
 
 /// Q6_K prefill GEMM on Intel Xe XMX: per-16-element scales need two masked-activation mma per

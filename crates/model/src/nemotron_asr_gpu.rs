@@ -115,6 +115,9 @@ pub struct NemotronAsrGpu {
     i_enc_proj_out: usize,
 
     enc_cmds: HashMap<(usize, usize), (RecordedCmd, Vec<Pipe>)>,
+    // Metal buffers borrow this mapping; it must be dropped last.
+    #[cfg(target_os = "macos")]
+    _packed_weights: Option<memmap2::Mmap>,
 }
 
 fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
@@ -149,7 +152,7 @@ impl NemotronAsrGpu {
         );
         let tok = NemotronAsrTokenizer::from_dir(dir)?;
         let st = Safetensors::open_dir(dir)?;
-        let mut cache = Cache::open(dir, &st, &format!("nemotron-{enc_fmt:?}"));
+        let mut cache = Cache::open_gpu(dir, &st, &format!("nemotron-{enc_fmt:?}"));
         let mel = MelFrontend::new(None, None);
 
         let mut keep = Vec::new();
@@ -319,7 +322,6 @@ impl NemotronAsrGpu {
         let joint = cache.matrix(&mut keep, gpu, i_dummy, "joint.head", cfg.vocab_size, dd,
             dec_fmt, false, || st.f32_weights("joint.head.weight"))?;
         let (i_joint_wc, i_joint_wp) = (joint.ci, joint.pi);
-        cache.finish();
         let i_joint_b = upload_f32(&mut keep, gpu, &st.read_f32("joint.head.bias")?)?;
         let i_joint_state = alloc_bytes(&mut keep, gpu, 16)?;
         let i_joint_dec_u = alloc_bytes(&mut keep, gpu, (dd * 4) as u64)?;
@@ -391,6 +393,8 @@ impl NemotronAsrGpu {
             Item::Dispatch3(&_dec_pipes[p_jh], &pc_jh, (cfg.vocab_size as u32).div_ceil(8), 1, 1, false),
             Item::Dispatch3(&_dec_pipes[p_ja], &pc_ja, 8, 1, 1, true),
         ])?;
+        #[cfg(target_os = "macos")]
+        gpu.ensure_imports_resident("Nemotron ASR weights")?;
 
         let gpu_mem_bytes: u64 = keep.iter().map(|b| b.size).sum();
         eprintln!(
@@ -398,6 +402,11 @@ impl NemotronAsrGpu {
             cfg.enc_layers, cfg.enc_dim, cfg.dec_layers, cfg.dec_dim, enc_fmt,
             gpu_mem_bytes as f64 / (1024.0 * 1024.0), t0.elapsed().as_secs_f64() * 1e3
         );
+
+        #[cfg(target_os = "macos")]
+        let packed_weights = cache.finish_mapped();
+        #[cfg(not(target_os = "macos"))]
+        cache.finish();
 
         Ok(Self {
             cfg, tok, mel, enc_fmt, gpu_mem_bytes, keep, i_dummy, sub, layers,
@@ -408,6 +417,8 @@ impl NemotronAsrGpu {
             i_mel_in, i_sub0, i_sub1, i_sub_dw, i_sub_pw, i_sub_flat, i_enc_h, i_enc_norm,
             i_enc_ff, i_enc_qkv, i_enc_tmp, i_pos_emb, i_rel_k, i_conv_dw, i_enc_proj_out,
             enc_cmds: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            _packed_weights: packed_weights,
         })
     }
 

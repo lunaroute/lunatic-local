@@ -19,6 +19,7 @@ pub mod interleave;
 mod lanes;
 mod logprobs;
 pub mod mistral_chat;
+pub mod nemotron_chat;
 pub mod qwen4_chat;
 pub mod qwen35_chat;
 pub mod responses;
@@ -149,6 +150,13 @@ pub enum CudaGraph {
         use_spec: bool,
     },
     NemotronDecision(Box<cuda::NemotronDecisionCuda>),
+    PplxDecider {
+        engine: Box<cuda::pplx_decider::PplxDeciderCuda>,
+        readout_weights_f32: Vec<f32>,
+        marker_id: u32,
+        separator_id: u32,
+        escape_tokens: Vec<String>,
+    },
     Hunyuan(Box<cuda::HunyuanCuda>),
     Dory2(Box<cuda::dory2::Dory2Cuda>),
     Neutrino(Box<cuda::neutrino::NeutrinoCuda>),
@@ -165,7 +173,7 @@ impl CudaGraph {
             Self::Glm5(r) => r.reset(),
             Self::Glimmer(r) => r.reset(),
             Self::NemotronH { runner, .. } => runner.reset(),
-            Self::NemotronDecision(_) => Ok(()),
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => Ok(()),
             Self::Hunyuan(r) => r.reset(),
             Self::Dory2(r) => r.reset_state(),
             Self::Neutrino(r) => r.reset(),
@@ -228,7 +236,7 @@ impl CudaGraph {
             Self::Glm5(_) => "GLM-5.3-Flash",
             Self::Glimmer(_) => "Glimmer",
             Self::NemotronH { .. } => "Nemotron-H",
-            Self::NemotronDecision(_) => "Nemotron Decision",
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => "Nemotron Decision",
             Self::Hunyuan(_) => "Hy-MT3",
             Self::Dory2(_) => "Dory 2",
             Self::Neutrino(_) => "Neutrino-2",
@@ -243,7 +251,7 @@ impl CudaGraph {
             Self::Glm5(r) => r.reset(),
             Self::Glimmer(r) => r.reset_seq_slot(slot),
             Self::NemotronH { runner, .. } => runner.reset(),
-            Self::NemotronDecision(_) => Ok(()),
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => Ok(()),
             Self::Hunyuan(r) => r.reset(),
             Self::Dory2(r) => r.reset_state(),
             Self::Neutrino(r) => r.reset(),
@@ -258,7 +266,7 @@ impl CudaGraph {
             Self::Glm5(r) => r.has_draft(),
             Self::Glimmer(r) => r.has_draft(),
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
-            Self::NemotronDecision(_) => false,
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => false,
             Self::Hunyuan(_) | Self::Dory2(_) => false,
             Self::Neutrino(r) => r.has_draft(),
         }
@@ -288,7 +296,7 @@ impl CudaGraph {
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
             Self::NemoChonk(r) => r.kv_fp8(),
             Self::Glm5(r) => r.kv_fp8(),
-            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -326,6 +334,7 @@ impl CudaGraph {
             Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),
             Self::NemotronDecision(r) => r.backend_summary(),
+            Self::PplxDecider { engine, .. } => engine.backend_summary(),
             Self::Hunyuan(r) => r.backend_summary(),
             Self::Dory2(r) => r.backend_summary(),
             Self::Neutrino(r) => r.backend_summary(),
@@ -340,7 +349,7 @@ impl CudaGraph {
             | Self::Glm5(_)
             | Self::Glimmer(_)
             | Self::NemotronH { .. }
-            | Self::NemotronDecision(_)
+            | Self::NemotronDecision(_) | Self::PplxDecider { .. }
             | Self::Hunyuan(_)
             | Self::Dory2(_)
             | Self::Neutrino(_) => false,
@@ -350,7 +359,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
-            Self::NemoChonk(_) | Self::Glm5(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::NemoChonk(_) | Self::Glm5(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
@@ -362,7 +371,7 @@ impl CudaGraph {
             | Self::Glm5(_)
             | Self::Glimmer(_)
             | Self::NemotronH { .. }
-            | Self::NemotronDecision(_)
+            | Self::NemotronDecision(_) | Self::PplxDecider { .. }
             | Self::Hunyuan(_)
             | Self::Dory2(_)
             | Self::Neutrino(_) => false,
@@ -390,7 +399,7 @@ impl CudaGraph {
             Self::NemoChonk(r) => r.num_slots(),
             Self::Glm5(r) => r.num_slots(),
             Self::Glimmer(r) => r.num_slots(),
-            Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
+            Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } => 1,
             Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => 1,
         }
     }
@@ -404,6 +413,7 @@ impl CudaGraph {
             Self::Glimmer(r) => r.slot_ctx_cap(),
             Self::NemotronH { runner, .. } => runner.ctx_cap,
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
+            Self::PplxDecider { engine, .. } => engine.max_ctx,
             Self::Hunyuan(r) => r.slot_ctx_cap(),
             Self::Dory2(r) => r.slot_ctx_cap(),
             Self::Neutrino(r) => r.slot_ctx_cap(),
@@ -419,6 +429,7 @@ impl CudaGraph {
             Self::Glimmer(r) => r.cfg.max_ctx as usize,
             Self::NemotronH { runner, .. } => runner.trained_ctx_len(),
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
+            Self::PplxDecider { engine, .. } => engine.cfg.qwen35.ctx_len as usize,
             Self::Hunyuan(r) => r.cfg.max_ctx as usize,
             Self::Dory2(r) => r.trained_ctx_len(),
             Self::Neutrino(r) => r.trained_ctx_len(),
@@ -429,7 +440,7 @@ impl CudaGraph {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
             Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
-            Self::NemotronDecision(_) => Ok(0),
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
             Self::Glm5(r) => r.prime_prefix(prefix),
             Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, false),
@@ -446,7 +457,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prime_prefix_ephemeral(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) | Self::Glimmer(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::Qwen4HfTp2(_) | Self::Glimmer(_) | Self::NemotronDecision(_) | Self::PplxDecider { .. } => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
             Self::Glm5(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
@@ -469,7 +480,7 @@ impl CudaGraph {
             Self::Dory2(r) => r.reusable_prefix_len(prompt),
             Self::Neutrino(r) => r.reusable_prefix_len(prompt),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
-            Self::NemoChonk(_) | Self::Glm5(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => 0,
+            Self::NemoChonk(_) | Self::Glm5(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) => 0,
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
@@ -477,7 +488,7 @@ impl CudaGraph {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
             Self::Qwen4HfTp2(r) => r.last_prefix_hit(),
-            Self::NemotronDecision(_) => 0,
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
             Self::Glm5(r) => r.last_prefix_hit(),
             Self::Glimmer(r) => r.last_prefix_hit(),
@@ -498,7 +509,7 @@ impl CudaGraph {
             | Self::Glm5(_)
             | Self::Glimmer(_)
             | Self::NemotronH { .. }
-            | Self::NemotronDecision(_)
+            | Self::NemotronDecision(_) | Self::PplxDecider { .. }
             | Self::Hunyuan(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
         }
     }
@@ -538,7 +549,7 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner
                 .generate_stream_with_burst(ids, max_new, sample, *use_spec, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
-            Self::NemotronDecision(_) => {
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => {
                 bail!("model is a decision-only model and does not support text generation")
             }
             Self::Hunyuan(r) => r
@@ -573,7 +584,7 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner
                 .generate_stream(ids, max_new, sample, *use_spec, sink)
                 .map(|(_, st)| st),
-            Self::NemotronDecision(_) => {
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => {
                 bail!("model is a decision-only model and does not support text generation")
             }
             Self::Hunyuan(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
@@ -590,7 +601,7 @@ impl CudaGraph {
             Self::Glm5(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Glimmer(r) => r.eval_logits(ids),
             Self::NemotronH { runner, .. } => runner.eval_logits(ids),
-            Self::NemotronDecision(_) => {
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => {
                 bail!("model is a decision-only model and does not support next-token generation")
             }
             Self::Hunyuan(r) => r.eval_logits(ids),
@@ -611,7 +622,7 @@ impl CudaGraph {
             }
             Self::Glimmer(r) => r.eval_logits_mm(segs),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
-            Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
             Self::Dory2(_) => bail!("Dory 2 is text only"),
             Self::Neutrino(_) => bail!("Neutrino-2 is text only"),
@@ -645,7 +656,7 @@ impl CudaGraph {
             }
             Self::Glimmer(r) => r.chat_stream_mm(segs, max_new, sample, sink),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
-            Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
+            Self::NemotronDecision(_) | Self::PplxDecider { .. } => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
             Self::Dory2(_) => bail!("Dory 2 is text only"),
             Self::Neutrino(_) => bail!("Neutrino-2 is text only"),
@@ -659,7 +670,7 @@ impl CudaGraph {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
             Self::Glimmer(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -675,7 +686,7 @@ impl CudaGraph {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Glimmer(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
@@ -684,7 +695,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
             Self::Glimmer(r) => r.can_batched_spec(slot_ids, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn can_batched_spec_with_samples(
@@ -699,7 +710,7 @@ impl CudaGraph {
                     && r.can_batched_spec(slot_ids, positions)
             }
             Self::Glimmer(r) => r.can_batched_spec_with_samples(slot_ids, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn step_batched_spec_slots(
@@ -711,7 +722,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
             Self::Glimmer(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -732,20 +743,25 @@ impl CudaGraph {
                 r.step_batched_spec_slots(slot_ids, toks, positions)
             }
             Self::Glimmer(r) => r.step_batched_spec_slots_with_samples(slot_ids, toks, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::PplxDecider { .. } | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
     }
 }
 
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn resolve_pplx_decider_tokens_and_readout(
     g: &gguf::Gguf,
     cfg: &mut model::pplx_decider::PplxDeciderConfig,
     tok: &Tokenizer,
 ) -> Result<(u32, u32, Vec<String>, Vec<f32>)> {
     let single_tok = |s: &str| -> Result<u32> {
+        // HF marks the `<|fim_*|>` markers `"special": false` (so `encode` BPE-splits them);
+        // `special_id` falls back to the exact vocabulary entry.
+        if let Some(id) = tok.special_id(s) {
+            return Ok(id);
+        }
         let ids = tok.encode(s)?;
         if ids.len() != 1 {
             bail!("pplx-decider-v4 special token {s:?} tokenized to {} tokens (expected 1)", ids.len());
@@ -817,6 +833,9 @@ pub enum ModelDialect {
     Dory2,
     /// Zhipu / NVIDIA GLM-5.3-Flash (`glm5_next`): `[gMASK]<sop><|system|>...<|user|>...<|assistant|>`.
     Glm5,
+    /// NVIDIA Nemotron-H (`nemotron_h` / `nemotron_h_moe`): ChatML whose generation prompt opens a
+    /// thinking block (`nemotron_chat`).
+    NemotronH,
 }
 
 /// Dialect implied by the tokenizer family once no engine graph has claimed one. The
@@ -825,6 +844,8 @@ pub enum ModelDialect {
 pub(crate) fn tokenizer_family_dialect(tok: &Tokenizer) -> Option<ModelDialect> {
     if tok.is_dory2() {
         Some(ModelDialect::Dory2)
+    } else if tok.is_nemotron_h() {
+        Some(ModelDialect::NemotronH)
     } else if tok.is_tekken() {
         Some(ModelDialect::Mistral)
     } else {
@@ -985,6 +1006,7 @@ fn split_prompt_with_images_tokens(
             }
             ModelDialect::Flint
             | ModelDialect::Hunyuan
+            | ModelDialect::NemotronH
             | ModelDialect::NemotronDecision
             | ModelDialect::PplxDeciderV4
             | ModelDialect::Dory2 => {}
@@ -1199,6 +1221,169 @@ fn resolve_locate_slot(model_path: &Path) -> Result<Option<LocateSlot>> {
         return Ok(Some(LocateSlot::Lazy(p)));
     }
     Ok(model::pplx_locate::discover_locate_dir(model_path).map(LocateSlot::Lazy))
+}
+
+/// Backend-agnostic `pplx-decider-v4` batch runner: `eval` executes one packed sub-batch and
+/// returns `[n_readouts][n_codes]` raw logits (Metal/Vulkan `PplxDeciderGpu` or CUDA `PplxDeciderCuda`).
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+struct PplxEval<'a> {
+    e: usize,
+    max_ctx: usize,
+    default_pack_cap: usize,
+    temperature: f32,
+    eval: &'a mut dyn FnMut(&[f32], &model::pplx_decider::PackedPplxBatch) -> Result<Vec<Vec<f32>>>,
+}
+
+/// Independent `(ctx + question)` units packed into bounded passes so weights are read once
+/// across several short questions while GPU scratch stays capped.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn pplx_run_multi_units(
+    run: &mut PplxEval<'_>,
+    all_embeds: &[f32],
+    units: &[(usize, &[[u32; 3]])],
+) -> Result<(Vec<Vec<f32>>, usize, f32)> {
+    let e = run.e;
+    let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(run.default_pack_cap)
+        .min(run.max_ctx);
+    let mut all_logits = Vec::with_capacity(units.len());
+    let mut total_toks = 0usize;
+    let mut ui = 0usize;
+    while ui < units.len() {
+        let first_len = units[ui].1.len();
+        anyhow::ensure!(
+            first_len <= run.max_ctx,
+            "pplx-decider sequence length {first_len} exceeds --ctx {}",
+            run.max_ctx
+        );
+        let mut end_u = ui + 1;
+        let mut sub_toks = first_len;
+        while end_u < units.len() {
+            let next_len = units[end_u].1.len();
+            if sub_toks + next_len <= pack_cap && (end_u - ui) < 256 {
+                sub_toks += next_len;
+                end_u += 1;
+            } else {
+                break;
+            }
+        }
+        let batch = model::pplx_decider::pack_pplx_multi_units(&units[ui..end_u]);
+        let mut packed = Vec::with_capacity(batch.n_tokens() * e);
+        for &idx in &batch.token_indices {
+            packed.extend_from_slice(&all_embeds[idx * e..(idx + 1) * e]);
+        }
+        let sub_out = (run.eval)(&packed, &batch)?;
+        all_logits.extend(sub_out);
+        total_toks += batch.n_tokens();
+        ui = end_u;
+    }
+    Ok((all_logits, total_toks, run.temperature))
+}
+
+/// One shared context with `suffixes` questions (`separate` packs the questions into bounded
+/// sub-batches; `isolated` runs a single packed sequence).
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn pplx_collect_batch_embeds(
+    embed: &dyn Fn(&[u32]) -> Result<Vec<f32>>,
+    ctx_segs: &[model::vision::InputSegment<'_>],
+    suffixes: &[&[u32]],
+    e: usize,
+) -> Result<(Vec<f32>, usize)> {
+    let mut src_embeds: Vec<f32> = Vec::new();
+    let mut ctx_len = 0usize;
+    for seg in ctx_segs {
+        match seg {
+            model::vision::InputSegment::Text(ids) => {
+                src_embeds.extend_from_slice(&embed(ids)?);
+                ctx_len += ids.len();
+            }
+            model::vision::InputSegment::Image(img) => {
+                anyhow::ensure!(
+                    img.embds.len() == img.n_tokens * e,
+                    "image embedding dim mismatch: {} != {}*{e}",
+                    img.embds.len(),
+                    img.n_tokens
+                );
+                src_embeds.extend_from_slice(&img.embds);
+                ctx_len += img.n_tokens;
+            }
+        }
+    }
+    for s in suffixes {
+        src_embeds.extend_from_slice(&embed(s)?);
+    }
+    Ok((src_embeds, ctx_len))
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn pplx_run_decision_batch(
+    run: &mut PplxEval<'_>,
+    src_embeds: &[f32],
+    ctx_len: usize,
+    ctx_mrope: &[[u32; 3]],
+    suf_lens: &[usize],
+) -> Result<(Vec<Vec<f32>>, usize, f32)> {
+    let e = run.e;
+    let mode = model::pplx_decider::PplxDeciderMode::from_env();
+    if mode == model::pplx_decider::PplxDeciderMode::Separate && suf_lens.len() > 1 {
+        let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(run.default_pack_cap)
+            .min(run.max_ctx);
+        let mut all_logits = Vec::with_capacity(suf_lens.len());
+        let mut total_toks = 0usize;
+        let mut qi = 0usize;
+        let mut suf_offsets: Vec<usize> = Vec::with_capacity(suf_lens.len());
+        let mut cur_off = ctx_len;
+        for &slen in suf_lens {
+            suf_offsets.push(cur_off);
+            cur_off += slen;
+        }
+        while qi < suf_lens.len() {
+            let first_len = ctx_len + suf_lens[qi];
+            anyhow::ensure!(
+                first_len <= run.max_ctx,
+                "pplx-decider sequence length {first_len} exceeds --ctx {}",
+                run.max_ctx
+            );
+            let mut end_q = qi + 1;
+            let mut sub_toks = first_len;
+            while end_q < suf_lens.len() {
+                let next_len = ctx_len + suf_lens[end_q];
+                if sub_toks + next_len <= pack_cap && (end_q - qi) < 256 {
+                    sub_toks += next_len;
+                    end_q += 1;
+                } else {
+                    break;
+                }
+            }
+            let sub_lens = &suf_lens[qi..end_q];
+            let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, sub_lens);
+            let mut packed = Vec::with_capacity(batch.n_tokens() * e);
+            for (local_q, &slen) in sub_lens.iter().enumerate() {
+                let off = suf_offsets[qi + local_q];
+                packed.extend_from_slice(&src_embeds[..ctx_len * e]);
+                packed.extend_from_slice(&src_embeds[off * e..(off + slen) * e]);
+            }
+            let sub_out = (run.eval)(&packed, &batch)?;
+            all_logits.extend(sub_out);
+            total_toks += batch.n_tokens();
+            qi = end_q;
+        }
+        return Ok((all_logits, total_toks, run.temperature));
+    }
+    let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &suf_lens);
+    let mut packed_embeds = Vec::with_capacity(batch.n_tokens() * e);
+    for &idx in &batch.token_indices {
+        packed_embeds.extend_from_slice(&src_embeds[idx * e..(idx + 1) * e]);
+    }
+    let logits = (run.eval)(&packed_embeds, &batch)?;
+    Ok((logits, batch.n_tokens(), run.temperature))
 }
 
 pub enum Backend {
@@ -2049,7 +2234,7 @@ impl Engine {
             }
         }
         if model::pplx_decider_hf::is_pplx_decider_v4_hf_dir(model) {
-            #[cfg(feature = "vulkan")]
+            #[cfg(any(feature = "vulkan", feature = "cuda"))]
             {
                 anyhow::ensure!(tp_size == 1, "pplx-decider-v4 supports single GPU only (got --tp {tp_size})");
                 anyhow::ensure!(draft_path.is_none(), "pplx-decider-v4 is a decision-only model and does not use a drafter");
@@ -2066,8 +2251,57 @@ impl Engine {
                 let mut cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
                 let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
                     resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
+                #[cfg(feature = "cuda")]
+                if cuda::runtime::has_cuda_gpu() {
+                    let device_ordinal = first_cuda_device_ordinal(devices_spec);
+                    let eng = cuda::pplx_decider::PplxDeciderCuda::open_default(
+                        &g,
+                        &cfg,
+                        &sc,
+                        ctx as usize,
+                        device_ordinal,
+                    )?;
+                    if std::env::var_os("LUNATIC_LOCATE_DIR").is_some() {
+                        eprintln!("lunatic-local: pplx-decider-v4 locate span extraction is not available on CUDA; continuing without it");
+                    }
+                    let resolved_mmproj = if no_mmproj {
+                        None
+                    } else {
+                        mmproj_path.map(|p| p.to_path_buf()).or_else(|| cache.mmproj_path.clone())
+                    };
+                    let vision = resolve_cuda_vision_slot(
+                        model,
+                        resolved_mmproj.as_deref(),
+                        no_mmproj,
+                        cfg.qwen35.n_embd as usize,
+                        devices_spec,
+                    )?;
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let max_model_len = (ctx as usize).min(cfg.qwen35.ctx_len as usize) as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::PplxDecider {
+                                engine: Box::new(eng),
+                                readout_weights_f32,
+                                marker_id,
+                                separator_id,
+                                escape_tokens,
+                            },
+                            vision,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops: Vec::new(),
+                    });
+                }
+                #[cfg(feature = "vulkan")]
+                {
                 let gpu = vk::Gpu::new()?;
-                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
+                let locate = resolve_locate_slot(model)?;
+                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new_with_b256(
+                    &g, &cfg, &sc, &gpu, ctx as usize, locate.is_none(),
+                )?;
                 let resolved_mmproj = if no_mmproj {
                     None
                 } else if let Some(p) = mmproj_path {
@@ -2101,7 +2335,6 @@ impl Engine {
                 } else {
                     None
                 };
-                let locate = resolve_locate_slot(model)?;
                 let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                 let max_model_len = (ctx as usize).min(cfg.qwen35.ctx_len as usize) as u32;
                 return Ok(Self {
@@ -2124,10 +2357,11 @@ impl Engine {
                     max_model_len,
                     extra_stops: Vec::new(),
                 });
+                }
             }
-            #[cfg(not(feature = "vulkan"))]
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             {
-                bail!("pplx-decider-v4 is currently supported on Apple Silicon Metal and Linux Vulkan builds");
+                bail!("pplx-decider-v4 is currently supported on Apple Silicon Metal, Linux Vulkan and NVIDIA CUDA builds");
             }
         }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
@@ -2781,9 +3015,55 @@ impl Engine {
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
                 let is_nd = model::nemotron_decision::is_nemotron_decision_gguf(&g);
                 if model::pplx_decider::is_pplx_decider_v4_gguf(&g) {
-                    anyhow::bail!(
-                        "pplx-decider-v4 is currently supported on Apple Silicon Metal and Linux Vulkan (CUDA engine not yet implemented)"
-                    );
+                    anyhow::ensure!(tp_size == 1, "pplx-decider-v4 supports single GPU only (got --tp {tp_size})");
+                    anyhow::ensure!(draft_path.is_none(), "pplx-decider-v4 is a decision-only model and does not use a drafter");
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let mut cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
+                    let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
+                        resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
+                    if std::env::var_os("LUNATIC_LOCATE_DIR").is_some() {
+                        eprintln!("lunatic-local: pplx-decider-v4 locate span extraction is not available on CUDA; continuing without it");
+                    }
+                    let eng = cuda::pplx_decider::PplxDeciderCuda::open_default(
+                        &g,
+                        &cfg,
+                        &sc,
+                        ctx as usize,
+                        first_cuda_device_ordinal(devices_spec),
+                    )?;
+                    let vision = resolve_cuda_vision_slot(
+                        model,
+                        mmproj_path,
+                        no_mmproj,
+                        cfg.qwen35.n_embd as usize,
+                        devices_spec,
+                    )?;
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let max_model_len = (ctx as usize).min(cfg.qwen35.ctx_len as usize) as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::PplxDecider {
+                                engine: Box::new(eng),
+                                readout_weights_f32,
+                                marker_id,
+                                separator_id,
+                                escape_tokens,
+                            },
+                            vision,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops: Vec::new(),
+                    });
                 }
                 let is_nh = matches!(arch, "nemotron_h" | "nemotron_h_moe");
                 if arch == "dory2" {
@@ -3516,7 +3796,7 @@ impl Engine {
 
         #[cfg(feature = "vulkan")]
         {
-            let g = gguf::Gguf::open(model)?;
+            let mut g = gguf::Gguf::open(model)?;
             #[cfg(target_os = "macos")]
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
                 {
@@ -3658,7 +3938,7 @@ impl Engine {
                 }
             };
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
-            let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
+            let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35").to_string();
             let (graph, extra_stops) = if model::nemotron_decision::is_nemotron_decision_gguf(&g) {
                 let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
                 let mut label_token_ids = Vec::with_capacity(cfg.labels.len());
@@ -3684,8 +3964,10 @@ impl Engine {
                 let mut cfg = model::pplx_decider::PplxDeciderConfig::from_gguf(&g)?;
                 let (marker_id, separator_id, escape_tokens, readout_weights_f32) =
                     resolve_pplx_decider_tokens_and_readout(&g, &mut cfg, &tok)?;
-                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new(&g, &cfg, &sc, &gpu, ctx as usize)?;
                 let locate = resolve_locate_slot(model)?;
+                let pd_gpu = model::pplx_decider_gpu::PplxDeciderGpu::new_with_b256(
+                    &g, &cfg, &sc, &gpu, ctx as usize, locate.is_none(),
+                )?;
                 (
                     ModelGraph::PplxDecider {
                         engine: Box::new(pd_gpu),
@@ -3990,7 +4272,7 @@ impl Engine {
                     }
                     (ModelGraph::Hunyuan(Box::new(hy)), stops)
                 }
-            } else if use_qwen35_metal_dense(arch, slots_est, g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4))) {
+            } else if use_qwen35_metal_dense(&arch, slots_est, g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4))) {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
                     discover_dflash(model)
@@ -4077,6 +4359,10 @@ impl Engine {
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
                 (ModelGraph::Qwen(cfg, qg), Vec::new())
             };
+            if matches!(graph, ModelGraph::Qwen35Metal(_)) {
+                // The tokenizer owns its tables; the engine reads embeddings from the sidecar.
+                g.strip_tokenizer_metadata();
+            }
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
             #[cfg(target_os = "linux")]
@@ -4084,7 +4370,7 @@ impl Engine {
             #[cfg(not(target_os = "linux"))]
             let selected: Option<Option<std::path::PathBuf>> = None;
             let resolved_mmproj = if let Some(path) = selected { path }
-            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "dory2") || is_nd || is_nh {
+            else if no_mmproj || matches!(arch.as_str(), "flint" | "hunyuan-dense" | "dory2") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -4489,7 +4775,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::PplxDecider { .. }),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => false,
+            Backend::Cuda { graph, .. } => matches!(graph, CudaGraph::PplxDecider { .. }),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -4538,6 +4824,14 @@ impl Engine {
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::Glimmer(_), .. }) {
             return ModelDialect::Glimmer;
+        }
+        #[cfg(feature = "vulkan")]
+        if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::NemotronH(..), .. }) {
+            return ModelDialect::NemotronH;
+        }
+        #[cfg(feature = "cuda")]
+        if matches!(self.backend, Backend::Cuda { graph: CudaGraph::NemotronH { .. }, .. }) {
+            return ModelDialect::NemotronH;
         }
         if self.is_nemotron_decision() {
             ModelDialect::NemotronDecision
@@ -4654,26 +4948,39 @@ impl Engine {
             let g_ref = g.as_ref().ok_or_else(|| anyhow::anyhow!("missing GGUF for PplxDecider"))?;
             return engine.embed_tokens(g_ref, ids);
         }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::PplxDecider { engine, .. }, .. } = &self.backend {
+            return engine.embed_tokens(ids);
+        }
         bail!("embed_pplx_tokens called on non-PplxDecider engine")
     }
 
-    /// Evaluate multiple completely independent `(ctx + question)` units from one or more HTTP
-    /// requests in bounded packed GPU passes (`pack_cap` tokens per pass, zero cross-unit leakage).
+    /// True when this `pplx-decider-v4` engine can look up token IDs directly on the GPU
+    /// (avoiding host CPU dequantization and `O(N * E)` host-to-device copies on text batches).
+    pub fn supports_pplx_gpu_embed(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::PplxDecider { engine, .. }, .. } = &self.backend {
+            return engine.has_gpu_embed();
+        }
+        false
+    }
+
+    /// Text-only variant of [`Self::eval_pplx_decision_multi_units`] that packs raw token IDs
+    /// instead of host-dequantized F32 embeddings.
     #[allow(unused_variables)]
-    pub fn eval_pplx_decision_multi_units(
+    pub fn eval_pplx_decision_multi_units_ids(
         &mut self,
-        all_embeds: &[f32],
+        all_ids: &[u32],
         units: &[(usize, &[[u32; 3]])],
     ) -> Result<(Vec<Vec<f32>>, usize, f32)> {
-        #[cfg(feature = "vulkan")]
-        if let Backend::Vulkan {
-            gpu,
-            graph: ModelGraph::PplxDecider { engine, readout_weights_f32, .. },
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda {
+            graph: CudaGraph::PplxDecider { engine, readout_weights_f32, .. },
             ..
         } = &mut self.backend
         {
             let e = engine.cfg.qwen35.n_embd as usize;
-            let default_cap = if e >= 4096 { 1024usize } else { 2048usize };
+            let default_cap = if e >= 4096 { 4096usize } else { 8192usize };
             let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -4702,16 +5009,57 @@ impl Engine {
                     }
                 }
                 let batch = model::pplx_decider::pack_pplx_multi_units(&units[ui..end_u]);
-                let mut packed = Vec::with_capacity(batch.n_tokens() * e);
-                for &idx in &batch.token_indices {
-                    packed.extend_from_slice(&all_embeds[idx * e..(idx + 1) * e]);
-                }
-                let sub_out = engine.eval_readouts(gpu, &packed, &batch, readout_weights_f32)?;
+                let packed_ids: Vec<u32> = batch.token_indices.iter().map(|&idx| all_ids[idx]).collect();
+                let sub_out = engine.eval_readouts_ids(&packed_ids, &batch, readout_weights_f32)?;
                 all_logits.extend(sub_out);
                 total_toks += batch.n_tokens();
                 ui = end_u;
             }
             return Ok((all_logits, total_toks, engine.cfg.temperature));
+        }
+        bail!("eval_pplx_decision_multi_units_ids called on engine without GPU embed lookup")
+    }
+
+    /// Evaluate multiple completely independent `(ctx + question)` units from one or more HTTP
+    /// requests in bounded packed GPU passes (`pack_cap` tokens per pass, zero cross-unit leakage).
+    #[allow(unused_variables)]
+    pub fn eval_pplx_decision_multi_units(
+        &mut self,
+        all_embeds: &[f32],
+        units: &[(usize, &[[u32; 3]])],
+    ) -> Result<(Vec<Vec<f32>>, usize, f32)> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan {
+            gpu,
+            graph: ModelGraph::PplxDecider { engine, readout_weights_f32, .. },
+            ..
+        } = &mut self.backend
+        {
+            let e = engine.cfg.qwen35.n_embd as usize;
+            let mut run = PplxEval {
+                e,
+                max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 1024 } else { 2048 },
+                temperature: engine.cfg.temperature,
+                eval: &mut |packed, batch| engine.eval_readouts(gpu, packed, batch, readout_weights_f32),
+            };
+            return pplx_run_multi_units(&mut run, all_embeds, units);
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda {
+            graph: CudaGraph::PplxDecider { engine, readout_weights_f32, .. },
+            ..
+        } = &mut self.backend
+        {
+            let e = engine.cfg.qwen35.n_embd as usize;
+            let mut run = PplxEval {
+                e,
+                max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 4096 } else { 8192 },
+                temperature: engine.cfg.temperature,
+                eval: &mut |packed, batch| engine.eval_readouts(packed, batch, readout_weights_f32),
+            };
+            return pplx_run_multi_units(&mut run, all_embeds, units);
         }
         bail!("eval_pplx_decision_multi_units called on non-PplxDecider engine")
     }
@@ -4720,6 +5068,20 @@ impl Engine {
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan {
             graph: ModelGraph::PplxDecider { engine, marker_id, separator_id, escape_tokens, .. },
+            ..
+        } = &self.backend
+        {
+            return Some((
+                &engine.cfg.codes,
+                *marker_id,
+                *separator_id,
+                escape_tokens.as_slice(),
+                engine.cfg.temperature,
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda {
+            graph: CudaGraph::PplxDecider { engine, marker_id, separator_id, escape_tokens, .. },
             ..
         } = &self.backend
         {
@@ -4751,92 +5113,104 @@ impl Engine {
         {
             let g_ref = g.as_ref().ok_or_else(|| anyhow::anyhow!("missing GGUF for PplxDecider"))?;
             let e = engine.cfg.qwen35.n_embd as usize;
-            let mut src_embeds: Vec<f32> = Vec::new();
-            let mut ctx_len = 0usize;
-            for seg in ctx_segs {
-                match seg {
-                    model::vision::InputSegment::Text(ids) => {
-                        let emb = engine.embed_tokens(g_ref, ids)?;
-                        src_embeds.extend_from_slice(&emb);
-                        ctx_len += ids.len();
-                    }
-                    model::vision::InputSegment::Image(img) => {
-                        anyhow::ensure!(
-                            img.embds.len() == img.n_tokens * e,
-                            "image embedding dim mismatch: {} != {}*{e}",
-                            img.embds.len(),
-                            img.n_tokens
-                        );
-                        src_embeds.extend_from_slice(&img.embds);
-                        ctx_len += img.n_tokens;
-                    }
-                }
-            }
+            let (src_embeds, ctx_len) = pplx_collect_batch_embeds(&|ids| engine.embed_tokens(g_ref, ids), ctx_segs, suffixes, e)?;
             let suf_lens: Vec<usize> = suffixes.iter().map(|s| s.len()).collect();
-            for s in suffixes {
-                let emb = engine.embed_tokens(g_ref, s)?;
-                src_embeds.extend_from_slice(&emb);
-            }
-            let mode = model::pplx_decider::PplxDeciderMode::from_env();
-            if mode == model::pplx_decider::PplxDeciderMode::Separate && suffixes.len() > 1 {
-                // Pack Separate questions into bounded sub-batches so weights are read once across
-                // multiple short questions while keeping GPU scratch strictly capped!
-                let default_cap = if e >= 4096 { 512usize } else { 1024usize };
-                let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&v| v > 0)
-                    .unwrap_or(default_cap)
-                    .min(engine.max_ctx);
-                let mut all_logits = Vec::with_capacity(suffixes.len());
-                let mut total_toks = 0usize;
-                let mut qi = 0usize;
-                let mut suf_offsets: Vec<usize> = Vec::with_capacity(suf_lens.len());
-                let mut cur_off = ctx_len;
-                for &slen in &suf_lens {
-                    suf_offsets.push(cur_off);
-                    cur_off += slen;
+            let mut run = PplxEval {
+                e,
+                max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 512 } else { 1024 },
+                temperature: engine.cfg.temperature,
+                eval: &mut |packed, batch| engine.eval_readouts(gpu, packed, batch, readout_weights_f32),
+            };
+            return pplx_run_decision_batch(&mut run, &src_embeds, ctx_len, ctx_mrope, &suf_lens);
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda {
+            graph: CudaGraph::PplxDecider { engine, readout_weights_f32, .. },
+            ..
+        } = &mut self.backend
+        {
+            let e = engine.cfg.qwen35.n_embd as usize;
+            let all_text = engine.has_gpu_embed()
+                && ctx_segs.iter().all(|s| matches!(s, model::vision::InputSegment::Text(_)));
+            if all_text {
+                let mut src_ids: Vec<u32> = Vec::new();
+                for seg in ctx_segs {
+                    if let model::vision::InputSegment::Text(ids) = seg {
+                        src_ids.extend_from_slice(ids);
+                    }
                 }
-                while qi < suf_lens.len() {
-                    let first_len = ctx_len + suf_lens[qi];
-                    anyhow::ensure!(
-                        first_len <= engine.max_ctx,
-                        "pplx-decider sequence length {first_len} exceeds --ctx {}",
-                        engine.max_ctx
-                    );
-                    let mut end_q = qi + 1;
-                    let mut sub_toks = first_len;
-                    while end_q < suf_lens.len() {
-                        let next_len = ctx_len + suf_lens[end_q];
-                        if sub_toks + next_len <= pack_cap && (end_q - qi) < 256 {
-                            sub_toks += next_len;
-                            end_q += 1;
-                        } else {
-                            break;
+                let ctx_len = src_ids.len();
+                let suf_lens: Vec<usize> = suffixes.iter().map(|s| s.len()).collect();
+                for s in suffixes {
+                    src_ids.extend_from_slice(s);
+                }
+                let mode = model::pplx_decider::PplxDeciderMode::from_env();
+                if mode == model::pplx_decider::PplxDeciderMode::Separate && suf_lens.len() > 1 {
+                    let default_cap = if e >= 4096 { 4096usize } else { 8192usize };
+                    let pack_cap = std::env::var("LUNATIC_PPLX_PACK_MAX_TOKS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&v| v > 0)
+                        .unwrap_or(default_cap)
+                        .min(engine.max_ctx);
+                    let mut all_logits = Vec::with_capacity(suf_lens.len());
+                    let mut total_toks = 0usize;
+                    let mut qi = 0usize;
+                    let mut suf_offsets: Vec<usize> = Vec::with_capacity(suf_lens.len());
+                    let mut cur_off = ctx_len;
+                    for &slen in &suf_lens {
+                        suf_offsets.push(cur_off);
+                        cur_off += slen;
+                    }
+                    while qi < suf_lens.len() {
+                        let first_len = ctx_len + suf_lens[qi];
+                        anyhow::ensure!(
+                            first_len <= engine.max_ctx,
+                            "pplx-decider sequence length {first_len} exceeds --ctx {}",
+                            engine.max_ctx
+                        );
+                        let mut end_q = qi + 1;
+                        let mut sub_toks = first_len;
+                        while end_q < suf_lens.len() {
+                            let next_len = ctx_len + suf_lens[end_q];
+                            if sub_toks + next_len <= pack_cap && (end_q - qi) < 256 {
+                                sub_toks += next_len;
+                                end_q += 1;
+                            } else {
+                                break;
+                            }
                         }
+                        let sub_lens = &suf_lens[qi..end_q];
+                        let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, sub_lens);
+                        let mut packed_ids = Vec::with_capacity(batch.n_tokens());
+                        for (local_q, &slen) in sub_lens.iter().enumerate() {
+                            let off = suf_offsets[qi + local_q];
+                            packed_ids.extend_from_slice(&src_ids[..ctx_len]);
+                            packed_ids.extend_from_slice(&src_ids[off..off + slen]);
+                        }
+                        let sub_out = engine.eval_readouts_ids(&packed_ids, &batch, readout_weights_f32)?;
+                        all_logits.extend(sub_out);
+                        total_toks += batch.n_tokens();
+                        qi = end_q;
                     }
-                    let sub_lens = &suf_lens[qi..end_q];
-                    let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, sub_lens);
-                    let mut packed = Vec::with_capacity(batch.n_tokens() * e);
-                    for (local_q, &slen) in sub_lens.iter().enumerate() {
-                        let off = suf_offsets[qi + local_q];
-                        packed.extend_from_slice(&src_embeds[..ctx_len * e]);
-                        packed.extend_from_slice(&src_embeds[off * e..(off + slen) * e]);
-                    }
-                    let sub_out = engine.eval_readouts(gpu, &packed, &batch, readout_weights_f32)?;
-                    all_logits.extend(sub_out);
-                    total_toks += batch.n_tokens();
-                    qi = end_q;
+                    return Ok((all_logits, total_toks, engine.cfg.temperature));
                 }
-                return Ok((all_logits, total_toks, engine.cfg.temperature));
+                let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &suf_lens);
+                let packed_ids: Vec<u32> = batch.token_indices.iter().map(|&idx| src_ids[idx]).collect();
+                let logits = engine.eval_readouts_ids(&packed_ids, &batch, readout_weights_f32)?;
+                return Ok((logits, batch.n_tokens(), engine.cfg.temperature));
             }
-            let batch = model::pplx_decider::pack_pplx_batch(mode, ctx_len, ctx_mrope, &suf_lens);
-            let mut packed_embeds = Vec::with_capacity(batch.n_tokens() * e);
-            for &idx in &batch.token_indices {
-                packed_embeds.extend_from_slice(&src_embeds[idx * e..(idx + 1) * e]);
-            }
-            let logits = engine.eval_readouts(gpu, &packed_embeds, &batch, readout_weights_f32)?;
-            return Ok((logits, batch.n_tokens(), engine.cfg.temperature));
+            let (src_embeds, ctx_len) = pplx_collect_batch_embeds(&|ids| engine.embed_tokens(ids), ctx_segs, suffixes, e)?;
+            let suf_lens: Vec<usize> = suffixes.iter().map(|s| s.len()).collect();
+            let mut run = PplxEval {
+                e,
+                max_ctx: engine.max_ctx,
+                default_pack_cap: if e >= 4096 { 4096 } else { 8192 },
+                temperature: engine.cfg.temperature,
+                eval: &mut |packed, batch| engine.eval_readouts(packed, batch, readout_weights_f32),
+            };
+            return pplx_run_decision_batch(&mut run, &src_embeds, ctx_len, ctx_mrope, &suf_lens);
         }
         bail!("eval_pplx_decision_batch called on non-PplxDecider engine")
     }
@@ -4967,20 +5341,32 @@ impl Engine {
         } = &mut self.backend
         {
             let layout = model::nemotron_decision::DecisionAttnLayoutKind::from_env();
-            let (input_ids, pos_ids, segs, readouts) =
-                model::nemotron_decision::pack_decision_batch(layout, state_ids, suffixes);
-            let logits = engine.eval_readout_candidate_logits(
-                gpu,
-                &input_ids,
-                &pos_ids,
-                &segs,
-                &readouts,
-                label_weights_f32,
-                label_token_ids.len(),
-            )?;
+            let cuts = if layout == model::nemotron_decision::DecisionAttnLayoutKind::StateSeesOwnQuestion {
+                engine.plan_isolated_question_groups(gpu, state_ids.len(), suffixes, self.max_model_len as usize)?
+            } else {
+                Vec::new()
+            };
+            let mut logits = Vec::new();
+            let mut n_tokens = 0;
+            let mut start = 0;
+            for end in cuts.into_iter().chain(std::iter::once(suffixes.len())) {
+                let (input_ids, pos_ids, segs, readouts) =
+                    model::nemotron_decision::pack_decision_batch(layout, state_ids, &suffixes[start..end]);
+                let group_logits = engine.eval_readout_candidate_logits(
+                    gpu, &input_ids, &pos_ids, &segs, &readouts,
+                    label_weights_f32, label_token_ids.len(),
+                )?;
+                if start == 0 {
+                    logits = group_logits;
+                } else {
+                    logits.extend(group_logits);
+                }
+                start = end;
+                n_tokens += input_ids.len();
+            }
             return Ok((
                 logits,
-                input_ids.len(),
+                n_tokens,
                 engine.cfg.temp_choice,
                 engine.cfg.temp_score,
                 engine.cfg.temp_noul,
@@ -5509,6 +5895,8 @@ impl Engine {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
             Self::render_chat_flint_effort(system, messages, reasoning_effort)
+        } else if self.model_dialect() == ModelDialect::NemotronH {
+            nemotron_chat::render_string(system, messages, nemotron_chat::thinking_off(reasoning_effort, None))
         } else {
             Self::render_chat_effort(system, messages, reasoning_effort)
         }

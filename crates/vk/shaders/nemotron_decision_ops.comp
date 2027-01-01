@@ -41,6 +41,7 @@ const uint ND_OP_Q35_KV_NORM_MROPE_F16 = 6u;
 const uint ND_OP_Q35_ATTN_GATE_F16     = 7u;
 const uint ND_OP_GATHER_PAIR_U32       = 8u;
 const uint ND_OP_LORA_ADD              = 9u;
+const uint ND_OP_QUANT_Q8_128          = 10u;
 
 shared float sm0[8];
 shared float sm_rope[256];
@@ -280,6 +281,41 @@ void main() {
             b4u.u[ooff] = packHalf2x16(vec2(kv, kv_hi));
             b5u.u[ooff] = packHalf2x16(vec2(vv, vv_hi));
         }
+        return;
+    }
+
+    if (op == ND_OP_QUANT_Q8_128) {
+        uint K = pc.a0;
+        uint n_tok = pc.a1;
+        uint nb = K >> 7u;
+        uint gid = gl_WorkGroupID.x * 256u + t;
+        if (gid >= n_tok * nb * 2u) { return; }
+        uint blk_id = gid >> 1u;
+        uint half_sel = gid & 1u;
+        uint m = blk_id / nb;
+        uint blk = blk_id - m * nb;
+        uint base = m * (K >> 1u) + blk * 64u + half_sel * 32u;
+        uint r[32];
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            r[j] = b0u.u[base + j];
+            vec2 hv = unpackHalf2x16(r[j]);
+            amax = max(amax, max(abs(hv.x), abs(hv.y)));
+        }
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        uint cbase = ((blk * 2u + half_sel) * n_tok + m) * 16u;
+        for (uint w = 0u; w < 16u; ++w) {
+            vec2 h0 = unpackHalf2x16(r[w * 2u]);
+            vec2 h1 = unpackHalf2x16(r[w * 2u + 1u]);
+            uint packed = 0u;
+            packed |= (uint(clamp(int(round(h0.x * inv)), -127, 127)) & 0xFFu);
+            packed |= (uint(clamp(int(round(h0.y * inv)), -127, 127)) & 0xFFu) << 8u;
+            packed |= (uint(clamp(int(round(h1.x * inv)), -127, 127)) & 0xFFu) << 16u;
+            packed |= (uint(clamp(int(round(h1.y * inv)), -127, 127)) & 0xFFu) << 24u;
+            b1u.u[cbase + w] = packed;
+        }
+        if (half_sel == 0u) { b2f.f[blk * n_tok + m] = amax / 127.0; }
         return;
     }
 

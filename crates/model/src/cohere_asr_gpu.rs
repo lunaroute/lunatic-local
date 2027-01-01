@@ -201,6 +201,9 @@ pub struct CohereAsrGpu {
     enc_cmds: HashMap<(usize, usize), (RecordedCmd, Vec<Pipe>)>, // keyed by (mel_frames, t_enc)
     dec_batch_cmd: RecordedCmd,                                   // runs DEC_BATCH_K decode steps in 1 GPU submission!
     dec_prompt_cmd: RecordedCmd,                                  // runs all 5 prompt prefill tokens in 1 GPU submission!
+    // Metal buffers borrow this mapping; it must be dropped last.
+    #[cfg(target_os = "macos")]
+    _packed_weights: Option<memmap2::Mmap>,
 }
 
 fn alloc_bytes(keep: &mut Vec<Buf>, gpu: &Gpu, bytes: u64) -> Result<usize> {
@@ -355,6 +358,10 @@ impl Cache {
         };
         anyhow::ensure!(n > 0 && (np == 0 || k % 32 == 0), "invalid ASR dimensions: {name}");
         let key = format!("{name}:{rows}:{k}:{fmt}\0");
+        if let Some(result) = self.get_gpu(key.as_bytes(), nc, np, gpu, keep, dummy) {
+            let (ci, pi) = result?;
+            return Ok(EncW { ci, pi, fmt, rows: rows as u32, k: k as u32 });
+        }
         let mut upload = |codes: &[u8], params: &[u8]| -> Result<EncW> {
             let ci = alloc_bytes(keep, gpu, nc as u64)?;
             gpu.write_buf(&keep[ci], codes)?;
@@ -365,9 +372,6 @@ impl Cache {
             };
             Ok(EncW { ci, pi, fmt, rows: rows as u32, k: k as u32 })
         };
-        if let Some((codes, params)) = self.get(key.as_bytes(), nc, np) {
-            return upload(codes, params);
-        }
         let x = load()?;
         anyhow::ensure!(x.len() == n, "wrong tensor size for {name}: {} != {n}", x.len());
         let (codes, params) = match mode {
@@ -434,7 +438,7 @@ impl CohereAsrGpu {
 
         let enc_mode = quant.enc;
         let dec_mode = quant.dec;
-        let mut cache = Cache::open(dir, &st, &format!("cohere-{enc_mode:?}-{dec_mode:?}"));
+        let mut cache = Cache::open_gpu(dir, &st, &format!("cohere-{enc_mode:?}-{dec_mode:?}"));
 
         let mut keep = Vec::new();
         let i_dummy = alloc_bytes(&mut keep, gpu, 64)?;
@@ -603,8 +607,6 @@ impl CohereAsrGpu {
             cache.matrix(&mut keep, gpu, i_dummy, "lm_head", cfg.vocab_size,
                 cfg.dec_dim, dec_mode, false, embedding)?.decoder()
         };
-        cache.finish();
-
         // 4. Scratch buffers (F16 subsampler + lifetime aliasing saves ~100 MiB!)
         let t1_max = (MAX_MEL_FRAMES + 1) / 2;
         let t2_max = (t1_max + 1) / 2;
@@ -824,6 +826,8 @@ impl CohereAsrGpu {
         };
         let dec_batch_cmd = record_meta(&batch_meta)?;
         let dec_prompt_cmd = record_meta(&prompt_meta)?;
+        #[cfg(target_os = "macos")]
+        gpu.ensure_imports_resident("Cohere ASR weights")?;
 
         let gpu_mem_bytes: u64 = keep.iter().map(|b| b.size).sum();
         eprintln!(
@@ -832,6 +836,11 @@ impl CohereAsrGpu {
             gpu_mem_bytes as f64 / (1024.0 * 1024.0), t0.elapsed().as_secs_f64() * 1e3
         );
 
+        #[cfg(target_os = "macos")]
+        let packed_weights = cache.finish_mapped();
+        #[cfg(not(target_os = "macos"))]
+        cache.finish();
+
         Ok(Self {
             cfg, tok, mel, quant, gpu_mem_bytes, keep, i_dummy, i_enc_rope_cs, sub, enc_layers, i_enc_final_norm, enc_bridge,
             dec_layers,
@@ -839,6 +848,8 @@ impl CohereAsrGpu {
             i_enc_tmp, i_enc_qkv, i_enc_q, i_enc_k, i_enc_v, i_enc_attn_o, i_enc_bridge_out, i_cross_kv_tmp,
             i_state, i_prompt_buf, i_out_toks, i_cross_attn_w,
             _dec_pipes: pipes, enc_cmds: HashMap::new(), dec_batch_cmd, dec_prompt_cmd,
+            #[cfg(target_os = "macos")]
+            _packed_weights: packed_weights,
         })
     }
 

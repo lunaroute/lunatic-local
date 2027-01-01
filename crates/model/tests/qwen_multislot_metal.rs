@@ -558,17 +558,18 @@ fn qwen35_metal_engine_kv_snapshot_round_trip_dense_and_hunyuan() -> Result<()> 
         let sc = Sidecar::open(&sc_path)?;
         let snap = tmp.join("q35-metal.kv");
 
-        let prefix: Vec<u32> = (1..=24).collect();
+        let prefix: Vec<u32> = (1..=24).cycle().take(1_040).collect();
         let full: Vec<u32> = prefix.iter().copied().chain([25, 26, 27, 28]).collect();
+        let ctx = 1_053; // Two complete backup pages and a partial tail.
 
-        let mut e1 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        let mut e1 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
         e1.set_kv_snapshot(Some(snap.clone()), &gguf_path);
         let _ = e1.eval_logits(&gpu, &g, &prefix)?;
         assert!(e1.save_kv_snapshot(&gpu)?, "dense qwen35 save_kv_snapshot returned false");
         let (ref_logits, _) = e1.eval_logits(&gpu, &g, &full)?;
         drop(e1);
 
-        let mut e2 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        let mut e2 = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
         e2.set_kv_snapshot(Some(snap.clone()), &gguf_path);
         assert!(e2.restore_kv_snapshot(&gpu)?, "dense qwen35 restore_kv_snapshot returned false");
         assert_eq!(e2.reusable_prefix_len(&full), prefix.len());
@@ -579,13 +580,13 @@ fn qwen35_metal_engine_kv_snapshot_round_trip_dense_and_hunyuan() -> Result<()> 
         drop(e2);
 
         // Mismatched ctx and corrupt file rejected cleanly.
-        let mut e_ctx = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 256, None, false)?;
+        let mut e_ctx = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx + 1, None, false)?;
         e_ctx.set_kv_snapshot(Some(snap.clone()), &gguf_path);
         assert!(!e_ctx.restore_kv_snapshot(&gpu)?);
         let mut bad = std::fs::read(&snap)?;
         bad[0] ^= 0xff;
         std::fs::write(&snap, &bad)?;
-        let mut e_bad = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, 128, None, false)?;
+        let mut e_bad = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
         e_bad.set_kv_snapshot(Some(snap), &gguf_path);
         assert!(!e_bad.restore_kv_snapshot(&gpu)?);
     }

@@ -13,6 +13,7 @@
 //! - Unioned lifetime-disjoint workspace arenas, `prune_last` final-layer readout pruning,
 //!   `RecordedCmd` caching, zero persistent KV cache.
 
+use crate::decider_b256;
 use crate::flint::read_weight_scale_scalar;
 use crate::nemotron_decision::DecisionSegment;
 use crate::pplx_decider::{PackedPplxBatch, PplxDeciderConfig};
@@ -24,9 +25,10 @@ use crate::safetensors::Safetensors;
 use anyhow::{bail, ensure, Context, Result};
 use gguf::Gguf;
 use half::f16;
+use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
     attn_br_for_hd, nd_op_push, pipe_nd_attn, pipe_nd_op, pipe_pplx_lora_b_add, PcLoraBAdd,
-    PcNdAttn, ND_OP_GATHER_NORM_F16, ND_OP_GATHER_PAIR_U32, ND_OP_Q35_ATTN_GATE_F16,
+    PcNdAttn, ND_OP_GATHER_NORM_F16, ND_OP_GATHER_PAIR_U32, ND_OP_Q35_ATTN_GATE_F16, ND_OP_QUANT_Q8_128,
     ND_OP_Q35_KV_NORM_MROPE_F16, ND_OP_Q35_Q_NORM_MROPE_F16, ND_OP_RES_ADD_RMSNORM_F16,
     ND_OP_RMSNORM_F16, ND_OP_SWIGLU_F16,
 };
@@ -36,11 +38,12 @@ use kernels::qwen4::{
     pipe_q4_op, pipe_q4_pf_gdn_conv_nax, pipe_q4_pf_int8_matmul, pipe_q4_pf_int8_quant_x,
     pipe_q4_pf_int8_repack_q4_0, pipe_q4_pf_int8_repack_q4_1, pipe_q4_pf_int8_repack_q8,
     pipe_q4_pf_op, prefill_nax_ok, q4_op_push, verify_nax_ok, PcQ4GdnChunk, PcQ4Mm, PcQ4PfInt8,
-    GDN_NAX_BLOCK, PF_CONV_NAX_CHANNELS, PF_CONV_NAX_TOKENS, PF_OP_GDN_CONV_SILU,
-    PF_OP_GDN_NORM_GATE_F16, PREFILL_NAX_ROWS, PREFILL_NAX_TOKENS, Q4_GDN_CHUNK_GY,
-    Q4_OP_GDN_QK_NORM_GB,
+    GDN_NAX_BLOCK, PF_CONV_NAX_CHANNELS, PF_CONV_NAX_TOKENS, PF_OP_F32_TO_F16,
+    PF_OP_GDN_CONV_SILU, PF_OP_GDN_NORM_GATE_F16, PREFILL_NAX_ROWS, PREFILL_NAX_TOKENS,
+    Q4_GDN_CHUNK_GY, Q4_OP_GDN_QK_NORM_GB,
 };
 use kernels::tables_u32;
+use kernels::vision::{pipe_vit_op, VIT_OP_QUANT_Q8};
 use quant::{dequant_row, Canonical};
 use sidecar::Sidecar;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
@@ -120,6 +123,8 @@ struct DenseW {
     canon: Canonical,
     k: u32,
     rows: u32,
+    /// RDNA per-128-block int8 weights; `ci`/`pi` hold the repacked codes and scales.
+    b256: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -142,15 +147,45 @@ struct MmPipes {
     bm_lg: u32,
     bn_lg: u32,
     int8: Option<Int8NaxMm>,
-    /// Intel Xe `qwen4_mm` SWAP_GRID: dispatch as `(token tiles, row tiles)` so one weight tile's
-    /// token tiles reuse it from L2 (bit-identical output; `LUNATIC_DECIDER_SWAP=0` opts out).
+    /// `qwen4_mm` SWAP_GRID: dispatch as `(token tiles, row tiles)` so one weight tile's token
+    /// tiles reuse it from L2 (bit-identical output; `LUNATIC_DECIDER_SWAP=0` opts out).
     swap: bool,
+    /// Int8 cooperative-matrix GEMM (`gemm_kq_xmx` on Xe, `gemm_kq_wmma` on RDNA, Q8 activations).
+    kq_i8: Option<KqI8Mm>,
+    /// RDNA per-128-block int8 GEMM (`gemm_decider_i8_128`).
+    b256: Option<KqI8Mm>,
+}
+
+impl MmPipes {
+    fn has_i8(&self) -> bool {
+        self.kq_i8.is_some() || self.b256.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KqI8Mm {
+    pi: usize,
+    /// F32→F16 pack pipe when the consumer wants packed F16 output (GDN `qkv_gate` / `gate`).
+    pack: Option<usize>,
 }
 
 fn decider_swap(gpu: &Gpu) -> bool {
     !cfg!(target_os = "macos")
-        && gpu.coop_mat_i8_xmx
+        && (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
         && std::env::var("LUNATIC_DECIDER_SWAP").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Int8 cooperative-matrix dense-GEMM path (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS weights, per-32-block Q8
+/// activations) on Intel Xe (`gemm_kq_xmx`) and AMD RDNA 3/3.5 (`gemm_kq_wmma`).
+/// `LUNATIC_DECIDER_INT8=0` opts out; macOS stays on its NAX/`qwen4_mm` path.
+fn decider_int8(gpu: &Gpu) -> bool {
+    !cfg!(target_os = "macos")
+        && (gpu.coop_mat_i8_xmx || gpu.coop_mat_i8_rdna3)
+        && std::env::var("LUNATIC_DECIDER_INT8").map(|v| v != "0").unwrap_or(true)
+}
+
+fn int8_kq_canon(c: Canonical) -> bool {
+    matches!(c, Canonical::Q4K | Canonical::Q5K | Canonical::Q6K | Canonical::Q8 | Canonical::Iq4Xs)
 }
 
 impl DenseW {
@@ -161,7 +196,23 @@ impl DenseW {
         keep: &mut Vec<Buf>,
         i_dummy: usize,
         name: &str,
+        use_b256: bool,
     ) -> Result<Self> {
+        if use_b256 {
+            if let Some(w) = decider_b256::try_upload(gpu, g, name, keep)? {
+                let i_ws = upload_f32(keep, gpu, &[1.0])?;
+                return Ok(Self {
+                    ci: w.codes,
+                    pi: w.scales,
+                    i_ws,
+                    prepacked_i8: None,
+                    canon: w.canon,
+                    k: w.k,
+                    rows: w.rows,
+                    b256: true,
+                });
+            }
+        }
         let (ci, pi, canon, dims) = upload_sidecar_tensor(gpu, sc, keep, i_dummy, name)?;
         let k = dims[0] as u32;
         let rows = dims.get(1).copied().unwrap_or(1) as u32;
@@ -186,7 +237,7 @@ impl DenseW {
         } else {
             None
         };
-        Ok(Self { ci, pi, i_ws, prepacked_i8, canon, k, rows })
+        Ok(Self { ci, pi, i_ws, prepacked_i8, canon, k, rows, b256: false })
     }
 
     /// Concatenate `[e, nv] ssm_beta` + `[e, nv] ssm_alpha` -> `[e, 2*nv]` F16 into one `DenseW`.
@@ -242,6 +293,7 @@ impl DenseW {
             canon: Canonical::F16,
             k: e,
             rows: 2 * nv,
+            b256: false,
         })
     }
 
@@ -258,6 +310,8 @@ impl DenseW {
         out_f16: bool,
         int8_bufs: Option<(&Buf, &Buf, &Buf, &Buf)>,
         reuse_x_i8: bool,
+        x_q8: Option<(&Buf, &Buf)>,
+        tmp_f32: Option<&Buf>,
     ) -> Result<MmPipes> {
         let om = if out_f16 { 1u32 } else { 0u32 };
         let aux = if self.canon == Canonical::Nvfp4 {
@@ -266,6 +320,76 @@ impl DenseW {
             &keep[i_tab]
         };
         let dummy = &keep[i_dummy];
+
+        if self.b256 {
+            let Some((xq8, xsa)) = x_q8 else {
+                bail!("b256 GEMM requires quantized activations");
+            };
+            let dst = if out_f16 {
+                tmp_f32.context("b256 F16 output requires F32 scratch")?
+            } else {
+                y_buf
+            };
+            pipes.push(pipe_gemm_decider_i8_128(
+                gpu,
+                &keep[self.ci],
+                &keep[self.pi],
+                xq8,
+                xsa,
+                dst,
+            )?);
+            let pi = pipes.len() - 1;
+            let pack = if out_f16 {
+                pipes.push(pipe_q4_pf_op(
+                    gpu, PF_OP_F32_TO_F16, dst, y_buf, dummy, dummy, dummy, dummy,
+                )?);
+                Some(pipes.len() - 1)
+            } else {
+                None
+            };
+            return Ok(MmPipes {
+                pi_n8: None,
+                pi_n16: None,
+                pi_sm: 0,
+                bm_sm: 64,
+                bn_sm: 64,
+                pi_lg: 0,
+                bm_lg: 64,
+                bn_lg: 64,
+                int8: None,
+                swap: false,
+                kq_i8: None,
+                b256: Some(KqI8Mm { pi, pack }),
+            });
+        }
+
+        // Int8 cooperative-matrix GEMM (`gemm_kq_xmx` on Xe, `gemm_kq_wmma` on RDNA, Q8
+        // activations; token-tile-major on Xe, row-major on RDNA): faster than F16 `qwen4_mm` on
+        // the decision shapes. F32
+        // output is written directly when `out_f16` is false; otherwise into `tmp_f32` and packed
+        // to F16 by `PF_OP_F32_TO_F16`.
+        let kq_i8 = if decider_int8(gpu) && int8_kq_canon(self.canon) && self.k % 256 == 0 {
+            if let Some((xq8, xsa)) = x_q8 {
+                let dst = if out_f16 { tmp_f32.unwrap_or(y_buf) } else { y_buf };
+                if !out_f16 || tmp_f32.is_some() {
+                    pipes.push(pipe_gemm_kq(gpu, self.canon, &keep[self.ci], &keep[self.pi], xq8, xsa, dst)?);
+                    let pi = pipes.len() - 1;
+                    let pack = if out_f16 {
+                        pipes.push(pipe_q4_pf_op(gpu, PF_OP_F32_TO_F16, dst, y_buf, dummy, dummy, dummy, dummy)?);
+                        Some(pipes.len() - 1)
+                    } else {
+                        None
+                    };
+                    Some(KqI8Mm { pi, pack })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Optional M5+ INT8xINT8->INT32 NAX path (kgrp = 256):
         // - Q8_0 / Q4_0: pre-packed ONCE at load -> ZERO repack dispatches per request!
@@ -335,7 +459,7 @@ impl DenseW {
             pipes.push(p);
             let pi = pipes.len() - 1;
             let (bm, bn) = (sgs * 32, PREFILL_NAX_TOKENS);
-            return Ok(MmPipes { pi_n8, pi_n16, pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8, swap: false });
+            return Ok(MmPipes { pi_n8, pi_n16, pi_sm: pi, bm_sm: bm, bn_sm: bn, pi_lg: pi, bm_lg: bm, bn_lg: bn, int8, swap: false, kq_i8, b256: None });
         }
 
         // M1–M4 Metal 4 keeps 64×64 (WG=128) for ALL N so `USE_DIRECT_MPP` stays active on long/vision prompts;
@@ -348,14 +472,14 @@ impl DenseW {
         pipes.push(p_sm);
         let pi_sm = pipes.len() - 1;
         if cfg!(target_os = "macos") {
-            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8, swap: false })
+            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg: pi_sm, bm_lg: 64, bn_lg: 64, int8, swap: false, kq_i8, b256: None })
         } else {
             let p_lg = pipe_q4_mm_acc_grid(
                 gpu, fmt, true, om, 64, 128, false, swap, &keep[self.ci], &keep[self.pi], x_buf, y_buf, aux, dummy,
             )?;
             pipes.push(p_lg);
             let pi_lg = pipes.len() - 1;
-            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8, swap })
+            Ok(MmPipes { pi_n8, pi_n16, pi_sm, bm_sm: 64, bn_sm: 64, pi_lg, bm_lg: 64, bn_lg: 128, int8, swap, kq_i8, b256: None })
         }
     }
 }
@@ -485,6 +609,11 @@ struct Workspace {
     p_gather_pair: usize,
     p_final_add: usize,
     p_gather_norm: usize,
+    /// Int8 cooperative-matrix activation quantize pipes (`VIT_OP_QUANT_Q8` /
+    /// `ND_OP_QUANT_Q8_128`): [xn, a1, a2].
+    q8_pipes: Option<[usize; 3]>,
+    /// RDNA per-128-block int8 fast path active (`gemm_decider_i8_128`).
+    use_b256: bool,
     // 16-entry LRU cache of recorded command buffers for repeated / bucketed shapes
     rec_cache: Vec<(RecKey, RecordedCmd)>,
 }
@@ -503,6 +632,7 @@ pub struct PplxDeciderGpu {
     te_row_bytes: usize,
     te_vocab: usize,
     use_nax_summary: bool,
+    use_b256: bool,
 }
 
 impl PplxDeciderGpu {
@@ -512,6 +642,17 @@ impl PplxDeciderGpu {
         sc: &Sidecar,
         gpu: &Gpu,
         max_ctx: usize,
+    ) -> Result<Self> {
+        Self::new_with_b256(g, cfg, sc, gpu, max_ctx, true)
+    }
+
+    pub fn new_with_b256(
+        g: &Gguf,
+        cfg: &PplxDeciderConfig,
+        sc: &Sidecar,
+        gpu: &Gpu,
+        max_ctx: usize,
+        allow_b256: bool,
     ) -> Result<Self> {
         let q = &cfg.qwen35;
         let e = q.n_embd;
@@ -526,6 +667,7 @@ impl PplxDeciderGpu {
             bail!("PplxDeciderGpu requires head_dim in 16..=256 multiple of 16 (got {})", q.head_dim);
         }
 
+        let use_b256 = allow_b256 && decider_int8(gpu) && decider_b256::enabled(gpu, g) && decider_b256::all_eligible(g);
         let te = g
             .tensors
             .iter()
@@ -552,15 +694,15 @@ impl PplxDeciderGpu {
             let i_post_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("post_attention_norm.weight"))?)?;
             let mixer = if q.is_recr[il] {
                 let (w_qkv, w_gate) = if sc.tensor(&pfx("attn_qkv_gate.weight")).is_some() {
-                    (DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv_gate.weight"))?, None)
+                    (DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv_gate.weight"), use_b256)?, None)
                 } else {
                     (
-                        DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv.weight"))?,
-                        Some(DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_gate.weight"))?),
+                        DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_qkv.weight"), use_b256)?,
+                        Some(DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_gate.weight"), use_b256)?),
                     )
                 };
                 let w_ba = if sc.tensor(&pfx("ssm_beta_alpha.weight")).is_some() {
-                    DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ssm_beta_alpha.weight"))?
+                    DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ssm_beta_alpha.weight"), use_b256)?
                 } else {
                     DenseW::upload_concat_ba_f16(
                         gpu, g, &mut keep, i_dummy, &pfx("ssm_beta.weight"), &pfx("ssm_alpha.weight"), e, nv,
@@ -570,20 +712,20 @@ impl PplxDeciderGpu {
                 let i_ssm_dt = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("ssm_dt.bias"))?)?;
                 let i_ssm_a = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("ssm_a"))?)?;
                 let i_ssm_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("ssm_norm.weight"))?)?;
-                let w_out = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ssm_out.weight"))?;
+                let w_out = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ssm_out.weight"), use_b256)?;
                 MixerW::Gdn { w_qkv, w_gate, w_ba, i_ssm_conv, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out }
             } else {
-                let w_q = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_q.weight"))?;
-                let w_k = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_k.weight"))?;
-                let w_v = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_v.weight"))?;
+                let w_q = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_q.weight"), use_b256)?;
+                let w_k = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_k.weight"), use_b256)?;
+                let w_v = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_v.weight"), use_b256)?;
                 let i_q_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("attn_q_norm.weight"))?)?;
                 let i_k_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, &pfx("attn_k_norm.weight"))?)?;
-                let w_out = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_output.weight"))?;
+                let w_out = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("attn_output.weight"), use_b256)?;
                 MixerW::Attn { w_q, w_k, w_v, i_q_norm, i_k_norm, w_out }
             };
-            let w_gate = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_gate.weight"))?;
-            let w_up = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_up.weight"))?;
-            let w_down = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_down.weight"))?;
+            let w_gate = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_gate.weight"), use_b256)?;
+            let w_up = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_up.weight"), use_b256)?;
+            let w_down = DenseW::upload(gpu, g, sc, &mut keep, i_dummy, &pfx("ffn_down.weight"), use_b256)?;
             layers.push(LayerW { i_attn_norm, i_post_norm, mixer, w_gate, w_up, w_down });
         }
 
@@ -602,7 +744,14 @@ impl PplxDeciderGpu {
             te_row_bytes,
             te_vocab,
             use_nax_summary,
+            use_b256,
         })
+    }
+
+    /// True once the current workspace was built with the int8 activation buffers (`gemm_kq_xmx`
+    /// on Xe / `gemm_kq_wmma` on RDNA path active).
+    pub fn int8_gemm_active(&self) -> bool {
+        self.ws.as_ref().is_some_and(|w| w.q8_pipes.is_some())
     }
 
     pub fn backend_summary(&self) -> &'static str {
@@ -748,6 +897,34 @@ impl PplxDeciderGpu {
             None
         };
 
+        // Int8 XMX / RDNA WMMA: per-32-block Q8 activations for the three dense-GEMM inputs
+        // (normed hidden xn, attention/GDN output a1, SwiGLU mid a2) + an F32 scratch for the
+        // two packed-F16-output GDN projections (qkv_gate / gate).
+        let use_i8 = decider_int8(gpu);
+        let use_b256 = self.use_b256;
+        let a1_k = vd.max(nh * hd);
+        let i_q8_xn = alloc_bytes(&mut bufs, gpu, if use_i8 { (cap_n * e) as u64 } else { 4 })?;
+        let i_sa_xn = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (e / 32).max(1) } else { 1 })?;
+        let i_q8_a1 = alloc_bytes(&mut bufs, gpu, if use_i8 { (cap_n * a1_k) as u64 } else { 4 })?;
+        let i_sa_a1 = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (a1_k / 32).max(1) } else { 1 })?;
+        let i_q8_a2 = alloc_bytes(&mut bufs, gpu, if use_i8 { (cap_n * n_ff) as u64 } else { 4 })?;
+        let i_sa_a2 = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (n_ff / 32).max(1) } else { 1 })?;
+        let f16_out_max = if use_i8 {
+            self.layers
+                .iter()
+                .map(|lw| match &lw.mixer {
+                    MixerW::Gdn { w_qkv, w_gate, .. } => {
+                        w_qkv.rows.max(w_gate.as_ref().map_or(0, |w| w.rows))
+                    }
+                    MixerW::Attn { .. } => 0,
+                })
+                .max()
+                .unwrap_or(0) as usize
+        } else {
+            1
+        };
+        let i_mm_f32 = alloc_f32(&mut bufs, gpu, cap_n * f16_out_max.max(1))?;
+
         let i_mrope_pos = alloc_u32(&mut bufs, gpu, cap_n * 3)?;
         let i_mrope_last = alloc_u32(&mut bufs, gpu, cap_q * 3)?;
         let i_seg_table = alloc_u32(&mut bufs, gpu, MAX_SEGS * 8)?;
@@ -759,7 +936,32 @@ impl PplxDeciderGpu {
 
         let dummy = &self.keep[self.i_dummy];
         let int8_refs = int8_idx.map(|(a, b, c, d)| (&bufs[a], &bufs[b], &bufs[c], &bufs[d]));
+        let q_xn = use_i8.then(|| (&bufs[i_q8_xn], &bufs[i_sa_xn]));
+        let q_a1 = use_i8.then(|| (&bufs[i_q8_a1], &bufs[i_sa_a1]));
+        let q_a2 = use_i8.then(|| (&bufs[i_q8_a2], &bufs[i_sa_a2]));
+        let tmp_mm = use_i8.then(|| &bufs[i_mm_f32]);
         let mut pipes = Vec::new();
+        let q8_pipes = if use_i8 {
+            let mk = |pipes: &mut Vec<Pipe>, f16: &Buf, q8: &Buf, sa: &Buf| -> Result<usize> {
+                if use_b256 {
+                    pipes.push(pipe_nd_op(
+                        gpu, ND_OP_QUANT_Q8_128, f16, q8, sa, dummy, dummy, dummy, dummy, dummy,
+                    )?);
+                } else {
+                    pipes.push(pipe_vit_op(
+                        gpu, VIT_OP_QUANT_Q8, f16, q8, sa, dummy, dummy, dummy, dummy, dummy,
+                    )?);
+                }
+                Ok(pipes.len() - 1)
+            };
+            Some([
+                mk(&mut pipes, &bufs[i_xn_f16], &bufs[i_q8_xn], &bufs[i_sa_xn])?,
+                mk(&mut pipes, &bufs[i_a1], &bufs[i_q8_a1], &bufs[i_sa_a1])?,
+                mk(&mut pipes, &bufs[i_a2], &bufs[i_q8_a2], &bufs[i_sa_a2])?,
+            ])
+        } else {
+            None
+        };
         let mut layer_pipes = Vec::with_capacity(self.layers.len());
 
         for (il, lw) in self.layers.iter().enumerate() {
@@ -787,23 +989,23 @@ impl PplxDeciderGpu {
                 pipes.push(p);
                 pipes.len() - 1
             };
-            let p_ff_g = lw.w_gate.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], false, int8_refs, false)?;
-            let p_ff_u = lw.w_up.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a1], false, int8_refs, p_ff_g.int8.is_some())?;
-            let p_ff_d = lw.w_down.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a2], &bufs[i_sub], false, int8_refs, false)?;
+            let p_ff_g = lw.w_gate.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], false, int8_refs, false, q_xn, None)?;
+            let p_ff_u = lw.w_up.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a1], false, int8_refs, p_ff_g.int8.is_some(), q_xn, None)?;
+            let p_ff_d = lw.w_down.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a2], &bufs[i_sub], false, int8_refs, false, q_a2, None)?;
 
             match &lw.mixer {
                 MixerW::Gdn { w_qkv, w_gate, w_ba, i_ssm_conv, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out } => {
-                    let p_qkv = w_qkv.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], true, int8_refs, false)?;
+                    let p_qkv = w_qkv.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], true, int8_refs, false, q_xn, tmp_mm)?;
                     let mut x_i8_ready = p_qkv.int8.is_some();
                     let p_z = match w_gate {
                         Some(wg) => {
-                            let pz = wg.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a3], true, int8_refs, x_i8_ready)?;
+                            let pz = wg.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a3], true, int8_refs, x_i8_ready, q_xn, tmp_mm)?;
                             x_i8_ready |= pz.int8.is_some();
                             Some(pz)
                         }
                         None => None,
                     };
-                    let p_ba = w_ba.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s0], false, int8_refs, x_i8_ready)?;
+                    let p_ba = w_ba.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s0], false, int8_refs, x_i8_ready, q_xn, None)?;
 
                     let qkv_stride = if w_gate.is_none() { cd + vd } else { cd };
                     let conv_nax = gpu.has_nax() && cd % 4 == 0 && qkv_stride % 4 == 0;
@@ -854,7 +1056,7 @@ impl PplxDeciderGpu {
                     pipes.push(p);
                     let p_ng = pipes.len() - 1;
 
-                    let p_out = w_out.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a1], &bufs[i_sub], false, int8_refs, false)?;
+                    let p_out = w_out.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a1], &bufs[i_sub], false, int8_refs, false, q_a1, None)?;
                     layer_pipes.push(LayerPipes::Gdn {
                         p_an, p_qkv, p_z, p_ba, conv_nax, p_conv_ctx, p_conv_seg, p_gb, gdn_scan, p_ng, p_out,
                         p_pn, p_ff_g, p_ff_u, p_ff_d,
@@ -863,9 +1065,9 @@ impl PplxDeciderGpu {
                 MixerW::Attn { w_q, w_k, w_v, i_q_norm, i_k_norm, w_out } => {
                     let is_last = il + 1 == self.layers.len();
                     // On the final layer (`prune_last`), K/V run before Q on full N while Q runs later on compacted `n_readouts`.
-                    let p_q = w_q.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], false, int8_refs, false)?;
-                    let p_k = w_k.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s0], false, int8_refs, !is_last && p_q.int8.is_some())?;
-                    let p_v = w_v.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s1], false, int8_refs, (!is_last && p_q.int8.is_some()) || p_k.int8.is_some())?;
+                    let p_q = w_q.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_a0], false, int8_refs, false, q_xn, None)?;
+                    let p_k = w_k.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s0], false, int8_refs, !is_last && p_q.int8.is_some(), q_xn, None)?;
+                    let p_v = w_v.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_xn_f16], &bufs[i_s1], false, int8_refs, (!is_last && p_q.int8.is_some()) || p_k.int8.is_some(), q_xn, None)?;
 
                     let p = pipe_nd_op(
                         gpu, ND_OP_Q35_Q_NORM_MROPE_F16, &bufs[i_a0], &self.keep[*i_q_norm], &bufs[i_mrope_pos],
@@ -909,7 +1111,7 @@ impl PplxDeciderGpu {
                     pipes.push(p);
                     let p_agate = pipes.len() - 1;
 
-                    let p_out = w_out.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a1], &bufs[i_sub], false, int8_refs, false)?;
+                    let p_out = w_out.build_pipes(gpu, &self.keep, self.i_tab, self.i_dummy, &mut pipes, &bufs[i_a1], &bufs[i_sub], false, int8_refs, false, q_a1, None)?;
                     layer_pipes.push(LayerPipes::Attn {
                         p_an, p_q, p_k, p_v, p_q_prep, p_q_prep_last, p_kv_prep, p_attn, p_attn_last, p_agate, p_out,
                         p_pn, p_ff_g, p_ff_u, p_ff_d,
@@ -984,6 +1186,8 @@ impl PplxDeciderGpu {
             p_gather_pair,
             p_final_add,
             p_gather_norm,
+            q8_pipes,
+            use_b256,
             rec_cache: Vec::new(),
         });
         Ok(())
@@ -1039,7 +1243,6 @@ impl PplxDeciderGpu {
             n_tok
         };
         let has_pad = bucket_n > n_tok;
-
         self.ensure_workspace(gpu, bucket_n, n_readouts)?;
         let ws = self.ws.as_mut().unwrap();
 
@@ -1201,7 +1404,64 @@ impl PplxDeciderGpu {
             Copy(usize, u64, usize, u64, u64),
         }
         let mut steps: Vec<Step> = Vec::with_capacity(self.layers.len() * 20 + 8);
+        let qp = ws.q8_pipes;
+        let q8_b256 = ws.use_b256;
+        let push_q8 = |steps: &mut Vec<Step>, pi: usize, k: u32, n: u32, bar: bool| {
+            if q8_b256 {
+                let nb = (k / 128) as usize;
+                let gx = (n as usize * nb * 2).div_ceil(256) as u32;
+                steps.push(Step::Dispatch(
+                    pi,
+                    nd_op_push(ND_OP_QUANT_Q8_128, k, n, 0, 0, 0, 0.0, 0.0),
+                    gx, 1, 1, bar,
+                ));
+            } else {
+                steps.push(Step::Dispatch(
+                    pi,
+                    q4_op_push(VIT_OP_QUANT_Q8, k, 0, 0, 0, 0, 0.0, 0.0),
+                    1, n, 1, bar,
+                ));
+            }
+        };
+        // `gemm_kq_wmma` on RDNA has its own GRP=2 row swizzle and is slightly faster row-major;
+        // Intel XMX `gemm_kq_xmx` wants token-tile-major beyond one tile.
+        let kq_swap = gpu.coop_mat_i8_xmx;
         let push_mm = |steps: &mut Vec<Step>, p: MmPipes, m: u32, n_eff: u32, k: u32, bar: bool| {
+            if let Some(x) = p.b256 {
+                let pc = PcGemm { n_rows: m, n_blocks: k / 128, n_tok: n_eff, pad: 0 };
+                let (nr, nt) = (m.div_ceil(64), n_eff.div_ceil(128));
+                let mbar = bar || x.pack.is_some();
+                steps.push(Step::Dispatch(x.pi, bytemuck::bytes_of(&pc).to_vec(), nr, nt, 1, mbar));
+                if let Some(pk) = x.pack {
+                    let pairs = n_eff * (m / 2);
+                    steps.push(Step::Dispatch(
+                        pk,
+                        q4_op_push(PF_OP_F32_TO_F16, pairs, 0, 0, 0, 0, 0.0, 0.0),
+                        pairs.div_ceil(256), 1, 1, true,
+                    ));
+                }
+                return;
+            }
+            if let Some(x) = p.kq_i8 {
+                if n_eff >= 64 {
+                    let swap = n_eff > 64 && kq_swap;
+                    let pc = PcGemm { n_rows: m, n_blocks: k / 256, n_tok: n_eff, pad: u32::from(swap) };
+                    let (nr, nt) = (m.div_ceil(64), n_eff.div_ceil(64));
+                    let (gx, gy) = if swap { (nt, nr) } else { (nr, nt) };
+                    // The F32 pack shares `tmp_mm` with any later packed-out projection.
+                    let mbar = bar || x.pack.is_some();
+                    steps.push(Step::Dispatch(x.pi, bytemuck::bytes_of(&pc).to_vec(), gx, gy, 1, mbar));
+                    if let Some(pk) = x.pack {
+                        let pairs = n_eff * (m / 2);
+                        steps.push(Step::Dispatch(
+                            pk,
+                            q4_op_push(PF_OP_F32_TO_F16, pairs, 0, 0, 0, 0, 0.0, 0.0),
+                            pairs.div_ceil(256), 1, 1, true,
+                        ));
+                    }
+                    return;
+                }
+            }
             if let Some(i8) = p.int8 {
                 if n_eff as usize >= PF_INT8_MIN_N {
                     let grp_sz = if i8.kgrp == 0 { k } else { i8.kgrp };
@@ -1249,6 +1509,14 @@ impl PplxDeciderGpu {
                     p_pn, p_ff_g, p_ff_u, p_ff_d,
                 } => {
                     steps.push(Step::Dispatch(*p_an, an_push, 1, n32, 1, il > 0));
+                    if let Some(qpi) = qp {
+                        if p_qkv.has_i8()
+                            || p_z.as_ref().is_some_and(|p| p.has_i8())
+                            || p_ba.has_i8()
+                        {
+                            push_q8(&mut steps, qpi[0], e32, n32, true);
+                        }
+                    }
                     let fused_qz = p_z.is_none();
                     let qkv_stride = if fused_qz { cd + vd } else { cd };
                     push_mm(&mut steps, *p_qkv, qkv_stride, n32, e32, true);
@@ -1318,12 +1586,27 @@ impl PplxDeciderGpu {
                         q4_op_push(PF_OP_GDN_NORM_GATE_F16, ds, nv, z_off, z_stride, 1, eps, 0.0),
                         nv, n32, 1, true,
                     ));
+                    if let Some(qpi) = qp {
+                        if p_out.has_i8() {
+                            push_q8(&mut steps, qpi[1], vd, n32, true);
+                        }
+                    }
                     push_mm(&mut steps, *p_out, e32, n32, vd, true);
 
                     steps.push(Step::Dispatch(*p_pn, p_res_norm.clone(), 1, n32, 1, true));
+                    if let Some(qpi) = qp {
+                        if p_ff_g.has_i8() || p_ff_u.has_i8() {
+                            push_q8(&mut steps, qpi[0], e32, n32, true);
+                        }
+                    }
                     push_mm(&mut steps, *p_ff_g, n_ff, n32, e32, true);
                     push_mm(&mut steps, *p_ff_u, n_ff, n32, e32, false);
                     steps.push(Step::Dispatch(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), n32, 1, true));
+                    if let Some(qpi) = qp {
+                        if p_ff_d.has_i8() {
+                            push_q8(&mut steps, qpi[2], n_ff, n32, true);
+                        }
+                    }
                     push_mm(&mut steps, *p_ff_d, e32, n32, n_ff, true);
                 }
                 LayerPipes::Attn {
@@ -1331,6 +1614,11 @@ impl PplxDeciderGpu {
                     p_pn, p_ff_g, p_ff_u, p_ff_d,
                 } => {
                     steps.push(Step::Dispatch(*p_an, an_push, 1, n32, 1, il > 0));
+                    if let Some(qpi) = qp {
+                        if p_q.has_i8() || p_k.has_i8() || p_v.has_i8() {
+                            push_q8(&mut steps, qpi[0], e32, n32, true);
+                        }
+                    }
                     if il == last_il && prune_last {
                         // Full last-layer readout pruning: K/V over all N tokens; Q, attention, O, and MLP over ONLY `n_readouts`!
                         let nq = n_readouts as u32;
@@ -1349,6 +1637,11 @@ impl PplxDeciderGpu {
                         ));
                         steps.push(Step::Copy(ws.i_out_f32, 0, ws.i_h, 0, (n_readouts * e * 4) as u64));
                         steps.push(Step::Copy(ws.i_out_f16, 0, ws.i_xn_f16, 0, (n_readouts * e * 2) as u64));
+                        if let Some(qpi) = qp {
+                            if (nq >= 64 || q8_b256) && p_q.has_i8() {
+                                push_q8(&mut steps, qpi[0], e32, nq, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_q, 2 * nh * hd, nq, e32, true);
                         steps.push(Step::Dispatch(
                             *p_q_prep_last,
@@ -1373,11 +1666,26 @@ impl PplxDeciderGpu {
                             nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0),
                             total_pairs.div_ceil(256), 1, 1, true,
                         ));
+                        if let Some(qpi) = qp {
+                            if (nq >= 64 || q8_b256) && p_out.has_i8() {
+                                push_q8(&mut steps, qpi[1], nh * hd, nq, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_out, e32, nq, nh * hd, true);
                         steps.push(Step::Dispatch(*p_pn, p_res_norm.clone(), 1, nq, 1, true));
+                        if let Some(qpi) = qp {
+                            if (nq >= 64 || q8_b256) && (p_ff_g.has_i8() || p_ff_u.has_i8()) {
+                                push_q8(&mut steps, qpi[0], e32, nq, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_ff_g, n_ff, nq, e32, true);
                         push_mm(&mut steps, *p_ff_u, n_ff, nq, e32, false);
                         steps.push(Step::Dispatch(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), nq, 1, true));
+                        if let Some(qpi) = qp {
+                            if (nq >= 64 || q8_b256) && p_ff_d.has_i8() {
+                                push_q8(&mut steps, qpi[2], n_ff, nq, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_ff_d, e32, nq, n_ff, true);
                     } else {
                         push_mm(&mut steps, *p_q, 2 * nh * hd, n32, e32, true);
@@ -1414,12 +1722,27 @@ impl PplxDeciderGpu {
                             nd_op_push(ND_OP_Q35_ATTN_GATE_F16, total_pairs, 0, 0, 0, 0, 0.0, 0.0),
                             total_pairs.div_ceil(256), 1, 1, true,
                         ));
+                        if let Some(qpi) = qp {
+                            if p_out.has_i8() {
+                                push_q8(&mut steps, qpi[1], nh * hd, n32, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_out, e32, n32, nh * hd, true);
 
                         steps.push(Step::Dispatch(*p_pn, p_res_norm.clone(), 1, n32, 1, true));
+                        if let Some(qpi) = qp {
+                            if p_ff_g.has_i8() || p_ff_u.has_i8() {
+                                push_q8(&mut steps, qpi[0], e32, n32, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_ff_g, n_ff, n32, e32, true);
                         push_mm(&mut steps, *p_ff_u, n_ff, n32, e32, false);
                         steps.push(Step::Dispatch(ws.p_swiglu, p_swiglu_push.clone(), (n_ff / 2).div_ceil(256), n32, 1, true));
+                        if let Some(qpi) = qp {
+                            if p_ff_d.has_i8() {
+                                push_q8(&mut steps, qpi[2], n_ff, n32, true);
+                            }
+                        }
                         push_mm(&mut steps, *p_ff_d, e32, n32, n_ff, true);
                     }
                 }
@@ -1455,9 +1778,10 @@ impl PplxDeciderGpu {
             }
             ws.rec_cache.push((key, cmd));
         } else {
-            for chunk in items.chunks(128) {
-                gpu.run_items(chunk, 1)?;
-            }
+            // Split into watchdog-sized submissions so one compute submission stays under
+            // amdgpu's 2 s ring timeout and Intel Xe's 5 s job timeout.
+            let batch = (32 * 1024 / bucket_n.max(1)).clamp(16, 128);
+            gpu.submit_chain(&gpu.record_chain(&items, batch)?)?;
         }
 
         Self::read_and_project_readouts(gpu, &ws.bufs[ws.i_out_f32], n_readouts, e, n_codes, readout_weights_f32)
@@ -1481,6 +1805,9 @@ impl PplxDeciderGpu {
         }
         if n_tok > self.max_ctx {
             bail!("pplx-decider locate sequence length {n_tok} exceeds --ctx {}", self.max_ctx);
+        }
+        if self.use_b256 {
+            bail!("locate adapter requires the F16 path; restart with LUNATIC_DECIDER_B256=0");
         }
         ensure!(embeds_f32.len() == n_tok * e, "embeds_f32 len mismatch");
         ensure!(
@@ -1929,9 +2256,9 @@ impl PplxDeciderGpu {
             }
             lws.rec_cache.push((rec_key, cmd));
         } else {
-            for chunk in items.chunks(128) {
-                gpu.run_items(chunk, 1)?;
-            }
+            // Split into watchdog-sized submissions (amdgpu 2 s / Intel Xe 5 s timeouts).
+            let batch = (32 * 1024 / bucket_n.max(1)).clamp(16, 128);
+            gpu.submit_chain(&gpu.record_chain(&items, batch)?)?;
         }
 
         let mut h_raw = vec![0u8; n_gather * e * 4];
