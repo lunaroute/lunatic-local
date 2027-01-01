@@ -88,13 +88,20 @@ pub struct GpuDecode {
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
 /// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
-/// of the online-softmax updates, on Metal. Off by default; `LUNATIC_ATTN_STAGE=4` enables
-/// it, and `0` or `1` keeps the plain loop.
+/// of the online-softmax updates, on Metal. Off by default; `LUNATIC_ATTN_STAGE=4` or `=8`
+/// enables it (the two values measured; the value sizes arrays in the shader), anything
+/// else keeps the plain loop.
 fn attend_stage() -> u32 {
-    std::env::var("LUNATIC_ATTN_STAGE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+    stage_from(std::env::var("LUNATIC_ATTN_STAGE").ok().and_then(|v| v.parse::<u32>().ok()))
+}
+
+/// The measured batch sizes only; any other value means the plain loop.
+fn stage_from(requested: Option<u32>) -> u32 {
+    match requested {
+        Some(4) => 4,
+        Some(8) => 8,
+        _ => 0,
+    }
 }
 pub const OP_DELTA: u32 = 1000;
 pub const OP_ATTEND_FUSED: u32 = 1001;
@@ -3710,6 +3717,18 @@ impl GpuDecode {
 
 #[cfg(test)]
 mod op_class_tests {
+
+    #[test]
+    fn attention_stage_accepts_the_measured_batches_only() {
+        assert_eq!(super::stage_from(None), 0);
+        assert_eq!(super::stage_from(Some(0)), 0);
+        assert_eq!(super::stage_from(Some(1)), 0);
+        assert_eq!(super::stage_from(Some(2)), 0);
+        assert_eq!(super::stage_from(Some(4)), 4);
+        assert_eq!(super::stage_from(Some(8)), 8);
+        assert_eq!(super::stage_from(Some(16)), 0);
+        assert_eq!(super::stage_from(Some(u32::MAX)), 0);
+    }
     use super::*;
 
     #[test]
