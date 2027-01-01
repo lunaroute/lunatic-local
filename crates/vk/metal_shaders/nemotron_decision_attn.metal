@@ -137,25 +137,24 @@ kernel void main0(
         device half* k_m = const_cast<device half*>(k_rows);
         device half* v_m = const_cast<device half*>(v_rows);
 
-        // The scaled queries, as 16-bit, parked in this threadgroup's own output rows until the
-        // output overwrites them (the buffers have 128 rows of slack after the last token).
+        // The scaled queries, as 16-bit, in threadgroup memory: [32][HD], rows past the segment's
+        // end zero. The segment geometry and the output buffer are untouched here, so a short
+        // segment reads no row of another segment and the output needs no rows of slack.
+        threadgroup half* q_s = reinterpret_cast<threadgroup half*>(sh_kv);      // [32][HD] Q, 8 KiB
         for (uint idx = tid; idx < BR * HD; idx += 128u) {
             uint r = idx / HD, c = idx % HD;
-            uint g = q_start + r;
-            if (g < seg_q_end || g >= pc.pad) {
-                uint at = g * qrw + h * HD + c;
-                out[at] = (g < seg_q_end) ? half(float(q_rows[at]) * pc.scale) : 0.0h;
-            }
+            uint at = (q_start + r) * qrw + h * HD + c;
+            q_s[idx] = (r < q_len) ? half(float(q_rows[at]) * pc.scale) : 0.0h;
         }
         threadgroup float* score = reinterpret_cast<threadgroup float*>(sh_q);   // [32][64] scores, 8 KiB
-        threadgroup half* prob = reinterpret_cast<threadgroup half*>(sh_kv);     // [32][64] P, 4 KiB
-        threadgroup float* rm = reinterpret_cast<threadgroup float*>(sh_s);      // [32][4] partial maxima
+        threadgroup half* prob = reinterpret_cast<threadgroup half*>(sh_s);       // [32][64] P, 4 KiB
+        threadgroup float* rm = reinterpret_cast<threadgroup float*>(sh_p);       // [32][4] partial maxima
         threadgroup float* rs = rm + BR * 4u;                                     // [32][4] partial sums
         threadgroup float* sm = rs + BR * 4u;                                    // [32] running max
         threadgroup float* sl = sm + BR;                                         // [32] running sum
         threadgroup float* sa = sl + BR;                                         // [32] rescale
         if (tid < BR) { sm[tid] = -3.4e38f; sl[tid] = 0.0f; }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         constexpr auto descS = mpp::tensor_ops::matmul2d_descriptor(32, 64, 128, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -170,7 +169,6 @@ kernel void main0(
         for (uint i = 0; i < 32; ++i) acc[i] = 0.0f;
         auto tP0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
             prob, dextents<int32_t, 2>(int(KT), 32), array<int32_t, 2>{1, int(KT)});
-        device half* q_ptr = out + ulong(q_start) * qrw + h * HD;
 
         for (uint span = 0u; span < 2u; ++span) {
             uint ks_beg = b4u[seg_off + 2u + span * 2u];
@@ -178,8 +176,8 @@ kernel void main0(
             for (uint k0 = ks_beg; k0 < ks_end; k0 += KT) {
                 uint valid = min(KT, ks_end - k0);
                 {
-                    auto tQ = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                        q_ptr, dextents<int32_t, 2>(int(HD), 32), array<int32_t, 2>{1, int(qrw)});
+                    auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+                        q_s, dextents<int32_t, 2>(int(HD), 32), array<int32_t, 2>{1, int(HD)});
                     auto tK = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
                         k_m + ulong(k0) * kvw + kvh * HD, dextents<int32_t, 2>(int(HD), int(valid)), array<int32_t, 2>{1, int(kvw)});
                     auto S = opS.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
