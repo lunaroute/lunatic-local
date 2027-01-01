@@ -1055,7 +1055,8 @@ impl QscLinear {
         // Coalesced `BK=128` kernels (`cols % 128 == 0` keeps `n_bk = k / 128` exact).
         let coal = |name: &'static str| Some((name, 16u32));
         match self.canonical {
-            Canonical::Q8 if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q8_m8_tc" } else { "qsc_gemm_imma32_q8_m16_tc" }),
+            // `qsc_gemm_imma32_q8_m{8,16}_tc` uses `BK = 256`, so `Q8` requires `cols % 256 == 0`.
+            Canonical::Q8 if (self.cols & 255) == 0 => coal(if m8 { "qsc_gemm_imma32_q8_m8_tc" } else { "qsc_gemm_imma32_q8_m16_tc" }),
             Canonical::Q4K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q4k_m8_tc" } else { "qsc_gemm_imma32_q4k_m16_tc" }),
             Canonical::Q5K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q5k_m8_tc" } else { "qsc_gemm_imma32_q5k_m16_tc" }),
             Canonical::Q6K if (self.cols & 127) == 0 => coal(if m8 { "qsc_gemm_imma32_q6k_m8_tc" } else { "qsc_gemm_imma32_q6k_m16_tc" }),
@@ -3208,7 +3209,7 @@ impl QscLinear {
                 Canonical::Q4K if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m16_tc"),
                 Canonical::Q5K if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m16_tc"),
                 Canonical::Q6K if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q6k_m16_tc"),
-                Canonical::Q8 if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q8_m16_tc"),
+                Canonical::Q8 if r1024 && (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q8_m16_tc"),
                 Canonical::Iq4Nl if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m16_tc"),
                 Canonical::Q5_0 if r1024 && (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m16_tc"),
                 Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m16_tc"),

@@ -261,6 +261,10 @@ enum Rank1Cmd {
     EvalLogitsMm {
         segs: Vec<OwnedSegment>,
     },
+    EvalLogitsBatch {
+        prefix: Vec<u32>,
+        suffixes: Vec<Vec<u32>>,
+    },
     GenerateMm {
         segs: Vec<OwnedSegment>,
         max_new: usize,
@@ -444,6 +448,10 @@ impl TpNInkling {
                             }
                             Rank1Cmd::EvalLogits { ids } => {
                                 rank_runner.eval_logits(&ids).map(|_| Rank1Ack::Ok)
+                            }
+                            Rank1Cmd::EvalLogitsBatch { prefix, suffixes } => {
+                                let refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+                                rank_runner.eval_logits_batch(&prefix, &refs).map(|_| Rank1Ack::Ok)
                             }
                             Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
                                 let res = if ephemeral {
@@ -728,6 +736,14 @@ impl TpNInkling {
     }
 
     #[inline]
+    fn is_remote_tp(&self) -> bool {
+        match &self.comm {
+            crate::tp::InklingTpComm::Tp2(c) => c.rdma_proxy().is_some(),
+            crate::tp::InklingTpComm::Tp4(_) => false,
+        }
+    }
+
+    #[inline]
     fn is_rdma_aborted(&self) -> bool {
         match &self.comm {
             crate::tp::InklingTpComm::Tp2(c) => c.rdma_proxy().is_some_and(|p| p.is_aborted()),
@@ -842,6 +858,9 @@ impl TpNInkling {
                     Rank1Cmd::StepLogits { tok, pos } => (InkWireCmd::StepLogits { tok, pos }, Vec::new()),
                     Rank1Cmd::StepM1 { tok, pos } => (InkWireCmd::StepM1 { tok, pos }, Vec::new()),
                     Rank1Cmd::EvalLogits { ids } => (InkWireCmd::EvalLogits { ids }, Vec::new()),
+                    Rank1Cmd::EvalLogitsBatch { .. } => {
+                        unreachable!("Rank1Cmd::EvalLogitsBatch is local-TP only")
+                    }
                     Rank1Cmd::PrimePrefix { prefix, ephemeral } => {
                         (InkWireCmd::PrimePrefix { prefix, ephemeral }, Vec::new())
                     }
@@ -1328,6 +1347,10 @@ enum Q4Rank1Cmd {
     EvalLogits {
         ids: Vec<u32>,
     },
+    EvalLogitsBatch {
+        prefix: Vec<u32>,
+        suffixes: Vec<Vec<u32>>,
+    },
     PrimePrefix {
         prefix: Vec<u32>,
         ephemeral: bool,
@@ -1427,6 +1450,9 @@ impl Q4Rank1Cmd {
             Self::StepM1 { tok, pos } => Q4WireCmd::StepM1 { tok: *tok, pos: *pos },
             Self::StepLogits { tok, pos } => Q4WireCmd::StepLogits { tok: *tok, pos: *pos },
             Self::EvalLogits { ids } => Q4WireCmd::EvalLogits { ids: ids.clone() },
+            Self::EvalLogitsBatch { .. } => {
+                unreachable!("Q4Rank1Cmd::EvalLogitsBatch is local-TP only")
+            }
             Self::PrimePrefix { prefix, ephemeral } => Q4WireCmd::PrimePrefix {
                 prefix: prefix.clone(),
                 ephemeral: *ephemeral,
@@ -1518,6 +1544,7 @@ enum Q4Rank1Ack {
     Ok,
     Vram(usize),
     Logits(Vec<f32>),
+    LogitsBatch(Vec<Vec<f32>>),
     Err(String),
 }
 
@@ -1731,6 +1758,10 @@ fn execute_q4_rank1_cmd(runner: &mut Qwen4Cuda, cmd: Q4Rank1Cmd) -> Result<Q4Ran
         }
         Q4Rank1Cmd::EvalLogits { ids } => {
             runner.eval_local_logits(&ids).map(|(l, _)| Q4Rank1Ack::Logits(l))
+        }
+        Q4Rank1Cmd::EvalLogitsBatch { prefix, suffixes } => {
+            let refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+            runner.eval_logits_batch(&prefix, &refs).map(|(b, _)| Q4Rank1Ack::LogitsBatch(b))
         }
         Q4Rank1Cmd::EvalLogitsMm { segs } => {
             let views = borrow_segments(&segs);
@@ -2288,6 +2319,30 @@ impl Tp2Qwen4 {
         self.wait_ok()
     }
 
+    fn is_remote_tp(&self) -> bool {
+        matches!(&self.peers, Q4Rank1Link::Remote { .. })
+    }
+
+    fn recv_peer_logits_batch(&self) -> Result<Vec<Vec<Vec<f32>>>> {
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        match &self.peers {
+            Q4Rank1Link::Local(peers) => {
+                let mut bufs = Vec::with_capacity(peers.len());
+                for p in peers {
+                    match p.ack_rx.recv().with_context(|| format!("Qwen4 TP rank {} disconnected", p.rank))? {
+                        Q4Rank1Ack::LogitsBatch(v) => bufs.push(v),
+                        Q4Rank1Ack::Err(e) => bail!("Qwen4 TP rank {} error: {e}", p.rank),
+                        _ => bail!("unexpected Qwen4 TP rank {} ack (expected logits batch)", p.rank),
+                    }
+                }
+                Ok(bufs)
+            }
+            Q4Rank1Link::Remote { .. } => bail!("Qwen4 EvalLogitsBatch is local-TP only"),
+        }
+    }
+
     fn recv_peer_logits_vec(&self) -> Result<Vec<Vec<f32>>> {
         if self.is_rdma_aborted() {
             return Err(self.rdma_lost_err());
@@ -2605,6 +2660,7 @@ enum FlRank1Cmd {
     StepM1 { tok: u32, pos: usize },
     StepLogits { tok: u32, pos: usize },
     EvalLogits { ids: Vec<u32> },
+    EvalLogitsBatch { prefix: Vec<u32>, suffixes: Vec<Vec<u32>> },
     PrimePrefix { prefix: Vec<u32> },
     SetPromptHints { hints: prefix_cache::PromptHints },
     RestorePrefixOrReset { prompt: Vec<u32> },
@@ -2628,6 +2684,7 @@ enum FlRank1Ack {
     Ok,
     Vram(usize),
     Logits(Vec<f32>),
+    LogitsBatch(Vec<Vec<f32>>),
     Err(String),
 }
 
@@ -2714,6 +2771,10 @@ impl Tp2Flint {
                         }
                         FlRank1Cmd::EvalLogits { ids } => {
                             rank1.eval_local_logits(&ids).map(|(l, _)| FlRank1Ack::Logits(l))
+                        }
+                        FlRank1Cmd::EvalLogitsBatch { prefix, suffixes } => {
+                            let refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+                            rank1.eval_logits_batch(&prefix, &refs).map(|(b, _)| FlRank1Ack::LogitsBatch(b))
                         }
                         FlRank1Cmd::PrimePrefix { prefix } => {
                             rank1.prime_prefix(&prefix).map(|_| FlRank1Ack::Ok)
@@ -2990,6 +3051,9 @@ impl Tp2Flint {
                     FlRank1Cmd::StepM1 { tok, pos } => FlWireCmd::StepM1 { tok, pos },
                     FlRank1Cmd::StepLogits { tok, pos } => FlWireCmd::StepLogits { tok, pos },
                     FlRank1Cmd::EvalLogits { ids } => FlWireCmd::EvalLogits { ids },
+                    FlRank1Cmd::EvalLogitsBatch { .. } => {
+                        unreachable!("FlRank1Cmd::EvalLogitsBatch is local-TP only")
+                    }
                     FlRank1Cmd::PrimePrefix { prefix } => FlWireCmd::PrimePrefix { prefix },
                     FlRank1Cmd::SetPromptHints { hints } => FlWireCmd::SetPromptHints {
                         hints: WirePromptHints::from(&hints),
@@ -3031,7 +3095,9 @@ impl Tp2Flint {
         match &self.peer {
             FlRank1Link::Local { ack_rx, .. } => match ack_rx.recv().context("Flint TP rank 1 disconnected")? {
                 FlRank1Ack::Ok => Ok(()),
-                FlRank1Ack::Logits(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
+                FlRank1Ack::Logits(_) | FlRank1Ack::LogitsBatch(_) => {
+                    bail!("unexpected Flint TP rank 1 ack (expected ok)")
+                }
                 FlRank1Ack::Vram(_) => bail!("unexpected Flint TP rank 1 ack (expected ok)"),
                 FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
             },
@@ -3090,6 +3156,21 @@ impl Tp2Flint {
             model_path: g.path.clone(),
         })?;
         self.wait_ok()
+    }
+
+    fn is_remote_tp(&self) -> bool {
+        matches!(&self.peer, FlRank1Link::Remote { .. })
+    }
+
+    fn wait_logits_batch(&self) -> Result<Vec<Vec<f32>>> {
+        match &self.peer {
+            FlRank1Link::Local { ack_rx, .. } => match ack_rx.recv().context("Flint TP rank 1 disconnected")? {
+                FlRank1Ack::LogitsBatch(v) => Ok(v),
+                FlRank1Ack::Err(e) => bail!("Flint TP rank 1 error: {e}"),
+                _ => bail!("unexpected Flint TP rank 1 ack (expected logits batch)"),
+            },
+            FlRank1Link::Remote { .. } => bail!("Flint EvalLogitsBatch is local-TP only"),
+        }
     }
 
     fn wait_logits(&self) -> Result<Vec<f32>> {
@@ -3288,6 +3369,7 @@ enum Q35Rank1Cmd {
     StepM1 { tok: u32, pos: usize },
     StepLogits { tok: u32, pos: usize },
     EvalLogits { ids: Vec<u32> },
+    EvalLogitsBatch { prefix: Vec<u32>, suffixes: Vec<Vec<u32>> },
     PrimePrefix { prefix: Vec<u32> },
     SetPromptHints { hints: prefix_cache::PromptHints },
     RestorePrefixOrReset { prompt: Vec<u32>, need_mtp: bool },
@@ -3323,6 +3405,9 @@ impl Q35Rank1Cmd {
                 Vec::new(),
             ),
             Self::EvalLogits { ids } => (Q35WireCmd::EvalLogits { ids: ids.clone() }, Vec::new()),
+            Self::EvalLogitsBatch { .. } => {
+                unreachable!("Q35Rank1Cmd::EvalLogitsBatch is local-TP only")
+            }
             Self::PrimePrefix { prefix } => (
                 Q35WireCmd::PrimePrefix { prefix: prefix.clone() },
                 Vec::new(),
@@ -3402,6 +3487,7 @@ enum Q35Rank1Ack {
     Ok,
     Vram(usize),
     Logits(Vec<f32>),
+    LogitsBatch(Vec<Vec<f32>>),
     Err(String),
 }
 
@@ -3445,6 +3531,10 @@ fn execute_q35_rank1_cmd(rank1: &mut Qwen35Cuda, cmd: Q35Rank1Cmd) -> Result<Q35
         }
         Q35Rank1Cmd::EvalLogits { ids } => {
             rank1.eval_local_logits(&ids).map(|(l, _)| Q35Rank1Ack::Logits(l))
+        }
+        Q35Rank1Cmd::EvalLogitsBatch { prefix, suffixes } => {
+            let refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+            rank1.eval_logits_batch(&prefix, &refs).map(|(b, _)| Q35Rank1Ack::LogitsBatch(b))
         }
         Q35Rank1Cmd::EvalLogitsMm { segs } => {
             let views = borrow_segments(&segs);
@@ -3859,7 +3949,9 @@ impl Tp2Qwen35 {
         }
         match ack {
             Q35Rank1Ack::Ok => Ok(()),
-            Q35Rank1Ack::Logits(_) => bail!("unexpected Qwen35 TP rank 1 ack (expected ok)"),
+            Q35Rank1Ack::Logits(_) | Q35Rank1Ack::LogitsBatch(_) => {
+                bail!("unexpected Qwen35 TP rank 1 ack (expected ok)")
+            }
             Q35Rank1Ack::Vram(_) => bail!("unexpected Qwen35 TP rank 1 ack (expected ok)"),
             Q35Rank1Ack::Err(e) => bail!("Qwen35 TP rank 1 error: {e}"),
         }
@@ -3882,6 +3974,22 @@ impl Tp2Qwen35 {
         let max_b = self.rank0.dflash_max_b();
         self.send_rank1(Q35Rank1Cmd::AttachDFlashWorker { max_b })?;
         self.wait_ok()
+    }
+
+    fn is_remote_tp(&self) -> bool {
+        self.comm.rdma_proxy().is_some()
+    }
+
+    fn wait_logits_batch(&self) -> Result<Vec<Vec<f32>>> {
+        let ack = self.recv_ack()?;
+        if self.is_rdma_aborted() {
+            return Err(self.rdma_lost_err());
+        }
+        match ack {
+            Q35Rank1Ack::LogitsBatch(v) => Ok(v),
+            Q35Rank1Ack::Err(e) => bail!("Qwen35 TP rank 1 error: {e}"),
+            _ => bail!("unexpected Qwen35 TP rank 1 ack (expected logits batch)"),
+        }
     }
 
     fn wait_logits(&self) -> Result<Vec<f32>> {
@@ -6766,14 +6874,88 @@ impl CudaEngine {
         if let Self::InklingTp1(r) = self {
             return r.eval_logits_batch(prefix, suffixes);
         }
+        if let Self::InklingTpN(tp) = self {
+            if !tp.is_remote_tp() {
+                tp.broadcast(Rank1Cmd::EvalLogitsBatch {
+                    prefix: prefix.to_vec(),
+                    suffixes: suffixes.iter().map(|s| s.to_vec()).collect(),
+                })?;
+                let r0 = tp.rank0.eval_logits_batch(prefix, suffixes);
+                let r1 = tp.wait_ok();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                r1?;
+                return r0;
+            }
+        }
         if let Self::FlintTp1(r) = self {
             return r.eval_logits_batch(prefix, suffixes);
+        }
+        if let Self::FlintTp2(tp) = self {
+            if !tp.is_remote_tp() {
+                tp.send_rank1(FlRank1Cmd::EvalLogitsBatch {
+                    prefix: prefix.to_vec(),
+                    suffixes: suffixes.iter().map(|s| s.to_vec()).collect(),
+                })?;
+                let r0 = tp.rank0.eval_logits_batch(prefix, suffixes);
+                let r1 = tp.wait_logits_batch();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                let l1_batch = r1?;
+                let (mut l0_batch, hit) = r0?;
+                for (l0, l1) in l0_batch.iter_mut().zip(l1_batch) {
+                    l0.extend_from_slice(&l1);
+                }
+                return Ok((l0_batch, hit));
+            }
         }
         if let Self::Qwen35Tp1 { runner, .. } = self {
             return runner.eval_logits_batch(prefix, suffixes);
         }
+        if let Self::Qwen35Tp2(tp) = self {
+            if !tp.is_remote_tp() {
+                tp.send_rank1(Q35Rank1Cmd::EvalLogitsBatch {
+                    prefix: prefix.to_vec(),
+                    suffixes: suffixes.iter().map(|s| s.to_vec()).collect(),
+                })?;
+                let r0 = tp.rank0.eval_logits_batch(prefix, suffixes);
+                let r1 = tp.wait_logits_batch();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                let l1_batch = r1?;
+                let (mut l0_batch, hit) = r0?;
+                for (l0, l1) in l0_batch.iter_mut().zip(l1_batch) {
+                    l0.extend_from_slice(&l1);
+                }
+                return Ok((l0_batch, hit));
+            }
+        }
         if let Self::Qwen4Tp1 { runner, .. } = self {
             return runner.eval_logits_batch(prefix, suffixes);
+        }
+        if let Self::Qwen4Tp2(tp) = self {
+            if !tp.is_remote_tp() {
+                tp.send_peers(Q4Rank1Cmd::EvalLogitsBatch {
+                    prefix: prefix.to_vec(),
+                    suffixes: suffixes.iter().map(|s| s.to_vec()).collect(),
+                })?;
+                let r0 = tp.rank0.eval_logits_batch(prefix, suffixes);
+                let r1 = tp.recv_peer_logits_batch();
+                if tp.is_rdma_aborted() {
+                    return Err(tp.rdma_lost_err());
+                }
+                let peer_batches = r1?;
+                let (mut l0_batch, hit) = r0?;
+                for peer_batch in peer_batches {
+                    for (l0, lp) in l0_batch.iter_mut().zip(peer_batch) {
+                        l0.extend_from_slice(&lp);
+                    }
+                }
+                return Ok((l0_batch, hit));
+            }
         }
         if let Self::Glimmer(r) = self {
             return r.eval_logits_batch_with_cached(prefix, suffixes);
@@ -9361,6 +9543,14 @@ fn run_qwen4_gguf_worker(
                             &bytes,
                         )
                     }
+                    Ok(Q4Rank1Ack::LogitsBatch(_)) => {
+                        conn.send_frame(
+                            &ClusterAck::Err {
+                                message: "unexpected Q4Rank1Ack::LogitsBatch on remote cluster worker".into(),
+                            },
+                            &[],
+                        )
+                    }
                     Ok(Q4Rank1Ack::Err(message)) => {
                         conn.send_frame(&ClusterAck::Err { message }, &[])
                     }
@@ -9646,6 +9836,14 @@ fn run_qwen35_worker(
                                 })?,
                             },
                             &bytes,
+                        )
+                    }
+                    Ok(Q35Rank1Ack::LogitsBatch(_)) => {
+                        conn.send_frame(
+                            &ClusterAck::Err {
+                                message: "unexpected Q35Rank1Ack::LogitsBatch on remote cluster worker".into(),
+                            },
+                            &[],
                         )
                     }
                     Ok(Q35Rank1Ack::Err(message)) => {

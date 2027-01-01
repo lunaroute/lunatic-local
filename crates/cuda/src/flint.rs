@@ -2418,7 +2418,7 @@ impl FlintCuda {
             }
             Ok((out, total_cached))
         };
-        if self.tp_ep.is_some() || !can_tc || prefix.is_empty() || suffixes.len() == 1 {
+        if !can_tc || prefix.is_empty() || suffixes.len() == 1 {
             return seq_fallback(self);
         }
         let pos0 = prefix.len();
