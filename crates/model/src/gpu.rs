@@ -62,6 +62,8 @@ pub struct GpuDecode {
     matvec_pipes: Vec<usize>,
     /// pipe index of `matvecs[i]`
     matvec_pipe_of: Vec<usize>,
+    /// non-elementwise pipe index -> reserved op class id (avoids collisions with elementwise op ids)
+    pipe_op_override: std::collections::HashMap<usize, u32>,
     pub(crate) matvecs: Vec<kernels::MatvecMeta>, // keeps matvec buffers alive
     pub(crate) scale: f32,
     pub(crate) vocab: u32,
@@ -83,12 +85,21 @@ pub struct GpuDecode {
     pub(crate) role_idx: std::collections::HashMap<&'static str, (usize, usize)>, // (keep idx, floats)
 }
 
-/// First push word of a recorded dispatch: the elementwise op id. A dynamic
-/// (rope / KV append / attend) push has no word in the step list and reads as `u32::MAX`.
+/// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
+/// kept disjoint from `kernels::elementwise::*` op IDs.
+pub const OP_DELTA: u32 = 1000;
+pub const OP_ATTEND_FUSED: u32 = 1001;
+pub const OP_ARGMAX_STAGE1: u32 = 1002;
+pub const OP_ARGMAX_STAGE2: u32 = 1003;
+pub const OP_CONSUME: u32 = 1004;
+pub const OP_DYN: u32 = u32::MAX;
+
+/// First push word of an elementwise dispatch: the elementwise op id. A dynamic
+/// (rope / KV append / attend) push has no word in the step list and reads as `OP_DYN`.
 fn push_op(push: &[u8]) -> u32 {
     match push.get(..4) {
         Some(w) => u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
-        None => u32::MAX,
+        None => OP_DYN,
     }
 }
 
@@ -1042,6 +1053,16 @@ impl GpuDecode {
             None
         };
 
+        let mut pipe_op_override = std::collections::HashMap::new();
+        pipe_op_override.insert(delta, OP_DELTA);
+        pipe_op_override.insert(p_am1, OP_ARGMAX_STAGE1);
+        pipe_op_override.insert(p_am2, OP_ARGMAX_STAGE2);
+        for &pi in attend_fused_idx.values() {
+            pipe_op_override.insert(pi, OP_ATTEND_FUSED);
+        }
+        for &pi in consume_pi_of.values() {
+            pipe_op_override.insert(pi, OP_CONSUME);
+        }
         let graph = GpuDecode {
             cfg: cfg.clone(),
             v,
@@ -1056,6 +1077,7 @@ impl GpuDecode {
             reset_idx,
             matvec_pipes: mv_idx.values().copied().collect(),
             matvec_pipe_of: matvecs.iter().map(|m| mv_idx[&m.name]).collect(),
+            pipe_op_override,
             keep,
             kv_idx,
             i_ssm,
@@ -1101,7 +1123,11 @@ impl GpuDecode {
         }
 
         if let Some(ref cmd) = self.cmd_m1 {
-            if self.debug_max_steps.is_none() && !self.debug_only_matvecs {
+            if self.debug_max_steps.is_none()
+                && !self.debug_only_matvecs
+                && self.debug_skip_ops.is_empty()
+                && !self.debug_force_barriers
+            {
                 let pos_arr = [pos, 0u32, 0u32, 0u32];
                 gpu.write_buf(&self.keep[self.i_pos_buf], bytemuck::cast_slice(&pos_arr))?;
                 let secs = gpu.submit_recorded(cmd)?;
@@ -1143,7 +1169,9 @@ impl GpuDecode {
         let limit = self.debug_max_steps.unwrap_or(self.steps.len());
         let mut items: Vec<vk::Item> = Vec::with_capacity(limit + 4);
         let mut prev_was_mv = false;
-        let skip = |push: &[u8]| !self.debug_skip_ops.is_empty() && self.debug_skip_ops.contains(&push_op(push));
+        let skip = |pi: usize, push: &[u8]| {
+            !self.debug_skip_ops.is_empty() && self.debug_skip_ops.contains(&self.step_op(pi, push))
+        };
         for s in self.steps.iter().take(limit) {
             match s {
                 Step::Fixed(pi, push, groups) => {
@@ -1151,7 +1179,7 @@ impl GpuDecode {
                     if self.debug_only_matvecs && !is_mv {
                         continue;
                     }
-                    if !is_mv && skip(push) {
+                    if !is_mv && skip(*pi, push) {
                         continue;
                     }
                     // Consecutive matvecs in `GpuDecode` always read the same activation plane
@@ -1162,14 +1190,20 @@ impl GpuDecode {
                     prev_was_mv = is_mv;
                 }
                 Step::FixedNoBar(pi, push, groups) => {
-                    if self.debug_only_matvecs || skip(push) {
+                    if self.debug_only_matvecs || skip(*pi, push) {
                         continue;
                     }
-                    items.push(vk::Item::Dispatch2(&self.pipes[*pi], push, *groups, 1, false));
+                    items.push(vk::Item::Dispatch2(
+                        &self.pipes[*pi],
+                        push,
+                        *groups,
+                        1,
+                        self.debug_force_barriers,
+                    ));
                     prev_was_mv = false;
                 }
                 Step::Dyn(pi, groups, _, _) => {
-                    if self.debug_only_matvecs || self.debug_skip_ops.contains(&u32::MAX) {
+                    if self.debug_only_matvecs || self.debug_skip_ops.contains(&OP_DYN) {
                         continue;
                     }
                     items.push(vk::Item::Dispatch(&self.pipes[*pi], &dyn_pushes[di], *groups));
@@ -1252,9 +1286,16 @@ impl GpuDecode {
         Ok(best / iters as f64)
     }
 
+    fn step_op(&self, pi: usize, push: &[u8]) -> u32 {
+        self.pipe_op_override
+            .get(&pi)
+            .copied()
+            .unwrap_or_else(|| push_op(push))
+    }
+
     /// debug: one row per dispatch in token order: (is_matvec, pipe index,
-    /// first push word = elementwise op id or `u32::MAX`, groups). Feeds the
-    /// per-op ablation arms of `perf_graph --breakdown`.
+    /// op class id: elementwise op id, `OP_*` for non-elementwise shaders, or
+    /// `OP_DYN`, groups). Feeds the per-op ablation arms of `perf_graph --breakdown`.
     pub fn step_table(&self) -> Vec<(bool, usize, u32, u32)> {
         self.steps
             .iter()
@@ -1262,11 +1303,11 @@ impl GpuDecode {
                 Step::Fixed(pi, push, g) | Step::FixedNoBar(pi, push, g) => (
                     self.is_matvec_pipe(*pi),
                     *pi,
-                    push_op(push),
+                    self.step_op(*pi, push),
                     *g,
                 ),
-                Step::Dyn(pi, g, _, _) => (false, *pi, u32::MAX, *g),
-                Step::CpuWave(_) | Step::CopySsm(..) | Step::CopyConv(..) => (false, usize::MAX, u32::MAX, 0),
+                Step::Dyn(pi, g, _, _) => (false, *pi, OP_DYN, *g),
+                Step::CpuWave(_) | Step::CopySsm(..) | Step::CopyConv(..) => (false, usize::MAX, OP_DYN, 0),
             })
             .collect()
     }
@@ -3638,5 +3679,29 @@ impl GpuDecode {
             rope_pos += 1;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod op_class_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_op_classes_are_unique_and_disjoint_from_elementwise() {
+        let reserved = [
+            OP_DELTA,
+            OP_ATTEND_FUSED,
+            OP_ARGMAX_STAGE1,
+            OP_ARGMAX_STAGE2,
+            OP_CONSUME,
+            OP_DYN,
+        ];
+        let mut uniq = std::collections::HashSet::new();
+        for op in reserved {
+            assert!(uniq.insert(op), "duplicate reserved op id {op}");
+            assert!(op > elementwise::PF_PACK_TAP_F16, "reserved op {op} collides with elementwise range");
+        }
+        assert_eq!(push_op(&[]), OP_DYN);
+        assert_eq!(push_op(&elementwise::ADD_RMS_NORM_QUANT.to_le_bytes()), elementwise::ADD_RMS_NORM_QUANT);
     }
 }

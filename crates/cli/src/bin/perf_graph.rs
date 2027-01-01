@@ -18,6 +18,8 @@ MODES:
   --pp <N>                        Hardware matrix prompt-prefill benchmark (e.g. `--pp 512`) + greedy check
   --dflash <DFLASH.gguf>          Native DFlash + 2-branch Weaver block-diffusion speculative decoding
   --lookup <PROMPT>               Empirical n-gram Prompt-Lookup (`PLD`) speculative decoding
+  --matvec-bench                  Time each distinct matvec shape alone (with/without buffer barrier)
+  --breakdown [OUT.json]          Interleaved dispatch-class & per-op ablation breakdown of a decode token
 
 SPECULATIVE OPTIONS (`--dflash` / `--lookup`):
   --prompt <TEXT>                 Raw prompt string (for `--dflash`, pass formatted ChatML prompt)
@@ -93,7 +95,7 @@ EXAMPLES:
         }
         rows.sort_by(|a, b| b["ms_per_token"].as_f64().unwrap_or(0.0).total_cmp(&a["ms_per_token"].as_f64().unwrap_or(0.0)));
         let total: f64 = rows.iter().map(|r| r["ms_per_token"].as_f64().unwrap_or(0.0)).sum();
-        println!("matvecs drained one by one: {total:.3} ms/token over {} dispatches", graph.matvec_shapes(&sc).len());
+        println!("matvecs drained one by one: {total:.3} ms/token over {} dispatches", shapes.len());
         println!("  {:<28} {:>5} {:>9} {:>7} {:>8} {:>9} {:>10}", "tensor", "x", "MiB", "g", "us/bar", "GB/s bar", "ms/token");
         for r in rows.iter().take(40) {
             println!(
@@ -108,8 +110,14 @@ EXAMPLES:
             );
         }
         let out_path = std::env::var("PERF_MATVEC_BENCH_OUT").unwrap_or_else(|_| "tmp/matvec-bench.json".to_string());
+        if let Some(parent) = Path::new(&out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(&out_path, serde_json::to_vec_pretty(&serde_json::json!({"model": model.display().to_string(), "drained_ms_per_token": total, "rows": rows}))?)?;
         println!("wrote {out_path}");
+        if !std::env::args().any(|a| a == "--breakdown") {
+            return Ok(());
+        }
     }
 
     if let Some(ppi) = std::env::args().position(|a| a == "--pp") {
@@ -607,12 +615,13 @@ EXAMPLES:
     if let Some(bi) = std::env::args().position(|a| a == "--breakdown") {
         let out_path = std::env::args()
             .nth(bi + 1)
+            .filter(|s| !s.starts_with('-'))
             .unwrap_or_else(|| "tmp/breakdown.json".to_string());
         let env_u32 = |k: &str, d: u32| {
             std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
         };
-        let rounds = env_u32("PERF_BREAKDOWN_ROUNDS", 9);
-        let per = env_u32("PERF_BREAKDOWN_TOKENS", 4) as usize;
+        let rounds = env_u32("PERF_BREAKDOWN_ROUNDS", 9).max(1);
+        let per = env_u32("PERF_BREAKDOWN_TOKENS", 4).max(1) as usize;
         let pos = tok.min(ctx_cap.saturating_sub(64));
         let steps = mv.steps();
         let table = mv.step_table();
@@ -639,7 +648,11 @@ EXAMPLES:
             Arm { name: "full_bar", items: true, mv_only: false, force_bar: true, skip: vec![] },
         ];
         // PERF_BREAKDOWN_NAMED_ONLY=1 skips the per-op ablations (the five arms above).
-        if std::env::var_os("PERF_BREAKDOWN_NAMED_ONLY").is_none() {
+        let named_only = matches!(
+            std::env::var("PERF_BREAKDOWN_NAMED_ONLY").ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
+        if !named_only {
             for op in &ops {
                 arms.push(Arm { name: "ablate", items: true, mv_only: false, force_bar: false, skip: vec![*op] });
             }
@@ -711,9 +724,19 @@ EXAMPLES:
             rows.len()
         );
         for r in rows.iter().take(30) {
+            let op_label = match r["op"].as_u64().map(|v| v as u32) {
+                Some(model::gpu::OP_DELTA) => "delta".to_string(),
+                Some(model::gpu::OP_ATTEND_FUSED) => "attend".to_string(),
+                Some(model::gpu::OP_ARGMAX_STAGE1) => "argmax1".to_string(),
+                Some(model::gpu::OP_ARGMAX_STAGE2) => "argmax2".to_string(),
+                Some(model::gpu::OP_CONSUME) => "consume".to_string(),
+                Some(model::gpu::OP_DYN) => "dyn".to_string(),
+                Some(id) => id.to_string(),
+                None => "?".to_string(),
+            };
             println!(
                 "  op {:<10} x{:<3} {:8.3} ms  ({:7.1} us each)",
-                if r["op"] == u32::MAX { "dyn".to_string() } else { r["op"].to_string() },
+                op_label,
                 r["count"],
                 r["cost_ms"].as_f64().unwrap_or(0.0),
                 r["cost_us_each"].as_f64().unwrap_or(0.0)
@@ -729,10 +752,13 @@ EXAMPLES:
             "items_wall_ms": items_wall, "items_gpu_ms": items_gpu,
             "arms": named,
             "small_ops_ms": small_total,
-            // (is_matvec, pipe index, first push word, groups) in dispatch order
+            // (is_matvec, pipe index, op class id, groups) in dispatch order
             "table": table.iter().map(|r| serde_json::json!([r.0, r.1 as u64, r.2, r.3])).collect::<Vec<_>>(),
             "rows": rows,
         });
+        if let Some(parent) = Path::new(&out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(&out_path, serde_json::to_vec_pretty(&json)?)?;
         println!("wrote {out_path}");
     }
