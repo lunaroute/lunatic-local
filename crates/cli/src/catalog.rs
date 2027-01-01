@@ -381,13 +381,14 @@ const METAL_AND_VULKAN_HW: &[&str] = &[
     "intel-arc",
 ];
 
-/// `pplx-decider-v4` targets: Metal / Vulkan plus the native CUDA engine on DGX Spark (`GB10`).
+/// `pplx-decider-v4` targets: Metal / Vulkan plus the native CUDA engine on DGX Spark (`GB10`) and Ampere / Ada (`sm_86`/`sm_89`).
 const PPLX_DECIDER_HW: &[&str] = &[
     "apple-silicon",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
     "intel-arc",
     "nvidia-dgx-spark",
+    "nvidia-ampere",
 ];
 
 // Qwen3.8-Flash-Next uses 512 experts / top-10 / n_ff 640, which `Qwen4Gpu` rejects on Linux

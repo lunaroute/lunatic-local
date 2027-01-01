@@ -120,11 +120,27 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
         let detail = sys_rej["detail"].as_str().unwrap_or("");
         assert!(detail.contains("working-set limit"), "unexpected /v1/systemone fit detail: {detail}");
 
+        let long_dec = decisions_body(&long_state);
         let (rej_dec, dec_rej) =
-            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", decisions_body(&long_state))).await??;
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", long_dec)).await??;
         assert_eq!(rej_dec, 400, "expected client-error /v1/decisions fit rejection, got {dec_rej}");
         let detail = dec_rej["error"]["message"].as_str().unwrap_or("");
         assert!(detail.contains("working-set limit"), "unexpected /v1/decisions fit detail: {detail}");
+
+        let late_overfit = json!({
+            "model": "default",
+            "state": base,
+            "questions": {
+                "early": {"type": "noul", "instructions": "Was there a duplicate charge?"},
+                "late": {"type": "noul", "instructions": long_state},
+            },
+        });
+        let (status, rejected) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", late_overfit)).await??;
+        assert_eq!(status, 400, "expected whole-request rejection: {rejected}");
+        let detail = rejected["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("working-set limit"), "unexpected late-pack rejection: {detail}");
+        assert!(rejected.get("answers").is_none(), "must not return partial answers");
 
         // The old workspace must remain usable and produce identical short-request answers on
         // both decision surfaces after the two rejected growth attempts.
@@ -136,6 +152,47 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
             tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", decisions_body(base))).await??;
         assert_eq!(after_dec, 200, "post-rejection /v1/decisions failed: {dec_after}");
         assert_eq!(dec_before["answers"], dec_after["answers"], "/v1/decisions changed after rejected growth");
+
+        let questions = [
+            ("duplicate", "Was there a duplicate charge?"),
+            ("refund", "Did the customer request a refund?"),
+            ("outage", "Was there a service outage?"),
+            ("repeated", "Did any other customer report the problem?"),
+            ("billing", "Is the problem with billing?"),
+            ("hardware", "Did a hardware device fail?"),
+            ("priced", "Does the report state a dollar amount?"),
+            ("deployed", "Was a new application deployed?"),
+        ];
+        let sys_questions = questions.iter().map(|&(name, text)| {
+            (name.to_owned(), json!({"type": "noul", "instructions": text}))
+        }).collect::<serde_json::Map<_, _>>();
+        let dec_questions = questions.iter().map(|&(name, text)| {
+            json!({"type": "predicate", "name": name, "instructions": text})
+        }).collect::<Vec<_>>();
+        let mut dec_q8 = decisions_body(base);
+        dec_q8["questions"] = dec_questions.into();
+        let sys_q8 = json!({"model": "default", "state": base, "questions": sys_questions});
+        let packed_sys = sys_q8.clone();
+        let packed_dec = dec_q8.clone();
+        let (sys_status, sys_packed) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", packed_sys)).await??;
+        let (dec_status, dec_packed) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", packed_dec)).await??;
+        assert_eq!(sys_status, 200, "packed /v1/systemone failed: {sys_packed}");
+        assert_eq!(dec_status, 200, "packed /v1/decisions failed: {dec_packed}");
+        // Every question still fits at 256 positions; no two can share a pack.
+        shared.lock().unwrap().max_model_len = 256;
+        let (sys_status, sys_solo) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/systemone", sys_q8)).await??;
+        let (dec_status, dec_solo) =
+            tokio::task::spawn_blocking(move || post_json(addr, "/v1/decisions", dec_q8)).await??;
+        assert_eq!(sys_status, 200, "solo /v1/systemone failed: {sys_solo}");
+        assert_eq!(dec_status, 200, "solo /v1/decisions failed: {dec_solo}");
+        assert_eq!(sys_packed["answers"], sys_solo["answers"]);
+        assert_eq!(dec_packed["answers"], dec_solo["answers"]);
+        assert_eq!(sys_packed["usage"]["input_tokens"], sys_solo["usage"]["input_tokens"]);
+        assert_eq!(dec_packed["usage"]["input_tokens"], dec_solo["usage"]["input_tokens"]);
+
         srv.abort();
         Ok::<(), anyhow::Error>(())
     })?;

@@ -442,6 +442,44 @@ fn scoring_an_interior_prime_keeps_both_endpoints() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal and QWEN35_GGUF"]
+fn segmented_questions_then_chat_restore_the_saved_kv_tail() -> Result<()> {
+    let path = std::env::var("QWEN35_GGUF")?;
+    let g = Gguf::open(Path::new(&path))?;
+    let gpu = Gpu::new()?;
+    let sc = crate::weight_image::open(&g, &gpu, 16384, 0)?;
+    let mut e = Qwen35MetalEngine::open(&g, &sc, &gpu, 2048, None, false)?;
+    e.cache = GpuHistoryCache::new(2, 16, 1 << 30);
+    let ids: Vec<u32> = (0..1100).map(|i| 15 + i % 31).collect();
+    let prefix = &ids[..755];
+    let tail = [72, 81, 23, 95];
+    let continue_chat = |e: &Qwen35MetalEngine| -> Result<Vec<f32>> {
+        e.pf.run(&e.dec, &gpu, &g, &tail, ids.len() as u32)?;
+        e.dec.read_role(&gpu, "logits")
+    };
+
+    assert_eq!(e.prime_prefix(&gpu, &g, prefix)?, 0);
+    assert_eq!(e.eval_logits(&gpu, &g, &ids)?.1, prefix.len());
+    let expected = continue_chat(&e)?;
+
+    // Force a full restore first; the direct control continuation did not update the cursor.
+    e.invalidate_live();
+    assert_eq!(e.prime_prefix(&gpu, &g, &ids)?, ids.len());
+    let bank = e.active_bank;
+    // Packed decisions overwrite the chat's live tail on both sides of a KV page boundary.
+    let qa = [91; 171];
+    let qb = [117; 174];
+    assert_eq!(e.eval_logits_batch(&gpu, &g, prefix, &[&qa, &qb])?.1, 2 * prefix.len());
+    assert_eq!(e.active_bank, bank);
+    assert_eq!(e.synced_rows, prefix.len());
+    assert_eq!(e.eval_logits(&gpu, &g, &ids)?.1, ids.len());
+    // The anchor itself holds cached logits; continuation checks the restored GPU state.
+    assert_eq!(continue_chat(&e)?, expected);
+    Ok(())
+}
+
 impl Qwen35MetalEngine {
     pub fn open(
         g: &Gguf,
@@ -1241,7 +1279,13 @@ impl Qwen35MetalEngine {
 
         // 2. Restore from best `GpuHistoryBank` anchor `(bi, ai, a_len)`.
         if let Some((bi, ai, a_len)) = bank_cand {
-            let skip_kv = self.active_bank == Some(bi) && a_len <= self.synced_rows.min(common_live);
+            // Only synchronized rows of the same bank have proven matching KV;
+            // equal token IDs alone do not establish equal values after replay.
+            let kv_start = if self.active_bank == Some(bi) {
+                a_len.min(self.synced_rows).min(common_live)
+            } else {
+                0
+            };
             let ssm_b = self.ssm_byte_len() as u64;
             let conv_b = self.conv_byte_len() as u64;
 
@@ -1249,12 +1293,13 @@ impl Qwen35MetalEngine {
                 let bank = &self.cache.banks[bi];
                 let anchor = &bank.anchors[ai];
                 let layout = self.history_kv_layout();
+                let pages = if kv_start < a_len {
+                    a_len.div_ceil(BANK_GROW_STRIDE) - kv_start / BANK_GROW_STRIDE
+                } else {
+                    0
+                };
                 let mut items: Vec<Item> = Vec::with_capacity(
-                    2 + if skip_kv {
-                        0
-                    } else {
-                        a_len.div_ceil(BANK_GROW_STRIDE) * (layout.trunk_planes + layout.draft_planes)
-                    },
+                    2 + pages * (layout.trunk_planes + layout.draft_planes),
                 );
                 items.push(Item::Copy(
                     &anchor.ssm,
@@ -1270,8 +1315,8 @@ impl Qwen35MetalEngine {
                     0,
                     conv_b,
                 ));
-                if !skip_kv && a_len > 0 {
-                    self.history_kv_copies(bank, 0..a_len, false, &mut items);
+                if pages != 0 {
+                    self.history_kv_copies(bank, kv_start..a_len, false, &mut items);
                 }
                 if let Err(err) = gpu.run_items(&items, 1) {
                     self.invalidate_live();

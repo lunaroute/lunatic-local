@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use crate::cohere_asr::{alloc_buf, resolve_asr_device, upload_f32_buf};
 use crate::params::{AsrOpArgs, FlintElemArgs, QscLinearArgs, QscQuantXArgs};
+use crate::pplx_decider::{Bf16Linear, DeciderLinear, W8A8Linear};
 use crate::qsc_cuda::QscLinear;
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
@@ -108,43 +109,50 @@ fn upload_f32_dev(ctx: &Context, data: &[f32]) -> Result<DeviceBuffer> {
 }
 
 enum NdGateUp {
-    Fused(QscLinear),
-    Split(QscLinear, QscLinear),
+    Fused(DeciderLinear),
+    Split(DeciderLinear, DeciderLinear),
 }
 
 struct NdLayerCuda {
     attn_norm: DeviceBuffer,
     ffn_norm: DeviceBuffer,
-    w_q: QscLinear,
-    w_k: QscLinear,
-    w_v: QscLinear,
-    w_o: QscLinear,
+    w_q: DeciderLinear,
+    w_k: DeciderLinear,
+    w_v: DeciderLinear,
+    w_o: DeciderLinear,
     w_gate_up: NdGateUp,
-    w_down: QscLinear,
+    w_down: DeciderLinear,
 }
 
 impl NdLayerCuda {
-    fn for_each_linear_mut(&mut self, mut f: impl FnMut(&mut QscLinear) -> Result<()>) -> Result<()> {
-        f(&mut self.w_q)?;
-        f(&mut self.w_k)?;
-        f(&mut self.w_v)?;
-        f(&mut self.w_o)?;
+    fn for_each_qsc_mut(&mut self, mut f: impl FnMut(&mut QscLinear) -> Result<()>) -> Result<()> {
+        let mut g = |w: &mut DeciderLinear| -> Result<()> {
+            if let Some(q) = w.as_qsc_mut() {
+                f(q)?;
+            }
+            Ok(())
+        };
+        g(&mut self.w_q)?;
+        g(&mut self.w_k)?;
+        g(&mut self.w_v)?;
+        g(&mut self.w_o)?;
         match &mut self.w_gate_up {
-            NdGateUp::Fused(w) => f(w)?,
+            NdGateUp::Fused(w) => g(w)?,
             NdGateUp::Split(wg, wu) => {
-                f(wg)?;
-                f(wu)?;
+                g(wg)?;
+                g(wu)?;
             }
         }
-        f(&mut self.w_down)
+        g(&mut self.w_down)
     }
 
-    fn all_linears(&self, mut p: impl FnMut(&QscLinear) -> bool) -> bool {
+    fn all_qsc(&self, mut p: impl FnMut(&QscLinear) -> bool) -> bool {
+        let mut g = |w: &DeciderLinear| w.as_qsc().map_or(false, &mut p);
         let gu_ok = match &self.w_gate_up {
-            NdGateUp::Fused(w) => p(w),
-            NdGateUp::Split(wg, wu) => p(wg) && p(wu),
+            NdGateUp::Fused(w) => g(w),
+            NdGateUp::Split(wg, wu) => g(wg) && g(wu),
         };
-        p(&self.w_q) && p(&self.w_k) && p(&self.w_v) && p(&self.w_o) && gu_ok && p(&self.w_down)
+        g(&self.w_q) && g(&self.w_k) && g(&self.w_v) && g(&self.w_o) && gu_ok && g(&self.w_down)
     }
 }
 
@@ -202,6 +210,8 @@ impl NdScratch {
         cap_segs: usize,
         cap_readout: usize,
         all_mxfp8: bool,
+        all_bf16: bool,
+        all_w8a8: bool,
     ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let qd = cfg.q_dim() as usize;
@@ -227,10 +237,12 @@ impl NdScratch {
         } else {
             (None, None)
         };
-        // `all_mxfp8` uses `split_k = 1` across every projection (`BAT = 0.00000000`, zero reduce
-        // overhead), so it needs no Split-K partial buffer at all!
-        let sk_bytes = if all_mxfp8 {
+        // `all_mxfp8` (Blackwell) and `all_bf16` (Ampere) use `split_k = 1`; `all_w8a8` only uses
+        // exact `int32` Split-K on small-M under-occupied grids (<= 64 MiB, `BAT = 0.00000000`).
+        let sk_bytes = if all_mxfp8 || all_bf16 {
             256
+        } else if all_w8a8 {
+            cap_tok.min(512) * 128 * 1024
         } else {
             cap_tok * (e.max(qd) * 8).max(ff * 2) * 4
         };
@@ -284,6 +296,8 @@ pub struct NemotronDecisionCuda {
     out_norm: DeviceBuffer,
     layers: Vec<NdLayerCuda>,
     all_mxfp8: bool,
+    all_bf16: bool,
+    all_w8a8: bool,
     all_scalar: bool,
     nvfp4_unpack_min_m: usize,
     inv_freqs: Vec<f32>,
@@ -328,37 +342,141 @@ impl NemotronDecisionCuda {
         let embed_w = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bf)?;
         let out_norm = upload_f32_dev(&ctx, &dequant_gguf_f32(g, "output_norm.weight")?)?;
 
+        // On Ampere / Ada (`sm_86`/`sm_89`):
+        // - Default: lossless `BF16` `HMMA.16816` (`14.06 GiB`, `cos = 0.999996`, `BAT = 0.0`,
+        //   `LUNATIC_NO_ND_BF16=1` opts out to `4.61 GiB` `QscLinear`).
+        // - Opt-in `LUNATIC_ND_W8A8=1`: folded-RMSNorm `W8A8` `IMMA.16832` (`7.4 GiB`, `~2.7x` faster,
+        //   `BAT = 0.0`, slight activation-outlier drift `cos ~0.9974` on Mistral-3).
+        let all_w8a8 = if sm.has_imma_s8()
+            && !sm.has_nvfp4_hw()
+            && crate::runner::env_flag("LUNATIC_ND_W8A8")
+        {
+            let mut w8_bytes = 0usize;
+            let mut all_k64 = true;
+            let mut any_quant = false;
+            let mut inspect = |name: &str| {
+                if let Some(t) = g.tensors.iter().find(|t| t.name == name) {
+                    let c = t.dims[0] as usize;
+                    let r = t.dims.get(1).copied().unwrap_or(1) as usize;
+                    if (c & 63) != 0 {
+                        all_k64 = false;
+                    }
+                    w8_bytes += r * c + r * 4;
+                    if let Some(canon) = t.ty.and_then(Canonical::from_ggml) {
+                        if !matches!(canon, Canonical::Bf16 | Canonical::F16 | Canonical::F32) {
+                            any_quant = true;
+                        }
+                    }
+                }
+            };
+            for il in 0..cfg.n_layer {
+                let pfx = |s: &str| format!("blk.{il}.{s}");
+                inspect(&pfx("attn_q.weight"));
+                inspect(&pfx("attn_k.weight"));
+                inspect(&pfx("attn_v.weight"));
+                inspect(&pfx("attn_output.weight"));
+                inspect(&pfx("ffn_gate.weight"));
+                inspect(&pfx("ffn_up.weight"));
+                inspect(&pfx("ffn_down.weight"));
+            }
+            let force_w8 = crate::runner::env_flag("LUNATIC_DECIDER_W8A8");
+            all_k64 && (any_quant || force_w8) && w8_bytes > 0 && vram_baseline_free > w8_bytes + (2usize << 30)
+        } else {
+            false
+        };
+        let all_bf16 = if !all_w8a8
+            && sm.has_imma_s8()
+            && !sm.has_nvfp4_hw()
+            && !crate::runner::env_flag("LUNATIC_NO_ND_BF16")
+            && !crate::runner::env_flag("LUNATIC_NO_DECIDER_BF16")
+        {
+            let mut bf_bytes = 0usize;
+            let mut all_k32 = true;
+            let mut inspect = |name: &str| {
+                if let Some(t) = g.tensors.iter().find(|t| t.name == name) {
+                    let c = t.dims[0] as usize;
+                    let r = t.dims.get(1).copied().unwrap_or(1) as usize;
+                    if (c & 31) != 0 {
+                        all_k32 = false;
+                    }
+                    bf_bytes += r * c * 2;
+                }
+            };
+            for il in 0..cfg.n_layer {
+                let pfx = |s: &str| format!("blk.{il}.{s}");
+                inspect(&pfx("attn_q.weight"));
+                inspect(&pfx("attn_k.weight"));
+                inspect(&pfx("attn_v.weight"));
+                inspect(&pfx("attn_output.weight"));
+                inspect(&pfx("ffn_gate.weight"));
+                inspect(&pfx("ffn_up.weight"));
+                inspect(&pfx("ffn_down.weight"));
+            }
+            all_k32 && bf_bytes > 0 && vram_baseline_free > bf_bytes + (2usize << 30)
+        } else {
+            false
+        };
+
+        let load_lin = |name: &str, fold_norm: Option<&[f32]>| -> Result<DeciderLinear> {
+            if all_w8a8 {
+                Ok(DeciderLinear::W8A8(W8A8Linear::upload_from_gguf(&ctx, g, name, fold_norm)?))
+            } else if all_bf16 {
+                Ok(DeciderLinear::Bf16(Bf16Linear::upload_from_gguf(&ctx, g, name)?))
+            } else {
+                Ok(DeciderLinear::Qsc(upload_qsc_full(&ctx, g, sc, name)?))
+            }
+        };
+
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
         for il in 0..cfg.n_layer {
             let pfx = |s: &str| format!("blk.{il}.{s}");
+            let attn_norm_v = dequant_gguf_f32(g, &pfx("attn_norm.weight"))?;
+            let ffn_norm_v = dequant_gguf_f32(g, &pfx("ffn_norm.weight"))?;
+            let an_fold = if all_w8a8 { Some(attn_norm_v.as_slice()) } else { None };
+            let fn_fold = if all_w8a8 { Some(ffn_norm_v.as_slice()) } else { None };
             let gate_name = pfx("ffn_gate.weight");
             let up_name = pfx("ffn_up.weight");
-            let gate_sc = model::flint::read_weight_scale_scalar(g, &gate_name)?;
-            let up_sc = model::flint::read_weight_scale_scalar(g, &up_name)?;
-            let w_gate_up = if (gate_sc - up_sc).abs() <= 1e-7 {
-                match QscLinear::upload_merged_row_ranges(
+            let w_gate_up = if all_w8a8 {
+                NdGateUp::Fused(DeciderLinear::W8A8(W8A8Linear::upload_merged_from_gguf(
                     &ctx,
-                    sc,
-                    &[(&gate_name, &[(0, ff)]), (&up_name, &[(0, ff)])],
-                    e,
-                    if (gate_sc - 1.0).abs() > 1e-7 { Some(gate_sc) } else { None },
-                    true,
-                )? {
-                    Some(w) => NdGateUp::Fused(w),
-                    None => NdGateUp::Split(upload_qsc_full(&ctx, g, sc, &gate_name)?, upload_qsc_full(&ctx, g, sc, &up_name)?),
-                }
+                    g,
+                    &[&gate_name, &up_name],
+                    fn_fold,
+                )?))
+            } else if all_bf16 {
+                NdGateUp::Fused(DeciderLinear::Bf16(Bf16Linear::upload_merged_from_gguf(
+                    &ctx,
+                    g,
+                    &[&gate_name, &up_name],
+                )?))
             } else {
-                NdGateUp::Split(upload_qsc_full(&ctx, g, sc, &gate_name)?, upload_qsc_full(&ctx, g, sc, &up_name)?)
+                let gate_sc = model::flint::read_weight_scale_scalar(g, &gate_name)?;
+                let up_sc = model::flint::read_weight_scale_scalar(g, &up_name)?;
+                if (gate_sc - up_sc).abs() <= 1e-7 {
+                    match QscLinear::upload_merged_row_ranges(
+                        &ctx,
+                        sc,
+                        &[(&gate_name, &[(0, ff)]), (&up_name, &[(0, ff)])],
+                        e,
+                        if (gate_sc - 1.0).abs() > 1e-7 { Some(gate_sc) } else { None },
+                        true,
+                    )? {
+                        Some(w) => NdGateUp::Fused(DeciderLinear::Qsc(w)),
+                        None => NdGateUp::Split(load_lin(&gate_name, None)?, load_lin(&up_name, None)?),
+                    }
+                } else {
+                    NdGateUp::Split(load_lin(&gate_name, None)?, load_lin(&up_name, None)?)
+                }
             };
             layers.push(NdLayerCuda {
-                attn_norm: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("attn_norm.weight"))?)?,
-                ffn_norm: upload_f32_dev(&ctx, &dequant_gguf_f32(g, &pfx("ffn_norm.weight"))?)?,
-                w_q: upload_qsc_full(&ctx, g, sc, &pfx("attn_q.weight"))?,
-                w_k: upload_qsc_full(&ctx, g, sc, &pfx("attn_k.weight"))?,
-                w_v: upload_qsc_full(&ctx, g, sc, &pfx("attn_v.weight"))?,
-                w_o: upload_qsc_full(&ctx, g, sc, &pfx("attn_output.weight"))?,
+                attn_norm: upload_f32_dev(&ctx, &attn_norm_v)?,
+                ffn_norm: upload_f32_dev(&ctx, &ffn_norm_v)?,
+                w_q: load_lin(&pfx("attn_q.weight"), an_fold)?,
+                w_k: load_lin(&pfx("attn_k.weight"), an_fold)?,
+                w_v: load_lin(&pfx("attn_v.weight"), an_fold)?,
+                w_o: load_lin(&pfx("attn_output.weight"), None)?,
                 w_gate_up,
-                w_down: upload_qsc_full(&ctx, g, sc, &pfx("ffn_down.weight"))?,
+                w_down: load_lin(&pfx("ffn_down.weight"), None)?,
             });
         }
 
@@ -366,12 +484,14 @@ impl NemotronDecisionCuda {
         // 64-col aligned), repack into native `QMMA.SF.16832` MXFP8 (`Q8_0` -> MXFP8 shadow;
         // `NVFP4` -> `nvfp4_rep_sm120` + optional pre-unpacked MXFP8 shadow when VRAM headroom
         // permits). Preserves exact `BAT = 0.00000000` invariance across all `m`!
-        let eligible_mxfp8 = sm.has_nvfp4_hw()
+        let eligible_mxfp8 = !all_bf16
+            && !all_w8a8
+            && sm.has_nvfp4_hw()
             && !crate::runner::env_flag("LUNATIC_NO_ND_MXFP8")
             && (e & 63) == 0
             && (ff & 63) == 0
             && layers.iter().all(|l| {
-                l.all_linears(|w| {
+                l.all_qsc(|w| {
                     matches!(w.canonical, Canonical::Q8 | Canonical::Nvfp4)
                         && (w.rows & 15) == 0
                         && (w.cols & 63) == 0
@@ -388,7 +508,7 @@ impl NemotronDecisionCuda {
             let mut q8_shadow_bytes = 0usize;
             let mut nvfp4_shadow_bytes = 0usize;
             for lyr in &mut layers {
-                lyr.for_each_linear_mut(|w| {
+                lyr.for_each_qsc_mut(|w| {
                     let b = w.rows * w.cols + (w.rows / 16) * (w.cols / 64) * 64;
                     match w.canonical {
                         Canonical::Q8 => q8_shadow_bytes += b,
@@ -406,7 +526,7 @@ impl NemotronDecisionCuda {
                 let unpack_nvfp4 = nvfp4_unpack_min_m > 0
                     && free_now > q8_shadow_bytes + nvfp4_shadow_bytes + (4usize << 30);
                 for lyr in &mut layers {
-                    lyr.for_each_linear_mut(|w| {
+                    lyr.for_each_qsc_mut(|w| {
                         match w.canonical {
                             Canonical::Q8 => {
                                 if w.enable_mxfp8_q8_sm120(&ctx, &kernels, &stream)? {
@@ -430,14 +550,16 @@ impl NemotronDecisionCuda {
                 }
                 all_mxfp8 = layers
                     .iter()
-                    .all(|l| l.all_linears(|w| w.mxfp8_q8_sm120.is_some() || w.nvfp4_rep_sm120));
+                    .all(|l| l.all_qsc(|w| w.mxfp8_q8_sm120.is_some() || w.nvfp4_rep_sm120));
             }
         }
-        let all_scalar = layers.iter().all(|l| {
-            l.all_linears(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32))
-        });
+        let all_scalar = !all_w8a8
+            && (all_bf16
+                || layers.iter().all(|l| {
+                    l.all_qsc(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32))
+                }));
 
-        let scratch = NdScratch::alloc(&ctx, &cfg, &inv_freqs, 1024, 64, 64, all_mxfp8)?;
+        let scratch = NdScratch::alloc(&ctx, &cfg, &inv_freqs, 1024, 64, 64, all_mxfp8, all_bf16, all_w8a8)?;
         let mut _keep = Vec::new();
         let _ = alloc_buf(&mut _keep, &ctx, 64)?;
         let _ = upload_f32_buf(&mut _keep, &ctx, &inv_freqs)?;
@@ -456,7 +578,11 @@ impl NemotronDecisionCuda {
             cfg.n_kv,
             cfg.head_dim,
             label_token_ids.len(),
-            if all_mxfp8 {
+            if all_w8a8 {
+                ", W8A8 IMMA32".to_string()
+            } else if all_bf16 {
+                ", BF16 HMMA".to_string()
+            } else if all_mxfp8 {
                 format!(", MXFP8 q8={n_q8_mxfp8} nvfp4={n_nvfp4_rep}")
             } else {
                 String::new()
@@ -477,6 +603,8 @@ impl NemotronDecisionCuda {
             out_norm,
             layers,
             all_mxfp8,
+            all_bf16,
+            all_w8a8,
             all_scalar,
             nvfp4_unpack_min_m,
             inv_freqs,
@@ -497,7 +625,11 @@ impl NemotronDecisionCuda {
     }
 
     pub fn backend_summary(&self) -> String {
-        if self.all_mxfp8 {
+        if self.all_w8a8 {
+            format!("cuda TP=1 ({}), nemotron-decision bidirectional (W8A8)", self.device_name)
+        } else if self.all_bf16 {
+            format!("cuda TP=1 ({}), nemotron-decision bidirectional (BF16 HMMA)", self.device_name)
+        } else if self.all_mxfp8 {
             format!("cuda TP=1 ({}), nemotron-decision bidirectional (MXFP8)", self.device_name)
         } else {
             format!("cuda TP=1 ({}), nemotron-decision bidirectional", self.device_name)
@@ -526,11 +658,40 @@ impl NemotronDecisionCuda {
         Ok((fp8, ue8))
     }
 
-    /// Launch one batch-invariant projection: on Blackwell `all_mxfp8`, uses `QMMA.SF.16832` with
-    /// strictly `(N, K)`-only `split_k` (`sk = 1` for `gn >= 32`, `sk = 4` for narrow `gn <= 16`)
-    /// so `Q = 1` and `Q = N` share identical accumulation trees (`BAT = 0.00000000`).
-    fn launch_lin(&self, w: &QscLinear, x: NdInputs, out: u64, m: usize, mode: i32) -> Result<()> {
+    fn quant_w8a8(&self, x_bf16: u64, out_i8: u64, out_scale: u64, m: usize, cols: usize) -> Result<()> {
+        let tpb: u32 = if cols >= 2048 { 512 } else { 256 };
+        let mut qa = AsrOpArgs {
+            b0: x_bf16,
+            b1: out_i8,
+            b2: out_scale,
+            a0: m as u32,
+            a1: cols as u32,
+            ..Default::default()
+        };
+        unsafe {
+            self.kernels.launch(
+                "pplx_quant_bf16_to_w8a8",
+                &LaunchConfig::new([m as u32, 1, 1], [tpb, 1, 1], &self.stream),
+                &mut qa,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Launch one batch-invariant projection: on Ampere `all_w8a8`, uses folded-norm `IMMA.16832`
+    /// with exact `int32` Split-K (`BAT = 0.00000000`); on Ampere `all_bf16`, uses lossless
+    /// `HMMA.16816` with `split_k = 1`; on Blackwell `all_mxfp8`, uses `QMMA.SF.16832`.
+    fn launch_lin(&self, w_lin: &DeciderLinear, x: NdInputs, out: u64, m: usize, mode: i32) -> Result<()> {
         let sk_buf = Some((self.scratch.d_splitk.ptr(), self.scratch.d_splitk.len()));
+        let w = match w_lin {
+            DeciderLinear::Bf16(bf) => {
+                return bf.launch(&self.kernels, &self.stream, x.bf16, out, m, mode, sk_buf, false);
+            }
+            DeciderLinear::W8A8(w8) => {
+                return w8.launch(&self.kernels, &self.stream, x.q8, x.ds, out, m, mode, sk_buf);
+            }
+            DeciderLinear::Qsc(q) => q,
+        };
         if self.all_mxfp8 && x.fp8 != 0 {
             let gn = (w.rows as u32).div_ceil(128);
             let gm = (m as u32).div_ceil(128);
@@ -629,7 +790,7 @@ impl NemotronDecisionCuda {
             let new_tok = n_tok.max(self.scratch.cap_tok).next_multiple_of(512);
             let new_segs = n_segs.max(self.scratch.cap_segs).next_multiple_of(32);
             let new_ro = n_readout.max(self.scratch.cap_readout).next_multiple_of(32);
-            self.scratch = NdScratch::alloc(&self.ctx, &self.cfg, &self.inv_freqs, new_tok, new_segs, new_ro, self.all_mxfp8)?;
+            self.scratch = NdScratch::alloc(&self.ctx, &self.cfg, &self.inv_freqs, new_tok, new_segs, new_ro, self.all_mxfp8, self.all_bf16, self.all_w8a8)?;
         }
 
         let e = self.cfg.n_embd as usize;
@@ -641,7 +802,7 @@ impl NemotronDecisionCuda {
         let eps = self.cfg.rms_eps;
         let norm_tpb: u32 = if e >= 4096 { 1024 } else if e >= 1024 { 512 } else { 256 };
         let prune_last = n_readout < n_tok && !crate::runner::env_flag("LUNATIC_NO_ND_PRUNE_LAST");
-        let bf16_h = self.all_mxfp8 && (e & 63) == 0 && !crate::runner::env_flag("LUNATIC_NO_BF16_H");
+        let bf16_h = (self.all_mxfp8 || self.all_w8a8) && (e & 63) == 0 && !crate::runner::env_flag("LUNATIC_NO_BF16_H");
 
         let max_seg_q = segments
             .iter()
@@ -698,6 +859,71 @@ impl NemotronDecisionCuda {
         }
 
         let res_norm = |h: u64, sub_in: u64, norm_w: u64, m: usize, flags: i32, write_out: bool, h_is_bf16: bool| -> Result<NdInputs> {
+            if self.all_w8a8 {
+                let (i8_ptr, sc_ptr) = if write_out {
+                    (self.scratch.d_xn_q8.ptr(), self.scratch.d_xn_ds.ptr())
+                } else {
+                    (0, 0)
+                };
+                let tpb: u32 = if e >= 2048 { 512 } else { 256 };
+                let mut fbits = flags as u32;
+                if h_is_bf16 {
+                    fbits |= 4;
+                }
+                if !write_out {
+                    fbits |= 8;
+                }
+                let mut ra = AsrOpArgs {
+                    b0: h,
+                    b1: sub_in,
+                    b2: 0, // `attn_norm` / `ffn_norm` folded into W8A8 weights!
+                    b3: i8_ptr,
+                    b4: sc_ptr,
+                    a0: m as u32,
+                    a1: e as u32,
+                    a2: fbits,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "pplx_res_add_rmsnorm_w8a8",
+                        &LaunchConfig::new([m as u32, 1, 1], [tpb, 1, 1], &self.stream),
+                        &mut ra,
+                    )?;
+                }
+                return Ok(NdInputs { bf16: 0, q8: i8_ptr, ds: sc_ptr, fp8: 0, ue8: 0 });
+            }
+            if self.all_bf16 {
+                let out_ptr = if write_out { self.scratch.d_xn_bf16.ptr() } else { 0 };
+                let tpb: u32 = if e >= 2048 { 512 } else { 256 };
+                let mut fbits = flags as u32;
+                if h_is_bf16 {
+                    fbits |= 4;
+                }
+                if !write_out {
+                    fbits |= 8;
+                }
+                let mut ra = AsrOpArgs {
+                    b0: h,
+                    b1: sub_in,
+                    b2: norm_w,
+                    b3: out_ptr,
+                    a0: m as u32,
+                    a1: e as u32,
+                    a2: fbits,
+                    f0: eps,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "pplx_res_add_rmsnorm_bf16",
+                        &LaunchConfig::new([m as u32, 1, 1], [tpb, 1, 1], &self.stream),
+                        &mut ra,
+                    )?;
+                }
+                return Ok(NdInputs { bf16: out_ptr, q8: 0, ds: 0, fp8: 0, ue8: 0 });
+            }
             if self.all_mxfp8 && (e & 63) == 0 {
                 let (fp8, ue8) = if write_out {
                     (
@@ -892,8 +1118,11 @@ impl NemotronDecisionCuda {
             }
 
             // 3. Bidirectional Multi-Segment Tensor-Core FlashAttention-2 -> direct BF16 when
-            //    `w_o` uses MXFP8 or scalar weights, else F32 -> `nd_f32_to_bf16_q8`.
-            let o_needs_q8 = !self.all_mxfp8 && !matches!(lyr.w_o.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+            //    `w_o` uses W8A8, BF16, MXFP8, or scalar weights, else F32 -> `nd_f32_to_bf16_q8`.
+            let o_needs_q8 = !self.all_mxfp8
+                && !self.all_bf16
+                && !self.all_w8a8
+                && !lyr.w_o.as_qsc().is_some_and(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32));
             let fa_bf16 = !o_needs_q8;
             let (fa_segs_ptr, fa_n_segs, fa_q_tiles) = if is_pruned {
                 (self.scratch.d_segs_last.ptr(), n_readout as u32, 1u32)
@@ -924,7 +1153,22 @@ impl NemotronDecisionCuda {
             }
 
             // 4. Quantize attention output (if needed) + `w_o` projection -> BF16 `d_sub`
-            let o_x = if o_needs_q8 {
+            let o_x = if self.all_w8a8 {
+                self.quant_w8a8(
+                    self.scratch.d_xn_bf16.ptr(),
+                    self.scratch.d_xn_q8.ptr(),
+                    self.scratch.d_xn_ds.ptr(),
+                    eff_m,
+                    qd,
+                )?;
+                NdInputs {
+                    bf16: 0,
+                    q8: self.scratch.d_xn_q8.ptr(),
+                    ds: self.scratch.d_xn_ds.ptr(),
+                    fp8: 0,
+                    ue8: 0,
+                }
+            } else if o_needs_q8 {
                 let mut q8 = AsrOpArgs {
                     b0: self.scratch.d_attn_f32.ptr(),
                     b1: self.scratch.d_xn_bf16.ptr(),
@@ -973,7 +1217,31 @@ impl NemotronDecisionCuda {
                     up
                 }
             };
-            let sw_x = if self.all_mxfp8 && (ff & 63) == 0 {
+            let sw_x = if self.all_w8a8 {
+                let mut swa = AsrOpArgs {
+                    b0: self.scratch.d_gate_up.ptr(),
+                    b1: up_ptr,
+                    b2: self.scratch.d_sw_q8.ptr(),
+                    b3: self.scratch.d_sw_ds.ptr(),
+                    a0: eff_m as u32,
+                    a1: ff as u32,
+                    ..Default::default()
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "pplx_swiglu_bf16_w8a8",
+                        &LaunchConfig::new([eff_m as u32, 1, 1], [512, 1, 1], &self.stream),
+                        &mut swa,
+                    )?;
+                }
+                NdInputs {
+                    bf16: 0,
+                    q8: self.scratch.d_sw_q8.ptr(),
+                    ds: self.scratch.d_sw_ds.ptr(),
+                    fp8: 0,
+                    ue8: 0,
+                }
+            } else if self.all_mxfp8 && (ff & 63) == 0 {
                 let fp8 = self.scratch.d_x_fp8.as_ref().context("missing d_x_fp8")?.ptr();
                 let ue8 = self.scratch.d_x_ue8.as_ref().context("missing d_x_ue8")?.ptr();
                 let m_pad8 = (eff_m + 7) & !7;
@@ -995,7 +1263,11 @@ impl NemotronDecisionCuda {
                 }
                 NdInputs { bf16: 0, q8: 0, ds: 0, fp8, ue8 }
             } else {
-                let down_needs_q8 = !matches!(lyr.w_down.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32);
+                let down_needs_q8 = !self.all_bf16
+                    && !lyr
+                        .w_down
+                        .as_qsc()
+                        .is_some_and(|w| matches!(w.canonical, Canonical::Bf16 | Canonical::F16 | Canonical::F32));
                 let mut swa = AsrOpArgs {
                     b0: self.scratch.d_gate_up.ptr(),
                     b1: up_ptr,

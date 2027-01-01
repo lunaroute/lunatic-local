@@ -234,11 +234,10 @@ pub fn estimate_workspace_bytes_for_dims(
     total = total.saturating_add(ws_f32_bytes(n(cap_n, q_dim))); // i_q32
     total = total.saturating_add(ws_f32_bytes(n(cap_n, kv_dim))); // i_k32
     total = total.saturating_add(ws_f32_bytes(n(cap_n, kv_dim))); // i_v32
-    // i_q16 and i_attn16 carry 128 rows of slack for the attention's query tiles (see `build`).
-    total = total.saturating_add(ws_u32_bytes(n(cap_n + 128, q_dim / 2))); // i_q16
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, q_dim / 2))); // i_q16
     total = total.saturating_add(ws_u32_bytes(n(cap_n, kv_dim / 2))); // i_k16
     total = total.saturating_add(ws_u32_bytes(n(cap_n, kv_dim / 2))); // i_v16
-    total = total.saturating_add(ws_u32_bytes(n(cap_n + 128, q_dim / 2))); // i_attn16
+    total = total.saturating_add(ws_u32_bytes(n(cap_n, q_dim / 2))); // i_attn16
     total = total.saturating_add(ws_f32_bytes(n(cap_n, n_ff))); // i_ff0
     total = total.saturating_add(ws_f32_bytes(n(cap_n, n_ff))); // i_ff1
     total = total.saturating_add(ws_u32_bytes(n(cap_n, n_ff / 2))); // i_ff16
@@ -531,12 +530,10 @@ impl NdWorkspace {
         let i_q32 = alloc_f32(&mut bufs, gpu, cap_n * qd)?;
         let i_k32 = alloc_f32(&mut bufs, gpu, cap_n * kvd)?;
         let i_v32 = alloc_f32(&mut bufs, gpu, cap_n * kvd)?;
-        // 128 rows of slack: the long-context attention path reads query tiles of 32 rows and may
-        // read past the last token row (those rows are masked out).
-        let i_q16 = alloc_u32(&mut bufs, gpu, (cap_n + 128) * (qd / 2))?;
+        let i_q16 = alloc_u32(&mut bufs, gpu, cap_n * (qd / 2))?;
         let i_k16 = alloc_u32(&mut bufs, gpu, cap_n * (kvd / 2))?;
         let i_v16 = alloc_u32(&mut bufs, gpu, cap_n * (kvd / 2))?;
-        let i_attn16 = alloc_u32(&mut bufs, gpu, (cap_n + 128) * (qd / 2))?;
+        let i_attn16 = alloc_u32(&mut bufs, gpu, cap_n * (qd / 2))?;
         let i_ff0 = alloc_f32(&mut bufs, gpu, cap_n * ff)?;
         let i_ff1 = alloc_f32(&mut bufs, gpu, cap_n * ff)?;
         let i_ff16 = alloc_u32(&mut bufs, gpu, cap_n * (ff / 2))?;
@@ -554,7 +551,6 @@ impl NdWorkspace {
         let i_sa_ff = alloc_f32(&mut bufs, gpu, if use_i8 { cap_n * (ff / 32).max(1) } else { 1 })?;
         let use_b = use_i8 && use_b256;
 
-        let mut attn_long: Option<usize> = None;
         let mut pipes = Vec::with_capacity(layers.len() * 20 + 8);
         let mut steps = Vec::with_capacity(layers.len() * 14 + 4);
         let d = &keep[i_dummy];
@@ -562,6 +558,24 @@ impl NdWorkspace {
         let nkv = cfg.n_kv;
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
+        // One shared Neural-Accelerator attention pipe across all layers (binds only workspace buffers),
+        // used for states within the measured length when LUNATIC_DEC_ATTN=1 selects it.
+        let attn_long = if attn_long_context(gpu, hd) {
+            let p = pipe_nd_attn_with(
+                gpu,
+                hd,
+                &bufs[i_q16],
+                &bufs[i_k16],
+                &bufs[i_v16],
+                &bufs[i_attn16],
+                &bufs[i_segs],
+                true,
+            )?;
+            pipes.push(p);
+            Some(pipes.len() - 1)
+        } else {
+            None
+        };
 
         // Initial layer 0 RMSNorm
         {
@@ -680,24 +694,6 @@ impl NdWorkspace {
                     pi: pipes.len() - 1,
                     bar: true,
                 });
-                // A second attention pipe on the Neural Accelerators, used for states within the
-                // measured length when LUNATIC_DEC_ATTN=1 selects it.
-                attn_long = if attn_long_context(gpu, hd) {
-                    let p = pipe_nd_attn_with(
-                        gpu,
-                        hd,
-                        &bufs[i_q16],
-                        &bufs[i_k16],
-                        &bufs[i_v16],
-                        &bufs[i_attn16],
-                        &bufs[i_segs],
-                        true,
-                    )?;
-                    pipes.push(p);
-                    Some(pipes.len() - 1)
-                } else {
-                    None
-                };
             }
 
             {
@@ -1103,6 +1099,91 @@ impl NemotronDecisionGpu {
         })
     }
 
+    fn checked_workspace_growth(
+        &self,
+        gpu: &Gpu,
+        old: (usize, usize, usize),
+        needed: (usize, usize, usize),
+    ) -> Result<(usize, usize, usize)> {
+        let (old_n, old_segs, old_b) = old;
+        let (n_tok, n_segs, n_ro) = needed;
+        if n_tok <= old_n && n_segs <= old_segs && n_ro <= old_b {
+            return Ok(old);
+        }
+        let new_n = workspace_growth_cap(n_tok, old_n);
+        let new_segs = n_segs.next_power_of_two().max(old_segs);
+        let new_b = n_ro.next_power_of_two().max(old_b);
+        let new_ws_bytes = estimate_workspace_bytes(gpu, &self.cfg, new_n, new_segs, new_b);
+        let heap = gpu.device_local_heap_bytes();
+        if !workspace_fits_in_heap(self.base_gpu_bytes, new_ws_bytes, heap) {
+            let limit = heap.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
+            let projected = self.base_gpu_bytes.saturating_add(new_ws_bytes);
+            let message = format!(
+                "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; \
+                 projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, \
+                 {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
+                new_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                projected as f64 / (1024.0 * 1024.0 * 1024.0),
+                limit as f64 / (1024.0 * 1024.0 * 1024.0),
+                self.base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            return Err(anyhow::Error::new(WorkspaceFitError { message }));
+        }
+        Ok((new_n, new_segs, new_b))
+    }
+
+    /// Preflight every isolated-question group. Return only cuts between groups
+    /// and carry the simulated high-water workspace across them.
+    pub fn plan_isolated_question_groups(
+        &self,
+        gpu: &Gpu,
+        state_len: usize,
+        suffixes: &[&[u32]],
+        ctx: usize,
+    ) -> Result<Vec<usize>> {
+        // Group short questions to amortize weight reads. A long question may
+        // exceed this soft pack budget, but only on its own and within --ctx.
+        const PACK_TOKENS: usize = 4096;
+        let pack_cap = ctx.min(PACK_TOKENS);
+        let question_len = |suffix: &[u32]| {
+            let len = state_len.saturating_add(suffix.len());
+            if len > ctx {
+                Err(WorkspaceFitError {
+                    message: format!("Nemotron-3.5-Decision question needs {len} tokens, exceeding --ctx {ctx}"),
+                })
+            } else {
+                Ok(len)
+            }
+        };
+        let mut caps = (self.ws.cap_n, self.ws.cap_segs, self.ws.cap_b);
+        let mut cuts = Vec::new();
+        let mut start = 0;
+        while start < suffixes.len() {
+            let mut tokens = question_len(suffixes[start])?;
+            let mut group_caps = self.checked_workspace_growth(gpu, caps, (tokens, 1, 1))?;
+            let mut end = start + 1;
+            while end < suffixes.len() {
+                let joined = tokens.saturating_add(question_len(suffixes[end])?);
+                if joined > pack_cap {
+                    break;
+                }
+                let questions = end + 1 - start;
+                let Ok(next_caps) = self.checked_workspace_growth(gpu, caps, (joined, questions, questions)) else {
+                    break;
+                };
+                tokens = joined;
+                group_caps = next_caps;
+                end += 1;
+            }
+            if end < suffixes.len() {
+                cuts.push(end);
+            }
+            caps = group_caps;
+            start = end;
+        }
+        Ok(cuts)
+    }
+
     /// Run bidirectional transformer forward pass on GPU and return RMS-normalized
     /// hidden states `[readout_positions.len(), n_embd]` in F32.
     pub fn eval_readout_hidden(
@@ -1121,29 +1202,11 @@ impl NemotronDecisionGpu {
         anyhow::ensure!(n_segs > 0, "segments must not be empty");
         anyhow::ensure!(n_ro > 0, "readout_positions must not be empty");
 
-        if n_tok > self.ws.cap_n || n_segs > self.ws.cap_segs || n_ro > self.ws.cap_b {
-            let old_n = self.ws.cap_n;
-            let old_segs = self.ws.cap_segs;
-            let old_b = self.ws.cap_b;
-            let new_n = workspace_growth_cap(n_tok, old_n);
-            let new_segs = n_segs.next_power_of_two().max(old_segs);
-            let new_b = n_ro.next_power_of_two().max(old_b);
-            let new_ws_bytes = estimate_workspace_bytes(gpu, &self.cfg, new_n, new_segs, new_b);
-            let heap = gpu.device_local_heap_bytes();
-            if !workspace_fits_in_heap(self.base_gpu_bytes, new_ws_bytes, heap) {
-                let limit = heap.saturating_mul(WORKSPACE_HEAP_MARGIN_PCT) / 100;
-                let projected = self.base_gpu_bytes.saturating_add(new_ws_bytes);
-                let message = format!(
-                    "Nemotron-3.5-Decision request needs {:.2} GiB workspace for {n_tok} tokens; \
-                     projected {:.2} GiB > {:.2} GiB working-set limit (base {:.2} GiB, \
-                     {WORKSPACE_HEAP_MARGIN_PCT}% margin)",
-                    new_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    projected as f64 / (1024.0 * 1024.0 * 1024.0),
-                    limit as f64 / (1024.0 * 1024.0 * 1024.0),
-                    self.base_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                );
-                return Err(anyhow::Error::new(WorkspaceFitError { message }));
-            }
+        let old = (self.ws.cap_n, self.ws.cap_segs, self.ws.cap_b);
+        let new = self.checked_workspace_growth(gpu, old, (n_tok, n_segs, n_ro))?;
+        if new != old {
+            let (old_n, old_segs, old_b) = old;
+            let (new_n, new_segs, new_b) = new;
             self.ws.release();
             match NdWorkspace::build(
                 gpu,

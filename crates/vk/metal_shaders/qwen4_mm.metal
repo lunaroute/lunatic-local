@@ -920,6 +920,7 @@ kernel void main0(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 grid_size [[threads_per_grid]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     device float* yf = static_cast<device float*>(y_raw);
@@ -1040,6 +1041,30 @@ kernel void main0(
     uint sg_n  = sg / SG_M;
     uint m_off = sg_m * SUB_M;
     uint n_off = sg_n * SUB_N;
+
+#if SPEC_2 == 4u
+    // OUT_MODE 4: dequantize into plain 16-bit weights at `y`, row-major `[M][K]`, the layout the
+    // F16 weight format reads. Flat: each thread unpacks eight weights of one 32-weight block
+    // (four threads per block) over the whole grid, so a tensor is one memory-bound dispatch and
+    // a later multiply can read it through the direct path instead of dequantizing per tile.
+    {
+        device half* w16 = reinterpret_cast<device half*>(y_raw);
+        uint n_blk32 = pc.K >> 5u;
+        uint total = pc.M * n_blk32 * 4u;
+        uint stride = grid_size.x;  // threads per grid: the stride is in threads
+        for (uint t = tgid.x * WG_SIZE + tid; t < total; t += stride) {
+            uint sub = t & 3u;
+            uint blk = t >> 2u;
+            uint row = blk / n_blk32;
+            uint k_cur = (blk - row * n_blk32) * 32u;
+            half2 w0, w1, w2, w3;
+            decode_w8_sub(sub, 0u, row, k_cur, pc.K, codes, params, aux_in_f, w0, w1, w2, w3);
+            device half2* dst = reinterpret_cast<device half2*>(w16 + ulong(row) * ulong(pc.K) + k_cur + sub * 8u);
+            dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+        }
+        return;
+    }
+#endif
 
 #if SPEC_2 == 2u
     // Fused HC_UP_MIX

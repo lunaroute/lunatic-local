@@ -3796,7 +3796,7 @@ impl Engine {
 
         #[cfg(feature = "vulkan")]
         {
-            let g = gguf::Gguf::open(model)?;
+            let mut g = gguf::Gguf::open(model)?;
             #[cfg(target_os = "macos")]
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
                 {
@@ -3938,7 +3938,7 @@ impl Engine {
                 }
             };
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
-            let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
+            let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35").to_string();
             let (graph, extra_stops) = if model::nemotron_decision::is_nemotron_decision_gguf(&g) {
                 let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
                 let mut label_token_ids = Vec::with_capacity(cfg.labels.len());
@@ -4272,7 +4272,7 @@ impl Engine {
                     }
                     (ModelGraph::Hunyuan(Box::new(hy)), stops)
                 }
-            } else if use_qwen35_metal_dense(arch, slots_est, g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4))) {
+            } else if use_qwen35_metal_dense(&arch, slots_est, g.tensors.iter().any(|t| t.ty == Some(gguf::GgufType::Nvfp4))) {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
                     discover_dflash(model)
@@ -4359,6 +4359,10 @@ impl Engine {
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
                 (ModelGraph::Qwen(cfg, qg), Vec::new())
             };
+            if matches!(graph, ModelGraph::Qwen35Metal(_)) {
+                // The tokenizer owns its tables; the engine reads embeddings from the sidecar.
+                g.strip_tokenizer_metadata();
+            }
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
             #[cfg(target_os = "linux")]
@@ -4366,7 +4370,7 @@ impl Engine {
             #[cfg(not(target_os = "linux"))]
             let selected: Option<Option<std::path::PathBuf>> = None;
             let resolved_mmproj = if let Some(path) = selected { path }
-            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "dory2") || is_nd || is_nh {
+            else if no_mmproj || matches!(arch.as_str(), "flint" | "hunyuan-dense" | "dory2") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -5337,20 +5341,32 @@ impl Engine {
         } = &mut self.backend
         {
             let layout = model::nemotron_decision::DecisionAttnLayoutKind::from_env();
-            let (input_ids, pos_ids, segs, readouts) =
-                model::nemotron_decision::pack_decision_batch(layout, state_ids, suffixes);
-            let logits = engine.eval_readout_candidate_logits(
-                gpu,
-                &input_ids,
-                &pos_ids,
-                &segs,
-                &readouts,
-                label_weights_f32,
-                label_token_ids.len(),
-            )?;
+            let cuts = if layout == model::nemotron_decision::DecisionAttnLayoutKind::StateSeesOwnQuestion {
+                engine.plan_isolated_question_groups(gpu, state_ids.len(), suffixes, self.max_model_len as usize)?
+            } else {
+                Vec::new()
+            };
+            let mut logits = Vec::new();
+            let mut n_tokens = 0;
+            let mut start = 0;
+            for end in cuts.into_iter().chain(std::iter::once(suffixes.len())) {
+                let (input_ids, pos_ids, segs, readouts) =
+                    model::nemotron_decision::pack_decision_batch(layout, state_ids, &suffixes[start..end]);
+                let group_logits = engine.eval_readout_candidate_logits(
+                    gpu, &input_ids, &pos_ids, &segs, &readouts,
+                    label_weights_f32, label_token_ids.len(),
+                )?;
+                if start == 0 {
+                    logits = group_logits;
+                } else {
+                    logits.extend(group_logits);
+                }
+                start = end;
+                n_tokens += input_ids.len();
+            }
             return Ok((
                 logits,
-                input_ids.len(),
+                n_tokens,
                 engine.cfg.temp_choice,
                 engine.cfg.temp_score,
                 engine.cfg.temp_noul,
