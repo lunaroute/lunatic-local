@@ -1408,4 +1408,27 @@ mod fit_tests {
         // Unknown heap skips the guard rather than rejecting valid loads.
         assert!(workspace_fits_in_heap(u64::MAX, u64::MAX, 0));
     }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn workspace_fit_guard_uses_bounded_tile_at_growth_boundary() {
+        use super::{
+            estimate_workspace_bytes_for_dims, workspace_growth_cap, WORKSPACE_CAP_B,
+            WORKSPACE_CAP_SEGS, WORKSPACE_INITIAL_CAP_N,
+        };
+
+        const MIB: u64 = 1 << 20;
+        let fits = |tokens| {
+            let cap = workspace_growth_cap(tokens, WORKSPACE_INITIAL_CAP_N);
+            let workspace = estimate_workspace_bytes_for_dims(
+                cap, WORKSPACE_CAP_SEGS, WORKSPACE_CAP_B, 4096, 4096, 1024, 14_336, false,
+            );
+            workspace_fits_in_heap(4600 * MIB, workspace, 5250 * MIB)
+        };
+        // 387.5 MiB for scratch: the last flat cap is too large, the first tiled cap
+        // fits, then full-context buffers eventually consume the remaining budget.
+        assert!(!fits(2048));
+        assert!(fits(2049));
+        assert!(!fits(4096));
+    }
 }
