@@ -622,7 +622,7 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
         return Ok(());
     }
     // This TP suite runs with --test-threads=1. Restore caller flags even on panic.
-    let flags = ["LUNATIC_Q4_TP_SAMPLE_TOP64"];
+    let flags = ["LUNATIC_Q4_TP_SAMPLE_TOP64", "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K"];
     struct RestoreFlags(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for RestoreFlags {
         fn drop(&mut self) {
@@ -708,59 +708,64 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
         )?;
         eng.attach_dflash(&df_path, &g, &sc)?;
         let prompt: Vec<u32> = (0..12u32).map(|i| 1 + (i * 7) % 85).collect();
-        let cfg = cuda::CudaSampleCfg {
-            temp: 0.6,
-            top_p: 0.95,
-            top_k: 40,
-            min_p: 0.0,
-            presence_penalty: 0.0,
-        };
+        // Reuse the engine and candidate buffers while changing requested k;
+        // include the implicit cap and an oversized request clamped to 64.
+        for top_k in [0, 1, 20, 40, 64, 100] {
+            for key in flags { unsafe { std::env::set_var(key, "0"); } }
+            let cfg = cuda::CudaSampleCfg {
+                temp: 0.6,
+                top_p: 0.95,
+                top_k,
+                min_p: 0.0,
+                presence_penalty: 0.0,
+            };
 
-        eng.reset()?;
-        let (reference, reference_stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
-        assert_eq!(reference.len(), 96);
-        let mut follow = prompt.clone();
-        follow.extend_from_slice(&reference);
-        follow.extend_from_slice(&[17, 23, 31]);
-        let (reference_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
-        for key in flags { unsafe { std::env::set_var(key, "1"); } }
-        for _ in 0..2 {
             eng.reset()?;
-            let (optimized, stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
-            assert_eq!(optimized, reference, "TP={tp} compact sampler differs after reset or wrap");
-            assert_eq!((stats.drafted, stats.accepted), (reference_stats.drafted, reference_stats.accepted));
-            let (optimized_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
-            assert_eq!(optimized_follow, reference_follow, "TP={tp} compact sampler cached follow-up differs");
+            let (reference, reference_stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
+            assert_eq!(reference.len(), 96);
+            let mut follow = prompt.clone();
+            follow.extend_from_slice(&reference);
+            follow.extend_from_slice(&[17, 23, 31]);
+            let (reference_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
+            for key in flags { unsafe { std::env::set_var(key, "1"); } }
+            for _ in 0..2 {
+                eng.reset()?;
+                let (optimized, stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
+                assert_eq!(optimized, reference, "TP={tp} compact sampler differs after reset or wrap");
+                assert_eq!((stats.drafted, stats.accepted), (reference_stats.drafted, reference_stats.accepted));
+                let (optimized_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
+                assert_eq!(optimized_follow, reference_follow, "TP={tp} compact sampler cached follow-up differs");
+            }
+
+            eng.reset()?;
+            let (toks_a, stats_a) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
+            assert_eq!(toks_a.len(), 24);
+            assert!(stats_a.drafted > 0, "expected TP={tp} sampled DFlash to draft tokens, got {stats_a:?}");
+
+            eng.reset()?;
+            let (toks_b, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
+            assert_eq!(toks_a, toks_b, "TP={tp} sampled DFlash-2 must be reproducible for identical seed");
+
+            // Early stop via sink returning false at 5 tokens.
+            eng.reset()?;
+            let mut seen = 0usize;
+            let (toks_early, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| {
+                seen += 1;
+                seen < 5
+            })?;
+            assert_eq!(toks_early.len(), 5);
+            assert_eq!(&toks_early[..], &toks_a[..5]);
+
+            // Follow-up greedy run works cleanly without lingering worker desync.
+            eng.reset()?;
+            let (toks_greedy, stats_g) = eng.chat_stream(&prompt, 12, None, &mut |_| true)?;
+            assert_eq!(toks_greedy.len(), 12);
+            assert!(stats_g.drafted > 0);
+            eprintln!(
+                "Qwen4 TP={tp} k={top_k} compact sampler sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!",
+                stats_a.drafted, stats_a.accepted
+            );
         }
-
-        eng.reset()?;
-        let (toks_a, stats_a) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
-        assert_eq!(toks_a.len(), 24);
-        assert!(stats_a.drafted > 0, "expected TP={tp} sampled DFlash to draft tokens, got {stats_a:?}");
-
-        eng.reset()?;
-        let (toks_b, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| true)?;
-        assert_eq!(toks_a, toks_b, "TP={tp} sampled DFlash-2 must be reproducible for identical seed");
-
-        // Early stop via sink returning false at 5 tokens.
-        eng.reset()?;
-        let mut seen = 0usize;
-        let (toks_early, _) = eng.chat_stream(&prompt, 24, Some((&cfg, 4242)), &mut |_| {
-            seen += 1;
-            seen < 5
-        })?;
-        assert_eq!(toks_early.len(), 5);
-        assert_eq!(&toks_early[..], &toks_a[..5]);
-
-        // Follow-up greedy run works cleanly without lingering worker desync.
-        eng.reset()?;
-        let (toks_greedy, stats_g) = eng.chat_stream(&prompt, 12, None, &mut |_| true)?;
-        assert_eq!(toks_greedy.len(), 12);
-        assert!(stats_g.drafted > 0);
-        eprintln!(
-            "Qwen4 TP={tp} compact sampler sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!",
-            stats_a.drafted, stats_a.accepted
-        );
     }
     Ok(())
 }

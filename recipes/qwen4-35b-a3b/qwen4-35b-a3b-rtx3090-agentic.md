@@ -6,6 +6,11 @@ at local TP=2/4 on Ampere/Ada**. TP=2 is measured below; TP=4 has synthetic pari
 coverage, not a performance claim. TP=1, greedy decoding, MTP, HF Qwen4, and other
 architectures keep their existing paths.
 
+The measurements below describe fixed-64 compaction. The later
+[requested-k follow-up](qwen4-35b-a3b-rtx3090-adaptive-topk.md) adds another
+1.5–1.6% on the coding tests; current defaults select the sampler's effective k.
+The reproduction commands below pin fixed-64 selection for the historical comparison.
+
 ## Retained optimization
 
 Previously each sampled verification round downloaded every rank's full
@@ -131,10 +136,10 @@ CUDA_SM=sm_86 LUNATIC_REQUIRE_GPU=1 cargo test --release --locked \
   --test tp_topk --test tp2_qwen4_parity -- --test-threads=1
 ```
 
-Candidate JSON for the current default:
+Candidate JSON for reproducing the fixed-64 measurements:
 
 ```json
-{"baseline":{"LUNATIC_Q4_TP_SAMPLE_TOP64":"0"},"default":{}}
+{"baseline":{"LUNATIC_Q4_TP_SAMPLE_TOP64":"0","LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0"},"fixed_64":{"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0"}}
 ```
 
 ```bash
@@ -152,7 +157,8 @@ From the repository root, set `MODEL`, `DRAFT`, `SETTING` and `OUT`, then run:
 
 ```bash
 mkdir -p "$OUT"
-LUNATIC_Q4_TP_SAMPLE_TOP64="$SETTING" target/release/lunatic-local serve "$MODEL" \
+LUNATIC_Q4_TP_SAMPLE_TOP64="$SETTING" LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K=0 \
+  target/release/lunatic-local serve "$MODEL" \
   --draft "$DRAFT" --tp 2 --devices 3,4 --ctx 32768 --chunk 2048 --slots 1 \
   --no-mmproj --host 127.0.0.1 --port 18389 >"$OUT/server.log" 2>&1 &
 SERVER_PID=$!

@@ -12964,9 +12964,9 @@ impl Qwen4Cuda {
         )
     }
 
-    /// Verify a DFlash-2 block and return dense logits or exact local top-64 candidates
+    /// Verify a DFlash-2 block and return dense logits or exact local top-k candidates
     /// for the host sampler (local TP=2/4 only; effective top-k is at most 64).
-    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<TpSampleLogits> {
+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize, sample: &CudaSampleCfg) -> Result<TpSampleLogits> {
         let m = toks.len();
         let max_b = self.dflash.as_ref().context("DFlash not attached")?.max_b;
         ensure!((2..=max_b).contains(&m), "verify_dflash_local_logits m={m} out of 2..={max_b}");
@@ -13026,6 +13026,11 @@ impl Qwen4Cuda {
             let mut args = crate::params::AsrOpArgs {
                 b0: logits, b1: partial.ptr(), a0: lv as u32,
                 a1: self.weights.vocab_offset as u32, a2: self.full_cfg.vocab_size as u32,
+                // Every global top-k entry must belong to its rank's top-k.
+                // Preserve the fixed packet layout and historical top_k=0 cap.
+                a4: if crate::runner::env_default_on("LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K") {
+                    if sample.top_k == 0 { 64 } else { sample.top_k.min(64) as u32 }
+                } else { 64 },
                 ..Default::default()
             };
             unsafe {
@@ -13802,7 +13807,7 @@ impl Qwen4Cuda {
                 let batch = &recv_blk[..verify_m];
                 let tv = std::time::Instant::now();
                 let (n_acc, bonus) = if tp_sampled {
-                    let local_logits = self.verify_dflash_local_logits(batch, pos)?;
+                    let local_logits = self.verify_dflash_local_logits(batch, pos, row_sample.unwrap().0)?;
                     let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);
                     sync.publish_peer_sample_rank(rank, sync_round, local_logits);
                     let Some((na, b_tok, _)) = sync.wait_post(sync_round) else {
@@ -14080,7 +14085,7 @@ impl Qwen4Cuda {
             let (n_acc, bonus) = if tp_sampled {
                 let (sc, seed) = row_sample.unwrap();
                 let sync = draft_sync.unwrap().0;
-                let local_logits = self.verify_dflash_local_logits(&batch, pos)?;
+                let local_logits = self.verify_dflash_local_logits(&batch, pos, sc)?;
                 let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);
                 let mut peer_bufs = Vec::with_capacity(world - 1);
                 let mut aborted = false;

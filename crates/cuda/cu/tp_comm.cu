@@ -1110,6 +1110,8 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {
 //   a0 = input width, a1 = vocab_offset, a2 = unpadded_vocab (exclusive ID bound),
 //   a3 = mode: 0 dense float input [rows, a0]; 1 candidate input with a0=4096,
 //        each row [4096 float values, 4096 u32 global IDs]; a1 ignored in mode 1.
+//   a4 = candidates to retain per partition, 1..64; 0 keeps the legacy 64.
+//        Both passes must use the same value. Packet strides remain fixed at 64.
 // Launch exactly block=[256,1,1]. Pass 1: mode=0, grid=[64,rows,1], a0<=262144.
 // Pass 2: mode=1, grid=[1,rows,1], b0=pass-1 output. Valid IDs must be unique per row
 // (as produced by pass 1). Dense IDs a1+c must fit u32 and be < a2 to be valid.
@@ -1124,10 +1126,10 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {
 // allocation without local-memory indexing; a modest launch bound avoids an
 // aggressive occupancy register cap (verify spill counts when building).
 // Only the winning thread rescans its candidates after each shared winner reduction.
-// Any global top-64 entry is in its partition's top-64, so both passes are exact.
+// Any global top-k entry is in its partition's top-k, so both passes are exact.
 extern "C" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid_constant__ AsrOpArgs a) {
     if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
-        || a.a3 > 1 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))
+        || a.a3 > 1 || a.a4 > 64 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))
         || (a.a3 == 1 && (a.a0 != 4096 || gridDim.x != 1))) return;
 
     const uint32_t invalid_bits = 0xff800000u, invalid_id = 0xffffffffu;
@@ -1138,7 +1140,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid
     const uint64_t input_stride = (a.a3 == 0 ? 1ull : 2ull) * width;
     const uint32_t* input = (const uint32_t*)a.b0 + blockIdx.y * input_stride;
     const uint32_t output_width = parts * 64;
+    const uint32_t keep = a.a4 ? a.a4 : 64;
     uint32_t* output = (uint32_t*)a.b1 + (uint64_t)blockIdx.y * output_width * 2;
+    if (tid >= keep && tid < 64) {
+        output[blockIdx.x * 64 + tid] = invalid_bits;
+        output[output_width + blockIdx.x * 64 + tid] = invalid_id;
+    }
     __shared__ uint32_t warp_bits[8], warp_ids[8], winner_id;
 
     uint32_t values[16], ids[16];
@@ -1169,7 +1176,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid
     }
 
     #pragma unroll 1
-    for (int rank = 0; rank < 64; ++rank) {
+    for (uint32_t rank = 0; rank < keep; ++rank) {
         uint32_t bits = head_bits, id = head_id;
         tp_vocab_top64_warp(bits, id);
         if (lane == 0) { warp_bits[warp] = bits; warp_ids[warp] = id; }
@@ -1186,7 +1193,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid
             }
         }
         __syncthreads();
-        if (rank != 63 && head_id != invalid_id && head_id == winner_id) {
+        if (rank + 1 < keep && head_id != invalid_id && head_id == winner_id) {
             uint32_t removed = head_id;
             head_bits = invalid_bits;
             head_id = invalid_id;

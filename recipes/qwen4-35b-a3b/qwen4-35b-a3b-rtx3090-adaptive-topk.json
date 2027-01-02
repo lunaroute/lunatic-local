@@ -1,0 +1,3749 @@
+{
+  "schema_version": 1,
+  "base_commit": "1b98eab5e407069a5acc2899aff33763b86754b4",
+  "scope": "Incremental Qwen4 GGUF TP sampled DFlash requested-k compaction on RTX 3090, relative to fixed top64 compaction.",
+  "baseline_note": "screen/confirm were built with adaptive-k opt-in, so their empty baseline environment means fixed 64; final-default and HTTP explicitly disable adaptive-k for controls.",
+  "model_artifacts": [
+    {
+      "path": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "bytes": 20516282464,
+      "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+    },
+    {
+      "path": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+      "bytes": 11520258240,
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    },
+    {
+      "path": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.qsc",
+      "bytes": 20506030080,
+      "sha256": "7314383420af87b1c7f7101e3cdca68da989865d8bb892d843c5964d4f1abce1"
+    },
+    {
+      "path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+      "bytes": 431124544,
+      "sha256": "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"
+    },
+    {
+      "path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.qsc",
+      "bytes": 420216832,
+      "sha256": "bac1ae4d546682f55bd61931a50b7ad197d35c76693ec310f0c5f4a53d6512b6"
+    }
+  ],
+  "short_prompt_phases": {
+    "screen": {
+      "metadata": {
+        "args": {
+          "binary": "target/release/perf_qwen4",
+          "model": "models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "candidates": "/tmp/qwen4-3090-next/candidates.json",
+          "out": "/tmp/qwen4-3090-next/screen",
+          "devices": "3,4",
+          "tp": [
+            2
+          ],
+          "repeats": 1,
+          "gen": 512,
+          "pp": 2048,
+          "ctx": 8192,
+          "chunk": 2048,
+          "n_draft": 2,
+          "draft": "models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "coding": true,
+          "sampled": true,
+          "timeout": 300,
+          "warmup_process": true,
+          "require_identical": true
+        },
+        "candidates": {
+          "baseline": {},
+          "adaptive_k": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "1"
+          }
+        },
+        "git": "1b98eab5e407069a5acc2899aff33763b86754b4",
+        "diff": "diff --git a/crates/cuda/cu/tp_comm.cu b/crates/cuda/cu/tp_comm.cu\nindex 89494c69..dd53f576 100644\n--- a/crates/cuda/cu/tp_comm.cu\n+++ b/crates/cuda/cu/tp_comm.cu\n@@ -1110,6 +1110,8 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {\n //   a0 = input width, a1 = vocab_offset, a2 = unpadded_vocab (exclusive ID bound),\n //   a3 = mode: 0 dense float input [rows, a0]; 1 candidate input with a0=4096,\n //        each row [4096 float values, 4096 u32 global IDs]; a1 ignored in mode 1.\n+//   a4 = candidates to retain per partition, 1..64; 0 keeps the legacy 64.\n+//        Both passes must use the same value. Packet strides remain fixed at 64.\n // Launch exactly block=[256,1,1]. Pass 1: mode=0, grid=[64,rows,1], a0<=262144.\n // Pass 2: mode=1, grid=[1,rows,1], b0=pass-1 output. Valid IDs must be unique per row\n // (as produced by pass 1). Dense IDs a1+c must fit u32 and be < a2 to be valid.\n@@ -1127,7 +1129,7 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {\n // Any global top-64 entry is in its partition's top-64, so both passes are exact.\n extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid_constant__ AsrOpArgs a) {\n     if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1\n-        || a.a3 > 1 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))\n+        || a.a3 > 1 || a.a4 > 64 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))\n         || (a.a3 == 1 && (a.a0 != 4096 || gridDim.x != 1))) return;\n \n     const uint32_t invalid_bits = 0xff800000u, invalid_id = 0xffffffffu;\n@@ -1138,7 +1140,12 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n     const uint64_t input_stride = (a.a3 == 0 ? 1ull : 2ull) * width;\n     const uint32_t* input = (const uint32_t*)a.b0 + blockIdx.y * input_stride;\n     const uint32_t output_width = parts * 64;\n+    const uint32_t keep = a.a4 ? a.a4 : 64;\n     uint32_t* output = (uint32_t*)a.b1 + (uint64_t)blockIdx.y * output_width * 2;\n+    if (tid >= keep && tid < 64) {\n+        output[blockIdx.x * 64 + tid] = invalid_bits;\n+        output[output_width + blockIdx.x * 64 + tid] = invalid_id;\n+    }\n     __shared__ uint32_t warp_bits[8], warp_ids[8], winner_id;\n \n     uint32_t values[16], ids[16];\n@@ -1169,7 +1176,7 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n     }\n \n     #pragma unroll 1\n-    for (int rank = 0; rank < 64; ++rank) {\n+    for (uint32_t rank = 0; rank < keep; ++rank) {\n         uint32_t bits = head_bits, id = head_id;\n         tp_vocab_top64_warp(bits, id);\n         if (lane == 0) { warp_bits[warp] = bits; warp_ids[warp] = id; }\n@@ -1186,7 +1193,7 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n             }\n         }\n         __syncthreads();\n-        if (rank != 63 && head_id != invalid_id && head_id == winner_id) {\n+        if (rank + 1 < keep && head_id != invalid_id && head_id == winner_id) {\n             uint32_t removed = head_id;\n             head_bits = invalid_bits;\n             head_id = invalid_id;\ndiff --git a/crates/cuda/src/qwen4.rs b/crates/cuda/src/qwen4.rs\nindex 7339ac72..f05961b4 100644\n--- a/crates/cuda/src/qwen4.rs\n+++ b/crates/cuda/src/qwen4.rs\n@@ -12966,7 +12966,7 @@ impl Qwen4Cuda {\n \n     /// Verify a DFlash-2 block and return dense logits or exact local top-64 candidates\n     /// for the host sampler (local TP=2/4 only; effective top-k is at most 64).\n-    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<TpSampleLogits> {\n+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize, sample: &CudaSampleCfg) -> Result<TpSampleLogits> {\n         let m = toks.len();\n         let max_b = self.dflash.as_ref().context(\"DFlash not attached\")?.max_b;\n         ensure!((2..=max_b).contains(&m), \"verify_dflash_local_logits m={m} out of 2..={max_b}\");\n@@ -13026,6 +13026,11 @@ impl Qwen4Cuda {\n             let mut args = crate::params::AsrOpArgs {\n                 b0: logits, b1: partial.ptr(), a0: lv as u32,\n                 a1: self.weights.vocab_offset as u32, a2: self.full_cfg.vocab_size as u32,\n+                // Every global top-k entry must belong to its rank's top-k.\n+                // Preserve the fixed packet layout and historical top_k=0 cap.\n+                a4: if env_flag(\"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K\") {\n+                    if sample.top_k == 0 { 64 } else { sample.top_k.min(64) as u32 }\n+                } else { 64 },\n                 ..Default::default()\n             };\n             unsafe {\n@@ -13802,7 +13807,7 @@ impl Qwen4Cuda {\n                 let batch = &recv_blk[..verify_m];\n                 let tv = std::time::Instant::now();\n                 let (n_acc, bonus) = if tp_sampled {\n-                    let local_logits = self.verify_dflash_local_logits(batch, pos)?;\n+                    let local_logits = self.verify_dflash_local_logits(batch, pos, row_sample.unwrap().0)?;\n                     let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);\n                     sync.publish_peer_sample_rank(rank, sync_round, local_logits);\n                     let Some((na, b_tok, _)) = sync.wait_post(sync_round) else {\n@@ -14080,7 +14085,7 @@ impl Qwen4Cuda {\n             let (n_acc, bonus) = if tp_sampled {\n                 let (sc, seed) = row_sample.unwrap();\n                 let sync = draft_sync.unwrap().0;\n-                let local_logits = self.verify_dflash_local_logits(&batch, pos)?;\n+                let local_logits = self.verify_dflash_local_logits(&batch, pos, sc)?;\n                 let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);\n                 let mut peer_bufs = Vec::with_capacity(world - 1);\n                 let mut aborted = false;\ndiff --git a/crates/cuda/tests/tp_topk.rs b/crates/cuda/tests/tp_topk.rs\nindex 531eb9f3..ad8d2e30 100644\n--- a/crates/cuda/tests/tp_topk.rs\n+++ b/crates/cuda/tests/tp_topk.rs\n@@ -13,6 +13,10 @@ type Candidate = (f32, u32);\n \n // Numeric equality includes +/-0; retain the selected input's original bits.\n fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Candidate> {\n+    cpu_topk(input, vocab, 0)\n+}\n+\n+fn cpu_topk(input: impl IntoIterator<Item = Candidate>, vocab: u32, keep: u32) -> Vec<Candidate> {\n     let mut candidates: Vec<_> = input\n         .into_iter()\n         .filter(|&(v, id)| v.is_finite() && id < vocab)\n@@ -20,7 +24,7 @@ fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Cand\n     candidates.sort_unstable_by(|&(a, ai), &(b, bi)| {\n         b.partial_cmp(&a).unwrap().then_with(|| ai.cmp(&bi))\n     });\n-    candidates.truncate(K);\n+    candidates.truncate(if keep == 0 { K } else { keep as usize });\n     candidates.resize(K, (f32::NEG_INFINITY, u32::MAX));\n     candidates\n }\n@@ -58,6 +62,20 @@ fn check_two_pass(\n     width: usize,\n     offset: u32,\n     vocab: u32,\n+) -> Result<Vec<Vec<Candidate>>> {\n+    check_two_pass_k(ctx, kernels, stream, input, rows, width, offset, vocab, 0)\n+}\n+\n+fn check_two_pass_k(\n+    ctx: &Context,\n+    kernels: &Kernels,\n+    stream: &Stream,\n+    input: &[f32],\n+    rows: usize,\n+    width: usize,\n+    offset: u32,\n+    vocab: u32,\n+    keep: u32,\n ) -> Result<Vec<Vec<Candidate>>> {\n     assert_eq!(input.len(), rows * width);\n     assert!(width <= 262144);\n@@ -77,6 +95,7 @@ fn check_two_pass(\n         a1: offset,\n         a2: vocab,\n         a3: 0,\n+        a4: keep,\n         ..Default::default()\n     };\n     let mut second = AsrOpArgs {\n@@ -86,6 +105,7 @@ fn check_two_pass(\n         a1: offset, // Must not be added again to candidate global IDs.\n         a2: vocab,\n         a3: 1,\n+        a4: keep,\n         ..Default::default()\n     };\n     unsafe {\n@@ -116,13 +136,14 @@ fn check_two_pass(\n         };\n         let packet = &stage1[row * CANDIDATES * 2..(row + 1) * CANDIDATES * 2];\n         for part in 0..PARTS {\n-            let expected = cpu_top64(\n+            let expected = cpu_topk(\n                 dense_candidates(part * width / PARTS, (part + 1) * width / PARTS),\n                 vocab,\n+                keep,\n             );\n             assert_packet(packet, CANDIDATES, part * K, &expected);\n         }\n-        let expected = cpu_top64(dense_candidates(0, width), vocab);\n+        let expected = cpu_topk(dense_candidates(0, width), vocab, keep);\n         let packet = &stage2[row * K * 2..(row + 1) * K * 2];\n         assert_packet(packet, K, 0, &expected);\n         result.push(\n@@ -134,6 +155,33 @@ fn check_two_pass(\n     Ok(result)\n }\n \n+#[test]\n+fn requested_topk_matches_cpu_with_fixed_packet_stride() -> Result<()> {\n+    if !has_cuda_gpu() {\n+        eprintln!(\"skipping top-k GPU test: no CUDA GPU\");\n+        return Ok(());\n+    }\n+    let ordinal = std::env::var(\"LUNATIC_CUDA_DEVICE\").ok().and_then(|s| s.parse().ok()).unwrap_or(0);\n+    let dev = Device::get(ordinal)?;\n+    let ctx = Context::primary(&dev)?;\n+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;\n+    let stream = Stream::new(&ctx, 0)?;\n+    for width in [129, 4097, 124032, 262144] {\n+        let mut input = random_logits(3 * width, 42);\n+        for i in 0..width {\n+            // Ties, signed zeros/subnormals, nonfinite values and padded IDs.\n+            input[width + i] = [0.0, -0.0, f32::from_bits(1), f32::from_bits(0x80000001),\n+                f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 7];\n+        }\n+        // More than k winners in one partition defeats a truncated thread shortlist.\n+        for i in 0..64.min(width / PARTS) { input[i] = 10000.0 + i as f32; }\n+        for keep in [0, 1, 2, 20, 40, 63, 64] {\n+            check_two_pass_k(&ctx, &kernels, &stream, &input, 3, width, 65, (65 + width - 19) as u32, keep)?;\n+        }\n+    }\n+    Ok(())\n+}\n+\n #[test]\n fn top64_export_is_embedded_for_every_target() -> Result<()> {\n     assert!(!cuda::CUBIN_TABLES.is_empty());\n",
+        "binary_sha256": "e97e3313cf0adfb828d37246983b8bb0f572fcaff743d70d337ba2bfa0f72efc"
+      },
+      "runs": [
+        {
+          "metrics": {
+            "pp2048": 7422.16,
+            "plain": 237.0,
+            "df2": 382.86,
+            "plain_code_async": 236.99,
+            "df2_code_async": 448.17,
+            "plain_code_patch": 236.96,
+            "df2_code_patch": 242.96,
+            "plain_tool_json": 237.0,
+            "df2_tool_json": 383.56,
+            "sample_plain_code_async": 237.06,
+            "sample_df2_code_async": 350.34,
+            "sample_plain_code_patch": 236.49,
+            "sample_df2_code_patch": 258.22,
+            "sample_plain_tool_json": 236.08,
+            "sample_df2_tool_json": 289.92
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "wall_s": 54.933898619841784,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {},
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 34.88, 27.51 W, 210 MHz, 0 MiB, 0 %\n1, 45.62, 32.06 W, 210 MHz, 0 MiB, 0 %\n2, 47.38, 41.04 W, 210 MHz, 0 MiB, 0 %\n3, 48.28, 124.80 W, 1980 MHz, 0 MiB, 0 %\n4, 59.94, 119.75 W, 435 MHz, 0 MiB, 0 %\n5, 41.03, 23.07 W, 210 MHz, 0 MiB, 0 %\n6, 40.31, 27.24 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7422.4,
+            "plain": 237.15,
+            "df2": 384.75,
+            "plain_code_async": 237.15,
+            "df2_code_async": 450.33,
+            "plain_code_patch": 236.65,
+            "df2_code_patch": 243.32,
+            "plain_tool_json": 236.69,
+            "df2_tool_json": 383.68,
+            "sample_plain_code_async": 236.72,
+            "sample_df2_code_async": 356.01,
+            "sample_plain_code_patch": 236.3,
+            "sample_df2_code_patch": 262.7,
+            "sample_plain_tool_json": 236.32,
+            "sample_df2_tool_json": 295.51
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "adaptive_k",
+          "repeat": 0,
+          "wall_s": 54.48760430328548,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "1"
+          },
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 35.56, 27.81 W, 210 MHz, 0 MiB, 0 %\n1, 45.62, 32.65 W, 210 MHz, 0 MiB, 0 %\n2, 47.34, 41.06 W, 210 MHz, 0 MiB, 0 %\n3, 51.34, 122.18 W, 540 MHz, 0 MiB, 0 %\n4, 58.72, 117.45 W, 420 MHz, 0 MiB, 0 %\n5, 40.91, 23.28 W, 210 MHz, 0 MiB, 0 %\n6, 40.38, 26.89 W, 210 MHz, 0 MiB, 0 %\n"
+        }
+      ],
+      "summary": [
+        {
+          "tp": 2,
+          "candidate": "adaptive_k",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_code_async": true,
+            "df2_code_async": true,
+            "plain_code_patch": true,
+            "df2_code_patch": true,
+            "plain_tool_json": true,
+            "df2_tool_json": true,
+            "sample_plain_code_async": true,
+            "sample_df2_code_async": true,
+            "sample_plain_code_patch": true,
+            "sample_df2_code_patch": true,
+            "sample_plain_tool_json": true,
+            "sample_df2_tool_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 384.75,
+              "mad": 0.0,
+              "vs_baseline": 1.0049365303244004
+            },
+            "df2_code_async": {
+              "median": 450.33,
+              "mad": 0.0,
+              "vs_baseline": 1.0048195997054687
+            },
+            "df2_code_patch": {
+              "median": 243.32,
+              "mad": 0.0,
+              "vs_baseline": 1.0014817253868948
+            },
+            "df2_tool_json": {
+              "median": 383.68,
+              "mad": 0.0,
+              "vs_baseline": 1.0003128584836791
+            },
+            "plain": {
+              "median": 237.15,
+              "mad": 0.0,
+              "vs_baseline": 1.000632911392405
+            },
+            "plain_code_async": {
+              "median": 237.15,
+              "mad": 0.0,
+              "vs_baseline": 1.0006751339718976
+            },
+            "plain_code_patch": {
+              "median": 236.65,
+              "mad": 0.0,
+              "vs_baseline": 0.9986917623227549
+            },
+            "plain_tool_json": {
+              "median": 236.69,
+              "mad": 0.0,
+              "vs_baseline": 0.9986919831223628
+            },
+            "pp2048": {
+              "median": 7422.4,
+              "mad": 0.0,
+              "vs_baseline": 1.0000323356004182
+            },
+            "sample_df2_code_async": {
+              "median": 356.01,
+              "mad": 0.0,
+              "vs_baseline": 1.0161842781298167
+            },
+            "sample_df2_code_patch": {
+              "median": 262.7,
+              "mad": 0.0,
+              "vs_baseline": 1.0173495468979938
+            },
+            "sample_df2_tool_json": {
+              "median": 295.51,
+              "mad": 0.0,
+              "vs_baseline": 1.0192811810154525
+            },
+            "sample_plain_code_async": {
+              "median": 236.72,
+              "mad": 0.0,
+              "vs_baseline": 0.9985657639416181
+            },
+            "sample_plain_code_patch": {
+              "median": 236.3,
+              "mad": 0.0,
+              "vs_baseline": 0.9991965833650471
+            },
+            "sample_plain_tool_json": {
+              "median": 236.32,
+              "mad": 0.0,
+              "vs_baseline": 1.0010166045408335
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_code_async": true,
+            "df2_code_async": true,
+            "plain_code_patch": true,
+            "df2_code_patch": true,
+            "plain_tool_json": true,
+            "df2_tool_json": true,
+            "sample_plain_code_async": true,
+            "sample_df2_code_async": true,
+            "sample_plain_code_patch": true,
+            "sample_df2_code_patch": true,
+            "sample_plain_tool_json": true,
+            "sample_df2_tool_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 382.86,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_code_async": {
+              "median": 448.17,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_code_patch": {
+              "median": 242.96,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_tool_json": {
+              "median": 383.56,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 237.0,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_code_async": {
+              "median": 236.99,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_code_patch": {
+              "median": 236.96,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_tool_json": {
+              "median": 237.0,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7422.16,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_code_async": {
+              "median": 350.34,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_code_patch": {
+              "median": 258.22,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_tool_json": {
+              "median": 289.92,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_code_async": {
+              "median": 237.06,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_code_patch": {
+              "median": 236.49,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_tool_json": {
+              "median": 236.08,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        }
+      ],
+      "discarded_full_warmup_processes": 1
+    },
+    "confirm": {
+      "metadata": {
+        "args": {
+          "binary": "target/release/perf_qwen4",
+          "model": "models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "candidates": "/tmp/qwen4-3090-next/candidates.json",
+          "out": "/tmp/qwen4-3090-next/confirm",
+          "devices": "3,4",
+          "tp": [
+            2
+          ],
+          "repeats": 3,
+          "gen": 512,
+          "pp": 2048,
+          "ctx": 8192,
+          "chunk": 2048,
+          "n_draft": 2,
+          "draft": "models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "coding": true,
+          "sampled": true,
+          "timeout": 300,
+          "warmup_process": true,
+          "require_identical": true
+        },
+        "candidates": {
+          "baseline": {},
+          "adaptive_k": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "1"
+          }
+        },
+        "git": "1b98eab5e407069a5acc2899aff33763b86754b4",
+        "diff": "diff --git a/crates/cuda/cu/tp_comm.cu b/crates/cuda/cu/tp_comm.cu\nindex 89494c69..dd53f576 100644\n--- a/crates/cuda/cu/tp_comm.cu\n+++ b/crates/cuda/cu/tp_comm.cu\n@@ -1110,6 +1110,8 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {\n //   a0 = input width, a1 = vocab_offset, a2 = unpadded_vocab (exclusive ID bound),\n //   a3 = mode: 0 dense float input [rows, a0]; 1 candidate input with a0=4096,\n //        each row [4096 float values, 4096 u32 global IDs]; a1 ignored in mode 1.\n+//   a4 = candidates to retain per partition, 1..64; 0 keeps the legacy 64.\n+//        Both passes must use the same value. Packet strides remain fixed at 64.\n // Launch exactly block=[256,1,1]. Pass 1: mode=0, grid=[64,rows,1], a0<=262144.\n // Pass 2: mode=1, grid=[1,rows,1], b0=pass-1 output. Valid IDs must be unique per row\n // (as produced by pass 1). Dense IDs a1+c must fit u32 and be < a2 to be valid.\n@@ -1127,7 +1129,7 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {\n // Any global top-64 entry is in its partition's top-64, so both passes are exact.\n extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid_constant__ AsrOpArgs a) {\n     if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1\n-        || a.a3 > 1 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))\n+        || a.a3 > 1 || a.a4 > 64 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))\n         || (a.a3 == 1 && (a.a0 != 4096 || gridDim.x != 1))) return;\n \n     const uint32_t invalid_bits = 0xff800000u, invalid_id = 0xffffffffu;\n@@ -1138,7 +1140,12 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n     const uint64_t input_stride = (a.a3 == 0 ? 1ull : 2ull) * width;\n     const uint32_t* input = (const uint32_t*)a.b0 + blockIdx.y * input_stride;\n     const uint32_t output_width = parts * 64;\n+    const uint32_t keep = a.a4 ? a.a4 : 64;\n     uint32_t* output = (uint32_t*)a.b1 + (uint64_t)blockIdx.y * output_width * 2;\n+    if (tid >= keep && tid < 64) {\n+        output[blockIdx.x * 64 + tid] = invalid_bits;\n+        output[output_width + blockIdx.x * 64 + tid] = invalid_id;\n+    }\n     __shared__ uint32_t warp_bits[8], warp_ids[8], winner_id;\n \n     uint32_t values[16], ids[16];\n@@ -1169,7 +1176,7 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n     }\n \n     #pragma unroll 1\n-    for (int rank = 0; rank < 64; ++rank) {\n+    for (uint32_t rank = 0; rank < keep; ++rank) {\n         uint32_t bits = head_bits, id = head_id;\n         tp_vocab_top64_warp(bits, id);\n         if (lane == 0) { warp_bits[warp] = bits; warp_ids[warp] = id; }\n@@ -1186,7 +1193,7 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n             }\n         }\n         __syncthreads();\n-        if (rank != 63 && head_id != invalid_id && head_id == winner_id) {\n+        if (rank + 1 < keep && head_id != invalid_id && head_id == winner_id) {\n             uint32_t removed = head_id;\n             head_bits = invalid_bits;\n             head_id = invalid_id;\ndiff --git a/crates/cuda/src/qwen4.rs b/crates/cuda/src/qwen4.rs\nindex 7339ac72..f05961b4 100644\n--- a/crates/cuda/src/qwen4.rs\n+++ b/crates/cuda/src/qwen4.rs\n@@ -12966,7 +12966,7 @@ impl Qwen4Cuda {\n \n     /// Verify a DFlash-2 block and return dense logits or exact local top-64 candidates\n     /// for the host sampler (local TP=2/4 only; effective top-k is at most 64).\n-    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<TpSampleLogits> {\n+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize, sample: &CudaSampleCfg) -> Result<TpSampleLogits> {\n         let m = toks.len();\n         let max_b = self.dflash.as_ref().context(\"DFlash not attached\")?.max_b;\n         ensure!((2..=max_b).contains(&m), \"verify_dflash_local_logits m={m} out of 2..={max_b}\");\n@@ -13026,6 +13026,11 @@ impl Qwen4Cuda {\n             let mut args = crate::params::AsrOpArgs {\n                 b0: logits, b1: partial.ptr(), a0: lv as u32,\n                 a1: self.weights.vocab_offset as u32, a2: self.full_cfg.vocab_size as u32,\n+                // Every global top-k entry must belong to its rank's top-k.\n+                // Preserve the fixed packet layout and historical top_k=0 cap.\n+                a4: if env_flag(\"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K\") {\n+                    if sample.top_k == 0 { 64 } else { sample.top_k.min(64) as u32 }\n+                } else { 64 },\n                 ..Default::default()\n             };\n             unsafe {\n@@ -13802,7 +13807,7 @@ impl Qwen4Cuda {\n                 let batch = &recv_blk[..verify_m];\n                 let tv = std::time::Instant::now();\n                 let (n_acc, bonus) = if tp_sampled {\n-                    let local_logits = self.verify_dflash_local_logits(batch, pos)?;\n+                    let local_logits = self.verify_dflash_local_logits(batch, pos, row_sample.unwrap().0)?;\n                     let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);\n                     sync.publish_peer_sample_rank(rank, sync_round, local_logits);\n                     let Some((na, b_tok, _)) = sync.wait_post(sync_round) else {\n@@ -14080,7 +14085,7 @@ impl Qwen4Cuda {\n             let (n_acc, bonus) = if tp_sampled {\n                 let (sc, seed) = row_sample.unwrap();\n                 let sync = draft_sync.unwrap().0;\n-                let local_logits = self.verify_dflash_local_logits(&batch, pos)?;\n+                let local_logits = self.verify_dflash_local_logits(&batch, pos, sc)?;\n                 let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);\n                 let mut peer_bufs = Vec::with_capacity(world - 1);\n                 let mut aborted = false;\ndiff --git a/crates/cuda/tests/tp_topk.rs b/crates/cuda/tests/tp_topk.rs\nindex 531eb9f3..ad8d2e30 100644\n--- a/crates/cuda/tests/tp_topk.rs\n+++ b/crates/cuda/tests/tp_topk.rs\n@@ -13,6 +13,10 @@ type Candidate = (f32, u32);\n \n // Numeric equality includes +/-0; retain the selected input's original bits.\n fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Candidate> {\n+    cpu_topk(input, vocab, 0)\n+}\n+\n+fn cpu_topk(input: impl IntoIterator<Item = Candidate>, vocab: u32, keep: u32) -> Vec<Candidate> {\n     let mut candidates: Vec<_> = input\n         .into_iter()\n         .filter(|&(v, id)| v.is_finite() && id < vocab)\n@@ -20,7 +24,7 @@ fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Cand\n     candidates.sort_unstable_by(|&(a, ai), &(b, bi)| {\n         b.partial_cmp(&a).unwrap().then_with(|| ai.cmp(&bi))\n     });\n-    candidates.truncate(K);\n+    candidates.truncate(if keep == 0 { K } else { keep as usize });\n     candidates.resize(K, (f32::NEG_INFINITY, u32::MAX));\n     candidates\n }\n@@ -58,6 +62,20 @@ fn check_two_pass(\n     width: usize,\n     offset: u32,\n     vocab: u32,\n+) -> Result<Vec<Vec<Candidate>>> {\n+    check_two_pass_k(ctx, kernels, stream, input, rows, width, offset, vocab, 0)\n+}\n+\n+fn check_two_pass_k(\n+    ctx: &Context,\n+    kernels: &Kernels,\n+    stream: &Stream,\n+    input: &[f32],\n+    rows: usize,\n+    width: usize,\n+    offset: u32,\n+    vocab: u32,\n+    keep: u32,\n ) -> Result<Vec<Vec<Candidate>>> {\n     assert_eq!(input.len(), rows * width);\n     assert!(width <= 262144);\n@@ -77,6 +95,7 @@ fn check_two_pass(\n         a1: offset,\n         a2: vocab,\n         a3: 0,\n+        a4: keep,\n         ..Default::default()\n     };\n     let mut second = AsrOpArgs {\n@@ -86,6 +105,7 @@ fn check_two_pass(\n         a1: offset, // Must not be added again to candidate global IDs.\n         a2: vocab,\n         a3: 1,\n+        a4: keep,\n         ..Default::default()\n     };\n     unsafe {\n@@ -116,13 +136,14 @@ fn check_two_pass(\n         };\n         let packet = &stage1[row * CANDIDATES * 2..(row + 1) * CANDIDATES * 2];\n         for part in 0..PARTS {\n-            let expected = cpu_top64(\n+            let expected = cpu_topk(\n                 dense_candidates(part * width / PARTS, (part + 1) * width / PARTS),\n                 vocab,\n+                keep,\n             );\n             assert_packet(packet, CANDIDATES, part * K, &expected);\n         }\n-        let expected = cpu_top64(dense_candidates(0, width), vocab);\n+        let expected = cpu_topk(dense_candidates(0, width), vocab, keep);\n         let packet = &stage2[row * K * 2..(row + 1) * K * 2];\n         assert_packet(packet, K, 0, &expected);\n         result.push(\n@@ -134,6 +155,33 @@ fn check_two_pass(\n     Ok(result)\n }\n \n+#[test]\n+fn requested_topk_matches_cpu_with_fixed_packet_stride() -> Result<()> {\n+    if !has_cuda_gpu() {\n+        eprintln!(\"skipping top-k GPU test: no CUDA GPU\");\n+        return Ok(());\n+    }\n+    let ordinal = std::env::var(\"LUNATIC_CUDA_DEVICE\").ok().and_then(|s| s.parse().ok()).unwrap_or(0);\n+    let dev = Device::get(ordinal)?;\n+    let ctx = Context::primary(&dev)?;\n+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;\n+    let stream = Stream::new(&ctx, 0)?;\n+    for width in [129, 4097, 124032, 262144] {\n+        let mut input = random_logits(3 * width, 42);\n+        for i in 0..width {\n+            // Ties, signed zeros/subnormals, nonfinite values and padded IDs.\n+            input[width + i] = [0.0, -0.0, f32::from_bits(1), f32::from_bits(0x80000001),\n+                f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 7];\n+        }\n+        // More than k winners in one partition defeats a truncated thread shortlist.\n+        for i in 0..64.min(width / PARTS) { input[i] = 10000.0 + i as f32; }\n+        for keep in [0, 1, 2, 20, 40, 63, 64] {\n+            check_two_pass_k(&ctx, &kernels, &stream, &input, 3, width, 65, (65 + width - 19) as u32, keep)?;\n+        }\n+    }\n+    Ok(())\n+}\n+\n #[test]\n fn top64_export_is_embedded_for_every_target() -> Result<()> {\n     assert!(!cuda::CUBIN_TABLES.is_empty());\n",
+        "binary_sha256": "e97e3313cf0adfb828d37246983b8bb0f572fcaff743d70d337ba2bfa0f72efc"
+      },
+      "runs": [
+        {
+          "metrics": {
+            "pp2048": 7417.71,
+            "plain": 237.4,
+            "df2": 385.76,
+            "plain_code_async": 237.36,
+            "df2_code_async": 451.34,
+            "plain_code_patch": 237.3,
+            "df2_code_patch": 244.39,
+            "plain_tool_json": 237.03,
+            "df2_tool_json": 385.38,
+            "sample_plain_code_async": 237.07,
+            "sample_df2_code_async": 352.5,
+            "sample_plain_code_patch": 237.07,
+            "sample_df2_code_patch": 260.14,
+            "sample_plain_tool_json": 236.65,
+            "sample_df2_tool_json": 292.2
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "wall_s": 54.8769454411231,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {},
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 37.03, 27.49 W, 210 MHz, 0 MiB, 0 %\n1, 45.75, 32.39 W, 210 MHz, 0 MiB, 0 %\n2, 47.12, 41.04 W, 210 MHz, 0 MiB, 0 %\n3, 48.06, 121.66 W, 585 MHz, 0 MiB, 0 %\n4, 60.44, 120.87 W, 1695 MHz, 0 MiB, 0 %\n5, 40.78, 22.98 W, 210 MHz, 0 MiB, 0 %\n6, 40.00, 26.66 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7413.9,
+            "plain": 237.3,
+            "df2": 383.77,
+            "plain_code_async": 237.29,
+            "df2_code_async": 448.37,
+            "plain_code_patch": 236.59,
+            "df2_code_patch": 242.71,
+            "plain_tool_json": 236.51,
+            "df2_tool_json": 382.97,
+            "sample_plain_code_async": 236.64,
+            "sample_df2_code_async": 355.55,
+            "sample_plain_code_patch": 236.42,
+            "sample_df2_code_patch": 262.79,
+            "sample_plain_tool_json": 236.44,
+            "sample_df2_tool_json": 295.82
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "adaptive_k",
+          "repeat": 0,
+          "wall_s": 54.81632031314075,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "1"
+          },
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 37.28, 27.62 W, 210 MHz, 0 MiB, 0 %\n1, 45.72, 32.00 W, 210 MHz, 0 MiB, 0 %\n2, 47.00, 40.91 W, 210 MHz, 0 MiB, 0 %\n3, 52.94, 128.06 W, 435 MHz, 0 MiB, 0 %\n4, 59.72, 118.38 W, 1695 MHz, 0 MiB, 0 %\n5, 40.78, 23.07 W, 210 MHz, 0 MiB, 0 %\n6, 40.06, 26.69 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7397.81,
+            "plain": 236.58,
+            "df2": 384.44,
+            "plain_code_async": 236.65,
+            "df2_code_async": 449.84,
+            "plain_code_patch": 236.51,
+            "df2_code_patch": 243.83,
+            "plain_tool_json": 236.52,
+            "df2_tool_json": 384.36,
+            "sample_plain_code_async": 236.65,
+            "sample_df2_code_async": 357.22,
+            "sample_plain_code_patch": 236.54,
+            "sample_df2_code_patch": 263.62,
+            "sample_plain_tool_json": 236.06,
+            "sample_df2_tool_json": 296.05
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "adaptive_k",
+          "repeat": 1,
+          "wall_s": 54.56847324827686,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "1"
+          },
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 37.75, 27.89 W, 210 MHz, 0 MiB, 0 %\n1, 45.81, 32.05 W, 210 MHz, 0 MiB, 0 %\n2, 46.94, 40.75 W, 210 MHz, 0 MiB, 0 %\n3, 56.97, 132.21 W, 1965 MHz, 0 MiB, 0 %\n4, 59.25, 117.98 W, 435 MHz, 0 MiB, 0 %\n5, 40.69, 23.01 W, 210 MHz, 0 MiB, 0 %\n6, 39.84, 26.67 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7395.88,
+            "plain": 236.76,
+            "df2": 383.63,
+            "plain_code_async": 236.73,
+            "df2_code_async": 449.03,
+            "plain_code_patch": 236.66,
+            "df2_code_patch": 243.47,
+            "plain_tool_json": 236.72,
+            "df2_tool_json": 384.06,
+            "sample_plain_code_async": 236.41,
+            "sample_df2_code_async": 350.45,
+            "sample_plain_code_patch": 236.34,
+            "sample_df2_code_patch": 258.92,
+            "sample_plain_tool_json": 236.29,
+            "sample_df2_tool_json": 291.11
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 1,
+          "wall_s": 54.73639396997169,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {},
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 38.00, 27.61 W, 210 MHz, 0 MiB, 0 %\n1, 46.03, 32.15 W, 210 MHz, 0 MiB, 0 %\n2, 46.94, 41.03 W, 210 MHz, 0 MiB, 0 %\n3, 58.31, 128.74 W, 495 MHz, 0 MiB, 0 %\n4, 60.19, 121.44 W, 1695 MHz, 0 MiB, 0 %\n5, 40.78, 23.00 W, 210 MHz, 0 MiB, 0 %\n6, 39.94, 26.87 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7393.3,
+            "plain": 236.79,
+            "df2": 383.29,
+            "plain_code_async": 236.77,
+            "df2_code_async": 448.49,
+            "plain_code_patch": 236.26,
+            "df2_code_patch": 242.61,
+            "plain_tool_json": 236.21,
+            "df2_tool_json": 382.58,
+            "sample_plain_code_async": 236.37,
+            "sample_df2_code_async": 350.03,
+            "sample_plain_code_patch": 236.3,
+            "sample_df2_code_patch": 258.54,
+            "sample_plain_tool_json": 236.32,
+            "sample_df2_tool_json": 290.8
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 2,
+          "wall_s": 55.275880748871714,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {},
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 38.50, 27.72 W, 210 MHz, 0 MiB, 0 %\n1, 46.31, 32.38 W, 210 MHz, 0 MiB, 0 %\n2, 46.78, 40.62 W, 210 MHz, 0 MiB, 0 %\n3, 57.72, 128.88 W, 525 MHz, 0 MiB, 0 %\n4, 60.06, 119.78 W, 1695 MHz, 0 MiB, 0 %\n5, 40.84, 23.17 W, 210 MHz, 0 MiB, 0 %\n6, 39.88, 26.83 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7398.41,
+            "plain": 236.49,
+            "df2": 383.48,
+            "plain_code_async": 236.51,
+            "df2_code_async": 448.08,
+            "plain_code_patch": 236.05,
+            "df2_code_patch": 242.71,
+            "plain_tool_json": 236.04,
+            "df2_tool_json": 382.67,
+            "sample_plain_code_async": 236.15,
+            "sample_df2_code_async": 355.91,
+            "sample_plain_code_patch": 236.03,
+            "sample_df2_code_patch": 262.76,
+            "sample_plain_tool_json": 235.99,
+            "sample_df2_tool_json": 295.59
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "adaptive_k",
+          "repeat": 2,
+          "wall_s": 55.08162466576323,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "1"
+          },
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 38.62, 28.27 W, 210 MHz, 0 MiB, 0 %\n1, 46.47, 32.40 W, 210 MHz, 0 MiB, 0 %\n2, 46.75, 40.64 W, 210 MHz, 0 MiB, 0 %\n3, 58.44, 131.55 W, 1695 MHz, 0 MiB, 0 %\n4, 58.81, 106.86 W, 405 MHz, 0 MiB, 0 %\n5, 40.84, 23.12 W, 210 MHz, 0 MiB, 0 %\n6, 39.84, 26.71 W, 210 MHz, 0 MiB, 0 %\n"
+        }
+      ],
+      "summary": [
+        {
+          "tp": 2,
+          "candidate": "adaptive_k",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_code_async": true,
+            "df2_code_async": true,
+            "plain_code_patch": true,
+            "df2_code_patch": true,
+            "plain_tool_json": true,
+            "df2_tool_json": true,
+            "sample_plain_code_async": true,
+            "sample_df2_code_async": true,
+            "sample_plain_code_patch": true,
+            "sample_df2_code_patch": true,
+            "sample_plain_tool_json": true,
+            "sample_df2_tool_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 383.77,
+              "mad": 0.2899999999999636,
+              "vs_baseline": 1.000364934963376
+            },
+            "df2_code_async": {
+              "median": 448.37,
+              "mad": 0.29000000000002046,
+              "vs_baseline": 0.9985301650223817
+            },
+            "df2_code_patch": {
+              "median": 242.71,
+              "mad": 0.0,
+              "vs_baseline": 0.9968784655193659
+            },
+            "df2_tool_json": {
+              "median": 382.97,
+              "mad": 0.30000000000001137,
+              "vs_baseline": 0.9971619017861794
+            },
+            "plain": {
+              "median": 236.58,
+              "mad": 0.09000000000000341,
+              "vs_baseline": 0.9991131382237426
+            },
+            "plain_code_async": {
+              "median": 236.65,
+              "mad": 0.14000000000001478,
+              "vs_baseline": 0.9994931790345061
+            },
+            "plain_code_patch": {
+              "median": 236.51,
+              "mad": 0.0800000000000125,
+              "vs_baseline": 0.9993661793289952
+            },
+            "plain_tool_json": {
+              "median": 236.51,
+              "mad": 0.010000000000019327,
+              "vs_baseline": 0.999112875971612
+            },
+            "pp2048": {
+              "median": 7398.41,
+              "mad": 0.5999999999994543,
+              "vs_baseline": 1.0003420823485507
+            },
+            "sample_df2_code_async": {
+              "median": 355.91,
+              "mad": 0.36000000000001364,
+              "vs_baseline": 1.015579968611785
+            },
+            "sample_df2_code_patch": {
+              "median": 262.79,
+              "mad": 0.03000000000002956,
+              "vs_baseline": 1.0149467016839178
+            },
+            "sample_df2_tool_json": {
+              "median": 295.82,
+              "mad": 0.2300000000000182,
+              "vs_baseline": 1.0161794510666071
+            },
+            "sample_plain_code_async": {
+              "median": 236.64,
+              "mad": 0.010000000000019327,
+              "vs_baseline": 1.000972886087729
+            },
+            "sample_plain_code_patch": {
+              "median": 236.42,
+              "mad": 0.12000000000000455,
+              "vs_baseline": 1.0003384953880003
+            },
+            "sample_plain_tool_json": {
+              "median": 236.06,
+              "mad": 0.06999999999999318,
+              "vs_baseline": 0.998899796885579
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 3,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_code_async": true,
+            "df2_code_async": true,
+            "plain_code_patch": true,
+            "df2_code_patch": true,
+            "plain_tool_json": true,
+            "df2_tool_json": true,
+            "sample_plain_code_async": true,
+            "sample_df2_code_async": true,
+            "sample_plain_code_patch": true,
+            "sample_df2_code_patch": true,
+            "sample_plain_tool_json": true,
+            "sample_df2_tool_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 383.63,
+              "mad": 0.339999999999975,
+              "vs_baseline": 1.0
+            },
+            "df2_code_async": {
+              "median": 449.03,
+              "mad": 0.5399999999999636,
+              "vs_baseline": 1.0
+            },
+            "df2_code_patch": {
+              "median": 243.47,
+              "mad": 0.8599999999999852,
+              "vs_baseline": 1.0
+            },
+            "df2_tool_json": {
+              "median": 384.06,
+              "mad": 1.3199999999999932,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 236.79,
+              "mad": 0.030000000000001137,
+              "vs_baseline": 1.0
+            },
+            "plain_code_async": {
+              "median": 236.77,
+              "mad": 0.040000000000020464,
+              "vs_baseline": 1.0
+            },
+            "plain_code_patch": {
+              "median": 236.66,
+              "mad": 0.4000000000000057,
+              "vs_baseline": 1.0
+            },
+            "plain_tool_json": {
+              "median": 236.72,
+              "mad": 0.3100000000000023,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7395.88,
+              "mad": 2.5799999999999272,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_code_async": {
+              "median": 350.45,
+              "mad": 0.4200000000000159,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_code_patch": {
+              "median": 258.92,
+              "mad": 0.37999999999999545,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_tool_json": {
+              "median": 291.11,
+              "mad": 0.3100000000000023,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_code_async": {
+              "median": 236.41,
+              "mad": 0.03999999999999204,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_code_patch": {
+              "median": 236.34,
+              "mad": 0.03999999999999204,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_tool_json": {
+              "median": 236.32,
+              "mad": 0.030000000000001137,
+              "vs_baseline": 1.0
+            }
+          }
+        }
+      ],
+      "discarded_full_warmup_processes": 3
+    },
+    "final-default": {
+      "metadata": {
+        "args": {
+          "binary": "target/release/perf_qwen4",
+          "model": "models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "candidates": "/tmp/qwen4-3090-next/final-candidates.json",
+          "out": "/tmp/qwen4-3090-next/final-default",
+          "devices": "3,4",
+          "tp": [
+            2
+          ],
+          "repeats": 1,
+          "gen": 512,
+          "pp": 2048,
+          "ctx": 8192,
+          "chunk": 2048,
+          "n_draft": 2,
+          "draft": "models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+          "coding": true,
+          "sampled": true,
+          "timeout": 300,
+          "warmup_process": true,
+          "require_identical": true
+        },
+        "candidates": {
+          "baseline": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "0"
+          },
+          "default": {}
+        },
+        "git": "1b98eab5e407069a5acc2899aff33763b86754b4",
+        "diff": "diff --git a/crates/cuda/cu/tp_comm.cu b/crates/cuda/cu/tp_comm.cu\nindex 89494c69..7fa93940 100644\n--- a/crates/cuda/cu/tp_comm.cu\n+++ b/crates/cuda/cu/tp_comm.cu\n@@ -1110,6 +1110,8 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {\n //   a0 = input width, a1 = vocab_offset, a2 = unpadded_vocab (exclusive ID bound),\n //   a3 = mode: 0 dense float input [rows, a0]; 1 candidate input with a0=4096,\n //        each row [4096 float values, 4096 u32 global IDs]; a1 ignored in mode 1.\n+//   a4 = candidates to retain per partition, 1..64; 0 keeps the legacy 64.\n+//        Both passes must use the same value. Packet strides remain fixed at 64.\n // Launch exactly block=[256,1,1]. Pass 1: mode=0, grid=[64,rows,1], a0<=262144.\n // Pass 2: mode=1, grid=[1,rows,1], b0=pass-1 output. Valid IDs must be unique per row\n // (as produced by pass 1). Dense IDs a1+c must fit u32 and be < a2 to be valid.\n@@ -1124,10 +1126,10 @@ LF_DEV void tp_vocab_top64_warp(uint32_t& bits, uint32_t& id) {\n // allocation without local-memory indexing; a modest launch bound avoids an\n // aggressive occupancy register cap (verify spill counts when building).\n // Only the winning thread rescans its candidates after each shared winner reduction.\n-// Any global top-64 entry is in its partition's top-64, so both passes are exact.\n+// Any global top-k entry is in its partition's top-k, so both passes are exact.\n extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid_constant__ AsrOpArgs a) {\n     if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1\n-        || a.a3 > 1 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))\n+        || a.a3 > 1 || a.a4 > 64 || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))\n         || (a.a3 == 1 && (a.a0 != 4096 || gridDim.x != 1))) return;\n \n     const uint32_t invalid_bits = 0xff800000u, invalid_id = 0xffffffffu;\n@@ -1138,7 +1140,12 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n     const uint64_t input_stride = (a.a3 == 0 ? 1ull : 2ull) * width;\n     const uint32_t* input = (const uint32_t*)a.b0 + blockIdx.y * input_stride;\n     const uint32_t output_width = parts * 64;\n+    const uint32_t keep = a.a4 ? a.a4 : 64;\n     uint32_t* output = (uint32_t*)a.b1 + (uint64_t)blockIdx.y * output_width * 2;\n+    if (tid >= keep && tid < 64) {\n+        output[blockIdx.x * 64 + tid] = invalid_bits;\n+        output[output_width + blockIdx.x * 64 + tid] = invalid_id;\n+    }\n     __shared__ uint32_t warp_bits[8], warp_ids[8], winner_id;\n \n     uint32_t values[16], ids[16];\n@@ -1169,7 +1176,7 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n     }\n \n     #pragma unroll 1\n-    for (int rank = 0; rank < 64; ++rank) {\n+    for (uint32_t rank = 0; rank < keep; ++rank) {\n         uint32_t bits = head_bits, id = head_id;\n         tp_vocab_top64_warp(bits, id);\n         if (lane == 0) { warp_bits[warp] = bits; warp_ids[warp] = id; }\n@@ -1186,7 +1193,7 @@ extern \"C\" __global__ __launch_bounds__(256, 1) void tp_vocab_top64(const __grid\n             }\n         }\n         __syncthreads();\n-        if (rank != 63 && head_id != invalid_id && head_id == winner_id) {\n+        if (rank + 1 < keep && head_id != invalid_id && head_id == winner_id) {\n             uint32_t removed = head_id;\n             head_bits = invalid_bits;\n             head_id = invalid_id;\ndiff --git a/crates/cuda/src/qwen4.rs b/crates/cuda/src/qwen4.rs\nindex 7339ac72..bdfd2154 100644\n--- a/crates/cuda/src/qwen4.rs\n+++ b/crates/cuda/src/qwen4.rs\n@@ -12964,9 +12964,9 @@ impl Qwen4Cuda {\n         )\n     }\n \n-    /// Verify a DFlash-2 block and return dense logits or exact local top-64 candidates\n+    /// Verify a DFlash-2 block and return dense logits or exact local top-k candidates\n     /// for the host sampler (local TP=2/4 only; effective top-k is at most 64).\n-    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize) -> Result<TpSampleLogits> {\n+    fn verify_dflash_local_logits(&mut self, toks: &[u32], pos0: usize, sample: &CudaSampleCfg) -> Result<TpSampleLogits> {\n         let m = toks.len();\n         let max_b = self.dflash.as_ref().context(\"DFlash not attached\")?.max_b;\n         ensure!((2..=max_b).contains(&m), \"verify_dflash_local_logits m={m} out of 2..={max_b}\");\n@@ -13026,6 +13026,11 @@ impl Qwen4Cuda {\n             let mut args = crate::params::AsrOpArgs {\n                 b0: logits, b1: partial.ptr(), a0: lv as u32,\n                 a1: self.weights.vocab_offset as u32, a2: self.full_cfg.vocab_size as u32,\n+                // Every global top-k entry must belong to its rank's top-k.\n+                // Preserve the fixed packet layout and historical top_k=0 cap.\n+                a4: if crate::runner::env_default_on(\"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K\") {\n+                    if sample.top_k == 0 { 64 } else { sample.top_k.min(64) as u32 }\n+                } else { 64 },\n                 ..Default::default()\n             };\n             unsafe {\n@@ -13802,7 +13807,7 @@ impl Qwen4Cuda {\n                 let batch = &recv_blk[..verify_m];\n                 let tv = std::time::Instant::now();\n                 let (n_acc, bonus) = if tp_sampled {\n-                    let local_logits = self.verify_dflash_local_logits(batch, pos)?;\n+                    let local_logits = self.verify_dflash_local_logits(batch, pos, row_sample.unwrap().0)?;\n                     let rank = self.tp_ep.as_ref().map_or(1, |ep| ep.rank);\n                     sync.publish_peer_sample_rank(rank, sync_round, local_logits);\n                     let Some((na, b_tok, _)) = sync.wait_post(sync_round) else {\n@@ -14080,7 +14085,7 @@ impl Qwen4Cuda {\n             let (n_acc, bonus) = if tp_sampled {\n                 let (sc, seed) = row_sample.unwrap();\n                 let sync = draft_sync.unwrap().0;\n-                let local_logits = self.verify_dflash_local_logits(&batch, pos)?;\n+                let local_logits = self.verify_dflash_local_logits(&batch, pos, sc)?;\n                 let world = self.tp_ep.as_ref().map_or(2, |ep| ep.n_ranks);\n                 let mut peer_bufs = Vec::with_capacity(world - 1);\n                 let mut aborted = false;\ndiff --git a/crates/cuda/tests/tp2_qwen4_parity.rs b/crates/cuda/tests/tp2_qwen4_parity.rs\nindex 73c57dfd..5ab1d263 100644\n--- a/crates/cuda/tests/tp2_qwen4_parity.rs\n+++ b/crates/cuda/tests/tp2_qwen4_parity.rs\n@@ -622,7 +622,7 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {\n         return Ok(());\n     }\n     // This TP suite runs with --test-threads=1. Restore caller flags even on panic.\n-    let flags = [\"LUNATIC_Q4_TP_SAMPLE_TOP64\"];\n+    let flags = [\"LUNATIC_Q4_TP_SAMPLE_TOP64\", \"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K\"];\n     struct RestoreFlags(Vec<(&'static str, Option<std::ffi::OsString>)>);\n     impl Drop for RestoreFlags {\n         fn drop(&mut self) {\n@@ -708,10 +708,14 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {\n         )?;\n         eng.attach_dflash(&df_path, &g, &sc)?;\n         let prompt: Vec<u32> = (0..12u32).map(|i| 1 + (i * 7) % 85).collect();\n+        // Reuse the engine and candidate buffers while changing requested k;\n+        // include the implicit cap and an oversized request clamped to 64.\n+        for top_k in [0, 1, 20, 40, 64, 100] {\n+        for key in flags { unsafe { std::env::set_var(key, \"0\"); } }\n         let cfg = cuda::CudaSampleCfg {\n             temp: 0.6,\n             top_p: 0.95,\n-            top_k: 40,\n+            top_k,\n             min_p: 0.0,\n             presence_penalty: 0.0,\n         };\n@@ -758,9 +762,10 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {\n         assert_eq!(toks_greedy.len(), 12);\n         assert!(stats_g.drafted > 0);\n         eprintln!(\n-            \"Qwen4 TP={tp} compact sampler sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!\",\n+            \"Qwen4 TP={tp} k={top_k} compact sampler sampled DFlash-2 (drafted={}, accepted={}) + early-stop PASSED!\",\n             stats_a.drafted, stats_a.accepted\n         );\n+        }\n     }\n     Ok(())\n }\ndiff --git a/crates/cuda/tests/tp_topk.rs b/crates/cuda/tests/tp_topk.rs\nindex 531eb9f3..3fbbe4b0 100644\n--- a/crates/cuda/tests/tp_topk.rs\n+++ b/crates/cuda/tests/tp_topk.rs\n@@ -13,6 +13,10 @@ type Candidate = (f32, u32);\n \n // Numeric equality includes +/-0; retain the selected input's original bits.\n fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Candidate> {\n+    cpu_topk(input, vocab, 0)\n+}\n+\n+fn cpu_topk(input: impl IntoIterator<Item = Candidate>, vocab: u32, keep: u32) -> Vec<Candidate> {\n     let mut candidates: Vec<_> = input\n         .into_iter()\n         .filter(|&(v, id)| v.is_finite() && id < vocab)\n@@ -20,7 +24,7 @@ fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Cand\n     candidates.sort_unstable_by(|&(a, ai), &(b, bi)| {\n         b.partial_cmp(&a).unwrap().then_with(|| ai.cmp(&bi))\n     });\n-    candidates.truncate(K);\n+    candidates.truncate(if keep == 0 { K } else { keep as usize });\n     candidates.resize(K, (f32::NEG_INFINITY, u32::MAX));\n     candidates\n }\n@@ -58,6 +62,20 @@ fn check_two_pass(\n     width: usize,\n     offset: u32,\n     vocab: u32,\n+) -> Result<Vec<Vec<Candidate>>> {\n+    check_two_pass_k(ctx, kernels, stream, input, rows, width, offset, vocab, 0)\n+}\n+\n+fn check_two_pass_k(\n+    ctx: &Context,\n+    kernels: &Kernels,\n+    stream: &Stream,\n+    input: &[f32],\n+    rows: usize,\n+    width: usize,\n+    offset: u32,\n+    vocab: u32,\n+    keep: u32,\n ) -> Result<Vec<Vec<Candidate>>> {\n     assert_eq!(input.len(), rows * width);\n     assert!(width <= 262144);\n@@ -77,6 +95,7 @@ fn check_two_pass(\n         a1: offset,\n         a2: vocab,\n         a3: 0,\n+        a4: keep,\n         ..Default::default()\n     };\n     let mut second = AsrOpArgs {\n@@ -86,6 +105,7 @@ fn check_two_pass(\n         a1: offset, // Must not be added again to candidate global IDs.\n         a2: vocab,\n         a3: 1,\n+        a4: keep,\n         ..Default::default()\n     };\n     unsafe {\n@@ -116,13 +136,14 @@ fn check_two_pass(\n         };\n         let packet = &stage1[row * CANDIDATES * 2..(row + 1) * CANDIDATES * 2];\n         for part in 0..PARTS {\n-            let expected = cpu_top64(\n+            let expected = cpu_topk(\n                 dense_candidates(part * width / PARTS, (part + 1) * width / PARTS),\n                 vocab,\n+                keep,\n             );\n             assert_packet(packet, CANDIDATES, part * K, &expected);\n         }\n-        let expected = cpu_top64(dense_candidates(0, width), vocab);\n+        let expected = cpu_topk(dense_candidates(0, width), vocab, keep);\n         let packet = &stage2[row * K * 2..(row + 1) * K * 2];\n         assert_packet(packet, K, 0, &expected);\n         result.push(\n@@ -134,6 +155,37 @@ fn check_two_pass(\n     Ok(result)\n }\n \n+#[test]\n+fn requested_topk_matches_cpu_with_fixed_packet_stride() -> Result<()> {\n+    if !has_cuda_gpu() {\n+        eprintln!(\"skipping top-k GPU test: no CUDA GPU\");\n+        return Ok(());\n+    }\n+    let ordinal = std::env::var(\"LUNATIC_CUDA_DEVICE\").ok().and_then(|s| s.parse().ok()).unwrap_or(0);\n+    let dev = Device::get(ordinal)?;\n+    let ctx = Context::primary(&dev)?;\n+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;\n+    let stream = Stream::new(&ctx, 0)?;\n+    for width in [129, 4097, 124032, 262144] {\n+        let mut input = random_logits(5 * width, 42);\n+        for i in 0..width {\n+            // Ties, signed zeros/subnormals, nonfinite values and padded IDs.\n+            input[width + i] = [0.0, -0.0, f32::from_bits(1), f32::from_bits(0x80000001),\n+                f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 7];\n+        }\n+        // Winners concentrated both in one partition and in one thread's registers.\n+        for i in 0..64.min(width / PARTS) { input[i] = 10000.0 + i as f32; }\n+        for i in (0..width / PARTS).step_by(256) { input[2 * width + i] = 10000.0 + i as f32; }\n+        input[3 * width..].fill(f32::NEG_INFINITY);\n+        input[3 * width] = 1.0;\n+        input[3 * width + 1] = 2.0; // Fewer than k valid values; final row has none.\n+        for keep in [0, 1, 2, 20, 40, 63, 64] {\n+            check_two_pass_k(&ctx, &kernels, &stream, &input, 5, width, 65, (65 + width - 19) as u32, keep)?;\n+        }\n+    }\n+    Ok(())\n+}\n+\n #[test]\n fn top64_export_is_embedded_for_every_target() -> Result<()> {\n     assert!(!cuda::CUBIN_TABLES.is_empty());\n",
+        "binary_sha256": "91aa26f83a3d68683665b1e7c98168d9602c75ef4a090a6f6390d9b124945148"
+      },
+      "runs": [
+        {
+          "metrics": {
+            "pp2048": 7408.68,
+            "plain": 236.87,
+            "df2": 382.93,
+            "plain_code_async": 236.38,
+            "df2_code_async": 447.42,
+            "plain_code_patch": 236.41,
+            "df2_code_patch": 242.44,
+            "plain_tool_json": 236.31,
+            "df2_tool_json": 382.78,
+            "sample_plain_code_async": 236.41,
+            "sample_df2_code_async": 349.59,
+            "sample_plain_code_patch": 236.21,
+            "sample_df2_code_patch": 258.55,
+            "sample_plain_tool_json": 236.42,
+            "sample_df2_tool_json": 290.78
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "baseline",
+          "repeat": 0,
+          "wall_s": 55.11896768119186,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {
+            "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K": "0"
+          },
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 36.62, 27.44 W, 210 MHz, 0 MiB, 0 %\n1, 46.81, 32.15 W, 210 MHz, 0 MiB, 0 %\n2, 47.22, 40.46 W, 210 MHz, 0 MiB, 0 %\n3, 52.06, 126.41 W, 1980 MHz, 0 MiB, 0 %\n4, 59.12, 109.81 W, 405 MHz, 0 MiB, 0 %\n5, 40.78, 23.18 W, 210 MHz, 0 MiB, 0 %\n6, 39.47, 26.43 W, 210 MHz, 0 MiB, 0 %\n"
+        },
+        {
+          "metrics": {
+            "pp2048": 7407.34,
+            "plain": 236.98,
+            "df2": 383.98,
+            "plain_code_async": 236.93,
+            "df2_code_async": 449.24,
+            "plain_code_patch": 236.86,
+            "df2_code_patch": 243.52,
+            "plain_tool_json": 236.65,
+            "df2_tool_json": 383.93,
+            "sample_plain_code_async": 236.67,
+            "sample_df2_code_async": 356.81,
+            "sample_plain_code_patch": 236.6,
+            "sample_df2_code_patch": 263.15,
+            "sample_plain_tool_json": 236.06,
+            "sample_df2_tool_json": 295.73
+          },
+          "tokens": {
+            "plain": [
+              512,
+              "252db7f770c458b9"
+            ],
+            "df2": [
+              512,
+              "23bdc3869177e43d"
+            ],
+            "plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "df2_code_async": [
+              512,
+              "7f35c5c2084a4571"
+            ],
+            "plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "df2_code_patch": [
+              512,
+              "c9563c3a9fda1819"
+            ],
+            "plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "df2_tool_json": [
+              512,
+              "f6521fbf997f57cc"
+            ],
+            "sample_plain_code_async": [
+              512,
+              "ef43f6f29fe72510"
+            ],
+            "sample_df2_code_async": [
+              512,
+              "ffd607fc012f947e"
+            ],
+            "sample_plain_code_patch": [
+              512,
+              "20e9a6663be6a854"
+            ],
+            "sample_df2_code_patch": [
+              512,
+              "b9130850e8d55fb5"
+            ],
+            "sample_plain_tool_json": [
+              512,
+              "cb52a1f69d88e62c"
+            ],
+            "sample_df2_tool_json": [
+              512,
+              "bfc9c189283ac526"
+            ]
+          },
+          "fixture_match": 24,
+          "tp": 2,
+          "candidate": "default",
+          "repeat": 0,
+          "wall_s": 54.58984748693183,
+          "command": [
+            "/home/eran/work/lunatic-local/target/release/perf_qwen4",
+            "--model",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "--tp",
+            "2",
+            "--devices",
+            "3,4",
+            "--ctx",
+            "8192",
+            "--chunk",
+            "2048",
+            "--pp",
+            "2048",
+            "--gen",
+            "512",
+            "--n-draft",
+            "2",
+            "--parity",
+            "--draft",
+            "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "--coding",
+            "--sampled"
+          ],
+          "env": {},
+          "returncode": 0,
+          "sampled_acceptance": {
+            "code_async": {
+              "accepted": 386,
+              "drafted": 876
+            },
+            "code_patch": {
+              "accepted": 341,
+              "drafted": 1192
+            },
+            "tool_json": {
+              "accepted": 359,
+              "drafted": 1064
+            }
+          },
+          "gpu_telemetry": "index, temperature.gpu, power.draw [W], clocks.current.sm [MHz], memory.used [MiB], utilization.gpu [%]\n0, 36.97, 27.93 W, 210 MHz, 0 MiB, 0 %\n1, 46.84, 32.22 W, 210 MHz, 0 MiB, 0 %\n2, 47.03, 40.39 W, 210 MHz, 0 MiB, 0 %\n3, 53.94, 128.75 W, 450 MHz, 0 MiB, 0 %\n4, 58.34, 100.71 W, 360 MHz, 0 MiB, 0 %\n5, 40.69, 23.31 W, 210 MHz, 0 MiB, 0 %\n6, 39.47, 26.40 W, 210 MHz, 0 MiB, 0 %\n"
+        }
+      ],
+      "summary": [
+        {
+          "tp": 2,
+          "candidate": "baseline",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_code_async": true,
+            "df2_code_async": true,
+            "plain_code_patch": true,
+            "df2_code_patch": true,
+            "plain_tool_json": true,
+            "df2_tool_json": true,
+            "sample_plain_code_async": true,
+            "sample_df2_code_async": true,
+            "sample_plain_code_patch": true,
+            "sample_df2_code_patch": true,
+            "sample_plain_tool_json": true,
+            "sample_df2_tool_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 382.93,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_code_async": {
+              "median": 447.42,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_code_patch": {
+              "median": 242.44,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "df2_tool_json": {
+              "median": 382.78,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain": {
+              "median": 236.87,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_code_async": {
+              "median": 236.38,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_code_patch": {
+              "median": 236.41,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "plain_tool_json": {
+              "median": 236.31,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "pp2048": {
+              "median": 7408.68,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_code_async": {
+              "median": 349.59,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_code_patch": {
+              "median": 258.55,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_df2_tool_json": {
+              "median": 290.78,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_code_async": {
+              "median": 236.41,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_code_patch": {
+              "median": 236.21,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            },
+            "sample_plain_tool_json": {
+              "median": 236.42,
+              "mad": 0.0,
+              "vs_baseline": 1.0
+            }
+          }
+        },
+        {
+          "tp": 2,
+          "candidate": "default",
+          "runs": 1,
+          "baseline_tokens_stable": true,
+          "same_tokens": true,
+          "same_tokens_by_workload": {
+            "plain": true,
+            "df2": true,
+            "plain_code_async": true,
+            "df2_code_async": true,
+            "plain_code_patch": true,
+            "df2_code_patch": true,
+            "plain_tool_json": true,
+            "df2_tool_json": true,
+            "sample_plain_code_async": true,
+            "sample_df2_code_async": true,
+            "sample_plain_code_patch": true,
+            "sample_df2_code_patch": true,
+            "sample_plain_tool_json": true,
+            "sample_df2_tool_json": true
+          },
+          "fixture_ok": true,
+          "metrics": {
+            "df2": {
+              "median": 383.98,
+              "mad": 0.0,
+              "vs_baseline": 1.0027420155119735
+            },
+            "df2_code_async": {
+              "median": 449.24,
+              "mad": 0.0,
+              "vs_baseline": 1.0040677663045907
+            },
+            "df2_code_patch": {
+              "median": 243.52,
+              "mad": 0.0,
+              "vs_baseline": 1.0044547104438213
+            },
+            "df2_tool_json": {
+              "median": 383.93,
+              "mad": 0.0,
+              "vs_baseline": 1.0030043366947072
+            },
+            "plain": {
+              "median": 236.98,
+              "mad": 0.0,
+              "vs_baseline": 1.0004643897496517
+            },
+            "plain_code_async": {
+              "median": 236.93,
+              "mad": 0.0,
+              "vs_baseline": 1.0023267619934004
+            },
+            "plain_code_patch": {
+              "median": 236.86,
+              "mad": 0.0,
+              "vs_baseline": 1.0019034727803393
+            },
+            "plain_tool_json": {
+              "median": 236.65,
+              "mad": 0.0,
+              "vs_baseline": 1.001438788032669
+            },
+            "pp2048": {
+              "median": 7407.34,
+              "mad": 0.0,
+              "vs_baseline": 0.9998191310732816
+            },
+            "sample_df2_code_async": {
+              "median": 356.81,
+              "mad": 0.0,
+              "vs_baseline": 1.0206527646671817
+            },
+            "sample_df2_code_patch": {
+              "median": 263.15,
+              "mad": 0.0,
+              "vs_baseline": 1.0177915296847804
+            },
+            "sample_df2_tool_json": {
+              "median": 295.73,
+              "mad": 0.0,
+              "vs_baseline": 1.0170231790356972
+            },
+            "sample_plain_code_async": {
+              "median": 236.67,
+              "mad": 0.0,
+              "vs_baseline": 1.0010997842730849
+            },
+            "sample_plain_code_patch": {
+              "median": 236.6,
+              "mad": 0.0,
+              "vs_baseline": 1.0016510731975783
+            },
+            "sample_plain_tool_json": {
+              "median": 236.06,
+              "mad": 0.0,
+              "vs_baseline": 0.9984772861856019
+            }
+          }
+        }
+      ],
+      "discarded_full_warmup_processes": 1
+    }
+  },
+  "http_metadata": {
+    "server_cmd": [
+      "/home/eran/work/lunatic-local/target/release/lunatic-local",
+      "serve",
+      "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "--draft",
+      "/home/eran/work/lunatic-local/models/Qwen4-35B-A3B-UD-IQ4_XS/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+      "--tp",
+      "2",
+      "--devices",
+      "3,4",
+      "--ctx",
+      "32768",
+      "--chunk",
+      "2048",
+      "--slots",
+      "1",
+      "--no-mmproj",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18389"
+    ],
+    "bench_cmd": [
+      "/usr/bin/python3",
+      "scripts/bench_agent_loop.py",
+      "--url",
+      "http://127.0.0.1:18389",
+      "--model",
+      "auto",
+      "--agents",
+      "1",
+      "--turns",
+      "3",
+      "--pattern",
+      "append_only",
+      "--base-tokens",
+      "8000",
+      "--turn-growth-tokens",
+      "1000",
+      "--no-cold-intruder",
+      "--max-tokens",
+      "512",
+      "--stagger-s",
+      "0",
+      "--tool-pause-s",
+      "0",
+      "--effort",
+      "none",
+      "--temperature",
+      "0.6",
+      "--top-p",
+      "0.95",
+      "--top-k",
+      "20",
+      "--seed",
+      "42",
+      "--timeout-s",
+      "300",
+      "--run-id",
+      "q4-3090-agentic-tp2"
+    ],
+    "warmup": {
+      "model": "default",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Implement a Python LRU cache with TTL, locking and thorough unit tests. Return code only."
+        }
+      ],
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "seed": 42,
+      "reasoning_effort": "none",
+      "max_tokens": 128
+    },
+    "binary_sha256": "e1cf44b6e22057ac685b7bf776e38e54fdc4e636e1dd7b3e3c546cd023efd93e",
+    "base_commit": "1b98eab5e407069a5acc2899aff33763b86754b4",
+    "order": [
+      "baseline",
+      "adaptive",
+      "adaptive",
+      "baseline"
+    ]
+  },
+  "http_runs": [
+    {
+      "label": "agent-loop",
+      "url": "http://127.0.0.1:18389",
+      "model": "Qwen4-35B-A3B",
+      "timestamp": "2027-01-01T23:53:50+0000",
+      "config": {
+        "agents": 1,
+        "turns": 3,
+        "pattern": "append_only",
+        "base_tokens": 8000,
+        "turn_growth_tokens": 1000,
+        "cold_intruder": false,
+        "cold_tokens": 28000,
+        "cold_on_turn": 2,
+        "cold_delay_s": null,
+        "max_tokens": 512,
+        "stagger_s": 0.0,
+        "tool_pause_s": 0.0,
+        "effort": "none",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 42,
+        "run_id": "q4-3090-agentic-tp2"
+      },
+      "models_endpoint": {
+        "object": "list",
+        "data": [
+          {
+            "id": "Qwen4-35B-A3B",
+            "object": "model",
+            "type": "model",
+            "display_name": "Qwen4-35B-A3B",
+            "created": 1798847621,
+            "created_at": "2027-01-01T23:53:41Z",
+            "owned_by": "lunatic-local",
+            "lifecycle": "active",
+            "deprecated_at": null,
+            "retires_at": null,
+            "line": null,
+            "context_length": 32768,
+            "context_window": 32768,
+            "max_model_len": 32768,
+            "max_input_tokens": 32768,
+            "max_completion_tokens": 32768,
+            "max_output_tokens": 32768,
+            "max_tokens": 32768,
+            "surfaces": [
+              "chat",
+              "decisions",
+              "systemone"
+            ],
+            "endpoints": [
+              "/v1/completions",
+              "/v1/chat/completions",
+              "/v1/responses",
+              "/v1/messages",
+              "/v1/messages/count_tokens",
+              "/v1/decisions",
+              "/v1/systemone"
+            ],
+            "vision": false,
+            "status": {
+              "value": "loaded",
+              "args": [
+                "--ctx-size",
+                "32768"
+              ]
+            },
+            "meta": {
+              "n_ctx": 32768,
+              "n_ctx_train": 1048576,
+              "n_slots": 1
+            },
+            "architecture": {
+              "modality": "text->text",
+              "input_modalities": [
+                "text"
+              ],
+              "output_modalities": [
+                "text",
+                "decisions"
+              ]
+            },
+            "top_provider": {
+              "context_length": 32768,
+              "max_completion_tokens": 32768,
+              "is_moderated": false
+            },
+            "supported_parameters": [
+              "temperature",
+              "top_p",
+              "top_k",
+              "min_p",
+              "seed",
+              "stop",
+              "max_tokens",
+              "max_completion_tokens",
+              "max_output_tokens",
+              "ignore_eos",
+              "prediction",
+              "presence_penalty",
+              "tools",
+              "tool_choice",
+              "reasoning",
+              "reasoning_effort",
+              "include_reasoning",
+              "thinking",
+              "enable_thinking",
+              "chat_template_kwargs"
+            ],
+            "capabilities": {
+              "chat": {
+                "supported": true
+              },
+              "decisions": {
+                "supported": true
+              },
+              "locate": {
+                "supported": false
+              },
+              "vision": {
+                "supported": false
+              },
+              "image_input": {
+                "supported": false
+              },
+              "pdf_input": {
+                "supported": false
+              },
+              "tool_calling": {
+                "supported": true
+              },
+              "predicted_outputs": {
+                "supported": true
+              },
+              "prefix_caching": {
+                "supported": true
+              },
+              "structured_outputs": {
+                "supported": false
+              },
+              "batch": {
+                "supported": false
+              },
+              "citations": {
+                "supported": false
+              },
+              "code_execution": {
+                "supported": false
+              },
+              "async_tools": {
+                "supported": false
+              },
+              "server_tools": {
+                "supported": false
+              },
+              "context_management": {
+                "supported": false
+              },
+              "thinking_switch": true,
+              "thinking_applicable": true,
+              "thinking": {
+                "supported": true,
+                "types": {
+                  "adaptive": {
+                    "supported": true
+                  },
+                  "enabled": {
+                    "supported": true
+                  },
+                  "disabled": {
+                    "supported": true
+                  },
+                  "between_tools": {
+                    "supported": true
+                  }
+                }
+              },
+              "effort": {
+                "supported": true,
+                "none": {
+                  "supported": true
+                },
+                "minimal": {
+                  "supported": false
+                },
+                "low": {
+                  "supported": true
+                },
+                "medium": {
+                  "supported": true
+                },
+                "high": {
+                  "supported": true
+                },
+                "xhigh": {
+                  "supported": true
+                },
+                "max": {
+                  "supported": true
+                },
+                "levels": [
+                  "none",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            }
+          }
+        ],
+        "first_id": "Qwen4-35B-A3B",
+        "last_id": "Qwen4-35B-A3B",
+        "has_more": false
+      },
+      "summary": {
+        "wall_s": 8.854,
+        "total_turns": 3,
+        "total_prompt_tokens": 35440,
+        "total_cached_tokens": 22442,
+        "overall_cache_hit_pct": 63.32,
+        "warm_turns": {
+          "count": 2,
+          "total_prompt_tokens": 25829,
+          "total_cached_tokens": 22442,
+          "cache_hit_pct": 86.89,
+          "min_ttft_s": 0.3322,
+          "median_ttft_s": 0.3376,
+          "p95_ttft_s": 0.3425,
+          "max_ttft_s": 0.343
+        },
+        "warm_turns_by_pattern": {
+          "append_only": {
+            "count": 2,
+            "total_prompt_tokens": 25829,
+            "total_cached_tokens": 22442,
+            "cache_hit_pct": 86.89,
+            "min_ttft_s": 0.3322,
+            "median_ttft_s": 0.3376,
+            "max_ttft_s": 0.343
+          }
+        },
+        "cold_intruder": null,
+        "decode_gaps_overall_ms": {
+          "count": 1533,
+          "p50_ms": 0.07,
+          "p95_ms": 12.75,
+          "max_ms": 25.79
+        },
+        "decode_gaps_during_cold_prefill_ms": {
+          "count": 0,
+          "p50_ms": null,
+          "p95_ms": null,
+          "max_ms": null
+        },
+        "per_stream_decode_tps": {
+          "by_agent_median": {
+            "agent-0-append": 233.06
+          },
+          "min": 208.01,
+          "median": 233.06,
+          "max": 262.12
+        },
+        "aggregate_output_tokens": 1536,
+        "aggregate_tps": 173.48,
+        "aggregate_active_decode_tps": 232.32,
+        "decode_union_s": 6.611
+      },
+      "turns": [
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 1,
+          "t_start": 0.0017,
+          "t_first": 1.5648,
+          "t_last": 3.9919,
+          "t_end": 4.0262,
+          "prompt_tokens": 9611,
+          "cached_tokens": 0,
+          "uncached_tokens": 9611,
+          "cache_hit_pct": 0.0,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 1.5631,
+          "decode_wall_s": 2.4614,
+          "decode_span_s": 2.4271,
+          "wall_s": 4.0245,
+          "gen_tps": 208.01,
+          "gen_tps_span": 210.54,
+          "prompt_tps": 6148.8,
+          "sse_events": 512,
+          "content_sha256": "19698ad7b4f1577d9a66cce7ee088dda2fd3cf43e4b649721677b595e5930640",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 2174,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.09,
+            "p95_ms": 12.71,
+            "max_ms": 12.88
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 2,
+          "t_start": 4.0274,
+          "t_first": 4.3596,
+          "t_last": 6.4782,
+          "t_end": 6.5564,
+          "prompt_tokens": 11809,
+          "cached_tokens": 10122,
+          "uncached_tokens": 1687,
+          "cache_hit_pct": 85.71,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3322,
+          "decode_wall_s": 2.1969,
+          "decode_span_s": 2.1186,
+          "wall_s": 2.5291,
+          "gen_tps": 233.06,
+          "gen_tps_span": 241.19,
+          "prompt_tps": 5077.9,
+          "sse_events": 512,
+          "content_sha256": "c49bc3b87ef5c059f5fce3385ac4ffae699d5bed5060a9de65776070070eeb66",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1997,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.07,
+            "p95_ms": 12.76,
+            "max_ms": 21.69
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 3,
+          "t_start": 6.5574,
+          "t_first": 6.9004,
+          "t_last": 8.8121,
+          "t_end": 8.8537,
+          "prompt_tokens": 14020,
+          "cached_tokens": 12320,
+          "uncached_tokens": 1700,
+          "cache_hit_pct": 87.87,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.343,
+          "decode_wall_s": 1.9533,
+          "decode_span_s": 1.9116,
+          "wall_s": 2.2963,
+          "gen_tps": 262.12,
+          "gen_tps_span": 267.31,
+          "prompt_tps": 4956.2,
+          "sse_events": 512,
+          "content_sha256": "e7a66f430b5a50b207e5e5d40fad1abd0e6028610ac4a6f6928d64ec588f4864",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1605,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.04,
+            "p95_ms": 12.8,
+            "max_ms": 25.79
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        }
+      ],
+      "errors": [],
+      "mode": "baseline",
+      "setting": "0"
+    },
+    {
+      "label": "agent-loop",
+      "url": "http://127.0.0.1:18389",
+      "model": "Qwen4-35B-A3B",
+      "timestamp": "2027-01-01T23:54:28+0000",
+      "config": {
+        "agents": 1,
+        "turns": 3,
+        "pattern": "append_only",
+        "base_tokens": 8000,
+        "turn_growth_tokens": 1000,
+        "cold_intruder": false,
+        "cold_tokens": 28000,
+        "cold_on_turn": 2,
+        "cold_delay_s": null,
+        "max_tokens": 512,
+        "stagger_s": 0.0,
+        "tool_pause_s": 0.0,
+        "effort": "none",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 42,
+        "run_id": "q4-3090-agentic-tp2"
+      },
+      "models_endpoint": {
+        "object": "list",
+        "data": [
+          {
+            "id": "Qwen4-35B-A3B",
+            "object": "model",
+            "type": "model",
+            "display_name": "Qwen4-35B-A3B",
+            "created": 1798847658,
+            "created_at": "2027-01-01T23:54:18Z",
+            "owned_by": "lunatic-local",
+            "lifecycle": "active",
+            "deprecated_at": null,
+            "retires_at": null,
+            "line": null,
+            "context_length": 32768,
+            "context_window": 32768,
+            "max_model_len": 32768,
+            "max_input_tokens": 32768,
+            "max_completion_tokens": 32768,
+            "max_output_tokens": 32768,
+            "max_tokens": 32768,
+            "surfaces": [
+              "chat",
+              "decisions",
+              "systemone"
+            ],
+            "endpoints": [
+              "/v1/completions",
+              "/v1/chat/completions",
+              "/v1/responses",
+              "/v1/messages",
+              "/v1/messages/count_tokens",
+              "/v1/decisions",
+              "/v1/systemone"
+            ],
+            "vision": false,
+            "status": {
+              "value": "loaded",
+              "args": [
+                "--ctx-size",
+                "32768"
+              ]
+            },
+            "meta": {
+              "n_ctx": 32768,
+              "n_ctx_train": 1048576,
+              "n_slots": 1
+            },
+            "architecture": {
+              "modality": "text->text",
+              "input_modalities": [
+                "text"
+              ],
+              "output_modalities": [
+                "text",
+                "decisions"
+              ]
+            },
+            "top_provider": {
+              "context_length": 32768,
+              "max_completion_tokens": 32768,
+              "is_moderated": false
+            },
+            "supported_parameters": [
+              "temperature",
+              "top_p",
+              "top_k",
+              "min_p",
+              "seed",
+              "stop",
+              "max_tokens",
+              "max_completion_tokens",
+              "max_output_tokens",
+              "ignore_eos",
+              "prediction",
+              "presence_penalty",
+              "tools",
+              "tool_choice",
+              "reasoning",
+              "reasoning_effort",
+              "include_reasoning",
+              "thinking",
+              "enable_thinking",
+              "chat_template_kwargs"
+            ],
+            "capabilities": {
+              "chat": {
+                "supported": true
+              },
+              "decisions": {
+                "supported": true
+              },
+              "locate": {
+                "supported": false
+              },
+              "vision": {
+                "supported": false
+              },
+              "image_input": {
+                "supported": false
+              },
+              "pdf_input": {
+                "supported": false
+              },
+              "tool_calling": {
+                "supported": true
+              },
+              "predicted_outputs": {
+                "supported": true
+              },
+              "prefix_caching": {
+                "supported": true
+              },
+              "structured_outputs": {
+                "supported": false
+              },
+              "batch": {
+                "supported": false
+              },
+              "citations": {
+                "supported": false
+              },
+              "code_execution": {
+                "supported": false
+              },
+              "async_tools": {
+                "supported": false
+              },
+              "server_tools": {
+                "supported": false
+              },
+              "context_management": {
+                "supported": false
+              },
+              "thinking_switch": true,
+              "thinking_applicable": true,
+              "thinking": {
+                "supported": true,
+                "types": {
+                  "adaptive": {
+                    "supported": true
+                  },
+                  "enabled": {
+                    "supported": true
+                  },
+                  "disabled": {
+                    "supported": true
+                  },
+                  "between_tools": {
+                    "supported": true
+                  }
+                }
+              },
+              "effort": {
+                "supported": true,
+                "none": {
+                  "supported": true
+                },
+                "minimal": {
+                  "supported": false
+                },
+                "low": {
+                  "supported": true
+                },
+                "medium": {
+                  "supported": true
+                },
+                "high": {
+                  "supported": true
+                },
+                "xhigh": {
+                  "supported": true
+                },
+                "max": {
+                  "supported": true
+                },
+                "levels": [
+                  "none",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            }
+          }
+        ],
+        "first_id": "Qwen4-35B-A3B",
+        "last_id": "Qwen4-35B-A3B",
+        "has_more": false
+      },
+      "summary": {
+        "wall_s": 8.768,
+        "total_turns": 3,
+        "total_prompt_tokens": 35440,
+        "total_cached_tokens": 22442,
+        "overall_cache_hit_pct": 63.32,
+        "warm_turns": {
+          "count": 2,
+          "total_prompt_tokens": 25829,
+          "total_cached_tokens": 22442,
+          "cache_hit_pct": 86.89,
+          "min_ttft_s": 0.3308,
+          "median_ttft_s": 0.344,
+          "p95_ttft_s": 0.3559,
+          "max_ttft_s": 0.3572
+        },
+        "warm_turns_by_pattern": {
+          "append_only": {
+            "count": 2,
+            "total_prompt_tokens": 25829,
+            "total_cached_tokens": 22442,
+            "cache_hit_pct": 86.89,
+            "min_ttft_s": 0.3308,
+            "median_ttft_s": 0.344,
+            "max_ttft_s": 0.3572
+          }
+        },
+        "cold_intruder": null,
+        "decode_gaps_overall_ms": {
+          "count": 1533,
+          "p50_ms": 0.07,
+          "p95_ms": 12.58,
+          "max_ms": 21.95
+        },
+        "decode_gaps_during_cold_prefill_ms": {
+          "count": 0,
+          "p50_ms": null,
+          "p95_ms": null,
+          "max_ms": null
+        },
+        "per_stream_decode_tps": {
+          "by_agent_median": {
+            "agent-0-append": 236.13
+          },
+          "min": 210.54,
+          "median": 236.13,
+          "max": 268.12
+        },
+        "aggregate_output_tokens": 1536,
+        "aggregate_tps": 175.18,
+        "aggregate_active_decode_tps": 235.95,
+        "decode_union_s": 6.51
+      },
+      "turns": [
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 1,
+          "t_start": 0.0015,
+          "t_first": 1.568,
+          "t_last": 3.9663,
+          "t_end": 3.9999,
+          "prompt_tokens": 9611,
+          "cached_tokens": 0,
+          "uncached_tokens": 9611,
+          "cache_hit_pct": 0.0,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 1.5666,
+          "decode_wall_s": 2.4318,
+          "decode_span_s": 2.3982,
+          "wall_s": 3.9984,
+          "gen_tps": 210.54,
+          "gen_tps_span": 213.07,
+          "prompt_tps": 6135.1,
+          "sse_events": 512,
+          "content_sha256": "19698ad7b4f1577d9a66cce7ee088dda2fd3cf43e4b649721677b595e5930640",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 2174,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.08,
+            "p95_ms": 12.56,
+            "max_ms": 12.74
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 2,
+          "t_start": 4.001,
+          "t_first": 4.3318,
+          "t_last": 6.4209,
+          "t_end": 6.5002,
+          "prompt_tokens": 11809,
+          "cached_tokens": 10122,
+          "uncached_tokens": 1687,
+          "cache_hit_pct": 85.71,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3308,
+          "decode_wall_s": 2.1683,
+          "decode_span_s": 2.0891,
+          "wall_s": 2.4991,
+          "gen_tps": 236.13,
+          "gen_tps_span": 244.61,
+          "prompt_tps": 5099.7,
+          "sse_events": 512,
+          "content_sha256": "c49bc3b87ef5c059f5fce3385ac4ffae699d5bed5060a9de65776070070eeb66",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1997,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.07,
+            "p95_ms": 12.58,
+            "max_ms": 21.3
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 3,
+          "t_start": 6.5012,
+          "t_first": 6.8584,
+          "t_last": 8.7329,
+          "t_end": 8.768,
+          "prompt_tokens": 14020,
+          "cached_tokens": 12320,
+          "uncached_tokens": 1700,
+          "cache_hit_pct": 87.87,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3572,
+          "decode_wall_s": 1.9096,
+          "decode_span_s": 1.8746,
+          "wall_s": 2.2668,
+          "gen_tps": 268.12,
+          "gen_tps_span": 272.59,
+          "prompt_tps": 4759.8,
+          "sse_events": 512,
+          "content_sha256": "e7a66f430b5a50b207e5e5d40fad1abd0e6028610ac4a6f6928d64ec588f4864",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1605,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.06,
+            "p95_ms": 12.62,
+            "max_ms": 21.95
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        }
+      ],
+      "errors": [],
+      "mode": "adaptive",
+      "setting": "1"
+    },
+    {
+      "label": "agent-loop",
+      "url": "http://127.0.0.1:18389",
+      "model": "Qwen4-35B-A3B",
+      "timestamp": "2027-01-01T23:55:05+0000",
+      "config": {
+        "agents": 1,
+        "turns": 3,
+        "pattern": "append_only",
+        "base_tokens": 8000,
+        "turn_growth_tokens": 1000,
+        "cold_intruder": false,
+        "cold_tokens": 28000,
+        "cold_on_turn": 2,
+        "cold_delay_s": null,
+        "max_tokens": 512,
+        "stagger_s": 0.0,
+        "tool_pause_s": 0.0,
+        "effort": "none",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 42,
+        "run_id": "q4-3090-agentic-tp2"
+      },
+      "models_endpoint": {
+        "object": "list",
+        "data": [
+          {
+            "id": "Qwen4-35B-A3B",
+            "object": "model",
+            "type": "model",
+            "display_name": "Qwen4-35B-A3B",
+            "created": 1798847696,
+            "created_at": "2027-01-01T23:54:56Z",
+            "owned_by": "lunatic-local",
+            "lifecycle": "active",
+            "deprecated_at": null,
+            "retires_at": null,
+            "line": null,
+            "context_length": 32768,
+            "context_window": 32768,
+            "max_model_len": 32768,
+            "max_input_tokens": 32768,
+            "max_completion_tokens": 32768,
+            "max_output_tokens": 32768,
+            "max_tokens": 32768,
+            "surfaces": [
+              "chat",
+              "decisions",
+              "systemone"
+            ],
+            "endpoints": [
+              "/v1/completions",
+              "/v1/chat/completions",
+              "/v1/responses",
+              "/v1/messages",
+              "/v1/messages/count_tokens",
+              "/v1/decisions",
+              "/v1/systemone"
+            ],
+            "vision": false,
+            "status": {
+              "value": "loaded",
+              "args": [
+                "--ctx-size",
+                "32768"
+              ]
+            },
+            "meta": {
+              "n_ctx": 32768,
+              "n_ctx_train": 1048576,
+              "n_slots": 1
+            },
+            "architecture": {
+              "modality": "text->text",
+              "input_modalities": [
+                "text"
+              ],
+              "output_modalities": [
+                "text",
+                "decisions"
+              ]
+            },
+            "top_provider": {
+              "context_length": 32768,
+              "max_completion_tokens": 32768,
+              "is_moderated": false
+            },
+            "supported_parameters": [
+              "temperature",
+              "top_p",
+              "top_k",
+              "min_p",
+              "seed",
+              "stop",
+              "max_tokens",
+              "max_completion_tokens",
+              "max_output_tokens",
+              "ignore_eos",
+              "prediction",
+              "presence_penalty",
+              "tools",
+              "tool_choice",
+              "reasoning",
+              "reasoning_effort",
+              "include_reasoning",
+              "thinking",
+              "enable_thinking",
+              "chat_template_kwargs"
+            ],
+            "capabilities": {
+              "chat": {
+                "supported": true
+              },
+              "decisions": {
+                "supported": true
+              },
+              "locate": {
+                "supported": false
+              },
+              "vision": {
+                "supported": false
+              },
+              "image_input": {
+                "supported": false
+              },
+              "pdf_input": {
+                "supported": false
+              },
+              "tool_calling": {
+                "supported": true
+              },
+              "predicted_outputs": {
+                "supported": true
+              },
+              "prefix_caching": {
+                "supported": true
+              },
+              "structured_outputs": {
+                "supported": false
+              },
+              "batch": {
+                "supported": false
+              },
+              "citations": {
+                "supported": false
+              },
+              "code_execution": {
+                "supported": false
+              },
+              "async_tools": {
+                "supported": false
+              },
+              "server_tools": {
+                "supported": false
+              },
+              "context_management": {
+                "supported": false
+              },
+              "thinking_switch": true,
+              "thinking_applicable": true,
+              "thinking": {
+                "supported": true,
+                "types": {
+                  "adaptive": {
+                    "supported": true
+                  },
+                  "enabled": {
+                    "supported": true
+                  },
+                  "disabled": {
+                    "supported": true
+                  },
+                  "between_tools": {
+                    "supported": true
+                  }
+                }
+              },
+              "effort": {
+                "supported": true,
+                "none": {
+                  "supported": true
+                },
+                "minimal": {
+                  "supported": false
+                },
+                "low": {
+                  "supported": true
+                },
+                "medium": {
+                  "supported": true
+                },
+                "high": {
+                  "supported": true
+                },
+                "xhigh": {
+                  "supported": true
+                },
+                "max": {
+                  "supported": true
+                },
+                "levels": [
+                  "none",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            }
+          }
+        ],
+        "first_id": "Qwen4-35B-A3B",
+        "last_id": "Qwen4-35B-A3B",
+        "has_more": false
+      },
+      "summary": {
+        "wall_s": 8.726,
+        "total_turns": 3,
+        "total_prompt_tokens": 35440,
+        "total_cached_tokens": 22442,
+        "overall_cache_hit_pct": 63.32,
+        "warm_turns": {
+          "count": 2,
+          "total_prompt_tokens": 25829,
+          "total_cached_tokens": 22442,
+          "cache_hit_pct": 86.89,
+          "min_ttft_s": 0.3299,
+          "median_ttft_s": 0.3314,
+          "p95_ttft_s": 0.3327,
+          "max_ttft_s": 0.3328
+        },
+        "warm_turns_by_pattern": {
+          "append_only": {
+            "count": 2,
+            "total_prompt_tokens": 25829,
+            "total_cached_tokens": 22442,
+            "cache_hit_pct": 86.89,
+            "min_ttft_s": 0.3299,
+            "median_ttft_s": 0.3314,
+            "max_ttft_s": 0.3328
+          }
+        },
+        "cold_intruder": null,
+        "decode_gaps_overall_ms": {
+          "count": 1533,
+          "p50_ms": 0.07,
+          "p95_ms": 12.56,
+          "max_ms": 22.82
+        },
+        "decode_gaps_during_cold_prefill_ms": {
+          "count": 0,
+          "p50_ms": null,
+          "p95_ms": null,
+          "max_ms": null
+        },
+        "per_stream_decode_tps": {
+          "by_agent_median": {
+            "agent-0-append": 236.45
+          },
+          "min": 211.2,
+          "median": 236.45,
+          "max": 268.63
+        },
+        "aggregate_output_tokens": 1536,
+        "aggregate_tps": 176.03,
+        "aggregate_active_decode_tps": 236.47,
+        "decode_union_s": 6.496
+      },
+      "turns": [
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 1,
+          "t_start": 0.0014,
+          "t_first": 1.5651,
+          "t_last": 3.9555,
+          "t_end": 3.9894,
+          "prompt_tokens": 9611,
+          "cached_tokens": 0,
+          "uncached_tokens": 9611,
+          "cache_hit_pct": 0.0,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 1.5637,
+          "decode_wall_s": 2.4243,
+          "decode_span_s": 2.3903,
+          "wall_s": 3.9879,
+          "gen_tps": 211.2,
+          "gen_tps_span": 213.78,
+          "prompt_tps": 6146.3,
+          "sse_events": 512,
+          "content_sha256": "19698ad7b4f1577d9a66cce7ee088dda2fd3cf43e4b649721677b595e5930640",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 2174,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.09,
+            "p95_ms": 12.5,
+            "max_ms": 12.67
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 2,
+          "t_start": 3.9905,
+          "t_first": 4.3204,
+          "t_last": 6.4073,
+          "t_end": 6.4857,
+          "prompt_tokens": 11809,
+          "cached_tokens": 10122,
+          "uncached_tokens": 1687,
+          "cache_hit_pct": 85.71,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3299,
+          "decode_wall_s": 2.1653,
+          "decode_span_s": 2.0869,
+          "wall_s": 2.4952,
+          "gen_tps": 236.45,
+          "gen_tps_span": 244.86,
+          "prompt_tps": 5113.7,
+          "sse_events": 512,
+          "content_sha256": "c49bc3b87ef5c059f5fce3385ac4ffae699d5bed5060a9de65776070070eeb66",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1997,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.06,
+            "p95_ms": 12.58,
+            "max_ms": 21.26
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 3,
+          "t_start": 6.4866,
+          "t_first": 6.8194,
+          "t_last": 8.6922,
+          "t_end": 8.7254,
+          "prompt_tokens": 14020,
+          "cached_tokens": 12320,
+          "uncached_tokens": 1700,
+          "cache_hit_pct": 87.87,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3328,
+          "decode_wall_s": 1.906,
+          "decode_span_s": 1.8728,
+          "wall_s": 2.2388,
+          "gen_tps": 268.63,
+          "gen_tps_span": 272.86,
+          "prompt_tps": 5108.4,
+          "sse_events": 512,
+          "content_sha256": "e7a66f430b5a50b207e5e5d40fad1abd0e6028610ac4a6f6928d64ec588f4864",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1605,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.06,
+            "p95_ms": 12.59,
+            "max_ms": 22.82
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        }
+      ],
+      "errors": [],
+      "mode": "adaptive",
+      "setting": "1"
+    },
+    {
+      "label": "agent-loop",
+      "url": "http://127.0.0.1:18389",
+      "model": "Qwen4-35B-A3B",
+      "timestamp": "2027-01-01T23:55:43+0000",
+      "config": {
+        "agents": 1,
+        "turns": 3,
+        "pattern": "append_only",
+        "base_tokens": 8000,
+        "turn_growth_tokens": 1000,
+        "cold_intruder": false,
+        "cold_tokens": 28000,
+        "cold_on_turn": 2,
+        "cold_delay_s": null,
+        "max_tokens": 512,
+        "stagger_s": 0.0,
+        "tool_pause_s": 0.0,
+        "effort": "none",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 42,
+        "run_id": "q4-3090-agentic-tp2"
+      },
+      "models_endpoint": {
+        "object": "list",
+        "data": [
+          {
+            "id": "Qwen4-35B-A3B",
+            "object": "model",
+            "type": "model",
+            "display_name": "Qwen4-35B-A3B",
+            "created": 1798847733,
+            "created_at": "2027-01-01T23:55:33Z",
+            "owned_by": "lunatic-local",
+            "lifecycle": "active",
+            "deprecated_at": null,
+            "retires_at": null,
+            "line": null,
+            "context_length": 32768,
+            "context_window": 32768,
+            "max_model_len": 32768,
+            "max_input_tokens": 32768,
+            "max_completion_tokens": 32768,
+            "max_output_tokens": 32768,
+            "max_tokens": 32768,
+            "surfaces": [
+              "chat",
+              "decisions",
+              "systemone"
+            ],
+            "endpoints": [
+              "/v1/completions",
+              "/v1/chat/completions",
+              "/v1/responses",
+              "/v1/messages",
+              "/v1/messages/count_tokens",
+              "/v1/decisions",
+              "/v1/systemone"
+            ],
+            "vision": false,
+            "status": {
+              "value": "loaded",
+              "args": [
+                "--ctx-size",
+                "32768"
+              ]
+            },
+            "meta": {
+              "n_ctx": 32768,
+              "n_ctx_train": 1048576,
+              "n_slots": 1
+            },
+            "architecture": {
+              "modality": "text->text",
+              "input_modalities": [
+                "text"
+              ],
+              "output_modalities": [
+                "text",
+                "decisions"
+              ]
+            },
+            "top_provider": {
+              "context_length": 32768,
+              "max_completion_tokens": 32768,
+              "is_moderated": false
+            },
+            "supported_parameters": [
+              "temperature",
+              "top_p",
+              "top_k",
+              "min_p",
+              "seed",
+              "stop",
+              "max_tokens",
+              "max_completion_tokens",
+              "max_output_tokens",
+              "ignore_eos",
+              "prediction",
+              "presence_penalty",
+              "tools",
+              "tool_choice",
+              "reasoning",
+              "reasoning_effort",
+              "include_reasoning",
+              "thinking",
+              "enable_thinking",
+              "chat_template_kwargs"
+            ],
+            "capabilities": {
+              "chat": {
+                "supported": true
+              },
+              "decisions": {
+                "supported": true
+              },
+              "locate": {
+                "supported": false
+              },
+              "vision": {
+                "supported": false
+              },
+              "image_input": {
+                "supported": false
+              },
+              "pdf_input": {
+                "supported": false
+              },
+              "tool_calling": {
+                "supported": true
+              },
+              "predicted_outputs": {
+                "supported": true
+              },
+              "prefix_caching": {
+                "supported": true
+              },
+              "structured_outputs": {
+                "supported": false
+              },
+              "batch": {
+                "supported": false
+              },
+              "citations": {
+                "supported": false
+              },
+              "code_execution": {
+                "supported": false
+              },
+              "async_tools": {
+                "supported": false
+              },
+              "server_tools": {
+                "supported": false
+              },
+              "context_management": {
+                "supported": false
+              },
+              "thinking_switch": true,
+              "thinking_applicable": true,
+              "thinking": {
+                "supported": true,
+                "types": {
+                  "adaptive": {
+                    "supported": true
+                  },
+                  "enabled": {
+                    "supported": true
+                  },
+                  "disabled": {
+                    "supported": true
+                  },
+                  "between_tools": {
+                    "supported": true
+                  }
+                }
+              },
+              "effort": {
+                "supported": true,
+                "none": {
+                  "supported": true
+                },
+                "minimal": {
+                  "supported": false
+                },
+                "low": {
+                  "supported": true
+                },
+                "medium": {
+                  "supported": true
+                },
+                "high": {
+                  "supported": true
+                },
+                "xhigh": {
+                  "supported": true
+                },
+                "max": {
+                  "supported": true
+                },
+                "levels": [
+                  "none",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            }
+          }
+        ],
+        "first_id": "Qwen4-35B-A3B",
+        "last_id": "Qwen4-35B-A3B",
+        "has_more": false
+      },
+      "summary": {
+        "wall_s": 8.833,
+        "total_turns": 3,
+        "total_prompt_tokens": 35440,
+        "total_cached_tokens": 22442,
+        "overall_cache_hit_pct": 63.32,
+        "warm_turns": {
+          "count": 2,
+          "total_prompt_tokens": 25829,
+          "total_cached_tokens": 22442,
+          "cache_hit_pct": 86.89,
+          "min_ttft_s": 0.3314,
+          "median_ttft_s": 0.3329,
+          "p95_ttft_s": 0.3342,
+          "max_ttft_s": 0.3344
+        },
+        "warm_turns_by_pattern": {
+          "append_only": {
+            "count": 2,
+            "total_prompt_tokens": 25829,
+            "total_cached_tokens": 22442,
+            "cache_hit_pct": 86.89,
+            "min_ttft_s": 0.3314,
+            "median_ttft_s": 0.3329,
+            "max_ttft_s": 0.3344
+          }
+        },
+        "cold_intruder": null,
+        "decode_gaps_overall_ms": {
+          "count": 1533,
+          "p50_ms": 0.07,
+          "p95_ms": 12.74,
+          "max_ms": 23.01
+        },
+        "decode_gaps_during_cold_prefill_ms": {
+          "count": 0,
+          "p50_ms": null,
+          "p95_ms": null,
+          "max_ms": null
+        },
+        "per_stream_decode_tps": {
+          "by_agent_median": {
+            "agent-0-append": 232.71
+          },
+          "min": 207.82,
+          "median": 232.71,
+          "max": 264.42
+        },
+        "aggregate_output_tokens": 1536,
+        "aggregate_tps": 173.89,
+        "aggregate_active_decode_tps": 232.72,
+        "decode_union_s": 6.6
+      },
+      "turns": [
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 1,
+          "t_start": 0.0011,
+          "t_first": 1.565,
+          "t_last": 3.9944,
+          "t_end": 4.0287,
+          "prompt_tokens": 9611,
+          "cached_tokens": 0,
+          "uncached_tokens": 9611,
+          "cache_hit_pct": 0.0,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 1.5639,
+          "decode_wall_s": 2.4637,
+          "decode_span_s": 2.4294,
+          "wall_s": 4.0276,
+          "gen_tps": 207.82,
+          "gen_tps_span": 210.34,
+          "prompt_tps": 6145.6,
+          "sse_events": 512,
+          "content_sha256": "19698ad7b4f1577d9a66cce7ee088dda2fd3cf43e4b649721677b595e5930640",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 2174,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.18,
+            "p95_ms": 12.71,
+            "max_ms": 13.05
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 2,
+          "t_start": 4.0298,
+          "t_first": 4.3613,
+          "t_last": 6.4822,
+          "t_end": 6.5615,
+          "prompt_tokens": 11809,
+          "cached_tokens": 10122,
+          "uncached_tokens": 1687,
+          "cache_hit_pct": 85.71,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3314,
+          "decode_wall_s": 2.2002,
+          "decode_span_s": 2.1209,
+          "wall_s": 2.5316,
+          "gen_tps": 232.71,
+          "gen_tps_span": 240.93,
+          "prompt_tps": 5090.0,
+          "sse_events": 512,
+          "content_sha256": "c49bc3b87ef5c059f5fce3385ac4ffae699d5bed5060a9de65776070070eeb66",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1997,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.07,
+            "p95_ms": 12.76,
+            "max_ms": 22.52
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        },
+        {
+          "agent_id": "agent-0-append",
+          "pattern": "append_only",
+          "turn": 3,
+          "t_start": 6.5625,
+          "t_first": 6.8968,
+          "t_last": 8.7996,
+          "t_end": 8.8331,
+          "prompt_tokens": 14020,
+          "cached_tokens": 12320,
+          "uncached_tokens": 1700,
+          "cache_hit_pct": 87.87,
+          "output_tokens": 512,
+          "reasoning_tokens": 0,
+          "finish_reason": "length",
+          "ttft_s": 0.3344,
+          "decode_wall_s": 1.9363,
+          "decode_span_s": 1.9028,
+          "wall_s": 2.2707,
+          "gen_tps": 264.42,
+          "gen_tps_span": 268.56,
+          "prompt_tps": 5084.5,
+          "sse_events": 512,
+          "content_sha256": "e7a66f430b5a50b207e5e5d40fad1abd0e6028610ac4a6f6928d64ec588f4864",
+          "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "content_chars": 1605,
+          "reasoning_chars": 0,
+          "inter_token_gaps_ms": {
+            "count": 511,
+            "p50_ms": 0.06,
+            "p95_ms": 12.79,
+            "max_ms": 23.01
+          },
+          "overlap_cold_prefill_gaps_ms": {
+            "count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "max_ms": null
+          }
+        }
+      ],
+      "errors": [],
+      "mode": "baseline",
+      "setting": "0"
+    }
+  ],
+  "http_summary": {
+    "baseline_wall_s": 8.843499999999999,
+    "adaptive_wall_s": 8.747,
+    "throughput_gain_pct": 1.1032353949925522,
+    "wall_reduction_pct": 1.0911969242946684,
+    "turns": [
+      {
+        "turn": 1,
+        "baseline_tps": 207.915,
+        "adaptive_tps": 210.87,
+        "gain_pct": 1.421253877786599
+      },
+      {
+        "turn": 2,
+        "baseline_tps": 232.885,
+        "adaptive_tps": 236.29,
+        "gain_pct": 1.4620950254417453
+      },
+      {
+        "turn": 3,
+        "baseline_tps": 263.27,
+        "adaptive_tps": 268.375,
+        "gain_pct": 1.939073954495396
+      }
+    ]
+  },
+  "profile_note": "Instrumented whole-process kernel measurements, not standalone decode speed claims; both profiles use gen128 and the same model/shape.",
+  "profile_m8_topk": {
+    "baseline": [
+      {
+        "grid_x": 1,
+        "rows": 8,
+        "launches": 264,
+        "mean_us": 59.876015151515155
+      },
+      {
+        "grid_x": 64,
+        "rows": 8,
+        "launches": 264,
+        "mean_us": 190.5258409090909
+      }
+    ],
+    "adaptive": [
+      {
+        "grid_x": 1,
+        "rows": 8,
+        "launches": 264,
+        "mean_us": 24.096424242424245
+      },
+      {
+        "grid_x": 64,
+        "rows": 8,
+        "launches": 264,
+        "mean_us": 68.18125
+      }
+    ]
+  },
+  "validation": {
+    "gpu_tests": "13 passed; TP2/TP4 requests k=0,1,20,40,64,100; primitive k=0,1,2,20,40,63,64",
+    "ptxas": {
+      "sm_86": {
+        "registers": 58,
+        "stack_bytes": 0,
+        "spill_bytes": 0
+      },
+      "sm_121a": {
+        "registers": 62,
+        "stack_bytes": 0,
+        "spill_bytes": 0
+      }
+    }
+  }
+}

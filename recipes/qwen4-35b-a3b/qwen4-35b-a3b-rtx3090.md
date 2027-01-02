@@ -189,3 +189,9 @@ completions and **11–12% faster decode** across cached 9.6K–14K-token agent 
 Enabled by default for the GGUF engine on Ampere/Ada; set
 `LUNATIC_Q4_TP_SAMPLE_TOP64=0` for the former full-logits transfer path. TP=4 has
 synthetic parity coverage; TP=1, greedy/MTP, and HF defaults are unchanged.
+
+The [requested-k refinement](qwen4-35b-a3b-rtx3090-adaptive-topk.md) adds another
+**1.5–1.6%** on the same sampled coding workloads and **1.1%** end-to-end on the
+cached agent loop, with identical outputs/cache counts. It selects only the host
+sampler's effective k (20 in these runs), instead of always selecting 64.
+`LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K=0` restores fixed-64 selection.

@@ -13,6 +13,10 @@ type Candidate = (f32, u32);
 
 // Numeric equality includes +/-0; retain the selected input's original bits.
 fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Candidate> {
+    cpu_topk(input, vocab, 0)
+}
+
+fn cpu_topk(input: impl IntoIterator<Item = Candidate>, vocab: u32, keep: u32) -> Vec<Candidate> {
     let mut candidates: Vec<_> = input
         .into_iter()
         .filter(|&(v, id)| v.is_finite() && id < vocab)
@@ -20,7 +24,7 @@ fn cpu_top64(input: impl IntoIterator<Item = Candidate>, vocab: u32) -> Vec<Cand
     candidates.sort_unstable_by(|&(a, ai), &(b, bi)| {
         b.partial_cmp(&a).unwrap().then_with(|| ai.cmp(&bi))
     });
-    candidates.truncate(K);
+    candidates.truncate(if keep == 0 { K } else { keep as usize });
     candidates.resize(K, (f32::NEG_INFINITY, u32::MAX));
     candidates
 }
@@ -59,6 +63,20 @@ fn check_two_pass(
     offset: u32,
     vocab: u32,
 ) -> Result<Vec<Vec<Candidate>>> {
+    check_two_pass_k(ctx, kernels, stream, input, rows, width, offset, vocab, 0)
+}
+
+fn check_two_pass_k(
+    ctx: &Context,
+    kernels: &Kernels,
+    stream: &Stream,
+    input: &[f32],
+    rows: usize,
+    width: usize,
+    offset: u32,
+    vocab: u32,
+    keep: u32,
+) -> Result<Vec<Vec<Candidate>>> {
     assert_eq!(input.len(), rows * width);
     assert!(width <= 262144);
     let dense = DeviceBuffer::alloc(ctx, (input.len() * 4).max(4))?;
@@ -77,6 +95,7 @@ fn check_two_pass(
         a1: offset,
         a2: vocab,
         a3: 0,
+        a4: keep,
         ..Default::default()
     };
     let mut second = AsrOpArgs {
@@ -86,6 +105,7 @@ fn check_two_pass(
         a1: offset, // Must not be added again to candidate global IDs.
         a2: vocab,
         a3: 1,
+        a4: keep,
         ..Default::default()
     };
     unsafe {
@@ -116,13 +136,14 @@ fn check_two_pass(
         };
         let packet = &stage1[row * CANDIDATES * 2..(row + 1) * CANDIDATES * 2];
         for part in 0..PARTS {
-            let expected = cpu_top64(
+            let expected = cpu_topk(
                 dense_candidates(part * width / PARTS, (part + 1) * width / PARTS),
                 vocab,
+                keep,
             );
             assert_packet(packet, CANDIDATES, part * K, &expected);
         }
-        let expected = cpu_top64(dense_candidates(0, width), vocab);
+        let expected = cpu_topk(dense_candidates(0, width), vocab, keep);
         let packet = &stage2[row * K * 2..(row + 1) * K * 2];
         assert_packet(packet, K, 0, &expected);
         result.push(
@@ -132,6 +153,37 @@ fn check_two_pass(
         );
     }
     Ok(result)
+}
+
+#[test]
+fn requested_topk_matches_cpu_with_fixed_packet_stride() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping top-k GPU test: no CUDA GPU");
+        return Ok(());
+    }
+    let ordinal = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let dev = Device::get(ordinal)?;
+    let ctx = Context::primary(&dev)?;
+    let kernels = Kernels::load_auto(&ctx, dev.sm()?)?;
+    let stream = Stream::new(&ctx, 0)?;
+    for width in [129, 4097, 124032, 262144] {
+        let mut input = random_logits(5 * width, 42);
+        for i in 0..width {
+            // Ties, signed zeros/subnormals, nonfinite values and padded IDs.
+            input[width + i] = [0.0, -0.0, f32::from_bits(1), f32::from_bits(0x80000001),
+                f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 7];
+        }
+        // Winners concentrated both in one partition and in one thread's registers.
+        for i in 0..64.min(width / PARTS) { input[i] = 10000.0 + i as f32; }
+        for i in (0..width / PARTS).step_by(256) { input[2 * width + i] = 10000.0 + i as f32; }
+        input[3 * width..].fill(f32::NEG_INFINITY);
+        input[3 * width] = 1.0;
+        input[3 * width + 1] = 2.0; // Fewer than k valid values; final row has none.
+        for keep in [0, 1, 2, 20, 40, 63, 64] {
+            check_two_pass_k(&ctx, &kernels, &stream, &input, 5, width, 65, (65 + width - 19) as u32, keep)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
