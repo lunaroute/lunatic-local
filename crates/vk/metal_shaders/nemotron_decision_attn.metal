@@ -1,4 +1,4 @@
-// LMTL_SLOTS: 0, 1, 2, 3, 4
+// LMTL_SLOTS: 0, 1, 2, 3, 4, 5, 6
 // LMTL_PUSH: 30
 // Native Apple Silicon Metal Bidirectional Segment FlashAttention-2
 // for Nemotron 3.5 Decision 8B (`HD=128, BR=32`) and Perplexity `pplx-decider-v4` (`HD=256, BR=16`).
@@ -9,6 +9,8 @@
 // SPEC_0 (id=0): HD (multiple of 16, default 128).
 // SPEC_1 (id=1): BR, query rows of one head a threadgroup covers (32 for HD<=128, 16 for HD==256;
 //                keeps threadgroup memory < 32 KiB).
+// SPEC_3 (id=3): split K/V source (0: single b1/b2; 1: span 0 reads b1/b2, span 1 reads
+//                b5/b6 with span-local segment indices). Preserves key tile order and reduction.
 // SPEC_4 (id=4): HEAD_GROUP, heads a threadgroup covers (default 1). 2 pairs two heads that share a
 //                key-value head: the keys and values are staged once for both, and with BR=24 and
 //                384 threads the threadgroup memory is 31,680 bytes (the stock 32-row tile with two
@@ -34,6 +36,9 @@ using namespace metal;
 #endif
 #ifndef SPEC_1
 #define SPEC_1 32u
+#endif
+#ifndef SPEC_3
+#define SPEC_3 0u
 #endif
 #ifndef SPEC_4
 #define SPEC_4 1u
@@ -73,6 +78,8 @@ kernel void main0(
     device const uint* b2u [[buffer(2)]],
     device uint*       b3u [[buffer(3)]],
     device const uint* b4u [[buffer(4)]],
+    device const uint* b5u [[buffer(5)]],
+    device const uint* b6u [[buffer(6)]],
     constant Pc& pc [[buffer(30)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -147,8 +154,10 @@ kernel void main0(
         device const half* k_rows = reinterpret_cast<device const half*>(b1u);
         device const half* v_rows = reinterpret_cast<device const half*>(b2u);
         device half* out = reinterpret_cast<device half*>(b3u);
+#if !SPEC_3
         device half* k_m = const_cast<device half*>(k_rows);
         device half* v_m = const_cast<device half*>(v_rows);
+#endif
 
         // The scaled queries, as 16-bit, in threadgroup memory: [32][HD], rows past the segment's
         // end zero. The segment geometry and the output buffer are untouched here, so a short
@@ -189,7 +198,17 @@ kernel void main0(
         auto tP0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
             prob, dextents<int32_t, 2>(int(KT), 32), array<int32_t, 2>{1, int(KT)});
 
+        #pragma unroll
         for (uint span = 0u; span < 2u; ++span) {
+#if SPEC_3
+            device const half* kspan = (span == 0u) ? k_rows : reinterpret_cast<device const half*>(b5u);
+            device const half* vspan = (span == 0u) ? v_rows : reinterpret_cast<device const half*>(b6u);
+            device half* kspan_m = const_cast<device half*>(kspan);
+            device half* vspan_m = const_cast<device half*>(vspan);
+#else
+            device half* kspan_m = k_m;
+            device half* vspan_m = v_m;
+#endif
             uint ks_beg = b4u[seg_off + 2u + span * 2u];
             uint ks_end = b4u[seg_off + 3u + span * 2u];
             for (uint k0 = ks_beg; k0 < ks_end; k0 += KT) {
@@ -198,7 +217,7 @@ kernel void main0(
                     auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
                         q_s, dextents<int32_t, 2>(int(HD), 32), array<int32_t, 2>{1, int(HD)});
                     auto tK = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                        k_m + ulong(k0) * kvw + kvh * HD, dextents<int32_t, 2>(int(HD), int(valid)), array<int32_t, 2>{1, int(kvw)});
+                        kspan_m + ulong(k0) * kvw + kvh * HD, dextents<int32_t, 2>(int(HD), int(valid)), array<int32_t, 2>{1, int(kvw)});
                     auto S = opS.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
                     opS.run(tQ, tK, S);
                     for (uint16_t i = 0; i < S.get_capacity(); ++i) {
@@ -258,7 +277,7 @@ kernel void main0(
                         }
                     }
                     auto tV = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                        v_m + ulong(k0) * kvw + kvh * HD + sg * 32u, dextents<int32_t, 2>(32, int(valid)), array<int32_t, 2>{1, int(kvw)});
+                        vspan_m + ulong(k0) * kvw + kvh * HD + sg * 32u, dextents<int32_t, 2>(32, int(valid)), array<int32_t, 2>{1, int(kvw)});
                     opP.run(tP0, tV, O);
                     for (uint16_t i = 0; i < O.get_capacity(); ++i) {
                         if (O.is_valid_element(i)) acc[i] = O[i];
@@ -316,6 +335,7 @@ kernel void main0(
         if (o_acc.is_valid_element(i)) { o_acc[i] = 0.0f; }
     }
 
+    #pragma unroll
     for (uint span = 0u; span < 2u; ++span) {
         uint ks_beg = b4u[seg_off + 2u + span * 2u];
         uint ks_end = b4u[seg_off + 3u + span * 2u];
@@ -327,7 +347,12 @@ kernel void main0(
                 if (c < k_len) {
                     uint k_base = ((k_start + c) * pc.n_kv + kvh) * HD2;
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
-                        sh_kv[dst + col2] = as_type<half2>(b1u[k_base + col2]);
+#if SPEC_3
+                        half2 kv = as_type<half2>((span == 0u ? b1u[k_base + col2] : b5u[k_base + col2]));
+#else
+                        half2 kv = as_type<half2>(b1u[k_base + col2]);
+#endif
+                        sh_kv[dst + col2] = kv;
                     }
                 } else {
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
@@ -383,7 +408,12 @@ kernel void main0(
                 if (c < k_len) {
                     uint v_base = ((k_start + c) * pc.n_kv + kvh) * HD2;
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
-                        sh_kv[dst + col2] = as_type<half2>(b2u[v_base + col2]);
+#if SPEC_3
+                        half2 vv = as_type<half2>((span == 0u ? b2u[v_base + col2] : b6u[v_base + col2]));
+#else
+                        half2 vv = as_type<half2>(b2u[v_base + col2]);
+#endif
+                        sh_kv[dst + col2] = vv;
                     }
                 } else {
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
@@ -441,6 +471,7 @@ kernel void main0(
         o_reg[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
+    #pragma unroll
     for (uint span = 0u; span < 2u; ++span) {
         uint ks_beg = b4u[seg_off + 2u + span * 2u];
         uint ks_end = b4u[seg_off + 3u + span * 2u];
@@ -452,7 +483,12 @@ kernel void main0(
                 if (c < k_len) {
                     uint k_base = ((k_start + c) * pc.n_kv + kvh) * HD2;
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
-                        sh_kv[dst + col2] = as_type<half2>(b1u[k_base + col2]);
+#if SPEC_3
+                        half2 kv = as_type<half2>((span == 0u ? b1u[k_base + col2] : b5u[k_base + col2]));
+#else
+                        half2 kv = as_type<half2>(b1u[k_base + col2]);
+#endif
+                        sh_kv[dst + col2] = kv;
                     }
                 } else {
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
@@ -518,7 +554,12 @@ kernel void main0(
                 if (c < k_len) {
                     uint v_base = ((k_start + c) * pc.n_kv + kvh) * HD2;
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {
-                        sh_kv[dst + col2] = as_type<half2>(b2u[v_base + col2]);
+#if SPEC_3
+                        half2 vv = as_type<half2>((span == 0u ? b2u[v_base + col2] : b6u[v_base + col2]));
+#else
+                        half2 vv = as_type<half2>(b2u[v_base + col2]);
+#endif
+                        sh_kv[dst + col2] = vv;
                     }
                 } else {
                     for (uint col2 = lane; col2 < HD2; col2 += 32u) {

@@ -108,3 +108,109 @@ fn decision_paired_head_tile_matches_the_stock_tile() -> Result<()> {
     }
     Ok(())
 }
+
+/// Split-source attention (state K/V in cache buffers + suffix-local K/V) with the paired tile
+/// must match the combined-buffer stock tile word for word, both paired and unpaired inputs.
+#[test]
+fn decision_paired_split_source_matches_combined_tile() -> Result<()> {
+    let g = match Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skipped: no Metal device ({e})");
+            return Ok(());
+        }
+    };
+    if g.has_nax() {
+        return Ok(());
+    }
+    use kernels::nemotron_decision::pipe_nd_attn_split;
+
+    const STATE: usize = 777;
+    const SUFFIX: usize = 129;
+    const QLEN: u32 = 513;
+    let q_words = MAX * (HEADS * HD / 2) as usize;
+    let row_words = (KV * HD / 2) as usize;
+    let q = words(&g, q_words, 0x51)?;
+    let k = words(&g, MAX * row_words, 0x72)?;
+    let v = words(&g, MAX * row_words, 0x93)?;
+
+    let mut kv_words = vec![0u32; MAX * row_words];
+    g.read_buf(&k, bytemuck::cast_slice_mut(&mut kv_words))?;
+    let mut state_k_words = vec![0u32; STATE * row_words];
+    state_k_words.copy_from_slice(&kv_words[..STATE * row_words]);
+    let mut suffix_k_words = vec![0u32; SUFFIX * row_words];
+    suffix_k_words.copy_from_slice(&kv_words[STATE * row_words..(STATE + SUFFIX) * row_words]);
+    g.read_buf(&v, bytemuck::cast_slice_mut(&mut kv_words))?;
+    let mut state_v_words = vec![0u32; STATE * row_words];
+    state_v_words.copy_from_slice(&kv_words[..STATE * row_words]);
+    let mut suffix_v_words = vec![0u32; SUFFIX * row_words];
+    suffix_v_words.copy_from_slice(&kv_words[STATE * row_words..(STATE + SUFFIX) * row_words]);
+    let upload = |data: &[u32]| -> Result<vk::Buf> {
+        let b = g.alloc((data.len() * 4) as u64)?;
+        g.write_buf(&b, bytemuck::cast_slice(data))?;
+        Ok(b)
+    };
+    let state_k = upload(&state_k_words)?;
+    let state_v = upload(&state_v_words)?;
+    let suffix_k = upload(&suffix_k_words)?;
+    let suffix_v = upload(&suffix_v_words)?;
+
+    let out = [
+        g.alloc((q_words * 4) as u64)?,
+        g.alloc((q_words * 4) as u64)?,
+        g.alloc((q_words * 4) as u64)?,
+    ];
+    let seg_combined = g.alloc((8 * 4) as u64)?;
+    let seg_split = g.alloc((8 * 4) as u64)?;
+    let combined = DecisionSegment::new(0, QLEN, 0, STATE as u32, STATE as u32, (STATE + SUFFIX) as u32);
+    let split = DecisionSegment::new(0, QLEN, 0, STATE as u32, 0, SUFFIX as u32);
+    g.write_buf(&seg_combined, bytemuck::cast_slice(&[combined]))?;
+    g.write_buf(&seg_split, bytemuck::cast_slice(&[split]))?;
+
+    let stock = pipe_nd_attn(&g, HD, &q, &k, &v, &out[0], &seg_combined)?;
+    let paired = pipe_nd_attn_paired(&g, &q, &k, &v, &out[1], &seg_combined)?;
+    let split_paired =
+        pipe_nd_attn_split(&g, HD, &q, &state_k, &state_v, &out[2], &seg_split, &suffix_k, &suffix_v, false, true)?;
+    let pc = PcNdAttn {
+        n_head: HEADS,
+        n_kv: KV,
+        n_segs: 1,
+        pad: 0,
+        scale: 1.0 / (HD as f32).sqrt(),
+    };
+    let push = bytemuck::bytes_of(&pc);
+    let gx = QLEN.div_ceil(STOCK_BR);
+    g.run_items(
+        &[
+            Item::Dispatch3(&stock, push, gx, HEADS, 1, true),
+            Item::Dispatch3(&paired, push, QLEN.div_ceil(ND_ATTN_PAIRED_BR), HEADS / 2, 1, true),
+            Item::Dispatch3(
+                &split_paired,
+                push,
+                QLEN.div_ceil(ND_ATTN_PAIRED_BR),
+                HEADS / 2,
+                1,
+                true,
+            ),
+        ],
+        1,
+    )?;
+    let words_out = QLEN as usize * (HEADS * HD / 2) as usize;
+    let mut got = [vec![0u32; words_out], vec![0u32; words_out], vec![0u32; words_out]];
+    for i in 0..3 {
+        g.read_buf(&out[i], bytemuck::cast_slice_mut(&mut got[i]))?;
+    }
+    ensure!(
+        got[0].iter().any(|&w| w != 0),
+        "the combined stock output was not computed"
+    );
+    ensure!(
+        got[0] == got[1],
+        "paired combined output differs from the stock tile"
+    );
+    ensure!(
+        got[0] == got[2],
+        "split-source paired output differs from the stock combined tile"
+    );
+    Ok(())
+}

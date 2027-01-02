@@ -11,7 +11,7 @@ use sidecar::Sidecar;
 use vk::{Buf, Gpu};
 
 /// Bump when the cached tensor layout, kernel math, or packing interpretation changes.
-pub(crate) const STATE_CACHE_KERNEL_VERSION: u32 = 1;
+pub(crate) const STATE_CACHE_KERNEL_VERSION: u32 = 2;
 pub(crate) const STATE_CACHE_LAYOUT_SHARED: u8 = 1;
 
 /// Exact identity of a cached state. State token IDs and positions must match verbatim; the model
@@ -219,9 +219,9 @@ pub(crate) fn state_cache_fingerprint(g: &Gguf, cfg: &NemotronDecisionConfig, sc
 pub(crate) struct SharedStatePlan {
     pub(crate) state_len: usize,
     pub(crate) suffix_len: usize,
-    /// Question-only segments with local q indices and combined-KV k indices:
-    /// state K/V rows are `0..state_len`, and each segment's suffix rows start at its original
-    /// global `q_start` (= state_len + local q_start).
+    /// Question-only segments with local q and split-source k indices: state K/V rows are
+    /// `0..state_len` in the cache buffers and each segment's suffix rows are `q_start..q_end` in
+    /// the suffix-local K/V buffers.
     pub(crate) suffix_segments: Vec<DecisionSegment>,
     pub(crate) suffix_readouts: Vec<u32>,
 }
@@ -272,8 +272,8 @@ pub(crate) fn detect_shared_state_plan(
             (qe - state_len) as u32,
             0,
             state_len as u32,
-            seg.k1_start,
-            seg.k1_end,
+            (qs - state_len) as u32,
+            (qe - state_len) as u32,
         ));
         cursor = qe;
     }
@@ -319,7 +319,10 @@ mod tests {
         assert_eq!(plan.suffix_segments[0].q_end, 3);
         assert_eq!(plan.suffix_segments[0].k0_start, 0);
         assert_eq!(plan.suffix_segments[0].k0_end, state.len() as u32);
-        assert_eq!(plan.suffix_segments[0].k1_start, state.len() as u32);
+        assert_eq!(plan.suffix_segments[0].k1_start, 0);
+        assert_eq!(plan.suffix_segments[0].k1_end, 3);
+        assert_eq!(plan.suffix_segments[1].k1_start, 3);
+        assert_eq!(plan.suffix_segments[1].k1_end, 7);
         assert_eq!(plan.suffix_segments[1].q_start, 3);
         assert_eq!(plan.suffix_segments[1].q_end, 7);
         assert_eq!(plan.suffix_readouts, vec![2, 6]);
