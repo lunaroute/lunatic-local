@@ -17,8 +17,8 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_paired, pipe_nd_attn_with, pipe_nd_op, PcNdAttn,
-    ND_ATTN_PAIRED_BR, ND_OP_GATHER_NORM_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_paired, pipe_nd_attn_split, pipe_nd_attn_with,
+    pipe_nd_op, PcNdAttn, ND_ATTN_PAIRED_BR, ND_OP_GATHER_NORM_F16,
     ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
@@ -203,19 +203,6 @@ fn ws_row_bytes(rows: usize, stride: u64) -> u64 {
     ws_alloc_bytes((rows as u64).saturating_mul(stride))
 }
 
-/// Extra bytes over [`estimate_workspace_bytes`] for the suffix workspace's combined K/V
-/// buffers: k.full/v.full grow to `kv_rows` rows and k/v always keep a separate tile buffer.
-fn suffix_kv_extra_bytes(cfg: &NemotronDecisionConfig, cap_n: usize, kv_rows: usize) -> u64 {
-    let stride = cfg.kv_dim() as u64 * 2;
-    let tile_n = workspace_tile_tokens(cap_n);
-    let full = ws_row_bytes(kv_rows, stride);
-    let tile = ws_row_bytes(tile_n, stride);
-    let base_full = ws_row_bytes(cap_n, stride);
-    let base_tile = if tile_n < cap_n { tile } else { 0 };
-    full.saturating_add(tile)
-        .saturating_sub(base_full.saturating_add(base_tile))
-        .saturating_mul(2)
-}
 /// Whether the Vulkan backend will add its int8 XMX workspace scratch buffers on this device.
 pub fn workspace_uses_int8(gpu: &Gpu) -> bool {
     decider_int8(gpu)
@@ -232,7 +219,7 @@ pub fn workspace_fits_in_heap(base_gpu_bytes: u64, workspace_bytes: u64, heap_by
 }
 
 /// Conservative build-time fit predicate for the state cache: cache bytes + capture workspace +
-/// suffix workspace/combined-KV extra must all fit the 95% working-set bound together.
+/// suffix workspace must all fit the 95% working-set bound together.
 fn state_cache_build_fits(
     base_gpu_bytes: u64,
     cache_bytes: u64,
@@ -600,6 +587,8 @@ enum OpTemplate {
         pi: usize,
         bar: bool,
         pair: bool,
+        /// Per-layer Neural-Accelerator pipe when `LUNATIC_DEC_ATTN=1` is active at build.
+        long: Option<usize>,
     },
     /// Flat-workspace per-layer K/V transfer. Tiled workspaces emit these copies directly in
     /// `tile_items` after all projection tiles/RoPE.
@@ -659,20 +648,6 @@ impl NdRows {
         Ok(Self { full, tile, stride })
     }
 
-    /// Allocate a full buffer with a different row capacity from the tile buffer (suffix K/V:
-    /// combined state+suffix rows in full, local suffix tile in tile). Always keeps both buffers.
-    fn alloc_split(
-        bufs: &mut Vec<Buf>,
-        gpu: &Gpu,
-        full_rows: usize,
-        tile_n: usize,
-        stride: u64,
-    ) -> Result<Self> {
-        let full = alloc_bytes(bufs, gpu, ws_row_bytes(full_rows, stride))?;
-        let tile = alloc_bytes(bufs, gpu, ws_row_bytes(tile_n, stride))?;
-        Ok(Self { full, tile, stride })
-    }
-
     fn pull(self, items: &mut Vec<NdItem<'_>>, row: usize, count: usize) {
         items.push(NdItem::Copy {
             src: NdBufRef::Workspace(self.full),
@@ -689,16 +664,6 @@ impl NdRows {
             src_off: 0,
             dst: NdBufRef::Workspace(self.full),
             dst_off: row as u64 * self.stride,
-            len: count as u64 * self.stride,
-        });
-    }
-
-    fn push_at(self, items: &mut Vec<NdItem<'_>>, dst_row: usize, count: usize) {
-        items.push(NdItem::Copy {
-            src: NdBufRef::Workspace(self.tile),
-            src_off: 0,
-            dst: NdBufRef::Workspace(self.full),
-            dst_off: dst_row as u64 * self.stride,
             len: count as u64 * self.stride,
         });
     }
@@ -781,7 +746,7 @@ impl OpTemplate {
         max_q_tiles: u32,
         n_ro: u32,
         attention: PcNdAttn,
-        attn_override: Option<usize>,
+        long_ok: bool,
         ordered: bool,
     ) {
         match self {
@@ -842,11 +807,18 @@ impl OpTemplate {
                     pipe: *pi, push: NdPush::Fixed(push), x: *gx, y, z: 1, barrier: *bar || ordered,
                 });
             }
-            Self::Attn { pi, bar, pair } => items.push(NdItem::Dispatch {
-                pipe: attn_override.unwrap_or(*pi), push: NdPush::Attention(attention), x: max_q_tiles.max(1),
-                y: if *pair && attn_override.is_none() { attention.n_head / 2 } else { attention.n_head },
-                z: attention.n_segs, barrier: *bar || ordered,
-            }),
+            Self::Attn { pi, bar, pair, long } => {
+                let use_long = long_ok && long.is_some();
+                let pipe = if use_long { long.unwrap() } else { *pi };
+                items.push(NdItem::Dispatch {
+                    pipe,
+                    push: NdPush::Attention(attention),
+                    x: max_q_tiles.max(1),
+                    y: if *pair && !use_long { attention.n_head / 2 } else { attention.n_head },
+                    z: attention.n_segs,
+                    barrier: *bar || ordered,
+                });
+            }
             Self::KvCopy { .. } => unreachable!("KvCopy is expanded by the flat item builder"),
         }
     }
@@ -869,14 +841,13 @@ struct NdWorkspace {
     i_ro_pos: usize,
     i_ro_f32: usize,
     pipes: Vec<Pipe>,
-    /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
-    attn_long: Option<usize>,
+    /// The Neural-Accelerator attention path (`LUNATIC_DEC_ATTN=1`) is selected for this workspace.
+    long_ctx: bool,
     /// The tile attention pipe covers two heads a threadgroup (see [`decision_paired_attention`]).
     pair_attn: bool,
     steps: Vec<OpTemplate>,
     schedule: Vec<NdLayerSchedule>,
     kv_mode: NdKvMode,
-    kv_scratch_rows: usize,
     cached_key: Option<(u32, u32, u32, u32, u32, u64)>,
     /// Bound command size for tiled Metal and preserve watchdog splitting on Vulkan.
     cached_cmd: Option<RecordedChain>,
@@ -901,7 +872,6 @@ impl NdWorkspace {
         self.cap_n = 0;
         self.cap_segs = 0;
         self.cap_b = 0;
-        self.kv_scratch_rows = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -935,7 +905,7 @@ impl NdWorkspace {
             cap_b,
             use_b256,
             NdKvMode::Capture,
-            0,
+            None,
         )
     }
 
@@ -953,8 +923,8 @@ impl NdWorkspace {
         cap_n: usize,
         cap_segs: usize,
         cap_b: usize,
-        kv_scratch_rows: usize,
         use_b256: bool,
+        cache: &DecisionStateKvCache,
     ) -> Result<Self> {
         Self::build_with_kv(
             gpu,
@@ -971,7 +941,7 @@ impl NdWorkspace {
             cap_b,
             use_b256,
             NdKvMode::Suffix,
-            kv_scratch_rows,
+            Some(cache),
         )
     }
 
@@ -991,7 +961,7 @@ impl NdWorkspace {
         cap_b: usize,
         use_b256: bool,
         kv_mode: NdKvMode,
-        kv_scratch_rows: usize,
+        cache: Option<&DecisionStateKvCache>,
     ) -> Result<Self> {
         let e = cfg.n_embd as usize;
         let qd = cfg.q_dim() as usize;
@@ -1004,17 +974,8 @@ impl NdWorkspace {
         let h = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, hs)?;
         let xn = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, xns)?;
         let q = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, qs)?;
-        let (k, v) = if kv_mode == NdKvMode::Suffix {
-            (
-                NdRows::alloc_split(&mut bufs, gpu, kv_scratch_rows, tile_n, ks)?,
-                NdRows::alloc_split(&mut bufs, gpu, kv_scratch_rows, tile_n, vs)?,
-            )
-        } else {
-            (
-                NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, ks)?,
-                NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, vs)?,
-            )
-        };
+        let k = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, ks)?;
+        let v = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, vs)?;
         let attn = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, ats)?;
         let pos = NdRows::alloc(&mut bufs, gpu, cap_n, tile_n, ps)?;
         let i_sub = alloc_f32(&mut bufs, gpu, tile_n * e)?;
@@ -1056,24 +1017,7 @@ impl NdWorkspace {
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
         let pair_attn = decision_paired_attention(gpu, cfg);
-        // One shared Neural-Accelerator attention pipe across all layers (binds only workspace buffers),
-        // used for states within the measured length when LUNATIC_DEC_ATTN=1 selects it.
-        let attn_long = if attn_long_context(gpu, hd) {
-            let p = pipe_nd_attn_with(
-                gpu,
-                hd,
-                &bufs[q.full],
-                &bufs[k.full],
-                &bufs[v.full],
-                &bufs[attn.full],
-                &bufs[i_segs],
-                true,
-            )?;
-            pipes.push(p);
-            Some(pipes.len() - 1)
-        } else {
-            None
-        };
+        let long_ctx = attn_long_context(gpu, hd);
 
         // Initial layer 0 RMSNorm
         {
@@ -1177,16 +1121,68 @@ impl NdWorkspace {
                 });
             }
 
-            if !tiled {
+            if !tiled && kv_mode == NdKvMode::Capture {
                 steps.push(OpTemplate::KvCopy { layer: il });
             }
             let attention_step = steps.len();
             {
                 // The tile pipe, whatever LUNATIC_DEC_ATTN says: it is the default and it serves
-                // every state longer than the measured length.
-                // On a device without the accelerator matrix it may instead cover two heads a
-                // threadgroup (`LUNATIC_DECISION_PAIRED=1`).
-                let p = if pair_attn {
+                // every state longer than the measured length. On a device without the
+                // accelerator matrix it may cover two heads a threadgroup
+                // (`LUNATIC_DECISION_PAIRED=1`). A suffix graph reads the cached state K/V
+                // directly and its suffix-local K/V buffers, keeping one attention mode across
+                // state capture and cache hits.
+                let long = if long_ctx {
+                    let p = if kv_mode == NdKvMode::Suffix {
+                        let cache = cache.expect("suffix workspace requires an engine state cache");
+                        anyhow::ensure!(il < cache.num_layers(), "state cache layer {il} out of range");
+                        pipe_nd_attn_split(
+                            gpu,
+                            hd,
+                            &bufs[q.full],
+                            cache.layer_k(il),
+                            cache.layer_v(il),
+                            &bufs[attn.full],
+                            &bufs[i_segs],
+                            &bufs[k.full],
+                            &bufs[v.full],
+                            true,
+                            false,
+                        )?
+                    } else {
+                        pipe_nd_attn_with(
+                            gpu,
+                            hd,
+                            &bufs[q.full],
+                            &bufs[k.full],
+                            &bufs[v.full],
+                            &bufs[attn.full],
+                            &bufs[i_segs],
+                            true,
+                        )?
+                    };
+                    pipes.push(p);
+                    Some(pipes.len() - 1)
+                } else {
+                    None
+                };
+                let p = if kv_mode == NdKvMode::Suffix {
+                    let cache = cache.expect("suffix workspace requires an engine state cache");
+                    anyhow::ensure!(il < cache.num_layers(), "state cache layer {il} out of range");
+                    pipe_nd_attn_split(
+                        gpu,
+                        hd,
+                        &bufs[q.full],
+                        cache.layer_k(il),
+                        cache.layer_v(il),
+                        &bufs[attn.full],
+                        &bufs[i_segs],
+                        &bufs[k.full],
+                        &bufs[v.full],
+                        false,
+                        pair_attn,
+                    )?
+                } else if pair_attn {
                     pipe_nd_attn_paired(gpu, &bufs[q.full], &bufs[k.full], &bufs[v.full], &bufs[attn.full], &bufs[i_segs])?
                 } else {
                     pipe_nd_attn_with(
@@ -1205,6 +1201,7 @@ impl NdWorkspace {
                     pi: pipes.len() - 1,
                     bar: true,
                     pair: pair_attn,
+                    long,
                 });
             }
 
@@ -1371,20 +1368,15 @@ impl NdWorkspace {
             i_ro_pos,
             i_ro_f32,
             pipes,
-            attn_long,
+            long_ctx,
             pair_attn,
             steps,
             schedule,
             kv_mode,
-            kv_scratch_rows,
             cached_key: None,
             cached_cmd: None,
         };
-        let mut expected = estimate_workspace_bytes(gpu, cfg, cap_n, cap_segs, cap_b);
-        if kv_mode == NdKvMode::Suffix {
-            expected = expected.saturating_add(suffix_kv_extra_bytes(cfg, cap_n, kv_scratch_rows));
-        }
-        debug_assert_eq!(ws.bytes(), expected);
+        debug_assert_eq!(ws.bytes(), estimate_workspace_bytes(gpu, cfg, cap_n, cap_segs, cap_b));
         Ok(ws)
     }
 
@@ -1412,17 +1404,16 @@ impl NdWorkspace {
                     n_head: cfg.n_head,
                     n_kv: cfg.n_kv,
                     n_segs,
-                    pad: n_tok,
+                    pad: 0,
                     scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                 };
-                let attn_override = self
-                    .attn_long
-                    .filter(|_| max_keys <= kernels::nemotron_decision::attention_long_context_max_tokens());
+                let long_ok = self.long_ctx
+                    && max_keys <= kernels::nemotron_decision::attention_long_context_max_tokens();
                 let tiled = self.tile_n < self.cap_n;
                 let ops = if tiled {
-                    self.tile_items(n_tok as usize, max_q_tiles, n_ro, attention, attn_override, cache)?
+                    self.tile_items(n_tok as usize, max_q_tiles, n_ro, attention, long_ok, cache)?
                 } else {
-                    self.flat_items(n_tok, max_q_tiles, n_ro, attention, attn_override, cache)?
+                    self.flat_items(n_tok, max_q_tiles, n_ro, attention, long_ok, cache)?
                 };
                 let items: Vec<_> = ops
                     .iter()
@@ -1451,9 +1442,12 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_ro: u32,
         attention: PcNdAttn,
-        attn_override: Option<usize>,
+        long_ok: bool,
         cache: Option<&'a DecisionStateKvCache>,
     ) -> Result<Vec<NdItem<'a>>> {
+        if self.kv_mode == NdKvMode::Suffix && cache.is_none() {
+            bail!("suffix workspace requires an engine state cache");
+        }
         let stride = self.k.stride;
         let mut items = Vec::with_capacity(self.steps.len() * 2 + 8);
         for st in &self.steps {
@@ -1485,50 +1479,12 @@ impl NdWorkspace {
                             });
                         }
                     }
-                    (NdKvMode::Suffix, Some(cache)) => {
-                        anyhow::ensure!(*layer < cache.num_layers(), "state cache layer {layer} out of range");
-                        let state_bytes = cache.state_len() as u64 * stride;
-                        let suffix_bytes = u64::from(n_tok) * stride;
-                        let need = state_bytes.saturating_add(suffix_bytes);
-                        anyhow::ensure!(
-                            need <= self.bufs[self.k.full].size && need <= self.bufs[self.v.full].size,
-                            "suffix K/V combined buffer overflow"
-                        );
-                        items.push(NdItem::Copy {
-                            src: NdBufRef::CacheK(*layer),
-                            src_off: 0,
-                            dst: NdBufRef::Workspace(self.k.full),
-                            dst_off: 0,
-                            len: state_bytes,
-                        });
-                        items.push(NdItem::Copy {
-                            src: NdBufRef::CacheV(*layer),
-                            src_off: 0,
-                            dst: NdBufRef::Workspace(self.v.full),
-                            dst_off: 0,
-                            len: state_bytes,
-                        });
-                        items.push(NdItem::Copy {
-                            src: NdBufRef::Workspace(self.k.tile),
-                            src_off: 0,
-                            dst: NdBufRef::Workspace(self.k.full),
-                            dst_off: state_bytes,
-                            len: suffix_bytes,
-                        });
-                        items.push(NdItem::Copy {
-                            src: NdBufRef::Workspace(self.v.tile),
-                            src_off: 0,
-                            dst: NdBufRef::Workspace(self.v.full),
-                            dst_off: state_bytes,
-                            len: suffix_bytes,
-                        });
+                    (NdKvMode::Suffix, _) => {
+                        bail!("split-source suffix workspace does not use KvCopy");
                     }
                     (NdKvMode::Capture, None) => {}
-                    (NdKvMode::Suffix, None) => {
-                        bail!("suffix workspace requires an engine state cache");
-                    }
                 },
-                other => other.push_items(&mut items, n_tok, max_q_tiles, n_ro, attention, attn_override, false),
+                other => other.push_items(&mut items, n_tok, max_q_tiles, n_ro, attention, long_ok, false),
             }
         }
         Ok(items)
@@ -1540,28 +1496,19 @@ impl NdWorkspace {
         max_q_tiles: u32,
         n_ro: u32,
         attention: PcNdAttn,
-        attn_override: Option<usize>,
+        long_ok: bool,
         cache: Option<&'a DecisionStateKvCache>,
     ) -> Result<Vec<NdItem<'a>>> {
-        let stride = self.k.stride;
-        let cache_state_len = match (self.kv_mode, cache) {
-            (NdKvMode::Suffix, None) => bail!("suffix tiled workspace requires an engine state cache"),
-            (_, Some(cache)) => cache.state_len(),
-            (_, None) => 0,
-        };
-        if self.kv_mode == NdKvMode::Suffix {
-            let need = (cache_state_len + n_tok) as u64 * stride;
-            anyhow::ensure!(
-                need <= self.bufs[self.k.full].size && need <= self.bufs[self.v.full].size,
-                "suffix tiled K/V combined buffer overflow"
-            );
+        if self.kv_mode == NdKvMode::Suffix && cache.is_none() {
+            bail!("suffix tiled workspace requires an engine state cache");
         }
+        let stride = self.k.stride;
         let n_tiles = n_tok.div_ceil(self.tile_n);
         let tiles = || (0..n_tok).step_by(self.tile_n).map(|off| (off, self.tile_n.min(n_tok - off)));
         let mut items = Vec::with_capacity(n_tiles * (self.steps.len() + self.schedule.len() * 9));
         let emit = |items: &mut Vec<NdItem<'a>>, ops: &'a [OpTemplate], count: usize| {
             for (i, op) in ops.iter().enumerate() {
-                op.push_items(items, count as u32, max_q_tiles, n_ro, attention, attn_override, i == 0);
+                op.push_items(items, count as u32, max_q_tiles, n_ro, attention, long_ok, i == 0);
             }
         };
 
@@ -1571,25 +1518,6 @@ impl NdWorkspace {
             self.xn.push(&mut items, off, count);
         }
         for layer in &self.schedule {
-            if self.kv_mode == NdKvMode::Suffix {
-                let cache = cache.expect("suffix workspace requires cache");
-                anyhow::ensure!(layer.layer < cache.num_layers(), "state cache layer out of range");
-                let state_bytes = cache_state_len as u64 * stride;
-                items.push(NdItem::Copy {
-                    src: NdBufRef::CacheK(layer.layer),
-                    src_off: 0,
-                    dst: NdBufRef::Workspace(self.k.full),
-                    dst_off: 0,
-                    len: state_bytes,
-                });
-                items.push(NdItem::Copy {
-                    src: NdBufRef::CacheV(layer.layer),
-                    src_off: 0,
-                    dst: NdBufRef::Workspace(self.v.full),
-                    dst_off: 0,
-                    len: state_bytes,
-                });
-            }
             // Bidirectional attention can read K/V from any row in its segment.
             // Finish the entire packed Q/K/V for this layer before launching it.
             for (off, count) in tiles() {
@@ -1597,13 +1525,8 @@ impl NdWorkspace {
                 self.pos.pull(&mut items, off, count);
                 emit(&mut items, &self.steps[layer.projections.clone()], count);
                 self.q.push(&mut items, off, count);
-                if self.kv_mode == NdKvMode::Suffix {
-                    self.k.push_at(&mut items, cache_state_len + off, count);
-                    self.v.push_at(&mut items, cache_state_len + off, count);
-                } else {
-                    self.k.push(&mut items, off, count);
-                    self.v.push(&mut items, off, count);
-                }
+                self.k.push(&mut items, off, count);
+                self.v.push(&mut items, off, count);
             }
             if self.kv_mode == NdKvMode::Capture {
                 if let Some(cache) = cache {
@@ -1760,7 +1683,13 @@ impl NemotronDecisionGpu {
                 heap as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         }
-        let state_cache_fingerprint = compute_state_cache_fingerprint(g, cfg, sc);
+        // The cache stores K/V (independent of the attention kernel), but bind its entry to the
+        // current attention mode so toggling the paired tile or Neural-Accelerator path cannot
+        // reuse a suffix graph built for another mode.
+        let attn_mode = (u64::from(decision_paired_attention(gpu, cfg)) << 1)
+            | u64::from(attn_long_context(gpu, cfg.head_dim));
+        let state_cache_fingerprint =
+            compute_state_cache_fingerprint(g, cfg, sc) ^ attn_mode.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let state_cache_enabled = std::env::var("LUNATIC_NEMOTRON_DECISION_STATE_CACHE")
             .map(|v| v != "0")
             .unwrap_or(true);
@@ -1925,6 +1854,13 @@ impl NemotronDecisionGpu {
         ) {
             Ok(ws) => self.ws = ws,
             Err(err) => {
+                if old_n == 0 {
+                    // The old workspace was already released for cached-state hits; leave it
+                    // released instead of rebuilding a zero-capacity workspace.
+                    self.ws.cap_segs = WORKSPACE_CAP_SEGS;
+                    self.ws.cap_b = WORKSPACE_CAP_B;
+                    return Err(err);
+                }
                 match NdWorkspace::build(
                     gpu,
                     &self.cfg,
@@ -1953,54 +1889,38 @@ impl NemotronDecisionGpu {
         Ok(())
     }
 
-    /// Release the large capture workspace after the state has been cached. Cache hits use only
-    /// the small suffix workspace; a later miss or uncached request grows `ws` again through the
-    /// fit-guarded path.
-    fn reset_ws_initial(&mut self, gpu: &Gpu) -> Result<()> {
+    /// Release the large capture workspace after the state has been cached and keep it released
+    /// while hits are served by the suffix workspace. Restore the fixed segment/readout caps so a
+    /// later miss or uncached request grows through the same fit-guarded path without rebuilding
+    /// an unused initial workspace.
+    fn release_ws_for_cache(&mut self) {
         self.ws.release();
-        self.ws = NdWorkspace::build(
-            gpu,
-            &self.cfg,
-            &self.keep,
-            &self.layers,
-            self.i_dummy,
-            self.i_tab,
-            self.i_inv_freq,
-            self.i_out_norm,
-            self.yarn_attn_factor,
-            WORKSPACE_INITIAL_CAP_N,
-            WORKSPACE_CAP_SEGS,
-            WORKSPACE_CAP_B,
-            self.use_b256,
-        )?;
-        Ok(())
+        self.ws.cap_segs = WORKSPACE_CAP_SEGS;
+        self.ws.cap_b = WORKSPACE_CAP_B;
     }
 
     fn suffix_workspace_spec(
         gpu: &Gpu,
         cfg: &NemotronDecisionConfig,
         plan: &SharedStatePlan,
-    ) -> (usize, usize, usize, usize, u64) {
+    ) -> (usize, usize, usize, u64) {
         let cap_n = workspace_growth_cap(plan.suffix_len, WORKSPACE_INITIAL_CAP_N);
         let cap_segs = plan.suffix_segments.len().next_power_of_two().max(WORKSPACE_CAP_SEGS);
         let cap_b = plan.suffix_readouts.len().next_power_of_two().max(WORKSPACE_CAP_B);
-        let kv_rows = plan.state_len.saturating_add(cap_n);
-        let bytes = estimate_workspace_bytes(gpu, cfg, cap_n, cap_segs, cap_b)
-            .saturating_add(suffix_kv_extra_bytes(cfg, cap_n, kv_rows));
-        (cap_n, cap_segs, cap_b, kv_rows, bytes)
+        let bytes = estimate_workspace_bytes(gpu, cfg, cap_n, cap_segs, cap_b);
+        (cap_n, cap_segs, cap_b, bytes)
     }
 
     /// Ensure the suffix-only workspace exists and has room for this question set. Returns `false`
     /// when the cache + suffix workspace would exceed the working-set guard.
     fn ensure_suffix_workspace(&mut self, gpu: &Gpu, plan: &SharedStatePlan) -> Result<bool> {
-        let (cap_n, cap_segs, cap_b, kv_rows, ws_bytes) =
+        let (cap_n, cap_segs, cap_b, ws_bytes) =
             Self::suffix_workspace_spec(gpu, &self.cfg, plan);
         let enough = self.suffix_ws.as_ref().is_some_and(|ws| {
             ws.kv_mode == NdKvMode::Suffix
                 && ws.cap_n >= plan.suffix_len
                 && ws.cap_segs >= plan.suffix_segments.len()
                 && ws.cap_b >= plan.suffix_readouts.len()
-                && ws.kv_scratch_rows >= plan.state_len.saturating_add(plan.suffix_len)
         });
         if enough {
             return Ok(true);
@@ -2028,8 +1948,8 @@ impl NemotronDecisionGpu {
             cap_n,
             cap_segs,
             cap_b,
-            kv_rows,
             self.use_b256,
+            &self.state_cache,
         )?;
         self.suffix_ws = Some(ws);
         Ok(true)
@@ -2171,7 +2091,7 @@ impl NemotronDecisionGpu {
         let capture_cap = workspace_growth_cap(state_len, self.ws.cap_n);
         let capture_ws_bytes =
             estimate_workspace_bytes(gpu, &self.cfg, capture_cap, self.ws.cap_segs, self.ws.cap_b);
-        let (_, _, _, _, suffix_ws_bytes) = Self::suffix_workspace_spec(gpu, &self.cfg, plan);
+        let (_, _, _, suffix_ws_bytes) = Self::suffix_workspace_spec(gpu, &self.cfg, plan);
         if !state_cache_build_fits(
             self.base_gpu_bytes,
             cache_bytes,
@@ -2207,10 +2127,7 @@ impl NemotronDecisionGpu {
             self.clear_state_cache();
             return Err(err);
         }
-        if let Err(err) = self.reset_ws_initial(gpu) {
-            self.clear_state_cache();
-            return Err(err);
-        }
+        self.release_ws_for_cache();
         if !self.ensure_suffix_workspace(gpu, plan)? {
             self.clear_state_cache();
             return Ok(None);

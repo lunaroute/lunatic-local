@@ -1,6 +1,6 @@
 //! GPU kernels for NVIDIA Nemotron 3.5 Decision 8B (`mistral3` bidirectional Ministral-3).
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use vk::{Buf, Gpu, Pipe};
 
 pub const ND_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_decision_ops.spv"));
@@ -146,10 +146,68 @@ pub fn pipe_nd_attn_with(
     };
     // The Neural-Accelerator path runs four simdgroups per threadgroup; the tile path runs eight.
     let threads = if long_ctx { 128 } else { 256 };
+    let mac_bufs = [q_f16, k_f16, v_f16, out_f16, seg_table, k_f16, v_f16];
+    let other_bufs = [q_f16, k_f16, v_f16, out_f16, seg_table];
+    let bufs: &[&Buf] = if cfg!(target_os = "macos") { &mac_bufs } else { &other_bufs };
     if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
-        gpu.new_pipe_sg(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, threads, specs, 32)
+        gpu.new_pipe_sg(ND_ATTN_SPV, bufs, 20, threads, specs, 32)
     } else {
-        gpu.new_pipe(ND_ATTN_SPV, &[q_f16, k_f16, v_f16, out_f16, seg_table], 20, threads, specs)
+        gpu.new_pipe(ND_ATTN_SPV, bufs, 20, threads, specs)
+    }
+}
+
+/// Split-source bidirectional segment attention: span 0 reads cached `state_k/v` and span 1 reads
+/// suffix-local `suffix_k/v` with the same key tile order/reduction as the combined layout.
+/// `long_context` selects the Neural-Accelerator path, `paired` the paired-head tile (Apple7-9).
+/// Metal only; other backends return an error.
+#[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)]
+pub fn pipe_nd_attn_split(
+    gpu: &Gpu,
+    head_dim: u32,
+    q_f16: &Buf,
+    state_k_f16: &Buf,
+    state_v_f16: &Buf,
+    out_f16: &Buf,
+    seg_table: &Buf,
+    suffix_k_f16: &Buf,
+    suffix_v_f16: &Buf,
+    long_context: bool,
+    paired: bool,
+) -> Result<Pipe> {
+    #[cfg(target_os = "macos")]
+    {
+        if long_context && paired {
+            bail!("split-source decision attention cannot pair heads on the Neural-Accelerator path");
+        }
+        let br = if paired { ND_ATTN_PAIRED_BR } else { attn_br_for_hd(head_dim) };
+        let mut specs: Vec<(u32, u32)> = vec![(0, head_dim), (1, br), (3, 1u32)];
+        let mut threads = 256u32;
+        if long_context {
+            specs.push((2, 1u32));
+            threads = 128;
+        } else if paired {
+            specs.push((ND_ATTN_HEAD_GROUP_SPEC, 2u32));
+            threads = 384;
+        }
+        let bufs = [
+            q_f16,
+            state_k_f16,
+            state_v_f16,
+            out_f16,
+            seg_table,
+            suffix_k_f16,
+            suffix_v_f16,
+        ];
+        if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
+            gpu.new_pipe_sg(ND_ATTN_SPV, &bufs, 20, threads, &specs, 32)
+        } else {
+            gpu.new_pipe(ND_ATTN_SPV, &bufs, 20, threads, &specs)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("split-source Decision attention is only available on Metal")
     }
 }
 
@@ -172,7 +230,9 @@ pub fn pipe_nd_attn_paired(
     out_f16: &Buf,
     seg_table: &Buf,
 ) -> Result<Pipe> {
-    let bufs = &[q_f16, k_f16, v_f16, out_f16, seg_table];
+    let mac_bufs = [q_f16, k_f16, v_f16, out_f16, seg_table, k_f16, v_f16];
+    let other_bufs = [q_f16, k_f16, v_f16, out_f16, seg_table];
+    let bufs: &[&Buf] = if cfg!(target_os = "macos") { &mac_bufs } else { &other_bufs };
     let specs: &[(u32, u32)] = &ND_ATTN_PAIRED_SPECS;
     if gpu.subgroup.1 < 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(ND_ATTN_SPV, bufs, 20, 384, specs, 32)
