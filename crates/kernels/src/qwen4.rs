@@ -68,6 +68,10 @@ pub const QWEN4_MOE_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"),
 pub const QWEN4_GDN_CHUNK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk.spv"));
 pub const QWEN4_GDN_CHUNK_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn_chunk_wmma.spv"));
 pub const QWEN4_QSA_FA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa.spv"));
+#[cfg(target_os = "macos")]
+pub const QWEN4_QSA_FA_NAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_nax.spv"));
+#[cfg(not(target_os = "macos"))]
+pub const QWEN4_QSA_FA_NAX_SPV: &[u8] = &[];
 pub const QWEN4_QSA_FA_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma.spv"));
 pub const QWEN4_QSA_FA_SPARSE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_sparse.spv"));
 pub const QWEN4_QSA_DEC_XMX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_xmx.spv"));
@@ -311,6 +315,9 @@ pub fn pipe_q4_qsa_fa_opt(
     #[cfg(not(target_os = "macos"))]
     anyhow::ensure!(kv_fmt != Qwen4KvFmt::Nvfp4, "NVFP4 KV cache is only supported on macOS Metal");
     let use_w32 = gpu.coopmat.f16_m == 16;
+    #[cfg(target_os = "macos")]
+    let shader = if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV };
+    #[cfg(not(target_os = "macos"))]
     let shader = if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV };
     #[cfg(not(target_os = "macos"))]
     let shader = if int8_qk(gpu, kv_fmt) {
@@ -324,6 +331,43 @@ pub fn pipe_q4_qsa_fa_opt(
         &[(0, kv_fmt.as_u32()), (1, sparse as u32)],
         if use_w32 { 32 } else { 16 },
     )
+}
+
+
+/// Experimental M5+ NAX dense causal prefill attention. Same bindings/push as
+/// `pipe_q4_qsa_fa_opt`; only valid for F16 KV, no sparse mask, and non-segmented
+/// calls with `n_tokens > 0`. Callers must use 16-row query tiles.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_fa_nax(
+    gpu: &Gpu,
+    q_buf: &Buf,
+    gate: &Buf,
+    kv_cache: &Buf,
+    out_f16: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    gpu.new_pipe_sg(
+        QWEN4_QSA_FA_NAX_SPV,
+        &[q_buf, gate, kv_cache, out_f16, frame, frame, frame],
+        32,
+        256,
+        &[(0, Qwen4KvFmt::F16.as_u32()), (1, 0)],
+        16,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_qsa_fa_nax(
+    _gpu: &Gpu,
+    _q_buf: &Buf,
+    _gate: &Buf,
+    _kv_cache: &Buf,
+    _out_f16: &Buf,
+    _frame: &Buf,
+) -> Result<Pipe> {
+    anyhow::bail!("qwen4_qsa_fa_nax is only available on macOS Metal")
 }
 
 pub fn pipe_q4_qsa_fa(
