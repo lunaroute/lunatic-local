@@ -1433,12 +1433,40 @@ impl ExpsW {
         } else {
             1
         };
+        // On Metal at M=1, fix the generic-branch block count at compile time so
+        // `gemv_id_misc` sizes its half2 activation / scale SLM to K instead of
+        // the K=4096 maximum (halves SLM at K=2048, enabling more WGs/core).
+        let fixed_blocks = if cfg!(target_os = "macos")
+            && m == 1
+            && matches!(
+                self.canon,
+                Canonical::Iq4Xs
+                    | Canonical::Q2K
+                    | Canonical::Q3K
+                    | Canonical::Q4K
+                    | Canonical::Q5K
+                    | Canonical::Q6K
+                    | Canonical::Q5_1
+                    | Canonical::Iq3S
+                    | Canonical::Iq3Xxs
+                    | Canonical::Iq2S
+                    | Canonical::Iq2Xs
+                    | Canonical::Iq2Xxs
+                    | Canonical::Iq1S
+                    | Canonical::Iq1M
+            )
+        {
+            nb
+        } else {
+            0
+        };
         let p = if self.exp_c_bytes == 0 {
-            kernels::inkling::pipe_id_misc_m_tab_r(
+            kernels::inkling::pipe_id_misc_m_tab_r_blocks(
                 gpu,
                 fmt,
                 m,
                 rows_per_sg,
+                fixed_blocks,
                 &keep[self.ci],
                 &keep[self.pi],
                 &keep[q8],
@@ -1449,11 +1477,12 @@ impl ExpsW {
                 &keep[qctx.i_tab],
             )?
         } else {
-            kernels::inkling::pipe_id_misc_m_tab_strided(
+            kernels::inkling::pipe_id_misc_m_tab_strided_blocks(
                 gpu,
                 fmt,
                 m,
                 rows_per_sg >= 2,
+                fixed_blocks,
                 self.exp_c_bytes,
                 self.exp_p_bytes,
                 self.pinned_params,
