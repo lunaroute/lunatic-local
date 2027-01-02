@@ -14,7 +14,7 @@ const H: u32 = 6656;
 const V: u32 = 202048;
 pub(super) const MASK: u32 = 201818;
 pub(super) const RANK: usize = 256;
-const TOP_K: usize = 16;
+pub(super) const TOP_K: usize = 16;
 pub(super) const MAX_STEPS: usize = 15;
 const K_TREE_CHILDREN: usize = 4;
 const DRAFT_NOISE: f32 = 0.5;
@@ -35,6 +35,7 @@ pub(super) fn coupled_gumbel_enabled() -> bool {
 
 /// Compressed suffix trie finding the latest earlier occurrence of the longest suffix (`3..=64` tokens).
 /// Adapted from Splash 1.9.3 (`runtime/model/LookupProposals.{hpp,cpp}`, Apache-2.0).
+#[derive(Clone)]
 pub(super) struct LookupIndex {
     tokens: Vec<u32>,
     nodes: Vec<LookupNode>,
@@ -42,6 +43,8 @@ pub(super) struct LookupIndex {
     occupied: usize,
     match_len: usize,
     match_end: usize,
+    #[cfg(test)]
+    extend_calls: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,8 +68,8 @@ struct LookupEdge {
 }
 
 impl LookupIndex {
-    const MIN_MATCH: usize = 3;
-    const MAX_MATCH: usize = 64;
+    pub(super) const MIN_MATCH: usize = 3;
+    pub(super) const MAX_MATCH: usize = 64;
     const LEAF: u32 = 1u32 << 31;
 
     pub(super) fn new() -> Self {
@@ -77,7 +80,39 @@ impl LookupIndex {
             occupied: 0,
             match_len: 0,
             match_end: 0,
+            #[cfg(test)]
+            extend_calls: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.tokens = Vec::new();
+        self.nodes = vec![LookupNode::default()];
+        self.table = vec![LookupEdge::default(); 256];
+        self.occupied = 0;
+        self.match_len = 0;
+        self.match_end = 0;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn extend_calls(&self) -> usize {
+        self.extend_calls
     }
 
     #[inline]
@@ -133,6 +168,10 @@ impl LookupIndex {
     }
 
     fn extend(&mut self, pos: usize) {
+        #[cfg(test)]
+        {
+            self.extend_calls += 1;
+        }
         if (self.occupied + 1) * 4 > self.table.len() * 3 {
             self.grow();
         }

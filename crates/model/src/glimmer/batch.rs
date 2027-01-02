@@ -7,9 +7,10 @@ use vk::{Gpu, Item};
 
 use super::dflash::{
     coupled_gumbel_enabled, verify_tree_greedy, verify_tree_gumbel_top64,
-    verify_tree_sampled_top64, TopPair, TreeConfig, VerifyMode, MASK, MAX_STEPS, RANK, TOP64,
+    verify_tree_sampled_top64, DraftTree, LookupBranch, LookupIndex, TopPair, TreeConfig,
+    VerifyMode, MASK, MAX_STEPS, RANK, TOP64,
 };
-use crate::qwen4_spec::{BudgetLabel, VerifyBudget};
+use crate::qwen4_spec::{BudgetLabel, LookupAcceptance, LookupOutcome, VerifyBudget};
 use super::{Glimmer, Projection, Step, WINDOW};
 
 pub(super) const MAX_METAL_SLOTS: usize = 4;
@@ -242,6 +243,164 @@ fn push_batch_steps<'a>(
     }
 }
 
+pub(super) fn parse_batch_lookup_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|s| {
+        let t = s.trim();
+        t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Enable per-slot `LookupIndex` + `LookupAcceptance` tree merging in multi-slot batched
+/// speculative decoding (enabled by default; set `LUNATIC_GLIMMER_BATCH_LOOKUP=0|false|off` to opt out).
+pub(super) fn batch_lookup_enabled() -> bool {
+    parse_batch_lookup_enabled(std::env::var("LUNATIC_GLIMMER_BATCH_LOOKUP").ok().as_deref())
+}
+
+/// Synchronize `slot_lookup` to match `ids` in `O(delta)` when either `slot_lookup` or a matching
+/// `bank_lookup` holds a strict/exact prefix of `ids`, or rebuild cleanly on divergence/truncation/miss.
+///
+/// Always clones from `bank_lookup` rather than moving it out of the bank so concurrent sibling
+/// slot admissions, mid-prefill cancellation syncs, and end-of-prefill `sync_slot_to_bank` delta
+/// extensions keep the bank's cached trie intact without `O(ctx)` rebuilds or full post-prefill
+/// re-clones.
+///
+/// When `!enabled` (`LUNATIC_GLIMMER_BATCH_LOOKUP=0|false|off`), clears `slot_lookup` without
+/// indexing or cloning and returns `false`.
+///
+/// Returns `true` when an existing prefix trie was reused incrementally (`O(delta)`), or `false`
+/// when rebuilt from scratch (or disabled).
+pub(super) fn sync_slot_lookup_on_prefill(
+    slot_lookup: &mut LookupIndex,
+    bank_lookup: Option<&LookupIndex>,
+    ids: &[u32],
+    enabled: bool,
+) -> bool {
+    if !enabled {
+        if !slot_lookup.is_empty() {
+            slot_lookup.clear();
+        }
+        return false;
+    }
+    let slot_compat = !slot_lookup.is_empty() && ids.starts_with(slot_lookup.tokens());
+    let bank_compat_len = bank_lookup
+        .filter(|b| !b.is_empty() && ids.starts_with(b.tokens()))
+        .map_or(0, |b| b.len());
+
+    if slot_compat && slot_lookup.len() >= bank_compat_len {
+        let existing = slot_lookup.len();
+        if ids.len() > existing {
+            slot_lookup.append(&ids[existing..]);
+        }
+        return true;
+    }
+
+    if bank_compat_len > 0 {
+        let mut idx = bank_lookup.unwrap().clone();
+        if ids.len() > bank_compat_len {
+            idx.append(&ids[bank_compat_len..]);
+        }
+        *slot_lookup = idx;
+        return true;
+    }
+
+    slot_lookup.clear();
+    slot_lookup.append(ids);
+    false
+}
+
+/// Keep a `GlimmerKvBank`'s cached `LookupIndex` strictly synchronized with `bank_tokens`
+/// (`bank_tokens.starts_with(bank_lookup.tokens())` or `None`) in `O(delta)`.
+///
+/// When `pin_to_anchor` is `true` (post-decode sync on a bank that holds a `prompt_anchor` for
+/// long prompts `> swa_ring`), an existing compatible `bank_lookup` is left pinned at `prompt_end`
+/// instead of appending generated `<think>...</think>` tokens. That avoids `O(ctx)` full rebuilds
+/// on reasoning-mode follow-up turns where `<think>` is stripped and `begin_prefill_slot` hits
+/// `prompt_anchor`, with zero extra memory overhead, while still clearing stale tries if
+/// `bank_tokens` ever diverges or truncates below `bank_lookup.len()`.
+///
+/// When `!enabled` (`LUNATIC_GLIMMER_BATCH_LOOKUP=0|false|off`), clears `bank_lookup` so
+/// disabled runs neither allocate nor retain stale tries.
+pub(super) fn sync_bank_lookup_with_tokens(
+    bank_lookup: &mut Option<LookupIndex>,
+    bank_tokens: &[u32],
+    slot_lookup: Option<&LookupIndex>,
+    enabled: bool,
+    pin_to_anchor: bool,
+) {
+    if !enabled || bank_tokens.is_empty() {
+        *bank_lookup = None;
+        return;
+    }
+    if let Some(lidx) = bank_lookup.as_mut() {
+        if !lidx.is_empty() && bank_tokens.starts_with(lidx.tokens()) {
+            if !pin_to_anchor {
+                let existing = lidx.len();
+                if bank_tokens.len() > existing {
+                    lidx.append(&bank_tokens[existing..]);
+                }
+            }
+            return;
+        }
+        *bank_lookup = None;
+    }
+    if !pin_to_anchor {
+        if let Some(sl) = slot_lookup {
+            if sl.tokens() == bank_tokens {
+                *bank_lookup = Some(sl.clone());
+            }
+        }
+    }
+}
+
+/// Extract a lookup proposal chain for an active batched slot if batched lookup is enabled,
+/// `idx` ends with `anchor`, and its latest suffix match meets `LookupIndex::MIN_MATCH`.
+pub(super) fn extract_slot_lookup_chain(
+    idx: &LookupIndex,
+    anchor: u32,
+    tree_size: usize,
+    enabled: bool,
+) -> Option<(Vec<u32>, usize)> {
+    if !enabled || idx.tokens().last() != Some(&anchor) {
+        return None;
+    }
+    let mlen = idx.match_len();
+    let max_prop = tree_size.saturating_sub(1).min(MAX_STEPS);
+    if mlen < LookupIndex::MIN_MATCH || max_prop == 0 {
+        return None;
+    }
+    let prop = idx.proposals(max_prop);
+    if prop.is_empty() {
+        return None;
+    }
+    Some((prop.to_vec(), mlen))
+}
+
+/// Evaluate and record a verified batched tree's lookup outcome into `lookup_acc`
+/// (mirroring `dflash.rs:4596-4620`).
+pub(super) fn observe_batch_lookup_outcome(
+    lookup_acc: &mut LookupAcceptance,
+    sampled: bool,
+    match_len: usize,
+    chain: &[u32],
+    tree: &DraftTree,
+    accepted_path: &[usize],
+    bonus_tok: u32,
+) -> LookupOutcome {
+    let (active, p8) = tree.active_len_and_parents_u8();
+    let out = LookupAcceptance::tree_outcome(
+        chain,
+        &tree.tokens[..active],
+        &p8[..active],
+        &tree.agreements[..active],
+        accepted_path,
+        bonus_tok,
+    );
+    if !out.verified.is_empty() {
+        lookup_acc.observe(sampled, match_len, &out.verified, out.accepted);
+    }
+    out
+}
+
 fn select_batch_spec_shape(b: usize) -> (usize, usize) {
     let env_draft: Option<usize> = std::env::var("LUNATIC_GLIMMER_BATCH_DRAFT")
         .ok()
@@ -320,6 +479,7 @@ impl Glimmer {
         ensure!(slot < self.n_slots, "invalid Glimmer slot {slot} >= {}", self.n_slots);
         self.batch_ahead_invalidated = true;
         self.slot_banks[slot] = None;
+        self.slot_lookups[slot].clear();
         if slot == 0 {
             self.invalidate_live_c1();
         }
@@ -652,6 +812,12 @@ impl Glimmer {
                     self.slot_banks[slot] = Some(bi);
                 }
             }
+            sync_slot_lookup_on_prefill(
+                &mut self.slot_lookups[slot],
+                self.bank_cache.banks[bi].lookup_idx.as_ref(),
+                ids,
+                batch_lookup_enabled(),
+            );
             let oldest = snap_oldest.max(snap_pos.saturating_sub(self.swa_ring as usize));
             Ok(GlimmerPrefillSlot {
                 slot,
@@ -663,6 +829,12 @@ impl Glimmer {
                 bank_hint: self.slot_banks[slot],
             })
         } else {
+            sync_slot_lookup_on_prefill(
+                &mut self.slot_lookups[slot],
+                None,
+                ids,
+                batch_lookup_enabled(),
+            );
             Ok(GlimmerPrefillSlot {
                 slot,
                 prompt_len: ids.len(),
@@ -861,6 +1033,7 @@ impl Glimmer {
             for s in slot_samples {
                 fin_samples.push(s.unwrap());
             }
+            let lookup_on = batch_lookup_enabled();
             let toks = self.eval_and_sample_batch_head(gpu, finished_in_wave.len(), &mut fin_samples)?;
             for (&(ri, _), tok) in finished_in_wave.iter().zip(toks) {
                 let slot = pending[ri].0.slot;
@@ -870,6 +1043,9 @@ impl Glimmer {
                     if bi.is_some() {
                         pending[ri].0.bank_hint = bi;
                     }
+                }
+                if lookup_on {
+                    self.slot_lookups[slot].append(&[tok]);
                 }
                 finished.push((ri, tok));
             }
@@ -1048,6 +1224,11 @@ impl Glimmer {
         gpu.run_items(&items, 1)?;
 
         let out = self.eval_and_sample_batch_head(gpu, b, samples)?;
+        if batch_lookup_enabled() {
+            for (&slot, &tok) in slot_ids.iter().zip(&out) {
+                self.slot_lookups[slot].append(&[tok]);
+            }
+        }
         if self.draft.is_some() {
             self.observe_draft_tokens(gpu, &out)?;
         }
@@ -1311,6 +1492,8 @@ impl Glimmer {
 
         // 2. Build one calibrated tree per active slot (in parallel across CPU cores when b >= 2).
         let coupled = coupled_gumbel_enabled();
+        let lookup_on = batch_lookup_enabled();
+        let batch_lookup = coupled && lookup_on;
         let tree_cfg = TreeConfig::from_env();
         let d = self.draft.as_ref().unwrap();
         let slot_gumbels: Vec<Option<(f32, [u64; MAX_STEPS])>> = samples
@@ -1329,8 +1512,16 @@ impl Glimmer {
                 }
             })
             .collect();
+        let slot_lookup_chains: Vec<Option<(Vec<u32>, usize)>> = slot_ids
+            .iter()
+            .zip(toks.iter())
+            .map(|(&slot, &anchor)| {
+                extract_slot_lookup_chain(&self.slot_lookups[slot], anchor, tree_size, batch_lookup)
+            })
+            .collect();
         let acc_greedy = self.verify_budget.acceptance(false);
         let acc_sampled = self.verify_budget.acceptance(true);
+        let lookup_acc = &self.lookup_acceptance;
         let trees: Vec<_> = if b >= 2 {
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..b)
@@ -1340,9 +1531,17 @@ impl Glimmer {
                         let p_slice = &all_pairs[(i * draft_w + 1) * ppr..(i + 1) * draft_w * ppr];
                         let cfg_ref = &tree_cfg;
                         let gk = slot_gumbels[i].as_ref();
-                        let acc_ref = if gk.is_some() { &acc_sampled } else { &acc_greedy };
+                        let is_sampled = gk.is_some();
+                        let acc_ref = if is_sampled { &acc_sampled } else { &acc_greedy };
+                        let lchain = slot_lookup_chains[i].as_ref();
                         s.spawn(move || {
                             if coupled {
+                                let lb = lchain.map(|(ch, mlen)| LookupBranch {
+                                    chain: ch.as_slice(),
+                                    match_len: *mlen,
+                                    acc: lookup_acc,
+                                    sampled: is_sampled,
+                                });
                                 d.tree_select_coupled(
                                     tok,
                                     draft_w,
@@ -1353,7 +1552,7 @@ impl Glimmer {
                                     cfg_ref,
                                     acc_ref,
                                     gk.map(|(t, k)| (*t, k)),
-                                    None,
+                                    lb.as_ref(),
                                 )
                             } else {
                                 d.tree_select(tok, draft_w, tree_size, ppr, g_slice, p_slice, cfg_ref)
@@ -1367,8 +1566,15 @@ impl Glimmer {
             let g_slice = &all_gates[..draft_w * RANK];
             let p_slice = &all_pairs[ppr..draft_w * ppr];
             let gk = slot_gumbels[0].as_ref();
-            let acc_ref = if gk.is_some() { &acc_sampled } else { &acc_greedy };
+            let is_sampled = gk.is_some();
+            let acc_ref = if is_sampled { &acc_sampled } else { &acc_greedy };
             let t = if coupled {
+                let lb = slot_lookup_chains[0].as_ref().map(|(ch, mlen)| LookupBranch {
+                    chain: ch.as_slice(),
+                    match_len: *mlen,
+                    acc: lookup_acc,
+                    sampled: is_sampled,
+                });
                 d.tree_select_coupled(
                     toks[0],
                     draft_w,
@@ -1379,7 +1585,7 @@ impl Glimmer {
                     &tree_cfg,
                     acc_ref,
                     gk.map(|(t, k)| (*t, k)),
-                    None,
+                    lb.as_ref(),
                 )
             } else {
                 d.tree_select(toks[0], draft_w, tree_size, ppr, g_slice, p_slice, &tree_cfg)
@@ -1678,6 +1884,20 @@ impl Glimmer {
                         last,
                     );
                     budget_lanes.push((lane_sampled, labels));
+                    if let Some((ref ch, mlen)) = slot_lookup_chains[i] {
+                        let _ = observe_batch_lookup_outcome(
+                            &mut self.lookup_acceptance,
+                            lane_sampled,
+                            mlen,
+                            ch,
+                            &trees[i],
+                            &path_us[1..emitted],
+                            last,
+                        );
+                    }
+                }
+                if lookup_on {
+                    self.slot_lookups[slot_ids[i]].append(&produced);
                 }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);
@@ -1781,6 +2001,20 @@ impl Glimmer {
                         last,
                     );
                     budget_lanes.push((false, labels));
+                    if let Some((ref ch, mlen)) = slot_lookup_chains[i] {
+                        let _ = observe_batch_lookup_outcome(
+                            &mut self.lookup_acceptance,
+                            false,
+                            mlen,
+                            ch,
+                            &trees[i],
+                            &path[1..emitted],
+                            last,
+                        );
+                    }
+                }
+                if lookup_on {
+                    self.slot_lookups[slot_ids[i]].append(&produced);
                 }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);
@@ -1834,6 +2068,20 @@ impl Glimmer {
                         last,
                     );
                     budget_lanes.push((lane_sampled, labels));
+                    if let Some((ref ch, mlen)) = slot_lookup_chains[i] {
+                        let _ = observe_batch_lookup_outcome(
+                            &mut self.lookup_acceptance,
+                            lane_sampled,
+                            mlen,
+                            ch,
+                            &trees[i],
+                            &path[1..emitted],
+                            last,
+                        );
+                    }
+                }
+                if lookup_on {
+                    self.slot_lookups[slot_ids[i]].append(&produced);
                 }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);

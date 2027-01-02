@@ -261,6 +261,8 @@ mod attn_nax;
 mod batch;
 mod dflash;
 mod q4ku;
+#[cfg(test)]
+mod tests_batch_lookup;
 use batch::BatchAttnKind;
 pub use batch::{GlimmerPrefillSlot, GlimmerPrefillWaveResult};
 use dflash::{Draft, DraftTree, TreeConfig, VerifyMode, MAX_TREE_NODES};
@@ -1548,6 +1550,7 @@ struct GlimmerKvBank {
     draft_bufs: Vec<Buf>,
     prompt_anchor: Option<SwaAnchor>,
     prompt_logits: Option<(usize, usize, Vec<f32>)>, // (prompt_len, oldest_at_prompt, logits)
+    lookup_idx: Option<dflash::LookupIndex>,
     last_used_tick: u64,
 }
 
@@ -1777,6 +1780,7 @@ pub struct Glimmer {
     bank_cache: GlimmerHistoryCache,
     active_bank: Option<usize>,
     slot_banks: [Option<usize>; batch::MAX_METAL_SLOTS],
+    slot_lookups: Vec<dflash::LookupIndex>,
     kv_snapshot: Option<(PathBuf, [u64; 3])>,
     governor: SpecGovernor,
     verify_budget: crate::qwen4_spec::VerifyBudget,
@@ -3075,6 +3079,7 @@ impl Glimmer {
             bank_cache: GlimmerHistoryCache::new(0),
             active_bank: None,
             slot_banks: [None; batch::MAX_METAL_SLOTS],
+            slot_lookups: (0..slots).map(|_| dflash::LookupIndex::new()).collect(),
             kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -3312,6 +3317,9 @@ impl Glimmer {
         self.bank_cache.clear();
         self.active_bank = None;
         self.slot_banks = [None; batch::MAX_METAL_SLOTS];
+        for l in &mut self.slot_lookups {
+            l.clear();
+        }
         if self.bank_cache.max_banks > 0 {
             let _ = self.sync_kv_bank(gpu, false);
         }
@@ -4114,6 +4122,9 @@ impl Glimmer {
         self.live_saved_logits = None;
         self.active_bank = None;
         self.slot_banks = [None; batch::MAX_METAL_SLOTS];
+        for l in &mut self.slot_lookups {
+            l.clear();
+        }
         self.bank_cache.clear();
         self.cached_plain = None;
         if let Some(ref mut d) = self.draft {
@@ -4206,6 +4217,7 @@ impl Glimmer {
                         draft_bufs: Vec::new(),
                         prompt_anchor: None,
                         prompt_logits: None,
+                        lookup_idx: None,
                         last_used_tick: tick,
                     });
                     self.bank_cache.banks.len() - 1
@@ -4246,6 +4258,7 @@ impl Glimmer {
                     b.oldest = 0;
                     b.prompt_anchor = None;
                     b.prompt_logits = None;
+                    b.lookup_idx = None;
                     b.last_used_tick = tick;
                     victim
                 }
@@ -4260,6 +4273,9 @@ impl Glimmer {
         if common < self.bank_cache.banks[bi].tokens.len() {
             let b = &mut self.bank_cache.banks[bi];
             b.tokens.truncate(common);
+            if b.lookup_idx.as_ref().is_some_and(|l| l.len() > common) {
+                b.lookup_idx = None;
+            }
             if b.prompt_anchor.as_ref().is_some_and(|a| a.pos > common) {
                 b.prompt_anchor = None;
             }
@@ -4459,6 +4475,14 @@ impl Glimmer {
         if len > b.tokens.len() {
             b.tokens.extend_from_slice(&tokens[common..]);
         }
+        let pin_to_anchor = !save_prompt_anchor && b.prompt_anchor.is_some();
+        batch::sync_bank_lookup_with_tokens(
+            &mut b.lookup_idx,
+            &b.tokens,
+            self.slot_lookups.get(slot),
+            batch::batch_lookup_enabled(),
+            pin_to_anchor,
+        );
         if save_prompt_logits {
             b.prompt_logits = Some((len, oldest, self.logits.clone()));
         }
