@@ -536,9 +536,20 @@ enum NdKvMode {
 /// the copy saves grows with the request.
 pub const DECISION_F16_MIN_TOKENS: u32 = 1024;
 
-/// Whether the dense projections of the decision model read 16-bit weight copies: on the
-/// M2 Ultra and the M5 Ultra, the chips measured for this model so far; `LUNATIC_DEC_F16=0`
-/// disables and `=1` forces the copies on any Metal device. The quantized kernel dequantizes
+/// Whether the dense projections of the decision model default to 16-bit weight copies: on the
+/// measured Apple M1 (with at least 8 GiB of Metal heap), M2 Ultra and M5 Ultra. Other Metal
+/// devices, and an Apple M1 with a smaller or unknown heap, keep them opt-in.
+fn decision_f16_copies_default(device_name: &str, heap_bytes: u64) -> bool {
+    match device_name {
+        "Apple M1" => heap_bytes >= 8 * (1u64 << 30),
+        "Apple M2 Ultra" | "Apple M5 Ultra" => true,
+        _ => false,
+    }
+}
+
+/// Whether the dense projections of the decision model read 16-bit weight copies: default on
+/// Apple M1, M2 Ultra and M5 Ultra; `LUNATIC_DEC_F16=0` disables and `=1` forces the copies on
+/// any Metal device. The quantized kernel dequantizes
 /// every weight tile once per token tile; one flat dequantizing dispatch into a shared scratch,
 /// then the stock pipe over the 16-bit weights, gives the same products and sums bit for bit.
 /// Drained at 8,192 tokens on the M5 Ultra the six projections take 23 to 33 percent less time
@@ -546,7 +557,9 @@ pub const DECISION_F16_MIN_TOKENS: u32 = 1024;
 /// question (6.33 against 5.70 s) and with eight (16.59 against 14.85 s), and a 24,000-word state
 /// 4 percent less (55.95 against 53.59 s). On the M2 Ultra a 9,507-token state takes 16.6 percent
 /// less with one question (21.49 against 17.92 s) and 16.3 percent less with eight (23.01 against
-/// 19.26 s), with 0.3 GB more peak memory for the scratch. The down projection keeps the
+/// 19.26 s), with 0.3 GB more peak memory for the scratch. On base M1 an 8,000-token state took
+/// 12.3 percent less end to end through the server, with bit-identical readout hidden values at
+/// cap 8,192. The down projection keeps the
 /// quantized kernel, because every token tile re-reads its long 16-bit rows and it is 38 percent
 /// slower from copies.
 pub fn decision_f16_copies(gpu: &vk::Gpu) -> bool {
@@ -556,7 +569,7 @@ pub fn decision_f16_copies(gpu: &vk::Gpu) -> bool {
     match std::env::var("LUNATIC_DEC_F16").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => matches!(gpu.device_name().as_str(), "Apple M2 Ultra" | "Apple M5 Ultra"),
+        _ => decision_f16_copies_default(&gpu.device_name(), gpu.device_local_heap_bytes()),
     }
 }
 
@@ -608,22 +621,33 @@ enum OpTemplate {
     },
 }
 
-/// Whether the decision attention runs the paired-head tile: opt-in with `LUNATIC_DECISION_PAIRED=1`
-/// on a Metal device without the M5 matrix path, for a model whose head dimension is 128 (the
-/// 32-row stock tile) and whose heads pair up inside a key-value head (an even number of query
-/// heads per key-value head). One threadgroup then covers two heads that share a key-value head
-/// and stages the keys and values once for both: 24 rows of each head, 384 threads, 31,680 bytes
-/// of threadgroup memory. Measured on an M2 Ultra: 21 percent less kernel time at 4,096 tokens,
-/// 8 percent of a 9,507-token forward with one question and 20 percent of a 28,197-token request
-/// with eight, with identical outputs.
+/// Whether the paired-head tile defaults on this Metal device: Apple M1 only, where it measured
+/// 8.1 percent less end-to-end time at 8,000 tokens; other chips keep it opt-in.
+fn decision_paired_default(device_name: &str) -> bool {
+    cfg!(target_os = "macos") && device_name == "Apple M1"
+}
+
+/// Whether the decision attention runs the paired-head tile: default on Apple M1 and opt-in with
+/// `LUNATIC_DECISION_PAIRED=1` on other Metal devices without the M5 matrix path, for a model whose
+/// head dimension is 128 (the 32-row stock tile) and whose heads pair up inside a key-value head
+/// (an even number of query heads per key-value head). One threadgroup then covers two heads that
+/// share a key-value head and stages the keys and values once for both: 24 rows of each head,
+/// 384 threads, 31,680 bytes of threadgroup memory. Measured on an M2 Ultra: 21 percent less kernel
+/// time at 4,096 tokens, 8 percent of a 9,507-token forward with one question and 20 percent of a
+/// 28,197-token request with eight, with identical outputs. On base M1 it took 8.1 percent less at
+/// 8,000 tokens and combined with 16-bit dense copies at 20.9 percent less, with bit-identical
+/// readout hidden values at cap 8,192. `LUNATIC_DECISION_PAIRED=0` disables it.
 pub fn decision_paired_attention(gpu: &vk::Gpu, cfg: &NemotronDecisionConfig) -> bool {
-    if !cfg!(target_os = "macos")
-        || std::env::var("LUNATIC_DECISION_PAIRED").as_deref() != Ok("1")
-        || gpu.has_nax()
-    {
+    if !cfg!(target_os = "macos") || gpu.has_nax() {
         return false;
     }
-    paired_head_geometry(cfg.head_dim, cfg.n_head, cfg.n_kv)
+    let enabled = match std::env::var("LUNATIC_DECISION_PAIRED").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        Ok(_) => return false,
+        Err(_) => decision_paired_default(&gpu.device_name()),
+    };
+    enabled && paired_head_geometry(cfg.head_dim, cfg.n_head, cfg.n_kv)
 }
 
 /// The heads a paired-head tile needs: the stock 32-row tile (`head_dim == 128`) and an even number
@@ -2641,5 +2665,23 @@ mod fit_tests {
         assert!(!fits(2048));
         assert!(fits(2049));
         assert!(!fits(4096));
+    }
+
+    #[test]
+    fn m1_defaults_select_copies_and_paired_attention_while_other_chips_stay_opt_in() {
+        use super::{decision_f16_copies_default, decision_paired_default};
+
+        assert!(decision_f16_copies_default("Apple M1", 12 << 30));
+        assert!(!decision_f16_copies_default("Apple M1", 6 << 30));
+        assert!(!decision_f16_copies_default("Apple M1", 0));
+        assert!(decision_f16_copies_default("Apple M2 Ultra", 0));
+        assert!(decision_f16_copies_default("Apple M5 Ultra", 0));
+        for other in ["Apple M1 Pro", "Apple M1 Max", "Apple M1 Ultra", "Apple M2", "Apple M4 Max", "Apple M6"] {
+            assert!(!decision_f16_copies_default(other, 64 << 30), "unexpected copy default for {other}");
+        }
+        assert_eq!(decision_paired_default("Apple M1"), cfg!(target_os = "macos"));
+        for other in ["Apple M1 Pro", "Apple M1 Max", "Apple M2 Air", "Apple M2 Ultra", "Apple M4 Max", "Apple M5 Ultra"] {
+            assert!(!decision_paired_default(other), "unexpected paired default for {other}");
+        }
     }
 }
