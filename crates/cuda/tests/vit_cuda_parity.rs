@@ -5,8 +5,15 @@ use cuda::params::AsrOpArgs;
 use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
 
 fn test_device() -> Option<Device> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return None;
+    }
     let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    Device::get(ord).ok()
+    match Device::get(ord) {
+        Ok(dev) => Some(dev),
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA device {ord} required: {e}"),
+        Err(_) => None,
+    }
 }
 
 #[test]

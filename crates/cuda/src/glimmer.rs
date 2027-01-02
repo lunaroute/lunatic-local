@@ -2521,12 +2521,11 @@ impl GlimmerCuda {
                 w.bytes(&buf);
             }
         }
-        let raw = w.finish();
-        crate::kv_snapshot::write_atomic(path, &raw)?;
+        let raw_len = w.write_to(path)?;
         eprintln!(
             "Glimmer: saved kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
             path.display(),
-            raw.len() as f64 / 1_048_576.0,
+            raw_len as f64 / 1_048_576.0,
             t0.elapsed().as_secs_f64() * 1e3,
         );
         Ok(true)

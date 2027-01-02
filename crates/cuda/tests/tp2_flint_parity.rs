@@ -191,16 +191,10 @@ fn build_toy_flint(path: &Path) -> Result<()> {
 
 #[test]
 fn tp1_and_tp2_flint_nvfp4_scales_swa_prefix_cache_and_early_stop_match() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req { panic!("CUDA required: {e}"); }
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let count = Device::count().unwrap_or(0);
-    if count == 0 {
-        if req { panic!("CUDA device required"); }
-        return Ok(());
-    }
 
     let tmp = tempfile::tempdir()?;
     let gg_path = tmp.path().join("toy-flint.gguf");
@@ -396,11 +390,10 @@ fn build_toy_dflash_for_flint(path: &Path, h: usize, target_layers: &[u32], bloc
 
 #[test]
 fn flint_tp2_dflash_matches_plain_tp2_and_early_stop() -> Result<()> {
-    let n_dev = Device::count().unwrap_or(0);
-    if n_dev == 0 {
-        eprintln!("skip: no CUDA GPU");
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
+    let n_dev = Device::count().unwrap_or(0);
     let tmp = tempfile::tempdir()?;
     let gg_path = tmp.path().join("toy-flint.gguf");
     let df_path = tmp.path().join("Flint-DFlash2-toy.gguf");
@@ -617,7 +610,7 @@ fn flint_cluster_rdma_tp2_matches_tp1_plain_dflash_burst_and_sampled() -> Result
 
 #[test]
 fn flint_cuda_kv_snapshot_round_trip() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
@@ -674,10 +667,10 @@ fn flint_cuda_kv_snapshot_round_trip() -> Result<()> {
 
 #[test]
 fn tp2_flint_eval_logits_batch_segmented_invariants() -> Result<()> {
-    let n_dev = match Device::count() {
-        Ok(n) if n > 0 => n,
-        _ => return Ok(()),
-    };
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let n_dev = Device::count()?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("toy_flint_tp2_batch.gguf");
     build_toy_flint(&path)?;

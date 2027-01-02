@@ -64,9 +64,18 @@ for bin in "${BINS[@]}"; do
       echo "${bin}: failed to extract LC_BUILD_VERSION minos from otool -l" >&2
       exit 1
     fi
-    req_maj="${CHECK_MACOS_MIN%%.*}"
-    got_maj="${minos%%.*}"
-    if (( got_maj > req_maj )); then
+    minos_exceeds() {
+      awk -v g="$1" -v r="$2" 'BEGIN{
+        split(g, a, "."); split(r, b, ".");
+        for (i = 1; i <= 3; i++) {
+          gv = a[i] + 0; rv = b[i] + 0;
+          if (gv > rv) exit 0;
+          if (gv < rv) exit 1;
+        }
+        exit 1
+      }'
+    }
+    if minos_exceeds "${minos}" "${CHECK_MACOS_MIN}"; then
       echo "${bin}: LC_BUILD_VERSION minos '${minos}' exceeds CHECK_MACOS_MIN='${CHECK_MACOS_MIN}' (set MACOSX_DEPLOYMENT_TARGET=${CHECK_MACOS_MIN})" >&2
       exit 1
     fi

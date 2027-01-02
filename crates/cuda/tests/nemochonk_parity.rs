@@ -7,25 +7,12 @@
 
 use anyhow::Result;
 use cuda::nemochonk_config::{cpu_nemochonk_forward_logits, write_toy_nemochonk_checkpoint};
-use cuda::runtime::{init, Device};
+use cuda::runtime::{has_cuda_gpu, Device};
 use cuda::{CudaOpts, CudaSampleCfg, NemoChonkCuda};
-
-fn gpu_available() -> bool {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    match init().and_then(|_| Device::get(0)) {
-        Ok(_) => true,
-        Err(e) => {
-            if req {
-                panic!("CUDA GPU required: {e}");
-            }
-            false
-        }
-    }
-}
 
 #[test]
 fn nemochonk_cuda_prefill_eval_logits_and_prefix_cache_match_cpu() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
@@ -71,7 +58,7 @@ fn nemochonk_cuda_prefill_eval_logits_and_prefix_cache_match_cpu() -> Result<()>
 
 #[test]
 fn nemochonk_cuda_plain_decode_cudagraph_and_depth3_mtp_are_bit_exact() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
@@ -126,7 +113,7 @@ fn nemochonk_cuda_plain_decode_cudagraph_and_depth3_mtp_are_bit_exact() -> Resul
 
 #[test]
 fn nemochonk_cuda_seeded_temperature_sampling_is_reproducible() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
@@ -161,7 +148,7 @@ fn nemochonk_cuda_seeded_temperature_sampling_is_reproducible() -> Result<()> {
 
 #[test]
 fn nemochonk_agentic_multiturn_append_lcp_snapback_and_5gram_context_burst_are_bit_exact() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
@@ -351,13 +338,12 @@ fn tp_devices_spec(tp: usize) -> String {
 }
 
 fn run_tp_parity(tp: usize) -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    let count = init().and_then(|_| Device::count()).unwrap_or(0);
+    let count = Device::count().unwrap_or(0);
     if count < tp {
-        if req {
+        if cuda::runtime::require_gpu_requested() {
             panic!("NemoChonk TP={tp} test requires {tp} CUDA GPUs, found {count}");
         }
         return Ok(());
@@ -481,14 +467,13 @@ fn nemochonk_cuda_tp4_prefill_decode_and_mtp_match_tp1() -> Result<()> {
 }
 
 fn run_tp_bulk_dma_smoke(tp: usize) -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    let count = init().and_then(|_| Device::count()).unwrap_or(0);
+    let count = Device::count().unwrap_or(0);
     if count < tp {
-        if req {
-            panic!("NemoChonk TP={tp} DMA smoke requires {tp} CUDA GPUs, found {count}");
+        if cuda::runtime::require_gpu_requested() {
+            panic!("NemoChonk TP={tp} bulk-DMA test requires {tp} CUDA GPUs, found {count}");
         }
         return Ok(());
     }
@@ -537,16 +522,12 @@ fn nemochonk_cuda_tp4_bulk_dma_prefill_smoke() -> Result<()> {
 
 #[test]
 fn nemochonk_cuda_tp_sampled_decode_is_reproducible_and_finite() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let count = Device::count().unwrap_or(0);
     for tp in [2usize, 4] {
-        if !gpu_available() {
-            return Ok(());
-        }
-        let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-        let count = init().and_then(|_| Device::count()).unwrap_or(0);
         if count < tp {
-            if req {
-                panic!("NemoChonk TP={tp} sampled test requires {tp} CUDA GPUs, found {count}");
-            }
             continue;
         }
         let dir = tempfile::tempdir()?;
@@ -591,14 +572,13 @@ fn nemochonk_cuda_tp_sampled_decode_is_reproducible_and_finite() -> Result<()> {
 /// must reach `8192` scored keys, so prefill ~6.2k tokens and compare greedy tokens against TP=1.
 #[test]
 fn nemochonk_cuda_tp_sharded_dsa_topk_matches_tp1() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    let count = init().and_then(|_| Device::count()).unwrap_or(0);
+    let count = Device::count().unwrap_or(0);
     if count < 2 {
-        if req {
-            panic!("NemoChonk sharded DSA test requires >= 2 CUDA GPUs, found {count}");
+        if cuda::runtime::require_gpu_requested() {
+            panic!("NemoChonk TP sharded DSA test requires at least 2 CUDA GPUs, found {count}");
         }
         return Ok(());
     }

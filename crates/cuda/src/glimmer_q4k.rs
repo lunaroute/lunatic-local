@@ -3796,13 +3796,12 @@ impl GlimmerQ4kCuda {
         } else {
             w.usize(0);
         }
-        let raw = w.finish();
-        crate::kv_snapshot::write_atomic(path, &raw)?;
+        let raw_len = w.write_to(path)?;
         eprintln!(
             "GlimmerQ4k: saved kv snapshot {} ({len} tokens, df={}, {:.1} MiB) in {:.1} ms",
             path.display(),
             self.dflash.is_some(),
-            raw.len() as f64 / 1_048_576.0,
+            raw_len as f64 / 1_048_576.0,
             t0.elapsed().as_secs_f64() * 1e3,
         );
         Ok(true)

@@ -321,7 +321,7 @@ fn generate_qsc_tables_header(manifest: &Path, out: &Path) {
 
 fn main() {
     println!("cargo:rerun-if-changed=cu");
-    for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "CUDA_LINEINFO", "NUM_JOBS", "LUNATIC_CUBIN_CACHE_DIR"] {
+    for v in ["NVCC", "CUDA_ARCHS", "CUDA_SM", "CUDA_EXTRA_ARCH", "CUDA_LINEINFO", "NUM_JOBS", "LUNATIC_CUBIN_CACHE_DIR", "LUNATIC_CUBIN_MANIFEST"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -381,5 +381,19 @@ fn main() {
     }
     generated.push_str("];\n");
 
+    let mut manifest_tsv = String::from("# arch\tname\tpath (generated from CUBIN_TABLES only)\n");
+    for arch in &archs {
+        for (stem, path) in &compiled[arch] {
+            manifest_tsv.push_str(&format!("{arch}\t{stem}\t{}\n", path.display()));
+        }
+    }
+    let manifest_path = std::env::var_os("LUNATIC_CUBIN_MANIFEST")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out.join("cubin-manifest.tsv"));
+    if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&manifest_path, manifest_tsv).unwrap();
     std::fs::write(out.join("cubins.rs"), generated).unwrap();
 }

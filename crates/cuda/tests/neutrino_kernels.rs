@@ -760,9 +760,11 @@ fn tp2_exchange_fast_roundtrip() -> Result<()> {
     if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
-    cuda::runtime::init()?;
-    let Ok(d0) = Device::get(0) else { return Ok(()) };
-    let Ok(d1) = Device::get(1) else { return Ok(()) };
+    if Device::count().unwrap_or(0) < 2 {
+        return Ok(());
+    }
+    let d0 = Device::get(0)?;
+    let d1 = Device::get(1)?;
     let c0 = Context::primary(&d0)?;
     let c1 = Context::primary(&d1)?;
     let s0 = Stream::new(&c0, 0)?;
@@ -839,9 +841,11 @@ fn tp2_exchange_fast_roundtrip() -> Result<()> {
 #[test]
 fn tp2_exchange_graph_latency() -> Result<()> {
     if !cuda::runtime::has_cuda_gpu() { return Ok(()); }
-    cuda::runtime::init()?;
-    let Ok(d0) = Device::get(0) else { return Ok(()) };
-    let Ok(d1) = Device::get(1) else { return Ok(()) };
+    if Device::count().unwrap_or(0) < 2 {
+        return Ok(());
+    }
+    let d0 = Device::get(0)?;
+    let d1 = Device::get(1)?;
     let c0 = Context::primary(&d0)?;
     let c1 = Context::primary(&d1)?;
     let s0 = Stream::new(&c0, 0)?;

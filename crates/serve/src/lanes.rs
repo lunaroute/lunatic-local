@@ -11,15 +11,25 @@
 //! A reply that leaves its lane early, for whatever reason, goes on as a request with the reply so far in its prompt. What
 //! was sent to the client is what counts: `Running::take` is the only place that sends, and writes down what it sent.
 
-use crate::interleave::{InterleaveConfig, InterleaveState, WorkKind};
-use crate::slice::Segment;
-use crate::{Backend, Engine, ModelGraph, QueuedGenReq, SharedEngine};
-use model::qwen4_gpu::lanes::{Admission, LaneEnd, LaneRequest, LaneTotals, Why, SHARED_CHUNK};
-use model::qwen4_gpu::Qwen4Gpu;
+#![cfg_attr(not(all(feature = "vulkan", target_os = "macos")), allow(dead_code))]
+
+use crate::interleave::{InterleaveState, WorkKind};
+use crate::QueuedGenReq;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+use {
+    crate::interleave::InterleaveConfig,
+    crate::slice::Segment,
+    crate::{Backend, Engine, ModelGraph, SharedEngine},
+    model::qwen4_gpu::lanes::{Admission, LaneEnd, LaneRequest, LaneTotals, Why, SHARED_CHUNK},
+    model::qwen4_gpu::Qwen4Gpu,
+    std::sync::MutexGuard,
+    std::time::Instant,
+};
 
 /// The engine saves no history for shorter prompts, and a lane needs it.
 const MIN_PROMPT: usize = 16;
@@ -32,13 +42,16 @@ const LONE_LEFT: usize = 64;
 /// A single request with fewer tokens to write than this finishes instead of stepping aside.
 const WORTH_MOVING: usize = 16;
 /// Single-path slice size (tokens) for a reply ejected by `Why::Memory` while other lanes are still running.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub(crate) const MEM_ALONE_SLICE: usize = 64;
 /// Lane rounds run between slices of an active `Why::Memory` reply so neither freezes mid-reply.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 const MEM_ALONE_ROUNDS: usize = 12;
 /// Maximum per-prompt and combined prompt tokens admitted together in one batched cold-lane burst.
 pub(crate) const BATCH_ADMIT_MAX_TOKENS: usize = 512;
 /// Minimum rows in an admission's final chunk before updating `InterleaveState::ms_per_row_ema`
 /// (smaller remainders still accrue `decode_debt_ms` via `rows = 0` without fixed-overhead skew).
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 const MIN_EMA_FINAL_ROWS: usize = 64;
 
 /// What the queue's next request needs.
@@ -342,6 +355,7 @@ pub(crate) fn single_steps_aside(item: &QueuedGenReq, written: usize, ctx: usize
 }
 
 /// A request in a lane.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 struct Running {
     lane: usize,
     item: QueuedGenReq,
@@ -350,6 +364,7 @@ struct Running {
     over: bool,
 }
 
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 impl Running {
     /// Send one token to the client. `false` ends the reply.
     fn take(&mut self, t: u32) -> bool {
@@ -374,6 +389,7 @@ impl Running {
 
 /// The requests in lanes. Lives as long as the queue is drained; empty while a request runs on the single path, unless
 /// that is `Kind::LastRows`.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 #[derive(Default)]
 pub(crate) struct Lanes {
     running: Vec<Running>,
@@ -397,6 +413,7 @@ pub(crate) struct Lanes {
     interleave: Option<InterleaveState>,
 }
 
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 impl Drop for Lanes {
     /// Not empty only after a panic, here or in a decision.
     fn drop(&mut self) {
@@ -411,6 +428,7 @@ impl Drop for Lanes {
     }
 }
 
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 impl Lanes {
     fn interleave_mut(&mut self, max_lanes: usize) -> &mut InterleaveState {
         self.interleave
@@ -982,6 +1000,7 @@ impl Lanes {
     }
 }
 
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 fn lane_error(what: &str, e: &anyhow::Error) {
     eprintln!("lunatic: {what} failed, so its requests go on alone: {e:#}");
     crate::exit_if_device_lost(e);
@@ -989,6 +1008,7 @@ fn lane_error(what: &str, e: &anyhow::Error) {
 
 /// Serve with lanes until the single path is to serve the queue's next request, or nobody waits. `None`: a decision
 /// panicked with the engine.
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
 pub(crate) fn run<'a>(
     engine: &'a SharedEngine,
     mut eng: MutexGuard<'a, Engine>,
@@ -1123,6 +1143,6 @@ pub(crate) fn run<'a>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vulkan", target_os = "macos"))]
 #[path = "lanes_tests.rs"]
 mod tests;

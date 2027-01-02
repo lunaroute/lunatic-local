@@ -2234,6 +2234,7 @@ mod contract_tests {
                 }
             }
         }
+        let mut max_end = 0usize;
         for (name, dims, ty) in tensors {
             put_str(&mut b, name);
             put_u32(&mut b, dims.len() as u32);
@@ -2242,7 +2243,12 @@ mod contract_tests {
             }
             put_u32(&mut b, *ty);
             put_u64(&mut b, 0);
+            if let Some(gt) = gguf::GgufType::from_u32(*ty) {
+                max_end = max_end.max(gt.nbytes(dims) as usize);
+            }
         }
+        let data_start = b.len().div_ceil(32) * 32;
+        b.resize(data_start + max_end, 0);
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(&b).unwrap();
         f.flush().unwrap();

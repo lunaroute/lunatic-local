@@ -6,7 +6,7 @@ use cuda::engine::Tp2Qwen4Hf;
 use cuda::qwen4_config::Qwen4HfConfig;
 use cuda::qwen4_runner::Qwen4Cuda;
 use cuda::runner::CudaOpts;
-use cuda::runtime::{init, Device};
+use cuda::runtime::{Device};
 use half::bf16;
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -254,13 +254,10 @@ fn tp2_qwen4_hf_mxfp8_matches_tp1() -> Result<()> {
 }
 
 fn compare_tp(fp8: bool) -> Result<()> {
-    if init().is_err() {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let count = Device::count().unwrap_or(0);
-    if count == 0 {
-        return Ok(());
-    }
     let tmp = tempfile::tempdir()?;
     build_synthetic_qwen4_hf_dir(tmp.path(), fp8)?;
 
@@ -341,7 +338,7 @@ fn mxfp8_prompt_restore() -> Result<()> {
 }
 
 fn check_prompt_restore(fp8: bool) -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;

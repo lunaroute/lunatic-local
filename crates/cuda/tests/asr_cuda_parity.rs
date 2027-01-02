@@ -18,12 +18,23 @@ use model::cohere_asr::{
 use model::nemotron_transcribe::mamba2_step_cpu;
 
 fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return None;
+    }
     let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let dev = Device::get(ord).ok()?;
+    let dev = match Device::get(ord) {
+        Ok(dev) => dev,
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA device {ord} required: {e}"),
+        Err(_) => return None,
+    };
     let sm = dev.sm().ok()?;
     let ctx = Context::primary(&dev).ok()?;
     let stream = Stream::new(&ctx, 0).ok()?;
-    let kernels = Kernels::load_auto(&ctx, sm).ok()?;
+    let kernels = match Kernels::load_auto(&ctx, sm) {
+        Ok(kernels) => kernels,
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA kernels required: {e}"),
+        Err(_) => return None,
+    };
     Some((dev, ctx, stream, kernels))
 }
 

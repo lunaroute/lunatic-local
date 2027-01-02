@@ -413,6 +413,9 @@ fn cpu_step(g: &Gguf, st: &mut CpuState, tok: u32, prefill_tc: bool) -> Result<V
 #[test]
 #[ignore = "set GLIMMER_TEST_GGUF to the Muse Glimmer 1.5 30B Q4_K GGUF"]
 fn glimmer_dflash_reset_parity() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let Some(path) = std::env::var_os("GLIMMER_TEST_GGUF") else { return Ok(()) };
     let path = Path::new(&path);
     let draft = cuda::glimmer_q4k::discover_glimmer_dflash(path, None)
@@ -554,6 +557,12 @@ fn glimmer_toy_parity() -> Result<()> {
 #[test]
 #[ignore = "requires two CUDA devices"]
 fn glimmer_tp_prefill_pipeline_parity() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) < 2 {
+        return Ok(());
+    }
     use cuda::glimmer_q4k::{GlimmerHead, GlimmerRank, GlimmerTpComm};
     use cuda::runtime::{Context, DeviceBuffer};
 
@@ -1195,15 +1204,10 @@ fn glimmer_q4k_mm_tp1_and_tp2_parity() -> Result<()> {
 #[test]
 fn glimmer_q4k_eval_logits_batch_tp1_and_tp2_parity() -> Result<()> {
     use cuda::glimmer_q4k::TpNGlimmer;
-    if init().is_err() {
-        eprintln!("no CUDA driver; skipping glimmer_q4k_eval_logits_batch_tp1_and_tp2_parity");
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let n_dev = Device::count().unwrap_or(0);
-    if n_dev == 0 {
-        eprintln!("no CUDA GPU; skipping glimmer_q4k_eval_logits_batch_tp1_and_tp2_parity");
-        return Ok(());
-    }
     let tmp = std::env::temp_dir().join(format!("glimmer_q4k_seg_batch_{}.gguf", std::process::id()));
     let qsc = tmp.with_extension("qsc");
     let _ = std::fs::remove_file(&tmp);
@@ -1535,10 +1539,10 @@ fn glimmer_q4k_eval_logits_batch_real_bench() -> Result<()> {
 
 #[test]
 fn glimmer_cuda_kv_snapshot_round_trip() -> Result<()> {
-    let dev = match Device::get(0) {
-        Ok(d) => d,
-        Err(_) => return Ok(()),
-    };
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
     let dir = std::env::temp_dir().join(format!("lunatic_glimmer_kv_snap_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;

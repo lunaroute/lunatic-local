@@ -591,6 +591,9 @@ fn make_test_png(height: u32, width: u32, seed: u64) -> Vec<u8> {
 /// reduction order differs, and cached-vs-cold logits drift by ~`1.3e-3` on the toy checkpoints
 /// here. Those assertions use [`CROSS_M_TOL`] off Blackwell and also require the argmax to agree.
 fn vision_cross_m_bit_exact() -> bool {
+    if !cuda::runtime::has_cuda_gpu() {
+        return false;
+    }
     match cuda::runtime::Device::get(0) {
         Ok(d) => d.sm().map(|sm| sm.has_nvfp4_hw()).unwrap_or(false),
         Err(_) => false,

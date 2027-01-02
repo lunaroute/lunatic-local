@@ -1192,7 +1192,10 @@ mod tests {
             let a = &reg.entries[id].argv;
             a.windows(2).find(|w| w[0] == "--kv-snapshot").map(|w| w[1].clone())
         };
-        assert_eq!(kv("qwen4").as_deref(), Some(dir.path().join("kv-cache/qwen4.kv").to_str().unwrap()));
+        assert_eq!(
+            kv("qwen4").as_deref(),
+            crate::kv_snapshot_file(&dir.path().join("kv-cache"), "qwen4").to_str()
+        );
         assert_eq!(kv("flint").as_deref(), Some("off"));
         assert_eq!(kv("hy-mt3").as_deref(), Some("off"));
         assert_eq!(kv("whisper"), None);

@@ -14,7 +14,10 @@ use model::qwen3_tts::{Qwen3TtsCpu, TtsQuant};
 use std::path::PathBuf;
 
 fn try_gpu() -> Option<(Device, Context, Stream, Kernels)> {
-    let require = matches!(std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref(), Some("1" | "true" | "TRUE"));
+    if !cuda::runtime::has_cuda_gpu() {
+        return None;
+    }
+    let require = cuda::runtime::require_gpu_requested();
     let explicit = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse::<usize>().ok());
     let dev = if let Some(ord) = explicit {
         Device::get(ord).ok()
@@ -25,7 +28,7 @@ fn try_gpu() -> Option<(Device, Context, Stream, Kernels)> {
     };
     let Some(dev) = dev else {
         if require {
-            panic!("LUNATIC_REQUIRE_GPU=1 but no supported CUDA GPU (sm_86/sm_120/sm_121) found");
+            panic!("CUDA required but no supported CUDA GPU (sm_86/sm_120/sm_121) found");
         }
         eprintln!("skip: no supported CUDA GPU");
         return None;
@@ -33,7 +36,11 @@ fn try_gpu() -> Option<(Device, Context, Stream, Kernels)> {
     let sm = dev.sm().ok()?;
     let ctx = Context::primary(&dev).ok()?;
     let stream = Stream::new(&ctx, 0).ok()?;
-    let kernels = Kernels::load_auto(&ctx, sm).ok()?;
+    let kernels = match Kernels::load_auto(&ctx, sm) {
+        Ok(kernels) => kernels,
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA kernels required: {e}"),
+        Err(_) => return None,
+    };
     Some((dev, ctx, stream, kernels))
 }
 

@@ -6,7 +6,7 @@ use cuda::glm5_config::Glm5Config;
 use cuda::glm5_runner::Glm5Runner;
 use cuda::glm5_weights::{Glm5TpShard, Glm5Weights};
 use cuda::runner::{CudaOpts, CudaSampleCfg};
-use cuda::runtime::{init, Context, Device, Kernels, Sm, Stream};
+use cuda::runtime::{Context, Device, Kernels, Sm, Stream};
 use half::bf16;
 use std::collections::BTreeMap;
 use std::fs;
@@ -273,7 +273,7 @@ fn build_synthetic_glm5_dir(dir: &Path, bad_scale: bool) -> Result<()> {
 
 #[test]
 fn glm5_weights_loader() -> Result<()> {
-    if init().is_err() {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let dev = Device::get(0)?;
@@ -310,7 +310,7 @@ fn glm5_weights_loader() -> Result<()> {
 
 #[test]
 fn glm5_tp1_parity_and_graph_and_prefix() -> Result<()> {
-    if init().is_err() {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let dir = std::env::temp_dir().join(format!("glm5_synth_run_{}", std::process::id()));
@@ -389,7 +389,7 @@ fn glm5_tp1_parity_and_graph_and_prefix() -> Result<()> {
 
 #[test]
 fn glm5_tp2_matches_tp1() -> Result<()> {
-    if init().is_err() {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let dir = std::env::temp_dir().join(format!("glm5_synth_tp2_{}", std::process::id()));

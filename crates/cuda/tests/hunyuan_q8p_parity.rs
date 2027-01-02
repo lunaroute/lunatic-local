@@ -8,7 +8,7 @@
 use anyhow::Result;
 use cuda::params::QscQuantXArgs;
 use cuda::qsc_cuda::QscLinear;
-use cuda::runtime::{init, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use half::f16;
 use quant::Canonical;
 
@@ -50,7 +50,7 @@ fn pack_q8_0(w: &[f32]) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn hunyuan_q8p_screen_bound_sound_and_argmax_exact() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }

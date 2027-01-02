@@ -7,6 +7,57 @@
 //! live here as pure deterministic CPU logic so every CUDA/Metal/Vulkan runner and
 //! TP/PP rank makes identical cache decisions without duplicating policy code.
 
+/// Environment variable containing the snapshot path or a disable sentinel.
+pub const KV_SNAPSHOT_ENV: &str = "LUNATIC_KV_SNAPSHOT";
+
+pub fn kv_snapshot_disabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "off" | "false" | "none" | "0"
+    )
+}
+
+pub fn kv_snapshot_env_path() -> Option<std::path::PathBuf> {
+    let raw = std::env::var(KV_SNAPSHOT_ENV).ok()?;
+    if kv_snapshot_disabled(&raw) {
+        return None;
+    }
+    Some(std::path::PathBuf::from(raw.trim()))
+}
+
+/// `(model file-name hash, size, mtime secs)`: rejects a snapshot written for a different model file.
+pub fn kv_snapshot_ident(model_path: &std::path::Path) -> [u64; 3] {
+    let md = std::fs::metadata(model_path).ok();
+    let name = model_path
+        .file_name()
+        .map_or(&b""[..], |n| n.as_encoded_bytes());
+    let mtime = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    [
+        fnv1a64(name),
+        md.as_ref().map_or(0, |m| m.len()),
+        mtime,
+    ]
+}
+
+/// Derive a snapshot filename while distinguishing IDs that sanitize to the same string.
+pub fn kv_snapshot_file(dir: &std::path::Path, model_id: &str) -> std::path::PathBuf {
+    let safe: String = model_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join(format!("{safe}-{:016x}.kv", fnv1a64(model_id.as_bytes())))
+}
+
 /// Minimum prefix length worth snapshotting.
 pub const MIN_ANCHOR_LEN: usize = 16;
 
@@ -1634,6 +1685,29 @@ impl PrefixCacheIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_snapshot_disable_sentinels() {
+        for value in ["", "   ", "off", "OFF", "false", "none", "0", " FaLsE "] {
+            assert!(kv_snapshot_disabled(value), "{value:?}");
+        }
+        for value in ["foo.kv", "./off", "/tmp/0", " snapshots/model.kv "] {
+            assert!(!kv_snapshot_disabled(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn kv_snapshot_file_distinguishes_sanitized_model_ids() {
+        let dir = std::path::Path::new("snapshots");
+        let paths = ["a:b", "a/b", "a_b"].map(|id| kv_snapshot_file(dir, id));
+        assert!(paths[0] != paths[1] && paths[0] != paths[2] && paths[1] != paths[2]);
+        for (id, path) in ["a:b", "a/b", "a_b"].into_iter().zip(paths) {
+            assert_eq!(
+                path,
+                dir.join(format!("a_b-{:016x}.kv", fnv1a64(id.as_bytes())))
+            );
+        }
+    }
 
     #[test]
     fn park_lease_release_spares_the_overlapping_park() {

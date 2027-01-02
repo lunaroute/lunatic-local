@@ -102,16 +102,7 @@ const KV_SNAPSHOT_MAX_ANCHORS: usize = 3;
 const QWEN4_PLE_CACHE_MIB: usize = 64;
 
 /// `(model file name hash, size, mtime)`: rejects a snapshot written for a different model file.
-fn kv_snapshot_ident(path: &Path) -> [u64; 3] {
-    let md = std::fs::metadata(path).ok();
-    let name = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
-    let mtime = md
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    [prefix_cache::fnv1a64(name), md.as_ref().map_or(0, |m| m.len()), mtime]
-}
+use prefix_cache::kv_snapshot_ident;
 
 fn put_u64(w: &mut Vec<u8>, v: u64) {
     w.extend_from_slice(&v.to_le_bytes());
@@ -5621,10 +5612,8 @@ impl Qwen4Gpu {
             i_la_rw,
             ple_io_secs: 0.0,
             elide_barriers: true,
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), kv_snapshot_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, kv_snapshot_ident(&g.path))),
             #[cfg(target_os = "macos")]
             lanes,
         };
@@ -8137,7 +8126,7 @@ impl Qwen4Gpu {
     }
 
     /// Dump the newest conversation bank (`[0..len)` trunk + MTP KV and index pool) with up to
-    /// `KV_SNAPSHOT_MAX_ANCHORS` of its anchors to `<path>.tmp`, then atomically rename it onto `<path>`.
+    /// `KV_SNAPSHOT_MAX_ANCHORS` of its anchors to an atomically published snapshot.
     pub fn save_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
         let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
         let t0 = std::time::Instant::now();
@@ -8196,82 +8185,76 @@ impl Qwen4Gpu {
         // GPU -> HOST_CACHED staging: CPU reads straight from the write-combined banks are ~100x slower on RADV.
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        let mut w = Vec::with_capacity(64);
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        let b = &self.attn_banks[bi];
-        let cap = b.cap as u64;
-        let bank_len = b.tokens.len();
-        for v in [cap, b.tokens.len() as u64, b.mtp_kv_len as u64, b.last_prompt_len as u64, b.last_used_tick] {
-            put_u64(&mut w, v);
-        }
-        out.write_all(&w)?;
-        out.write_all(bytemuck::cast_slice(&b.tokens))?;
-        for l in 0..self.n_qsa_total as u64 {
-            snapshot_read_out(
-                gpu,
-                &stage,
-                &mut buf,
-                &[
-                    Item::Copy(&b.kv, l * cap * self.kv_token_bytes, &stage, 0, kv_layer),
-                    Item::Copy(&b.pool, l * (cap / 4) * idx_bytes, &stage, kv_layer, pool_layer),
-                ],
-                kv_layer + pool_layer,
-                &mut out,
-            )?;
-        }
-        w.clear();
-        put_u64(&mut w, anchors.len() as u64);
-        out.write_all(&w)?;
-        for &si in &anchors {
-            let ps = &self.prefix_slots[si];
-            w.clear();
-            for v in [
-                ps.kind as u64,
-                ps.has_mtp as u64,
-                ps.df2_from as u64,
-                ps.last_used_tick,
-                ps.tail_base_slot as u64,
-                ps.tokens.len() as u64,
-            ] {
+        let published = crate::write_file_atomic_streaming(&path, |out| {
+            let mut w = Vec::with_capacity(64);
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            let b = &self.attn_banks[bi];
+            let cap = b.cap as u64;
+            let bank_len = b.tokens.len();
+            for v in [cap, b.tokens.len() as u64, b.mtp_kv_len as u64, b.last_prompt_len as u64, b.last_used_tick] {
                 put_u64(&mut w, v);
             }
             out.write_all(&w)?;
-            out.write_all(bytemuck::cast_slice(&ps.tokens))?;
-            let srcs = [
-                (&self.keep[ps.i_gdn], self.gdn_state_bytes as u64),
-                (&self.keep[ps.i_gconv], self.gdn_conv_bytes as u64),
-                (&self.keep[ps.i_pconv], self.ple_conv_bytes as u64),
-                (&self.keep[ps.i_idx_tail], idx_tail_bytes),
-                (&self.keep[ps.i_mtp_h], if ps.has_mtp { hc_bytes } else { 0 }),
-                (
-                    &self.keep[ps.i_df2_kv.unwrap_or(ps.i_gdn)],
-                    if ps.i_df2_kv.is_some() { df2_snap_bytes } else { 0 },
-                ),
-            ];
-            let mut items = Vec::new();
-            let (mut off, mut total) = (0u64, 0u64);
-            for (src, bytes) in srcs {
-                if bytes > 0 {
-                    items.push(Item::Copy(src, 0, &stage, off, bytes));
-                    off += bytes;
-                }
-                total += bytes;
+            out.write_all(bytemuck::cast_slice(&b.tokens))?;
+            for l in 0..self.n_qsa_total as u64 {
+                snapshot_read_out(
+                    gpu,
+                    &stage,
+                    &mut buf,
+                    &[
+                        Item::Copy(&b.kv, l * cap * self.kv_token_bytes, &stage, 0, kv_layer),
+                        Item::Copy(&b.pool, l * (cap / 4) * idx_bytes, &stage, kv_layer, pool_layer),
+                    ],
+                    kv_layer + pool_layer,
+                    out,
+                )?;
             }
-            snapshot_read_out(gpu, &stage, &mut buf, &items, total, &mut out)?;
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            w.clear();
+            put_u64(&mut w, anchors.len() as u64);
+            out.write_all(&w)?;
+            for &si in &anchors {
+                let ps = &self.prefix_slots[si];
+                w.clear();
+                for v in [
+                    ps.kind as u64,
+                    ps.has_mtp as u64,
+                    ps.df2_from as u64,
+                    ps.last_used_tick,
+                    ps.tail_base_slot as u64,
+                    ps.tokens.len() as u64,
+                ] {
+                    put_u64(&mut w, v);
+                }
+                out.write_all(&w)?;
+                out.write_all(bytemuck::cast_slice(&ps.tokens))?;
+                let srcs = [
+                    (&self.keep[ps.i_gdn], self.gdn_state_bytes as u64),
+                    (&self.keep[ps.i_gconv], self.gdn_conv_bytes as u64),
+                    (&self.keep[ps.i_pconv], self.ple_conv_bytes as u64),
+                    (&self.keep[ps.i_idx_tail], idx_tail_bytes),
+                    (&self.keep[ps.i_mtp_h], if ps.has_mtp { hc_bytes } else { 0 }),
+                    (
+                        &self.keep[ps.i_df2_kv.unwrap_or(ps.i_gdn)],
+                        if ps.i_df2_kv.is_some() { df2_snap_bytes } else { 0 },
+                    ),
+                ];
+                let mut items = Vec::new();
+                let (mut off, mut total) = (0u64, 0u64);
+                for (src, bytes) in srcs {
+                    if bytes > 0 {
+                        items.push(Item::Copy(src, 0, &stage, off, bytes));
+                        off += bytes;
+                    }
+                    total += bytes;
+                }
+                snapshot_read_out(gpu, &stage, &mut buf, &items, total, out)?;
+            }
+            Ok(bank_len)
+        });
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
+        let (bank_len, size) = published.with_context(|| format!("publish {}", path.display()))?;
         eprintln!(
             "Qwen4: wrote kv snapshot {} ({bank_len} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
             path.display(),

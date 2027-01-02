@@ -2,6 +2,10 @@
 //! tests share it: `qwen4_lanes.rs` here and `lanes_tests.rs` in `crates/serve`.
 
 use anyhow::Result;
+use gguf::test_writer::{
+    self, put_kv_bool_arr, put_kv_f32, put_kv_str, put_kv_u32, put_kv_u32_arr, put_kv_u64_arr,
+    TensorDef,
+};
 use gguf::Gguf;
 use half::f16;
 use model::qwen4::Qwen4Config;
@@ -89,55 +93,27 @@ enum Kv {
 }
 
 fn write_gguf(path: &Path, kvs: &[(&str, Kv)], tensors: &[Tensor]) -> Result<()> {
-    fn string(out: &mut Vec<u8>, s: &str) {
-        out.extend((s.len() as u64).to_le_bytes());
-        out.extend(s.as_bytes());
-    }
-    fn array(out: &mut Vec<u8>, ty: u32, n: usize) {
-        out.extend([9u32, ty].iter().flat_map(|x| x.to_le_bytes()));
-        out.extend((n as u64).to_le_bytes());
-    }
-    let mut out = b"GGUF".to_vec();
-    out.extend(3u32.to_le_bytes());
-    out.extend((tensors.len() as u64).to_le_bytes());
-    out.extend((kvs.len() as u64).to_le_bytes());
+    let mut metadata = Vec::new();
     for (key, value) in kvs {
-        string(&mut out, key);
         match value {
-            Kv::Str(s) => {
-                out.extend(8u32.to_le_bytes());
-                string(&mut out, s);
-            }
-            Kv::U32(v) => out.extend([4, *v].iter().flat_map(|x| x.to_le_bytes())),
-            Kv::F32(v) => out.extend([6, v.to_bits()].iter().flat_map(|x| x.to_le_bytes())),
-            Kv::Bools(v) => {
-                array(&mut out, 7, v.len());
-                out.extend(v.iter().map(|&b| b as u8));
-            }
-            Kv::U32s(v) => {
-                array(&mut out, 4, v.len());
-                out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
-            }
-            Kv::U64s(v) => {
-                array(&mut out, 10, v.len());
-                out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
-            }
+            Kv::Str(value) => put_kv_str(&mut metadata, key, value),
+            Kv::U32(value) => put_kv_u32(&mut metadata, key, *value),
+            Kv::F32(value) => put_kv_f32(&mut metadata, key, *value),
+            Kv::Bools(values) => put_kv_bool_arr(&mut metadata, key, values),
+            Kv::U32s(values) => put_kv_u32_arr(&mut metadata, key, values),
+            Kv::U64s(values) => put_kv_u64_arr(&mut metadata, key, values),
         }
     }
-    let mut at = 0u64;
-    for (name, dims, ty, bytes) in tensors {
-        string(&mut out, name);
-        out.extend((dims.len() as u32).to_le_bytes());
-        out.extend(dims.iter().flat_map(|d| d.to_le_bytes()));
-        out.extend(ty.to_le_bytes());
-        out.extend(at.to_le_bytes());
-        at = (at + bytes.len() as u64).next_multiple_of(32);
-    }
-    for (.., bytes) in tensors {
-        out.resize(out.len().next_multiple_of(32), 0);
-        out.extend(bytes);
-    }
-    std::fs::write(path, out)?;
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|(name, dims, ty, bytes)| TensorDef {
+            name: name.clone(),
+            dims: dims.clone(),
+            ty: *ty,
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    test_writer::write_gguf(path, &metadata, kvs.len() as u64, &tensors)?;
     Ok(())
 }
 

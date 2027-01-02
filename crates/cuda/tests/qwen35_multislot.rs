@@ -6,7 +6,7 @@
 use anyhow::Result;
 mod common;
 use cuda::qwen35::Qwen35Cuda;
-use cuda::runtime::{init, Device};
+use cuda::runtime::{has_cuda_gpu, Device};
 use cuda::CudaSampleCfg;
 use quant::Canonical;
 use std::path::Path;
@@ -268,26 +268,9 @@ impl Drop for EnvGuard {
 /// an engine takes this lock for its whole body.
 static SLOTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn gpu_ready(req: bool) -> bool {
-    if let Err(e) = init() {
-        if req {
-            panic!("CUDA required: {e}");
-        }
-        return false;
-    }
-    if Device::count().unwrap_or(0) == 0 {
-        if req {
-            panic!("CUDA device required");
-        }
-        return false;
-    }
-    true
-}
-
 #[test]
 fn prefill_ragged_two_slots_matches_c1_first_token() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -459,8 +442,7 @@ fn batched_three_slot_sequences(
 /// c=1 `generate_stream(prompt, 17, None, …)` sequence for every slot.
 #[test]
 fn batched_decode_matches_c1_greedy() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -500,8 +482,7 @@ fn batched_decode_matches_c1_greedy() -> Result<()> {
 /// Prefilling in order `[2,0,1]` and stepping in order `[1,2,0]` must not change any slot's tokens.
 #[test]
 fn batched_decode_permutation_invariance() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,8 +501,7 @@ fn batched_decode_permutation_invariance() -> Result<()> {
 /// A slot re-admitted after `reset_seq_slot` must behave like a fresh c=1 run of its new prompt.
 #[test]
 fn slot_reset_and_reuse() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,8 +585,7 @@ fn mixed_wave(path: &Path, sample_cfg: CudaSampleCfg) -> Result<Vec<Vec<u32>>> {
 
 #[test]
 fn mixed_greedy_and_sampled_rows() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -631,8 +610,7 @@ fn mixed_greedy_and_sampled_rows() -> Result<()> {
 /// its DFlash draft after batched waves ran beside it.
 #[test]
 fn c1_prefix_and_draft_survive_batched_wave() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -701,8 +679,7 @@ fn c1_prefix_and_draft_survive_batched_wave() -> Result<()> {
 /// head (16-row screen chunks) and the 4-row chunked `Head::AllLogits` head must match c=1 `step_m1`.
 #[test]
 fn screened_q8p_and_q6kp_batched_head_matches_m1() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,8 +803,7 @@ fn mixed_pair_wave(
 /// `d_row_pos` / `d_tokens` host writes so the tokens stay exact.
 #[test]
 fn batched_wave_uses_graph_bucket() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -907,8 +883,7 @@ fn batched_wave_uses_graph_bucket() -> Result<()> {
 /// must prefill and decode without error and return one valid token per row.
 #[test]
 fn batched_fp16_state_default_runs() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -952,8 +927,7 @@ fn prefix_prompts() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 /// per-slot GDN snapshot, prefill only the new suffix, and match a full c=1 prefill + decode of `B`.
 #[test]
 fn batch_prefix_reuse_matches_full_prefill() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1007,8 +981,7 @@ fn batch_prefix_reuse_matches_full_prefill() -> Result<()> {
 /// `chunk = 32`) must prefill from `pos0` across two chunk launches and match the full c=1 prefill.
 #[test]
 fn batch_prefix_reuse_multi_chunk_suffix() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1059,8 +1032,7 @@ fn batch_prefix_reuse_multi_chunk_suffix() -> Result<()> {
 /// state and match a fresh c=1 run.
 #[test]
 fn batch_prefix_miss_on_different_prompt() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1096,8 +1068,7 @@ fn batch_prefix_miss_on_different_prompt() -> Result<()> {
 /// extends the first must prefill from `0`, offer no hint and still match the c=1 first token.
 #[test]
 fn batch_prefix_disabled_never_reuses() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1134,8 +1105,7 @@ fn batch_prefix_disabled_never_reuses() -> Result<()> {
 /// the incoming prompt (`>= Q35_BATCH_PREFIX_MIN` tokens), longest such.
 #[test]
 fn batched_slot_hint_picks_prefix_slot() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !gpu_ready(req) {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let _lock = SLOTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

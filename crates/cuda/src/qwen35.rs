@@ -2722,13 +2722,12 @@ impl Qwen35Cuda {
                 w.bytes(&self.read_dev_bytes(ps.d_mtp_h_last.as_ref().unwrap().ptr(), e_bytes)?);
             }
         }
-        let bytes = w.finish();
-        crate::kv_snapshot::write_atomic(&path, &bytes)?;
+        let bytes = w.write_to(&path)?;
         eprintln!(
             "Qwen35: saved kv snapshot {} ({len} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
             path.display(),
             anchor_idxs.len(),
-            bytes.len() as f64 / (1u64 << 20) as f64,
+            bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(true)

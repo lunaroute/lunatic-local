@@ -15,7 +15,7 @@ use cuda::params::{
     NcMoeReduceNormArgs, NcMoeRouterArgs, NcWideResArgs,
 };
 use cuda::runtime::{
-    init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
+    kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
 };
 use half::bf16;
 
@@ -26,22 +26,10 @@ struct GpuHandle {
 }
 
 fn maybe_gpu() -> Option<GpuHandle> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req {
-            panic!("CUDA required: {e}");
-        }
+    if !cuda::runtime::has_cuda_gpu() {
         return None;
     }
-    let dev = match Device::get(0) {
-        Ok(d) => d,
-        Err(e) => {
-            if req {
-                panic!("Device(0) required: {e}");
-            }
-            return None;
-        }
-    };
+    let dev = Device::get(0).expect("CUDA device 0");
     let sm = Sm::from_cc(dev.compute_capability().unwrap());
     let ctx = Context::primary(&dev).unwrap();
     let stream = Stream::new(&ctx, 0).unwrap();

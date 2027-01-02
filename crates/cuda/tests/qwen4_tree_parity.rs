@@ -7,12 +7,8 @@ mod common;
 use anyhow::Result;
 use common::build_toy_qwen4;
 use cuda::qwen4::{PleModePref, Qwen4Cuda, TreeFrame};
-use cuda::runtime::init;
+use cuda::runtime::has_cuda_gpu;
 use cuda::runtime::Device;
-
-fn have_gpu() -> bool {
-    init().is_ok() && Device::count().map(|c| c > 0).unwrap_or(false)
-}
 
 fn prompt(n: usize, seed: u32) -> Vec<u32> {
     (0..n).map(|i| (i as u32 * 7 + seed * 13 + 3) % 90).collect()
@@ -50,7 +46,7 @@ fn sequential(g: &gguf::Gguf, sc: &sidecar::Sidecar, ple: &std::path::Path, pref
 
 #[test]
 fn chain_tree_verify_matches_sequential_tokens() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -78,7 +74,7 @@ fn chain_tree_verify_matches_sequential_tokens() -> Result<()> {
 
 #[test]
 fn branched_tree_nodes_match_sequential_along_each_path() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -122,7 +118,7 @@ fn branched_tree_nodes_match_sequential_along_each_path() -> Result<()> {
 
 #[test]
 fn chain_step_after_tree_verify_is_unchanged() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -171,7 +167,7 @@ fn kv_bytes(e: &Qwen4Cuda, layer: usize, n_pos: usize) -> Result<Vec<u8>> {
 
 #[test]
 fn branched_tree_commit_matches_fresh_sequential_engine() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -223,7 +219,7 @@ fn branched_tree_commit_matches_fresh_sequential_engine() -> Result<()> {
 
 #[test]
 fn commit_full_prefix_path_replays_in_place() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -264,7 +260,7 @@ fn commit_full_prefix_path_replays_in_place() -> Result<()> {
 
 #[test]
 fn tree_round_allowed_gates() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -291,7 +287,7 @@ fn build_toy_qwen4_drafter(dir: &std::path::Path, n_embd: u32, vocab: u32) -> Re
 
 #[test]
 fn tree_rounds_match_plain_greedy_and_chain_when_disabled() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }
@@ -349,7 +345,7 @@ fn tree_rounds_match_plain_greedy_and_chain_when_disabled() -> Result<()> {
 /// Regression check: chain DFlash-2 decode starting in the sparse regime matches plain M=1 greedy.
 #[test]
 fn chain_partial_accept_beyond_dense_range_matches_plain() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 tree test: no CUDA GPU");
         return Ok(());
     }

@@ -7,17 +7,27 @@
 
 use anyhow::Result;
 use cuda::params::{FlintElemArgs, QscLinearArgs};
-use cuda::runtime::{init, Context, Device, DeviceBuffer, Event, Kernels, LaunchConfig, Stream};
+use cuda::runtime::{Context, Device, DeviceBuffer, Event, Kernels, LaunchConfig, Stream};
 use cuda::qsc_cuda::QscLinear;
 use std::time::Instant;
 
 fn gpu() -> Option<(usize, Device, Context, Stream, Kernels)> {
-    init().ok()?;
+    if !cuda::runtime::has_cuda_gpu() {
+        return None;
+    }
     let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let dev = Device::get(ord).ok()?;
+    let dev = match Device::get(ord) {
+        Ok(dev) => dev,
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA device {ord} required: {e}"),
+        Err(_) => return None,
+    };
     let ctx = Context::primary(&dev).ok()?;
     let stream = Stream::new(&ctx, 0).ok()?;
-    let kernels = Kernels::load_auto(&ctx, dev.sm().ok()?).ok()?;
+    let kernels = match Kernels::load_auto(&ctx, dev.sm().ok()?) {
+        Ok(kernels) => kernels,
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA kernels required: {e}"),
+        Err(_) => return None,
+    };
     Some((ord, dev, ctx, stream, kernels))
 }
 

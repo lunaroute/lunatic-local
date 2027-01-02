@@ -98,6 +98,9 @@ fn frontend(cpu: &EcapaTdnn) -> &model::speaker_embedding::FbankFrontend {
 #[test]
 #[ignore = "needs the real checkpoint: VOICE_ID_DIR"]
 fn ecapa_cuda_matches_cpu_and_latency_on_real_checkpoint() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let Some(dir) = std::env::var_os("VOICE_ID_DIR") else { return Ok(()) };
     let dir = PathBuf::from(dir);
     let (cpu, _cfg) = EcapaTdnn::load(&dir)?;
@@ -257,6 +260,9 @@ fn vi_gemm_tf32_and_gemv_match_cpu_reference() -> Result<()> {
 #[test]
 #[ignore = "needs the real checkpoint: VOICE_ID_DIR"]
 fn ecapa_cuda_tap_parity_on_real_checkpoint() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let Some(dir) = std::env::var_os("VOICE_ID_DIR") else { return Ok(()) };
     let dir = PathBuf::from(dir);
     let (cpu, _cfg) = EcapaTdnn::load(&dir)?;
@@ -279,6 +285,9 @@ fn ecapa_cuda_tap_parity_on_real_checkpoint() -> Result<()> {
 #[test]
 #[ignore = "needs the real checkpoint: VOICE_ID_DIR"]
 fn ecapa_fbank_and_gpu_stage_timing() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     let Some(dir) = std::env::var_os("VOICE_ID_DIR") else { return Ok(()) };
     let dir = PathBuf::from(dir);
     let (cpu, _cfg) = EcapaTdnn::load(&dir)?;

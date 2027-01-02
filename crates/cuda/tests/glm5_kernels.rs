@@ -8,7 +8,7 @@ use cuda::params::{
     Glm5MhcHeadArgs, Glm5MhcPrepArgs, Glm5MlaAbsorbArgs, Glm5MlaAttnArgs, Glm5MoeRouterArgs,
 };
 use cuda::runtime::{
-    init, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
+    Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
 };
 use half::bf16;
 
@@ -19,12 +19,18 @@ struct GpuHandle {
 }
 
 fn maybe_gpu() -> Option<GpuHandle> {
-    init().ok()?;
+    if !cuda::runtime::has_cuda_gpu() {
+        return None;
+    }
     let dev = Device::get(0).ok()?;
     let sm = Sm::from_cc(dev.compute_capability().ok()?);
     let ctx = Context::primary(&dev).ok()?;
     let stream = Stream::new(&ctx, 0).ok()?;
-    let kernels = Kernels::load_auto(&ctx, sm).ok()?;
+    let kernels = match Kernels::load_auto(&ctx, sm) {
+        Ok(kernels) => kernels,
+        Err(e) if cuda::runtime::require_gpu_requested() => panic!("CUDA kernels required: {e}"),
+        Err(_) => return None,
+    };
     Some(GpuHandle { ctx, stream, kernels })
 }
 

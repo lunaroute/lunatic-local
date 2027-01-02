@@ -97,16 +97,6 @@ path = "src/bin/cpu_gemv.rs"
 required-features = ["vulkan"]
 
 [[bin]]
-name = "ctx_probe"
-path = "src/bin/ctx_probe.rs"
-required-features = ["vulkan"]
-
-[[bin]]
-name = "flag_probe"
-path = "src/bin/flag_probe.rs"
-required-features = ["vulkan"]
-
-[[bin]]
 name = "lane_bisect"
 path = "src/bin/lane_bisect.rs"
 required-features = ["vulkan"]
@@ -119,16 +109,6 @@ required-features = ["vulkan"]
 [[bin]]
 name = "perf_graph"
 path = "src/bin/perf_graph.rs"
-required-features = ["vulkan"]
-
-[[bin]]
-name = "perf_mtp"
-path = "src/bin/perf_mtp.rs"
-required-features = ["vulkan"]
-
-[[bin]]
-name = "perf_verify"
-path = "src/bin/perf_verify.rs"
 required-features = ["vulkan"]
 
 [dependencies]

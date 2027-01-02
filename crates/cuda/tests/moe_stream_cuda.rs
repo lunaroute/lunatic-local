@@ -6,7 +6,6 @@
 use anyhow::Result;
 use cuda::engine::CudaEngine;
 use cuda::qwen4::PleModePref;
-use cuda::runtime::Device;
 use half::f16;
 use sidecar::MoeBundleOpts;
 use std::io::Write;
@@ -445,7 +444,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn qwen4_cuda_moe_stream_matches_resident_bundles_and_direct_gguf() -> Result<()> {
-    if Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skip: no CUDA GPU");
         return Ok(());
     }
@@ -537,7 +536,7 @@ fn qwen4_cuda_moe_stream_matches_resident_bundles_and_direct_gguf() -> Result<()
 
 #[test]
 fn qwen35moe_cuda_moe_stream_matches_resident_fused_and_split() -> Result<()> {
-    if Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skip: no CUDA GPU");
         return Ok(());
     }

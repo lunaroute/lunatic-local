@@ -1295,10 +1295,8 @@ impl HunyuanGpu {
             live_tokens: Vec::new(),
             live_exact_logits: None,
             live_exact_greedy: None,
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), hy_kv_snapshot_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, hy_kv_snapshot_ident(&g.path))),
         })
     }
 
@@ -1342,24 +1340,17 @@ impl HunyuanGpu {
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        out.write_all(&(kv_len as u64).to_le_bytes())?;
-        out.write_all(bytemuck::cast_slice(&self.live_tokens[..kv_len]))?;
-        for l in 0..n_layer {
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_pool], l * layer_stride, &stage, 0, layer_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..layer_bytes as usize])?;
-            out.write_all(&buf[..layer_bytes as usize])?;
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+        let (_, size) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            out.write_all(&(kv_len as u64).to_le_bytes())?;
+            out.write_all(bytemuck::cast_slice(&self.live_tokens[..kv_len]))?;
+            for l in 0..n_layer {
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_pool], l * layer_stride, &stage, 0, layer_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..layer_bytes as usize])?;
+                out.write_all(&buf[..layer_bytes as usize])?;
+            }
+            Ok(())
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);

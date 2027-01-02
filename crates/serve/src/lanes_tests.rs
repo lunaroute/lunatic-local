@@ -1,5 +1,5 @@
 //! The scheduler's rules, and the server's queue with lanes on a small random Qwen4. The latter need an M5 or later;
-//! elsewhere they pass without running.
+//! elsewhere they skip unless LUNATIC_REQUIRE_GPU=1.
 
 use super::*;
 use crate::{drain_generation_queue, logprobs};
@@ -12,6 +12,41 @@ use toy::{toy, Rng, VOCAB};
 mod toy;
 
 const LONG_ALONE: (usize, usize) = (LONE_ROUNDS, LONE_LEFT);
+
+// Reply agreement bounds, calibrated on an M5 Ultra (2,550 checked positions across the lanes tests).
+// Rounding differs between paths, so near-ties flip and later text drifts: 80% of tokens matched the target
+// exactly, the per-token logit deficit reached 2.10 (p99 0.95), the mean was 0.061 (worst 10-position window
+// 0.55), and one client matched only 29 of 60 tokens. On the untouched base (8 full runs, 430 checked client
+// replies), the inherited 50% floor failed 6 of 8 runs in
+// memory_alone_does_not_freeze_while_other_lane_runs at 24/60 (0.4000), while 0 of 430 dipped below 1/3.
+// A wrong state reads like an arbitrary token: even the median vocabulary token trails the top logit by at
+// least 2.83, and a reply shifted by one token id matched none.
+const MAX_TOKEN_DEFICIT: f32 = 2.5;
+const MAX_MEAN_DEFICIT: f32 = 1.0;
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "logit row lengths differ");
+    assert!(a.iter().chain(b).all(|x| x.is_finite()), "non-finite logits");
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+#[should_panic(expected = "non-finite logits")]
+fn max_abs_diff_rejects_one_nan() {
+    max_abs_diff(&[0.0, f32::NAN], &[0.0, 0.0]);
+}
+
+#[test]
+#[should_panic(expected = "non-finite logits")]
+fn max_abs_diff_rejects_an_all_nan_row() {
+    max_abs_diff(&[f32::NAN; 4], &[f32::NAN; 4]);
+}
+
+#[test]
+#[should_panic(expected = "logit row lengths differ")]
+fn max_abs_diff_rejects_unequal_rows() {
+    max_abs_diff(&[0.0, 1.0], &[0.0]);
+}
 
 #[test]
 fn one_request_alone_stays_on_the_single_path() {
@@ -138,8 +173,18 @@ impl Server {
     /// `None` where the GPU has no matrix units.
     fn start(ctx: u32, lanes: usize) -> Option<Self> {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let gpu = vk::Gpu::new().ok()?;
+        let require_gpu = matches!(std::env::var("LUNATIC_REQUIRE_GPU").as_deref(), Ok("1" | "true" | "TRUE"));
+        if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
+            assert!(!require_gpu, "LUNATIC_FORCE_NO_GPU conflicts with LUNATIC_REQUIRE_GPU=1");
+            return None;
+        }
+        let gpu = match vk::Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(err) if require_gpu => panic!("LUNATIC_REQUIRE_GPU=1 but Metal initialization failed: {err}"),
+            Err(_) => return None,
+        };
         if !gpu.has_nax() {
+            assert!(!require_gpu, "LUNATIC_REQUIRE_GPU=1 but Metal NAX is unavailable");
             return None;
         }
         let t = toy();
@@ -245,26 +290,40 @@ impl Server {
             let written = if c.scored { c.prompt.len() } else { text.len() - 1 };
             assert!(known >= written, "client {i}: only {known} of its {} tokens are what the engine wrote", text.len());
         }
-        for (i, c) in clients.iter().enumerate() {
-            let (hits, of) = self.agreement(&c.prompt, &c.got);
-            assert!(hits * 2 >= of, "client {i}: {hits} of {of} tokens are the target's");
+        for c in clients.iter() {
+            self.assert_agreement(c);
         }
     }
 
-    /// How many of up to 60 tokens, spread over the reply, are the target's choice after the text before them. Not all
-    /// are, as every path rounds differently and the toy has many near-ties: about three quarters, with lanes or
-    /// without. In a wrong state hardly any would be.
-    fn agreement(&self, prompt: &[u32], reply: &[u32]) -> (usize, usize) {
-        self.aside(|q4, gpu| {
+    /// Check up to 60 tokens against the target after the text before each token.
+    #[track_caller]
+    fn assert_agreement(&self, client: &Client) {
+        let reply = &client.got;
+        assert!(!reply.is_empty(), "agreement needs at least one reply token");
+        let (hits, checked, deficit) = self.aside(|q4, gpu| {
             q4.reset_state(gpu).unwrap();
-            let at: Vec<usize> = (0..reply.len()).step_by(reply.len().div_ceil(60)).collect();
-            let hits = at.iter().filter(|&&i| {
-                let text = [prompt, &reply[..i]].concat();
+            let mut hits = 0;
+            let mut checked = 0;
+            let mut deficit = 0f32;
+            for i in (0..reply.len()).step_by(reply.len().div_ceil(60)) {
+                let text = [&client.prompt[..], &reply[..i]].concat();
                 let (logits, _) = q4.eval_logits(gpu, &text).unwrap();
-                (0..VOCAB).max_by(|&a, &b| logits[a].total_cmp(&logits[b])) == Some(reply[i] as usize)
-            });
-            (hits.count(), at.len())
-        })
+                assert_eq!(logits.len(), VOCAB, "reply position {i}: logit row length");
+                assert!(logits.iter().all(|x| x.is_finite()), "reply position {i}: non-finite logits");
+                let best = (0..VOCAB).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
+                let given = reply[i] as usize;
+                assert!(given < VOCAB, "reply position {i}: invalid token {given}");
+                let gap = logits[best] - logits[given];
+                assert!(gap < MAX_TOKEN_DEFICIT, "reply position {i}: token {given} trails {best} by {gap}");
+                deficit += gap;
+                hits += usize::from(best == given);
+                checked += 1;
+            }
+            (hits, checked, deficit)
+        });
+        let mean_deficit = deficit / checked as f32;
+        assert!(mean_deficit < MAX_MEAN_DEFICIT, "reply tokens trail the target's choice by {mean_deficit} on average");
+        assert!(hits * 3 >= checked, "{hits} of {checked} tokens are the target's");
     }
 
     /// Let the worker finish. No lane may be left.
@@ -373,8 +432,10 @@ fn decisions_get_their_turn_between_rounds() {
     b.read(5);
     for _ in 0..5 {
         let got = ask(&s);
+        assert_eq!(got.len(), tails.len());
+        assert_eq!(want.len(), tails.len());
         for (got, want) in got.iter().zip(&want) {
-            let off = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let off = max_abs_diff(got, want);
             assert!(off < 1e-3, "a decision differs by {off}");
         }
     }
@@ -565,8 +626,7 @@ fn lanes_whose_memory_runs_out_go_on_alone() {
     }
     s.stop();
     for c in [&a, &b, &c] {
-        let (hits, of) = s.agreement(&c.prompt, &c.got);
-        assert!(hits * 2 >= of, "{hits} of {of} tokens are the target's");
+        s.assert_agreement(c);
     }
 }
 
@@ -623,8 +683,7 @@ fn memory_alone_does_not_freeze_while_other_lane_runs() {
     }
     s.stop();
     for cl in [&a, &b, &c, &d] {
-        let (hits, of) = s.agreement(&cl.prompt, &cl.got);
-        assert!(hits * 2 >= of, "{hits} of {of} tokens are the target's");
+        s.assert_agreement(cl);
     }
 }
 
@@ -650,7 +709,9 @@ fn decision_does_not_starve_during_long_lane_admit() {
     // Decision must run while `long` is still prefilling (`long.poll() == 0`) and return exact logits.
     let got = s.aside(|q4, gpu| q4.eval_logits_batch(gpu, &prefix, &[&tail]).unwrap().0);
     assert_eq!(long.poll(), 0, "decision starved until long finished prefilling");
-    let off = got[0].iter().zip(&want[0]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    assert_eq!(got.len(), 1);
+    assert_eq!(want.len(), 1);
+    let off = max_abs_diff(&got[0], &want[0]);
     assert!(off < 1e-3, "decision logits differed by {off}");
 
     s.check(&mut [&mut a, &mut b, &mut long]);

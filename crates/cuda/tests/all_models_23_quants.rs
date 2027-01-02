@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use cuda::qwen4::PleModePref;
-use cuda::runtime::{init, Device};
+use cuda::runtime::{Device};
 use cuda::{CudaEngine, CudaOpts};
 use half::{bf16, f16};
 use quant::Canonical;
@@ -180,16 +180,10 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 fn require_cuda_devices() -> Option<usize> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req { panic!("CUDA required: {e}"); }
+    if !cuda::runtime::has_cuda_gpu() {
         return None;
     }
     let count = Device::count().unwrap_or(0);
-    if count == 0 {
-        if req { panic!("CUDA device required"); }
-        return None;
-    }
     Some(count)
 }
 

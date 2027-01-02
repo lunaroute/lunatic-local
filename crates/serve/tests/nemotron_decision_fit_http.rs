@@ -35,6 +35,9 @@ fn post_json(addr: std::net::SocketAddr, path: &'static str, body: Value) -> Res
     Ok((status, value))
 }
 
+#[path = "common/vk_gpu.rs"]
+mod vk_gpu;
+
 #[test]
 fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
     let Ok(model) = std::env::var("NEMOTRON_DECISION_GGUF") else {
@@ -44,10 +47,10 @@ fn nemotron_decision_fit_guard_http_rejection_and_atomicity() -> Result<()> {
     if !path.is_file() {
         return Ok(());
     }
-    // The rejection needs a live Metal/Vulkan device; skip on GPU-less CI hosts.
-    if vk::Gpu::new().is_err() {
+    // The rejection needs a live Metal/Vulkan device; skip on GPU-less CI hosts unless required.
+    let Some(_gpu) = vk_gpu::try_vk_gpu() else {
         return Ok(());
-    }
+    };
     let eng = serve::Engine::open_with_cluster_opts(
         path,
         None,

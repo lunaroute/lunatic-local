@@ -565,6 +565,9 @@ fn glimmer_dflash2_cubins_and_point_mass_rejection_sampling_edge_cases() -> Resu
 const NEAR_TIE: f32 = 1e-2;
 
 fn cross_m_bit_exact() -> bool {
+    if !cuda::runtime::has_cuda_gpu() {
+        return false;
+    }
     match Device::get(0) {
         Ok(d) => d.sm().map(|sm| sm.has_nvfp4_hw()).unwrap_or(false),
         Err(_) => false,

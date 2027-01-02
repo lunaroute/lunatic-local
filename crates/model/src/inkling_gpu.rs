@@ -1787,10 +1787,8 @@ impl InklingGpu {
             last_prefix_len: Cell::new(0),
             prompt_hints: RefCell::new(prefix_cache::PromptHints::default()),
             last_prefix_report: RefCell::new(prefix_cache::PrefixReport::default()),
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), ink_kv_snapshot_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, ink_kv_snapshot_ident(&g.path))),
         })
     }
 
@@ -1862,58 +1860,51 @@ impl InklingGpu {
             }
         }
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        let write_u64 = |out: &mut std::io::BufWriter<std::fs::File>, v: u64| -> Result<()> {
-            out.write_all(&v.to_le_bytes())?;
-            Ok(())
-        };
-        let write_blob = |out: &mut std::io::BufWriter<std::fs::File>, b: &[u8]| -> Result<()> {
-            out.write_all(&(b.len() as u64).to_le_bytes())?;
-            out.write_all(b)?;
-            Ok(())
-        };
+        let (max_toks, size) = crate::write_file_atomic_streaming(&path, |out| {
+            let write_u64 = |out: &mut dyn std::io::Write, v: u64| -> Result<()> {
+                out.write_all(&v.to_le_bytes())?;
+                Ok(())
+            };
+            let write_blob = |out: &mut dyn std::io::Write, b: &[u8]| -> Result<()> {
+                out.write_all(&(b.len() as u64).to_le_bytes())?;
+                out.write_all(b)?;
+                Ok(())
+            };
 
-        out.write_all(&self.kv_snapshot_header(ident, has_draft))?;
-        write_u64(&mut out, cache.tick)?;
-        write_u64(&mut out, picked.len() as u64)?;
-        let mut max_toks = 0usize;
-        for &idx in &picked {
-            let e = &cache.entries[idx];
-            max_toks = max_toks.max(e.tokens.len());
-            write_u64(&mut out, e.kind as u64)?;
-            write_u64(&mut out, e.last_used_tick)?;
-            write_u64(&mut out, e.tokens.len() as u64)?;
-            out.write_all(bytemuck::cast_slice(&e.tokens))?;
-            out.write_all(&e.conv)?;
-            out.write_all(&e.swa_k)?;
-            out.write_all(&e.swa_v)?;
-            for (kb, vb) in e.full_k.iter().zip(&e.full_v) {
-                out.write_all(kb)?;
-                out.write_all(vb)?;
-            }
-            match &e.draft {
-                Some(ds) => {
-                    write_u64(&mut out, 1)?;
-                    write_u64(&mut out, ds.k_rows.len() as u64)?;
-                    for (kr, vr) in ds.k_rows.iter().zip(&ds.v_rows) {
-                        write_blob(&mut out, kr)?;
-                        write_blob(&mut out, vr)?;
-                    }
-                    write_blob(&mut out, &ds.f_rnn)?;
-                    write_blob(&mut out, &ds.state_w1)?;
+            out.write_all(&self.kv_snapshot_header(ident, has_draft))?;
+            write_u64(out, cache.tick)?;
+            write_u64(out, picked.len() as u64)?;
+            let mut max_toks = 0usize;
+            for &idx in &picked {
+                let e = &cache.entries[idx];
+                max_toks = max_toks.max(e.tokens.len());
+                write_u64(out, e.kind as u64)?;
+                write_u64(out, e.last_used_tick)?;
+                write_u64(out, e.tokens.len() as u64)?;
+                out.write_all(bytemuck::cast_slice(&e.tokens))?;
+                out.write_all(&e.conv)?;
+                out.write_all(&e.swa_k)?;
+                out.write_all(&e.swa_v)?;
+                for (kb, vb) in e.full_k.iter().zip(&e.full_v) {
+                    out.write_all(kb)?;
+                    out.write_all(vb)?;
                 }
-                None => write_u64(&mut out, 0)?,
+                match &e.draft {
+                    Some(ds) => {
+                        write_u64(out, 1)?;
+                        write_u64(out, ds.k_rows.len() as u64)?;
+                        for (kr, vr) in ds.k_rows.iter().zip(&ds.v_rows) {
+                            write_blob(out, kr)?;
+                            write_blob(out, vr)?;
+                        }
+                        write_blob(out, &ds.f_rnn)?;
+                        write_blob(out, &ds.state_w1)?;
+                    }
+                    None => write_u64(out, 0)?,
+                }
             }
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            Ok(max_toks)
+        })?;
         eprintln!(
             "Inkling: wrote kv snapshot {} ({} entries, max {} tokens, draft={}, {:.1} MiB) in {:.1} ms",
             path.display(),
@@ -1951,49 +1942,42 @@ impl InklingGpu {
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(&self.kv_snapshot_header(ident, has_draft))?;
-        out.write_all(&(populated.len() as u64).to_le_bytes())?;
+        let (total_toks, size) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident, has_draft))?;
+            out.write_all(&(populated.len() as u64).to_le_bytes())?;
 
-        let mut total_toks = 0usize;
-        for &s in &populated {
-            let toks = &toks_guard[s];
-            let len = toks.len();
-            total_toks += len;
-            let snap = &self.slot_prefix_snaps[s];
-            out.write_all(&(s as u64).to_le_bytes())?;
-            out.write_all(&(len as u64).to_le_bytes())?;
-            out.write_all(bytemuck::cast_slice(toks))?;
+            let mut total_toks = 0usize;
+            for &s in &populated {
+                let toks = &toks_guard[s];
+                let len = toks.len();
+                total_toks += len;
+                let snap = &self.slot_prefix_snaps[s];
+                out.write_all(&(s as u64).to_le_bytes())?;
+                out.write_all(&(len as u64).to_le_bytes())?;
+                out.write_all(bytemuck::cast_slice(toks))?;
 
-            for (src, nbytes) in [
-                (&self.keep[snap.i_conv], self.conv_state_bytes as u64),
-                (&self.keep[snap.i_swa_k], self.swa_per_seq_bytes),
-                (&self.keep[snap.i_swa_v], self.swa_per_seq_bytes),
-            ] {
-                gpu.run_items(&[Item::Copy(src, 0, &stage, 0, nbytes)], 1)?;
-                gpu.read_buf_at(&stage, 0, &mut buf[..nbytes as usize])?;
-                out.write_all(&buf[..nbytes as usize])?;
-            }
-            let kv_bytes = len as u64 * full_row;
-            let seq_base = s as u64 * full_per_seq_bytes;
-            for visit in 0..n_full as u64 {
-                let off = seq_base + visit * full_stride;
-                for src in [&self.keep[self.i_k_full], &self.keep[self.i_v_full]] {
-                    gpu.run_items(&[Item::Copy(src, off, &stage, 0, kv_bytes)], 1)?;
-                    gpu.read_buf_at(&stage, 0, &mut buf[..kv_bytes as usize])?;
-                    out.write_all(&buf[..kv_bytes as usize])?;
+                for (src, nbytes) in [
+                    (&self.keep[snap.i_conv], self.conv_state_bytes as u64),
+                    (&self.keep[snap.i_swa_k], self.swa_per_seq_bytes),
+                    (&self.keep[snap.i_swa_v], self.swa_per_seq_bytes),
+                ] {
+                    gpu.run_items(&[Item::Copy(src, 0, &stage, 0, nbytes)], 1)?;
+                    gpu.read_buf_at(&stage, 0, &mut buf[..nbytes as usize])?;
+                    out.write_all(&buf[..nbytes as usize])?;
+                }
+                let kv_bytes = len as u64 * full_row;
+                let seq_base = s as u64 * full_per_seq_bytes;
+                for visit in 0..n_full as u64 {
+                    let off = seq_base + visit * full_stride;
+                    for src in [&self.keep[self.i_k_full], &self.keep[self.i_v_full]] {
+                        gpu.run_items(&[Item::Copy(src, off, &stage, 0, kv_bytes)], 1)?;
+                        gpu.read_buf_at(&stage, 0, &mut buf[..kv_bytes as usize])?;
+                        out.write_all(&buf[..kv_bytes as usize])?;
+                    }
                 }
             }
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            Ok(total_toks)
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);

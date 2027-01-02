@@ -22,7 +22,7 @@ use cuda::params::{Q4MoeArgs, QscQuantXArgs};
 use cuda::qsc_cuda::{QscLinear, QscMoeExperts};
 use cuda::qwen4::{partition_layers, partition_layers_weighted, PleModePref};
 use cuda::runner::CudaSampleCfg;
-use cuda::runtime::{init, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use cuda::tp::resolve_pp_tp_devices;
 use cuda::CudaEngine;
 use half::f16;
@@ -235,7 +235,7 @@ fn upload_bytes(ctx: &Context, bytes: &[u8]) -> Result<DeviceBuffer> {
 /// - `Q8_0` MoE `w13` + `w2` (`m=1`, `m=4` LPT, `m=64` IMMA32) at `inter = 640` & `inter = 320`!
 #[test]
 fn qwen38_flash_next_kernels_exact_shapes_parity() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -581,7 +581,7 @@ fn build_qwen38_toy(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 
 #[test]
 fn qwen38_flash_next_single_gpu_all_kernels_smoke() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -613,7 +613,7 @@ fn qwen38_flash_next_single_gpu_all_kernels_smoke() -> Result<()> {
 
 #[test]
 fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -794,7 +794,10 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
 #[ignore]
 fn bench_qwen38_exact_stage_256k_profile() -> Result<()> {
     use std::io::Write;
-    if init().is_err() || Device::count().unwrap_or(0) < 2 {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) < 2 {
         eprintln!("skipping 2x/4x RTX 3090 profiler: need >= 2 CUDA GPUs");
         return Ok(());
     }

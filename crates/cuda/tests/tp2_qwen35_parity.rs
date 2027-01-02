@@ -311,16 +311,10 @@ fn qwen35_screened_logits_follow_graph_replay_after_prefill() -> Result<()> {
 }
 
 fn check_qwen35(head: Head) -> Result<Vec<f32>> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req { panic!("CUDA required: {e}"); }
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(Vec::new());
     }
     let count = Device::count().unwrap_or(0);
-    if count == 0 {
-        if req { panic!("CUDA device required"); }
-        return Ok(Vec::new());
-    }
 
     let tmp = tempfile::tempdir()?;
     let gg_path = tmp.path().join("toy-qwen35.gguf");
@@ -583,11 +577,10 @@ fn build_toy_dflash_for_q35(path: &Path, h: usize, target_layers: &[u32], block_
 
 #[test]
 fn qwen35_tp2_dflash_dense_and_moe_match_plain_tp2_and_early_stop() -> Result<()> {
-    let n_dev = Device::count().unwrap_or(0);
-    if n_dev == 0 {
-        eprintln!("skip: no CUDA GPU");
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
+    let n_dev = Device::count().unwrap_or(0);
     for (tag, head) in [("dense", Head::Separate), ("moe", Head::Routed { fused: true })] {
         let tmp = tempfile::tempdir()?;
         let gg_path = tmp.path().join(format!("toy-q35-{tag}.gguf"));
@@ -647,7 +640,7 @@ fn qwen35_tp2_dflash_dense_and_moe_match_plain_tp2_and_early_stop() -> Result<()
 
 #[test]
 fn qwen35_calibrated_dflash_tree_matches_plain_m1_exact() -> Result<()> {
-    if Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skip: no CUDA GPU");
         return Ok(());
     }
@@ -732,7 +725,7 @@ fn tp2_qwen35_burst_edit_matches_plain_greedy() -> Result<()> {
 
 #[test]
 fn tp2_qwen35_batched_slots_parity() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping tp2_qwen35_batched_slots_parity: no CUDA GPU");
         return Ok(());
     }
@@ -864,7 +857,7 @@ fn tp2_qwen35_batched_slots_parity() -> Result<()> {
 
 #[test]
 fn tp2_qwen35_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping tp2_qwen35_sampled_dflash_reproducible_and_early_stop: no CUDA GPU");
         return Ok(());
     }
@@ -916,7 +909,7 @@ fn tp2_qwen35_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
 
 #[test]
 fn qwen35_cuda_kv_snapshot_round_trip() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping qwen35_cuda_kv_snapshot_round_trip: no CUDA GPU");
         return Ok(());
     }
@@ -991,10 +984,10 @@ fn qwen35_cuda_kv_snapshot_round_trip() -> Result<()> {
 
 #[test]
 fn tp2_qwen35_eval_logits_batch_segmented_invariants() -> Result<()> {
-    let n_dev = match Device::count() {
-        Ok(n) if n > 0 => n,
-        _ => return Ok(()),
-    };
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let n_dev = Device::count()?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("toy_q35_tp2_batch.gguf");
     build_toy_qwen35(&path, Head::Tied)?;

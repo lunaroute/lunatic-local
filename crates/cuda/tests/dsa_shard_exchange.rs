@@ -4,16 +4,15 @@
 
 use anyhow::Result;
 use cuda::params::{NcDsaTopkGatherArgs, NcDsaTopkMergeArgs};
-use cuda::runtime::{init, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
+use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 use cuda::tp::Tp4Comm;
 
 #[test]
 fn dsa_topk_shard_exchange_4rank_matches_cpu() -> Result<()> {
-    if init().is_err() {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
-    let ok4 = (0..4).all(|i| Device::get(i).is_ok());
-    if !ok4 {
+    if Device::count().unwrap_or(0) < 4 {
         eprintln!("skipping: needs 4 CUDA GPUs");
         return Ok(());
     }
@@ -148,9 +147,10 @@ fn dsa_topk_shard_exchange_4rank_matches_cpu() -> Result<()> {
 
 #[test]
 fn dsa_topk_shard_exchange_2rank_rdma_loopback_and_abort() -> Result<()> {
-    if init().is_err()
-        || !cuda::runtime::has_cuda_gpu()
-        || cuda::rdma::IbvLib::load().is_err()
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if cuda::rdma::IbvLib::load().is_err()
         || cuda::rdma::discover_roce_rails(None).map_or(true, |r| r.is_empty())
     {
         eprintln!("skipping: needs CUDA GPU + RoCEv2 RDMA");
