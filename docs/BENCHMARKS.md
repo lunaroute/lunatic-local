@@ -1204,6 +1204,15 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host against clean upstr
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `VramSharded` PLE, `16,731 MiB / card` @ `ctx=32K`): `/v1/chat/completions` **`133.8 tok/s`** greedy / **`90.0 tok/s`** sampled, SSE early-disconnect + `/v1/messages` (`17*19=323`) in **`133.5 ms`**, `/v1/decisions` (`3` Qs sharing GPU `PrefixSlot`) in **`360.4 ms`** (`120 ms/q`), and `/v1/systemone` (`2` Qs) in **`263.8 ms`**.
 
+**Later TP=1 exact-decode follow-up (UD-IQ4_XS + Q8_0 DFlash-2):** static M8
+Q5_K GDN / Q6_K HC projections and checked GPU sampling compaction gained
+**1.66–1.78%** sampled coding decode in a three-repeat component sweep; the
+cleaned unset-default binary independently confirmed **1.31–1.43%**. HTTP ABBA
+at 32K context confirmed **9.9630 → 9.8715 s** (-0.92%) for three cached agent
+turns, with identical tested outputs and cache counts. Plain greedy and prefill
+were flat. These are separate workloads from the historical table above, not a
+recalculation of its numbers. [Exact gates, opt-outs, raw evidence and reproduction](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx3090-tp1-exact.md).
+
 <a id="glimmer-cuda"></a>
 
 ### 3a. Muse Glimmer 1.5 30B (`muse-glimmer`, Q4_K + DFlash-2) on `1×`, `2×`, `4×` RTX 3090 CUDA (`TP=1|2|4`)

@@ -1002,6 +1002,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q6k_m2(const _
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q6k_m3(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q6k_impl<3, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q6k_m4(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q6k_impl<4, false>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q6k_m8(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q6k_impl<8, false>(a); }
+// Exact-M8 TP1 geometry: E=2048, HC=4, LR=256, grid 64 x block 256.
+// Other batch widths retain the dynamic-loop implementation above.
+extern "C" __global__ __launch_bounds__(256, 4) void q4_hc_up_mix_q6k_m8_exact(const __grid_constant__ Q4HcArgs a) {
+    if (a.m != 8) return;
+    q4_hc_up_mix_q6k_impl<8, true>(a);
+}
 extern "C" __global__ __launch_bounds__(256, 2) void q4_hc_up_mix_q6k_m16(const __grid_constant__ Q4HcArgs a) { q4_hc_up_mix_q6k_impl<16, false>(a); }
 
 // R3-1B: 4-stream fully unrolled `__ldcs` HC up-projection + mix + Q8_1_16 (`grid = [n_embd/32, 1, 1], block = [256, 1, 1]`).

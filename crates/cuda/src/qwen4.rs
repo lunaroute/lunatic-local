@@ -13,7 +13,7 @@
 //!   multi-turn `PrefixSlot` recurrent state caching (`~0.5 ms` restore).
 
 use crate::kv_snapshot::{self, Reader, Writer};
-use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
+use crate::params::{Ink2VocabRedArgs, Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscLinearArgs, QscQuantXArgs};
 use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::qwen35::{read_nvfp4_expert_scales, read_nvfp4_scalar_scale, scales_match};
 use crate::runner::{align256, env_flag, try_capture_graph, CudaSampleCfg, CudaSpecStats};
@@ -2319,6 +2319,27 @@ pub fn can_gpu_row_sample(tp_is_single: bool, pp_stages: usize, cfg: &CudaSample
         && std::env::var("LUNATIC_GPU_ROW_SAMPLE").ok().as_deref() != Some("0")
 }
 
+// Defaults stay on the measured RTX3090 Qwen4 geometry; explicit 0 opts out.
+fn tp1_exact_geometry(sm: Sm, tp_is_single: bool, pp_stages: usize, hidden: u32) -> bool {
+    sm == Sm::Sm86 && tp_is_single && pp_stages == 1 && hidden == 2048
+}
+
+fn tp1_sample_compact_geometry(sm: Sm, tp_is_single: bool, pp_stages: usize, vocab: usize, width: usize) -> bool {
+    sm == Sm::Sm86 && tp_is_single && pp_stages == 1 && vocab == 248320 && width == 248320
+}
+
+fn tp1_sample_compact_config(cfg: &CudaSampleCfg) -> bool {
+    (2..=64).contains(&cfg.top_k)
+        && cfg.temp.is_finite()
+        && cfg.temp > 1e-5 // Lower temperatures take the native sampler's cheaper greedy guard.
+        && cfg.top_p.is_finite()
+        && cfg.top_p > 0.0
+        && cfg.top_p <= 1.0
+        && cfg.min_p.is_finite()
+        && (0.0..=1.0).contains(&cfg.min_p)
+        && cfg.presence_penalty == 0.0
+}
+
 /// Returns `true` when `head.w_output`'s `codes` stream has been permuted out of canonical
 /// row-major `.qsc` layout (`Q6KP` split-plane or `NVFP4` `16×64` MMA tile repack), requiring
 /// `DFlashCuda` dynamic shortlist row gathering (`df_gather_shortlist_rows`) to use an unpacked
@@ -3581,6 +3602,14 @@ struct Q4HostKvBank {
     pages: Vec<HostMappedBuffer>,
 }
 
+// Allocated once, only for explicitly enabled/eligible TP1 engines. Fixed 16-row
+// capacity matches sample_logits_rows_gpu; no mutable-self or lazy allocations.
+struct Tp1SampleCompact {
+    partial: DeviceBuffer, // [16, 64 * 128] words
+    packet: DeviceBuffer,  // [16, 128] words: 64 floats + 64 original u32 IDs
+    flags: DeviceBuffer,   // [16, 64] u32, overwritten by every first-pass CTA
+}
+
 pub struct Qwen4Cuda {
     pub dev: Device,
     pub sm: Sm,
@@ -3611,6 +3640,9 @@ pub struct Qwen4Cuda {
     moe_stream: Option<std::sync::Mutex<crate::moe_stream::CudaMoeStreamer>>,
     ple: Option<CudaPleStore>,
     scratch: Q4Scratch,
+    tp1_sample_compact: Option<Tp1SampleCompact>,
+    tp1_exact_q5_m8: bool,
+    tp1_exact_hc_m8: bool,
     tp_ep: Option<TpRankEndpoints>,
     pub pp: PpStageSpec,
     // Persistent recurrent & KV caches
@@ -5592,6 +5624,27 @@ impl Qwen4Cuda {
         let ev_stage_dma = Event::new_disable_timing(&ctx)?;
         let ev_mtp_dma = Event::new_disable_timing(&ctx)?;
 
+        let tp1_exact = tp1_exact_geometry(sm, tp_ep.is_none(), pp.pp_stages, full_cfg.n_embd);
+        let tp1_exact_q5_m8 = tp1_exact
+            && std::env::var("LUNATIC_Q4_TP1_Q5_M8").map_or(true, |v| v == "1")
+            && std::env::var("LUNATIC_COAL_M16").ok().as_deref() != Some("0");
+        let tp1_exact_hc_m8 = tp1_exact
+            && std::env::var("LUNATIC_Q4_TP1_HC_M8").map_or(true, |v| v == "1");
+        let tp1_sample_compact = if tp1_exact
+            && std::env::var("LUNATIC_Q4_TP1_SAMPLE_COMPACT").map_or(true, |v| v == "1")
+            && std::env::var("LUNATIC_GPU_ROW_SAMPLE").ok().as_deref() != Some("0")
+            && weights.vocab_offset == 0
+            && tp1_sample_compact_geometry(sm, tp_ep.is_none(), pp.pp_stages, full_cfg.vocab_size as usize, weights.local_vocab)
+        {
+            Some(Tp1SampleCompact {
+                partial: DeviceBuffer::alloc(&ctx, 16 * 64 * 128 * 4)?,
+                packet: DeviceBuffer::alloc(&ctx, 16 * 128 * 4)?,
+                flags: DeviceBuffer::alloc(&ctx, 16 * 64 * 4)?,
+            })
+        } else {
+            None
+        };
+
         let mut this = Self {
             dev,
             sm,
@@ -5622,6 +5675,9 @@ impl Qwen4Cuda {
             moe_stream: None,
             ple,
             scratch,
+            tp1_sample_compact,
+            tp1_exact_q5_m8,
+            tp1_exact_hc_m8,
             tp_ep,
             pp,
             gdn_fp16,
@@ -7280,6 +7336,8 @@ impl Qwen4Cuda {
                     "q4_hc_up_mix_q6k_m3"
                 } else if m <= 4 {
                     "q4_hc_up_mix_q6k_m4"
+                } else if m == 8 && self.tp1_exact_hc_m8 && e == 2048 && hc == 4 && lr == 256 {
+                    "q4_hc_up_mix_q6k_m8_exact"
                 } else if m <= 8 {
                     "q4_hc_up_mix_q6k_m8"
                 } else {
@@ -7712,19 +7770,38 @@ impl Qwen4Cuda {
                 } else {
                     &self.stream
                 };
-                w_qkvz.launch_prequant_ex(
-                    &self.kernels,
-                    &self.stream,
-                    self.scratch.d_cur_bf16.ptr(),
-                    self.scratch.d_cur_q8.ptr(),
-                    self.scratch.d_cur_ds.ptr(),
-                    self.scratch.d_qkvz.ptr(),
-                    m,
-                    1,
-                    0.0,
-                    0,
-                    self.splitk_scratch(),
-                )?;
+                if self.tp1_exact_q5_m8 && m == 8 && w_qkvz.canonical == Canonical::Q5K
+                    && w_qkvz.rows == 12288 && w_qkvz.cols == 2048
+                {
+                    let mut args = QscLinearArgs {
+                        codes: w_qkvz.codes.ptr(),
+                        params: w_qkvz.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                        x: self.scratch.d_cur_q8.ptr(),
+                        x_q8_ds: self.scratch.d_cur_ds.ptr(),
+                        tensor_sc: w_qkvz.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                        out: self.scratch.d_qkvz.ptr(),
+                        m: 8, n: 12288, k: 2048, fmt: w_qkvz.fmt,
+                        mode: 1, softcap: 0.0, unpadded_n: 0, x_is_q8: 1,
+                    };
+                    unsafe {
+                        self.kernels.launch("qsc_gemv_q5k_m8_k2048_coal",
+                            &LaunchConfig::new([3072, 1, 1], [128, 1, 1], &self.stream), &mut args)?;
+                    }
+                } else {
+                    w_qkvz.launch_prequant_ex(
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.d_cur_bf16.ptr(),
+                        self.scratch.d_cur_q8.ptr(),
+                        self.scratch.d_cur_ds.ptr(),
+                        self.scratch.d_qkvz.ptr(),
+                        m,
+                        1,
+                        0.0,
+                        0,
+                        self.splitk_scratch(),
+                    )?;
+                }
                 w_ba.launch_prequant_ex(
                     &self.kernels,
                     ba_stream,
@@ -12698,9 +12775,55 @@ impl Qwen4Cuda {
             unpadded_vocab: self.full_cfg.vocab_size as i32,
             num_parts: 0,
         };
+        let compact = self.tp1_sample_compact.as_ref().filter(|_| {
+            m <= 8 // M=16 was not performance-validated; keep its original sampler.
+                && self.weights.vocab_offset == 0
+                && tp1_sample_compact_geometry(
+                    self.sm,
+                    self.tp_ep.is_none(),
+                    self.pp.pp_stages,
+                    self.full_cfg.vocab_size as usize,
+                    self.weights.local_vocab,
+                )
+                && tp1_sample_compact_config(cfg)
+        });
+        let mut sampler = "ink2_sample_rows_f32";
+        if let Some(buffers) = compact {
+            let mut args = crate::params::AsrOpArgs {
+                b0: logits_ptr,
+                b1: buffers.partial.ptr(),
+                b2: buffers.flags.ptr(),
+                a0: self.weights.local_vocab as u32,
+                a2: self.full_cfg.vocab_size as u32,
+                a4: cfg.top_k as u32,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch(
+                    "tp_vocab_top64_warp_checked",
+                    &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream),
+                    &mut args,
+                )?;
+                args.b0 = buffers.partial.ptr();
+                args.b1 = buffers.packet.ptr();
+                args.b2 = 0;
+                args.a0 = 4096;
+                args.a3 = 1;
+                self.kernels.launch(
+                    "tp_vocab_top64_warp",
+                    &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream),
+                    &mut args,
+                )?;
+            }
+            // Compact-entrypoint-only meanings; preserve full logits for fallback.
+            sa.part_vals = buffers.packet.ptr();
+            sa.part_idxs = buffers.flags.ptr();
+            sa.num_parts = cfg.top_k as i32;
+            sampler = "ink2_sample_rows_compact_f32";
+        }
         unsafe {
             self.kernels.launch(
-                "ink2_sample_rows_f32",
+                sampler,
                 &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
                 &mut sa,
             )?;
@@ -14813,6 +14936,53 @@ mod tests {
                 assert_eq!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn tp1_sample_compact_gates_are_narrow() {
+        use super::{tp1_sample_compact_config as config, tp1_sample_compact_geometry as geometry};
+        use crate::host::Sm;
+        assert!(geometry(Sm::Sm86, true, 1, 248320, 248320));
+        for vocab in [65536, 131072, 262144] {
+            assert!(!geometry(Sm::Sm86, true, 1, vocab, vocab));
+        }
+        assert!(!geometry(Sm::Sm86, true, 1, 248320, 248321));
+        assert!(super::tp1_exact_geometry(Sm::Sm86, true, 1, 2048));
+        assert!(!super::tp1_exact_geometry(Sm::Sm89, true, 1, 2048));
+        assert!(!super::tp1_exact_geometry(Sm::Sm86, false, 1, 2048));
+        assert!(!super::tp1_exact_geometry(Sm::Sm86, true, 2, 2048));
+        assert!(!super::tp1_exact_geometry(Sm::Sm86, true, 1, 4096));
+        for (sm, single, pp, vocab, width) in [
+            (Sm::Sm121a, true, 1, 248320, 248320),
+            (Sm::Sm86, false, 1, 248320, 248320),
+            (Sm::Sm86, true, 2, 248320, 248320),
+            (Sm::Sm86, true, 1, 65535, 65536),
+            (Sm::Sm86, true, 1, 262145, 262145),
+            (Sm::Sm86, true, 1, 248320, 262145),
+            (Sm::Sm86, true, 1, 248320, 248319),
+        ] {
+            assert!(!geometry(sm, single, pp, vocab, width));
+        }
+        let base = CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        for k in 2..=64 {
+            assert!(config(&CudaSampleCfg { top_k: k, ..base }));
+        }
+        for k in [0, 1, 65, 256, usize::MAX] {
+            assert!(!config(&CudaSampleCfg { top_k: k, ..base }));
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
+            assert!(!config(&CudaSampleCfg { temp: bad, ..base }));
+            assert!(!config(&CudaSampleCfg { top_p: bad, ..base }));
+            assert!(!config(&CudaSampleCfg { min_p: bad, ..base }));
+            assert!(!config(&CudaSampleCfg { presence_penalty: bad, ..base }));
+        }
+        for temp in [0.0, 1e-6, 1e-5] {
+            assert!(!config(&CudaSampleCfg { temp, ..base }));
+        }
+        assert!(!config(&CudaSampleCfg { top_p: 0.0, ..base }));
+        assert!(!config(&CudaSampleCfg { top_p: 1.01, ..base }));
+        assert!(!config(&CudaSampleCfg { min_p: 1.01, ..base }));
+        assert!(!config(&CudaSampleCfg { presence_penalty: 1.0, ..base }));
     }
 
     #[test]

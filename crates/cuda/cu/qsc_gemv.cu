@@ -1085,9 +1085,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q2k_2r_m4_pf(const
 // Unpacks each 32-element weight subblock ONCE with 100% coalesced 32-lane reads and reuses it across
 // all `m <= MAX_M` tokens (`x_q8` 100% L1-cached across all N rows), achieving 4x higher bandwidth than
 // uncoalesced Swap-AB m8 or 87%-padded 128x128 GEMMs AND exact bit-for-bit FMA order matching M=1!
-template <int FMT, int MAX_M>
+template <int FMT, int MAX_M, int EXACT_M = 0, int EXACT_K = 0>
 LF_DEV void qsc_gemv_coal_m_impl(const QscLinearArgs& a) {
+    static_assert(EXACT_M >= 0 && EXACT_M <= MAX_M, "invalid exact M");
+    static_assert(EXACT_K >= 0 && EXACT_K % 256 == 0, "invalid exact K");
     if (a.m <= 0 || a.m > MAX_M || a.k <= 0) return;
+    if constexpr (EXACT_M > 0) { if (a.m != EXACT_M) return; }
+    if constexpr (EXACT_K > 0) { if (a.k != EXACT_K) return; }
+    const int k_act = EXACT_K > 0 ? EXACT_K : a.k;
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
@@ -1097,17 +1102,17 @@ LF_DEV void qsc_gemv_coal_m_impl(const QscLinearArgs& a) {
     float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
     int be, cpb, ppb;
     qsc_fmt_geom(FMT, be, cpb, ppb);
-    int n_blocks = a.k / be;
+    int n_blocks = k_act / be;
     const uint8_t* rc = a.codes + (int64_t)row * n_blocks * cpb;
     const uint8_t* rp = a.params + (int64_t)row * n_blocks * ppb;
 
-    int n_b32 = a.k >> 5;
-    int k4 = a.k >> 2;
-    int k16 = a.k >> 4;
+    int n_b32 = k_act >> 5;
+    int k4 = k_act >> 2;
+    int k16 = k_act >> 4;
     const int32_t* xq4 = (const int32_t*)a.x;
     const float2* xds = a.x_q8_ds;
     int src_lane = lane & ~7;
-    int m_act = a.m;
+    int m_act = EXACT_M > 0 ? EXACT_M : a.m;
 
     float acc[MAX_M];
 #pragma unroll
@@ -1348,6 +1353,13 @@ LF_DEV void qsc_gemv_coal_m_impl(const QscLinearArgs& a) {
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq4xs_m8_coal(const __grid_constant__ QscLinearArgs a)  { qsc_gemv_coal_m_impl<QSC_FMT_IQ4XS, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q4k_m8_coal(const __grid_constant__ QscLinearArgs a)    { qsc_gemv_coal_m_impl<QSC_FMT_Q4K, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q5k_m8_coal(const __grid_constant__ QscLinearArgs a)    { qsc_gemv_coal_m_impl<QSC_FMT_Q5K, 8>(a); }
+// Exact Qwen4 TP1 verify geometry: grid 3072, block 128. Eight-block launch
+// bounds keep registers at 64 without spills (the 127-register variant is slower).
+// Preserve lane/lane+32 accumulation, nested FMA, XOR tree and cache policy.
+extern "C" __global__ __launch_bounds__(128, 8) void qsc_gemv_q5k_m8_k2048_coal(const __grid_constant__ QscLinearArgs a) {
+    if (a.m != 8 || a.n != 12288 || a.k != 2048 || a.fmt != QSC_FMT_Q5K || !a.x_is_q8) return;
+    qsc_gemv_coal_m_impl<QSC_FMT_Q5K, 8, 8, 2048>(a);
+}
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q6k_m8_coal(const __grid_constant__ QscLinearArgs a)    { qsc_gemv_coal_m_impl<QSC_FMT_Q6K, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_q8_m8_coal(const __grid_constant__ QscLinearArgs a)     { qsc_gemv_coal_m_impl<QSC_FMT_Q8, 8>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_gemv_iq4nl_m8_coal(const __grid_constant__ QscLinearArgs a)  { qsc_gemv_coal_m_impl<QSC_FMT_IQ4NL, 8>(a); }

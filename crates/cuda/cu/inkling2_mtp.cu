@@ -5752,8 +5752,16 @@ LF_DEV uint64_t ink2_candidate_key(float value, int token) {
     return ((uint64_t)key << 32) | (uint32_t)~token;
 }
 
+template<bool Compact>
+LF_DEV int32_t ink2_sample_original_id(const uint32_t* ids, int32_t token) {
+    if (Compact && ids != nullptr) return (int32_t)ids[token];
+    return token;
+}
+
 // On-GPU per-row greedy / stochastic (`temperature, top_p, min_p, top_k`) sampler (`grid = [rows, 1, 1], block = [256, 1, 1]`):
-LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
+// The dense specialization has no metadata loads, reduction, or output mapping.
+template<bool Compact>
+LF_DEV void ink2_sample_rows_body(const Ink2VocabRedArgs& a) {
     __shared__ float s_val[32];
     __shared__ int32_t s_idx[32];
     __shared__ uint32_t s_hist[256];
@@ -5776,7 +5784,17 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
     }
 
     const float* lrow = a.logits + (int64_t)row * a.vocab_size;
-    const int V = a.unpadded_vocab;
+    int V = a.unpadded_vocab;
+    const uint32_t* original_ids = nullptr;
+    if (Compact) {
+        const uint32_t* flags = (const uint32_t*)a.part_idxs + (int64_t)row * 64;
+        const int unsafe = __syncthreads_or(tid < 64 && flags[tid] != 0);
+        if (!unsafe) {
+            lrow = a.part_vals + (int64_t)row * 128;
+            V = a.num_parts;
+            original_ids = (const uint32_t*)(lrow + 64);
+        }
+    }
 
     float best_v = -INFINITY;
     int32_t best_i = INT32_MAX;
@@ -5816,7 +5834,7 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
         top_k = (int)(cfg[3] + 0.5f);
     }
     if (!(temp > 1e-5f) || top_k == 1 || !(max_l > -1e30f)) {
-        if (tid == 0) a.out_tok[row] = greedy_tok;
+        if (tid == 0) a.out_tok[row] = ink2_sample_original_id<Compact>(original_ids, greedy_tok);
         lf_pdl_launch();
         return;
     }
@@ -5914,7 +5932,7 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
         int lim = n_cand;
         if (top_k > 0 && top_k < lim) lim = top_k;
         if (lim <= 0) {
-            a.out_tok[row] = greedy_tok;
+            a.out_tok[row] = ink2_sample_original_id<Compact>(original_ids, greedy_tok);
         } else {
             uint64_t z = (a.rng_ptr != nullptr ? a.rng_ptr[row] : 0x9E3779B97F4A7C15ull) + 0x9E3779B97F4A7C15ull;
             z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -5945,8 +5963,24 @@ LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
                 picked = s_cidx[i];
                 if (draw <= run) break;
             }
-            a.out_tok[row] = (picked >= 0 && picked < V) ? picked : greedy_tok;
+            a.out_tok[row] = ink2_sample_original_id<Compact>(original_ids,
+                (picked >= 0 && picked < V) ? picked : greedy_tok);
         }
     }
     lf_pdl_launch();
+}
+
+LF_KERNEL(ink2_sample_rows_f32, Ink2VocabRedArgs) {
+    ink2_sample_rows_body<false>(a);
+}
+
+// Compact TP1 ABI: Ink2VocabRedArgs is unchanged. logits/vocab_size/
+// unpadded_vocab still describe FULL logits for GPU-only unsafe-row fallback.
+// part_vals = final packet [rows,128] words (64 float values, 64 u32 IDs);
+// part_idxs = checked dense-pass flags [rows,64] u32; num_parts = requested k
+// (2..64, identical to both selector passes and every row's temp_ptr[3]).
+// All other fields retain their dense meanings. Mapping precedes PDL completion
+// on EVERY output path; unsafe rows execute the original dense arithmetic.
+LF_KERNEL(ink2_sample_rows_compact_f32, Ink2VocabRedArgs) {
+    ink2_sample_rows_body<true>(a);
 }

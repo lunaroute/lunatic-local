@@ -86,12 +86,22 @@ LF_DEV void tw_top64(TwCandidate& a, TwCandidate& b,
     b = tw_merge32(b, lane);
 }
 
+template<bool Checked>
 LF_DEV TwCandidate tw_load(const uint32_t* input, uint32_t width,
-                          uint32_t c, uint32_t end, const AsrOpArgs& a) {
+                          uint32_t c, uint32_t end, const AsrOpArgs& a,
+                          uint32_t& unsafe) {
     if (c >= end) return tw_invalid();
     uint32_t bits = input[c];
     uint64_t id = a.a3 == 0 ? (uint64_t)a.a1 + c : input[width + c];
-    if (id >= a.a2 || (bits & 0x7f800000u) == 0x7f800000u) return tw_invalid();
+    if (id >= a.a2) return tw_invalid();
+    const uint32_t exponent = bits & 0x7f800000u;
+    if (Checked) {
+        // Inspect the bits already loaded, including values that lose top-k.
+        // Padding is excluded above; +/-0 are safe even with FTZ enabled.
+        unsafe |= exponent == 0x7f800000u
+            || (exponent == 0 && (bits & 0x007fffffu) != 0);
+    }
+    if (exponent == 0x7f800000u) return tw_invalid();
     uint32_t key = (bits & 0x7fffffffu) == 0 ? 0x80000000u
         : lf_xor_b32(bits, (bits >> 31) ? 0xffffffffu : 0x80000000u);
     return {bits, (uint32_t)id, key};
@@ -103,7 +113,8 @@ LF_DEV TwCandidate tw_top32(TwCandidate a, TwCandidate b, uint32_t lane) {
 
 // Small-k specialization: retain 32 exact winners per warp, not 64. Candidate
 // input from pass 1 has padded half-packets; skip all-invalid batches uniformly.
-LF_DEV void tw_run32(const AsrOpArgs& a, TwCandidate* queues) {
+template<bool Checked>
+LF_DEV void tw_run32(const AsrOpArgs& a, TwCandidate* queues, uint32_t& unsafe) {
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const uint32_t width = a.a0, parts = gridDim.x;
     const uint32_t begin = blockIdx.x * width / parts;
@@ -113,12 +124,12 @@ LF_DEV void tw_run32(const AsrOpArgs& a, TwCandidate* queues) {
     const uint32_t step = a.a3 ? 64u : 32u;
     #pragma unroll 1
     for (uint32_t batch = begin + warp * step; batch < end; batch += 8u * step) {
-        TwCandidate v = tw_load(input, width, batch + lane, end, a);
+        TwCandidate v = tw_load<Checked>(input, width, batch + lane, end, a, unsafe);
         if (__any_sync(0xffffffffu, v.id != 0xffffffffu)) {
             q = tw_top32(q, tw_sort32(v, lane), lane);
         }
         if (a.a3) {
-            v = tw_load(input, width, batch + lane + 32, end, a);
+            v = tw_load<Checked>(input, width, batch + lane + 32, end, a, unsafe);
             if (__any_sync(0xffffffffu, v.id != 0xffffffffu)) {
                 q = tw_top32(q, tw_sort32(v, lane), lane);
             }
@@ -162,15 +173,37 @@ LF_DEV void tw_run32(const AsrOpArgs& a, TwCandidate* queues) {
 // 32-entry queue; larger k retains 64 internally.
 // No per-thread arrays or register-cap launch bounds; inspect ptxas spill counts
 // on sm_86 and sm_121a before adoption rather than assuming zero spills.
-extern "C" __global__ __launch_bounds__(256, 1)
-void tp_vocab_top64_warp(const __grid_constant__ AsrOpArgs a) {
+template<bool Checked>
+LF_DEV void tw_store_flags(const AsrOpArgs& a, uint32_t unsafe) {
+    if (Checked) {
+        const uint32_t flag = __syncthreads_or(unsafe != 0);
+        if (threadIdx.x == 0)
+            ((uint32_t*)a.b2)[(uint64_t)blockIdx.y * 64 + blockIdx.x] = flag;
+    }
+}
+
+template<bool Checked>
+LF_DEV void tw_run(const AsrOpArgs& a) {
+    if (Checked) {
+        // Fail closed on an invalid launch, never reuse a previous safe flag.
+        // As with the packet ABI, callers must provide 64 flag slots per row.
+        if (a.b2 && blockIdx.x < 64 && threadIdx.x == 0
+            && threadIdx.y == 0 && threadIdx.z == 0 && blockIdx.z == 0)
+            ((uint32_t*)a.b2)[(uint64_t)blockIdx.y * 64 + blockIdx.x] = 1;
+        if (!a.b2 || a.a3 != 0) return;
+    }
     if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1
         || a.a3 > 1 || a.a4 > 64
         || (a.a3 == 0 && (a.a0 > 262144 || gridDim.x != 64))
         || (a.a3 == 1 && (a.a0 != 4096 || gridDim.x != 1))) return;
 
     __shared__ TwCandidate queues[8 * 64];
-    if (a.a4 > 0 && a.a4 <= 32) { tw_run32(a, queues); return; }
+    uint32_t unsafe = 0;
+    if (a.a4 > 0 && a.a4 <= 32) {
+        tw_run32<Checked>(a, queues, unsafe);
+        tw_store_flags<Checked>(a, unsafe);
+        return;
+    }
 
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const uint32_t width = a.a0, parts = gridDim.x;
@@ -183,8 +216,8 @@ void tp_vocab_top64_warp(const __grid_constant__ AsrOpArgs a) {
     // including the incomplete final batch. No input is loaded twice or omitted.
     #pragma unroll 1
     for (uint32_t batch = begin + warp * 64; batch < end; batch += 512) {
-        TwCandidate v0 = tw_load(input, width, batch + lane, end, a);
-        TwCandidate v1 = tw_load(input, width, batch + lane + 32, end, a);
+        TwCandidate v0 = tw_load<Checked>(input, width, batch + lane, end, a, unsafe);
+        TwCandidate v1 = tw_load<Checked>(input, width, batch + lane + 32, end, a, unsafe);
         tw_sort64(v0, v1, lane);
         tw_top64(q0, q1, v0, v1, lane);
     }
@@ -220,4 +253,19 @@ void tp_vocab_top64_warp(const __grid_constant__ AsrOpArgs a) {
         output[out_width + dst] = q0.id;
         output[out_width + dst + 32] = q1.id;
     }
+    tw_store_flags<Checked>(a, unsafe);
+}
+
+extern "C" __global__ __launch_bounds__(256, 1)
+void tp_vocab_top64_warp(const __grid_constant__ AsrOpArgs a) {
+    tw_run<false>(a);
+}
+
+// FIRST dense pass only: same packet/launch ABI, plus b2 = u32[rows,64]
+// flags (0=safe, 1=nonfinite/nonzero subnormal in valid vocabulary).
+// Every producer initializes and overwrites its flag on every valid call.
+// Second pass remains tp_vocab_top64_warp, with the same requested a4=k.
+extern "C" __global__ __launch_bounds__(256, 1)
+void tp_vocab_top64_warp_checked(const __grid_constant__ AsrOpArgs a) {
+    tw_run<true>(a);
 }

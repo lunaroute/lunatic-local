@@ -201,5 +201,14 @@ adds **2.4–2.6%** sampled decode at k=20, **3.0–3.1%** at k=40, and **~2%** 
 DFlash throughput on TP=2, again with identical outputs. It keeps the same sampler,
 weights and BF16 communication. Defaults are limited to the measured `sm_86`
 geometry; `LUNATIC_Q4_TP_SAMPLE_WARP=0` and `LUNATIC_Q4_FUSED_AR_HC8=0` independently
-restore the preceding paths. Plain M=1, prefill, TP=1 and native MTP defaults stay
-unchanged.
+restore the preceding paths. That TP=2 follow-up leaves plain M=1, prefill,
+TP=1 and native MTP defaults unchanged.
+
+The [TP=1 exact-kernel/sampler follow-up](qwen4-35b-a3b-rtx3090-tp1-exact.md)
+retains static M8 Q5_K and HC projections plus checked on-GPU sampling compaction.
+The three-repeat sweep gained **1.66–1.78%** sampled DFlash; the cleaned,
+unset-default binary confirmed **1.31–1.43%**, with **~1% lower HTTP wall time**
+and identical tested outputs/cache counts. Plain greedy and prefill remain flat.
+Defaults require `sm_86`, TP=1, PP=1 and hidden 2048, with further measured shape
+and sampling guards. `LUNATIC_Q4_TP1_Q5_M8=0`, `LUNATIC_Q4_TP1_HC_M8=0` and
+`LUNATIC_Q4_TP1_SAMPLE_COMPACT=0` independently restore the previous paths.

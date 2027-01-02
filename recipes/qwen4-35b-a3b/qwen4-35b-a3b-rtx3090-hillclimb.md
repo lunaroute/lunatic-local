@@ -2,6 +2,12 @@
 
 ## Scope and measurement protocol
 
+Historical results below predate the [TP=1 exact-kernel follow-up](qwen4-35b-a3b-rtx3090-tp1-exact.md).
+When reproducing these controls on a current build, set
+`LUNATIC_Q4_TP1_Q5_M8`, `LUNATIC_Q4_TP1_HC_M8` and
+`LUNATIC_Q4_TP1_SAMPLE_COMPACT` to `"0"` in **every** candidate JSON environment,
+not the parent shell (the sweep rejects inherited tuning variables).
+
 2027-01-01, source base `42d14e9`, `Qwen4-35B-A3B-UD-IQ4_XS` with its existing
 `.qsc` and PLE shard. GPU 3 for TP=1; GPUs 3+4 for TP=2, both PCIe x16.
 TP=1 uses `HostPread` PLE; TP=2 uses `VramSharded` PLE with `HostMappedPush`
