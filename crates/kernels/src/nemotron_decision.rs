@@ -80,13 +80,16 @@ pub fn pipe_nd_op(
 }
 
 /// Whether the decision attention runs its Neural-Accelerator path: a head size of 128 on a Metal
-/// device with the accelerators, opt-in with `LUNATIC_DEC_ATTN=1`. The tile path is the default
-/// on every device until the kernel passes the decision set the plan holds for it.
+/// device with the accelerators. On by default there for states within
+/// [`ATTENTION_LONG_CONTEXT_MAX_TOKENS`]: the frozen 27-question set gave the same choice in every
+/// case at 8K, 16K and 32K tokens on the M5 Ultra (probabilities moved by at most 0.0013), with
+/// 32K-token requests in 62.5 s against 121.7 s. `LUNATIC_DEC_ATTN=0` selects the tile path;
+/// devices without the accelerators always use it.
 pub fn attn_long_context(gpu: &Gpu, head_dim: u32) -> bool {
     if !cfg!(target_os = "macos") || head_dim != 128 || !gpu.has_nax() {
         return false;
     }
-    std::env::var("LUNATIC_DEC_ATTN").as_deref() == Ok("1")
+    std::env::var("LUNATIC_DEC_ATTN").as_deref() != Ok("0")
 }
 
 /// States of at most this many tokens may use [`attn_long_context`]'s path; longer ones keep the
