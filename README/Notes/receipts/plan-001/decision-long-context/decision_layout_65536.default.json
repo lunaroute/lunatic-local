@@ -1,0 +1,303 @@
+{
+ "flips": [],
+ "max_delta_p": 0.0,
+ "table": [
+  {
+   "tokens": 65536,
+   "case": 4,
+   "question": "is_duplicate",
+   "stock_margin": 0.9910140000000001,
+   "stock_pick": false,
+   "kernel_pick": false,
+   "max_delta_p": 0.0,
+   "stock_seconds": 720.8597432079999,
+   "kernel_seconds": 720.8597432079999
+  },
+  {
+   "tokens": 65536,
+   "case": 4,
+   "question": "owner",
+   "stock_margin": 0.997443,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 720.8597432079999,
+   "kernel_seconds": 720.8597432079999
+  },
+  {
+   "tokens": 65536,
+   "case": 4,
+   "question": "urgency",
+   "stock_margin": 0.552458,
+   "stock_pick": "0",
+   "kernel_pick": "0",
+   "max_delta_p": 0.0,
+   "stock_seconds": 720.8597432079999,
+   "kernel_seconds": 720.8597432079999
+  },
+  {
+   "tokens": 65536,
+   "case": 7,
+   "question": "is_duplicate",
+   "stock_margin": 0.9981960000000001,
+   "stock_pick": true,
+   "kernel_pick": true,
+   "max_delta_p": 0.0,
+   "stock_seconds": 463.11789624999994,
+   "kernel_seconds": 463.11789624999994
+  },
+  {
+   "tokens": 65536,
+   "case": 7,
+   "question": "owner",
+   "stock_margin": 0.9977860000000001,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 463.11789624999994,
+   "kernel_seconds": 463.11789624999994
+  },
+  {
+   "tokens": 65536,
+   "case": 7,
+   "question": "urgency",
+   "stock_margin": 0.3580630000000001,
+   "stock_pick": "0",
+   "kernel_pick": "0",
+   "max_delta_p": 0.0,
+   "stock_seconds": 463.11789624999994,
+   "kernel_seconds": 463.11789624999994
+  },
+  {
+   "tokens": 65536,
+   "case": 9,
+   "question": "is_duplicate",
+   "stock_margin": 0.9963059999999999,
+   "stock_pick": false,
+   "kernel_pick": false,
+   "max_delta_p": 0.0,
+   "stock_seconds": 469.2481955420001,
+   "kernel_seconds": 469.2481955420001
+  },
+  {
+   "tokens": 65536,
+   "case": 9,
+   "question": "owner",
+   "stock_margin": 0.864154,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 469.2481955420001,
+   "kernel_seconds": 469.2481955420001
+  },
+  {
+   "tokens": 65536,
+   "case": 9,
+   "question": "urgency",
+   "stock_margin": 0.969893,
+   "stock_pick": "0",
+   "kernel_pick": "0",
+   "max_delta_p": 0.0,
+   "stock_seconds": 469.2481955420001,
+   "kernel_seconds": 469.2481955420001
+  },
+  {
+   "tokens": 65536,
+   "case": 16,
+   "question": "is_duplicate",
+   "stock_margin": 0.46725799999999995,
+   "stock_pick": false,
+   "kernel_pick": false,
+   "max_delta_p": 0.0,
+   "stock_seconds": 470.2461663749998,
+   "kernel_seconds": 470.2461663749998
+  },
+  {
+   "tokens": 65536,
+   "case": 16,
+   "question": "owner",
+   "stock_margin": 0.997239,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 470.2461663749998,
+   "kernel_seconds": 470.2461663749998
+  },
+  {
+   "tokens": 65536,
+   "case": 16,
+   "question": "urgency",
+   "stock_margin": 0.162329,
+   "stock_pick": "1",
+   "kernel_pick": "1",
+   "max_delta_p": 0.0,
+   "stock_seconds": 470.2461663749998,
+   "kernel_seconds": 470.2461663749998
+  },
+  {
+   "tokens": 65536,
+   "case": 28,
+   "question": "is_duplicate",
+   "stock_margin": 0.9978279999999999,
+   "stock_pick": true,
+   "kernel_pick": true,
+   "max_delta_p": 0.0,
+   "stock_seconds": 455.14160575000005,
+   "kernel_seconds": 455.14160575000005
+  },
+  {
+   "tokens": 65536,
+   "case": 28,
+   "question": "owner",
+   "stock_margin": 0.260602,
+   "stock_pick": "engineering",
+   "kernel_pick": "engineering",
+   "max_delta_p": 0.0,
+   "stock_seconds": 455.14160575000005,
+   "kernel_seconds": 455.14160575000005
+  },
+  {
+   "tokens": 65536,
+   "case": 28,
+   "question": "urgency",
+   "stock_margin": 0.987814,
+   "stock_pick": "2",
+   "kernel_pick": "2",
+   "max_delta_p": 0.0,
+   "stock_seconds": 455.14160575000005,
+   "kernel_seconds": 455.14160575000005
+  },
+  {
+   "tokens": 65536,
+   "case": 33,
+   "question": "is_duplicate",
+   "stock_margin": 0.998348,
+   "stock_pick": true,
+   "kernel_pick": true,
+   "max_delta_p": 0.0,
+   "stock_seconds": 449.2380437079996,
+   "kernel_seconds": 449.2380437079996
+  },
+  {
+   "tokens": 65536,
+   "case": 33,
+   "question": "owner",
+   "stock_margin": 0.997494,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 449.2380437079996,
+   "kernel_seconds": 449.2380437079996
+  },
+  {
+   "tokens": 65536,
+   "case": 33,
+   "question": "urgency",
+   "stock_margin": 0.959103,
+   "stock_pick": "0",
+   "kernel_pick": "0",
+   "max_delta_p": 0.0,
+   "stock_seconds": 449.2380437079996,
+   "kernel_seconds": 449.2380437079996
+  },
+  {
+   "tokens": 65536,
+   "case": 51,
+   "question": "is_duplicate",
+   "stock_margin": 0.998424,
+   "stock_pick": true,
+   "kernel_pick": true,
+   "max_delta_p": 0.0,
+   "stock_seconds": 446.43032333300016,
+   "kernel_seconds": 446.43032333300016
+  },
+  {
+   "tokens": 65536,
+   "case": 51,
+   "question": "owner",
+   "stock_margin": 0.997644,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 446.43032333300016,
+   "kernel_seconds": 446.43032333300016
+  },
+  {
+   "tokens": 65536,
+   "case": 51,
+   "question": "urgency",
+   "stock_margin": 0.994484,
+   "stock_pick": "0",
+   "kernel_pick": "0",
+   "max_delta_p": 0.0,
+   "stock_seconds": 446.43032333300016,
+   "kernel_seconds": 446.43032333300016
+  },
+  {
+   "tokens": 65536,
+   "case": 62,
+   "question": "is_duplicate",
+   "stock_margin": 0.9975860000000001,
+   "stock_pick": false,
+   "kernel_pick": false,
+   "max_delta_p": 0.0,
+   "stock_seconds": 447.0847801250002,
+   "kernel_seconds": 447.0847801250002
+  },
+  {
+   "tokens": 65536,
+   "case": 62,
+   "question": "owner",
+   "stock_margin": 0.991559,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 447.0847801250002,
+   "kernel_seconds": 447.0847801250002
+  },
+  {
+   "tokens": 65536,
+   "case": 62,
+   "question": "urgency",
+   "stock_margin": 0.250534,
+   "stock_pick": "1",
+   "kernel_pick": "1",
+   "max_delta_p": 0.0,
+   "stock_seconds": 447.0847801250002,
+   "kernel_seconds": 447.0847801250002
+  },
+  {
+   "tokens": 65536,
+   "case": 70,
+   "question": "is_duplicate",
+   "stock_margin": 0.6390259999999999,
+   "stock_pick": false,
+   "kernel_pick": false,
+   "max_delta_p": 0.0,
+   "stock_seconds": 460.2072692500001,
+   "kernel_seconds": 460.2072692500001
+  },
+  {
+   "tokens": 65536,
+   "case": 70,
+   "question": "owner",
+   "stock_margin": 0.996847,
+   "stock_pick": "billing",
+   "kernel_pick": "billing",
+   "max_delta_p": 0.0,
+   "stock_seconds": 460.2072692500001,
+   "kernel_seconds": 460.2072692500001
+  },
+  {
+   "tokens": 65536,
+   "case": 70,
+   "question": "urgency",
+   "stock_margin": 0.29947199999999996,
+   "stock_pick": "1",
+   "kernel_pick": "1",
+   "max_delta_p": 0.0,
+   "stock_seconds": 460.2072692500001,
+   "kernel_seconds": 460.2072692500001
+  }
+ ]
+}
