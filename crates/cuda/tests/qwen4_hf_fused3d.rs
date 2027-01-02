@@ -11,7 +11,6 @@
 
 use anyhow::Result;
 use cuda::qwen4_config::Qwen4HfConfig;
-use cuda::runtime::{has_cuda_gpu, init, Device};
 use cuda::safetensors::write_safetensors;
 use cuda::{CudaOpts, Qwen4Cuda};
 use half::bf16;
@@ -363,11 +362,7 @@ fn write_toy_swift_qwen4_hf(dir: &Path, fused_3d_experts: bool, fp8_experts: boo
 
 #[test]
 fn swift_qwen4_hf_fused3d_bf16_and_fp8_match_split_experts_bit_exact() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if !has_cuda_gpu() || init().is_err() || Device::count().unwrap_or(0) == 0 {
-        if req {
-            panic!("CUDA GPU required");
-        }
+    if !cuda::runtime::has_cuda_gpu() {
         eprintln!("skipping swift_qwen4_hf_fused3d test: no CUDA GPU");
         return Ok(());
     }

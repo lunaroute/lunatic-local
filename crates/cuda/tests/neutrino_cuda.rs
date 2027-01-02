@@ -353,6 +353,12 @@ fn real_checkpoint_greedy_generates_text() -> Result<()> {
 #[test]
 #[ignore = "requires 2 CUDA GPUs and NEUTRINO_MODEL_DIR"]
 fn real_checkpoint_tp2_matches_tp1() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) < 2 {
+        return Ok(());
+    }
     let dir = std::path::PathBuf::from(std::env::var("NEUTRINO_MODEL_DIR")?);
     let weights = dir.join("neutrino-2-mac.weights");
     let draft = {
@@ -425,6 +431,12 @@ fn real_checkpoint_tp2_matches_tp1() -> Result<()> {
 #[test]
 #[ignore = "benchmark"]
 fn bench_decode_tp1_vs_tp2() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) < 2 {
+        return Ok(());
+    }
     let dir = std::path::PathBuf::from(std::env::var("NEUTRINO_MODEL_DIR")?);
     let weights = dir.join("neutrino-2-mac.weights");
     let tok = tokenizer::Tokenizer::from_hf_dir(&dir)?;

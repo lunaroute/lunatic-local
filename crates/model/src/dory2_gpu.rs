@@ -1745,10 +1745,8 @@ impl Dory2Gpu {
             visit_gdp_snap: Vec::new(),
             loop_draft: None,
             spec_gov: SpecGovernor::new(),
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), d2_kv_snapshot_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, d2_kv_snapshot_ident(&g.path))),
         };
         (e.schedule, e.visit_gdp) = e.bind_schedule(gpu, e.loops)?;
         e.decode_cmd = Some(e.record_decode(gpu, true)?);
@@ -1892,43 +1890,19 @@ impl Dory2Gpu {
 
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        for v in [self.loops as u64, self.tick, len as u64] {
-            out.write_all(&v.to_le_bytes())?;
-        }
-        out.write_all(bytemuck::cast_slice(&self.history))?;
-
-        for c in 0..n_caches as u64 {
-            gpu.run_items(&[Item::Copy(&self.kv_pool, c * cache_stride, &stage, 0, kv_layer_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_bytes as usize])?;
-            out.write_all(&buf[..kv_layer_bytes as usize])?;
-        }
-        for st in &self.gdp_states[..n_gdp] {
-            gpu.run_items(
-                &[
-                    Item::Copy(&st.state, 0, &stage, 0, state_bytes),
-                    Item::Copy(&st.conv_tail, 0, &stage, state_bytes, conv_bytes),
-                ],
-                1,
-            )?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..gdp_pair_bytes as usize])?;
-            out.write_all(&buf[..gdp_pair_bytes as usize])?;
-        }
-        out.write_all(&(picked.len() as u64).to_le_bytes())?;
-        for &ai in &picked {
-            let slot = &self.anchors[ai];
-            let m = slot.meta.as_ref().unwrap();
-            for v in [m.pinned as u64, m.tick, m.tokens.len() as u64] {
+        let (_, size) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            for v in [self.loops as u64, self.tick, len as u64] {
                 out.write_all(&v.to_le_bytes())?;
             }
-            out.write_all(bytemuck::cast_slice(&m.tokens))?;
-            for st in &slot.bufs[..n_gdp] {
+            out.write_all(bytemuck::cast_slice(&self.history))?;
+
+            for c in 0..n_caches as u64 {
+                gpu.run_items(&[Item::Copy(&self.kv_pool, c * cache_stride, &stage, 0, kv_layer_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_bytes as usize])?;
+                out.write_all(&buf[..kv_layer_bytes as usize])?;
+            }
+            for st in &self.gdp_states[..n_gdp] {
                 gpu.run_items(
                     &[
                         Item::Copy(&st.state, 0, &stage, 0, state_bytes),
@@ -1939,11 +1913,28 @@ impl Dory2Gpu {
                 gpu.read_buf_at(&stage, 0, &mut buf[..gdp_pair_bytes as usize])?;
                 out.write_all(&buf[..gdp_pair_bytes as usize])?;
             }
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            out.write_all(&(picked.len() as u64).to_le_bytes())?;
+            for &ai in &picked {
+                let slot = &self.anchors[ai];
+                let m = slot.meta.as_ref().unwrap();
+                for v in [m.pinned as u64, m.tick, m.tokens.len() as u64] {
+                    out.write_all(&v.to_le_bytes())?;
+                }
+                out.write_all(bytemuck::cast_slice(&m.tokens))?;
+                for st in &slot.bufs[..n_gdp] {
+                    gpu.run_items(
+                        &[
+                            Item::Copy(&st.state, 0, &stage, 0, state_bytes),
+                            Item::Copy(&st.conv_tail, 0, &stage, state_bytes, conv_bytes),
+                        ],
+                        1,
+                    )?;
+                    gpu.read_buf_at(&stage, 0, &mut buf[..gdp_pair_bytes as usize])?;
+                    out.write_all(&buf[..gdp_pair_bytes as usize])?;
+                }
+            }
+            Ok(())
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);

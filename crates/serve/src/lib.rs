@@ -15,7 +15,6 @@ pub mod glm5_chat;
 pub mod http;
 pub mod inkling_chat;
 pub mod interleave;
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
 mod lanes;
 mod logprobs;
 pub mod mistral_chat;
@@ -8266,9 +8265,10 @@ fn drive_batched_slots(
                 if let Err(e) = call(BatchedSlotCall::Reset(sl)) {
                     let msg = format!("{e:#}");
                     eprintln!("reset_seq_slot failed: {msg}");
-                    for (_, req) in &to_admit {
+                    for (sl, req) in &to_admit {
                         publish_batched_prefix(eng_tok.as_ref(), req, 0);
                         set_gen_error(&req.error_out, &msg);
+                        free_slots.push(*sl);
                     }
                     ok = false;
                     break;
@@ -8347,6 +8347,18 @@ fn drive_batched_slots(
                 break;
             }
         };
+
+        if preds.len() != active.len() {
+            let msg = format!(
+                "step_decode_slots returned {} token(s) for {} active request(s)",
+                preds.len(),
+                active.len()
+            );
+            for st in &active {
+                set_gen_error(&st.error_out, &msg);
+            }
+            break;
+        }
 
         let mut next_active = Vec::with_capacity(active.len());
         for (mut st, tok) in active.into_iter().zip(preds) {
@@ -10547,6 +10559,158 @@ mod queue_order_tests {
         assert_eq!(rx0.try_recv().unwrap(), 11);
         assert_eq!(rx1.try_recv().unwrap(), 22);
         assert_eq!(rx2.try_recv().unwrap(), 33);
+    }
+
+    #[test]
+    fn drive_batched_slots_reuses_all_reservations_after_reset_failure() {
+        use super::{drive_batched_slots, BatchedSlotCall};
+        use std::sync::Mutex;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let (mut peer, mut peer_rx) = req("peer", 50);
+        let peer_error = Arc::new(Mutex::new(None));
+        peer.error_out = Some(peer_error.clone());
+        peer.max_new = 4;
+        let q = Mutex::new(std::collections::VecDeque::from([peer]));
+        let tok = Arc::new(qwen35_protocol_special_false_tokenizer());
+        let mut failed = [60, 61, 62].map(|len| {
+            let (mut r, rx) = req("failed", len);
+            let error = Arc::new(Mutex::new(None));
+            r.error_out = Some(error.clone());
+            (Some(r), rx, error)
+        });
+        let mut retries = [70, 71, 72].map(|len| {
+            let (mut r, rx) = req("retry", len);
+            r.max_new = 1;
+            (Some(r), rx)
+        });
+        let mut reset_failed = false;
+        drive_batched_slots(256, 4, &q, &tok, &mut |call| match call {
+            BatchedSlotCall::Reset(2) if !reset_failed => {
+                reset_failed = true;
+                anyhow::bail!("reset failed");
+            }
+            BatchedSlotCall::Hint(..) | BatchedSlotCall::Reset(_) | BatchedSlotCall::LastHits => Ok(vec![]),
+            BatchedSlotCall::Prefill([(0, ids)]) if ids.len() == 50 => Ok(vec![10]),
+            BatchedSlotCall::Prefill(rows) => {
+                // The first reset succeeded, the second failed, and the third was never attempted.
+                assert!(reset_failed);
+                let mut slots: Vec<_> = rows.iter().map(|(slot, ids)| {
+                    assert!((70..=72).contains(&ids.len()));
+                    *slot
+                }).collect();
+                slots.sort_unstable();
+                assert_eq!(slots, [1, 2, 3]);
+                Ok(vec![20; 3])
+            }
+            BatchedSlotCall::Step(slots, _, pos) => {
+                assert_eq!(slots, [0]);
+                match pos {
+                    [50] => q.lock().unwrap().extend(failed.iter_mut().map(|(r, _, _)| r.take().unwrap())),
+                    [51] => {
+                        assert!(reset_failed);
+                        q.lock().unwrap().extend(retries.iter_mut().map(|(r, _)| r.take().unwrap()));
+                    }
+                    [52] => {}
+                    _ => panic!("unexpected peer position {pos:?}"),
+                }
+                Ok(vec![11])
+            }
+        });
+        for (_, mut rx, error) in failed {
+            assert_eq!(error.lock().unwrap().as_deref(), Some("reset failed"));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        }
+        for (_, mut rx) in retries {
+            assert_eq!(rx.try_recv(), Ok(20));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        }
+        for token in [10, 11, 11, 11] {
+            assert_eq!(peer_rx.try_recv(), Ok(token));
+        }
+        assert_eq!(peer_rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(peer_error.lock().unwrap().is_none());
+        assert!(q.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drive_batched_slots_reports_short_decode_results_to_every_request() {
+        use super::{drive_batched_slots, BatchedSlotCall};
+        use std::sync::Mutex;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let make = |agent| {
+            let (mut r, rx) = req(agent, 50);
+            let error = Arc::new(Mutex::new(None));
+            r.error_out = Some(error.clone());
+            (r, rx, error)
+        };
+        let (a, rx_a, error_a) = make("a");
+        let (b, rx_b, error_b) = make("b");
+        let q = Mutex::new(std::collections::VecDeque::from([a, b]));
+        let tok = Arc::new(qwen35_protocol_special_false_tokenizer());
+        drive_batched_slots(256, 2, &q, &tok, &mut |call| match call {
+            BatchedSlotCall::Prefill(_) => Ok(vec![10, 20]),
+            BatchedSlotCall::Step(slots, _, _) => {
+                assert_eq!(slots, [0, 1]);
+                Ok(vec![11])
+            }
+            _ => Ok(vec![]),
+        });
+        for (mut rx, error, first_token) in [(rx_a, error_a, 10), (rx_b, error_b, 20)] {
+            assert_eq!(rx.try_recv(), Ok(first_token));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            assert_eq!(
+                error.lock().unwrap().as_deref(),
+                Some("step_decode_slots returned 1 token(s) for 2 active request(s)")
+            );
+        }
+    }
+
+    #[test]
+    fn drive_batched_slots_reuses_disconnected_slot_while_peer_decodes() {
+        use super::{drive_batched_slots, BatchedSlotCall};
+        use std::sync::Mutex;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let (departing, departing_rx) = req("departing", 50);
+        let (mut peer, mut peer_rx) = req("peer", 60);
+        let peer_error = Arc::new(Mutex::new(None));
+        peer.error_out = Some(peer_error.clone());
+        peer.max_new = 4;
+        let (mut replacement, mut replacement_rx) = req("replacement", 70);
+        replacement.max_new = 1;
+        let mut replacement = Some(replacement);
+        let mut departing_rx = Some(departing_rx);
+        let q = Mutex::new(std::collections::VecDeque::from([departing, peer]));
+        let tok = Arc::new(qwen35_protocol_special_false_tokenizer());
+        drive_batched_slots(256, 2, &q, &tok, &mut |call| match call {
+            BatchedSlotCall::Prefill([(0, a), (1, b)]) if (a.len(), b.len()) == (50, 60) => Ok(vec![10, 20]),
+            BatchedSlotCall::Prefill([(0, ids)]) if ids.len() == 70 => Ok(vec![30]),
+            BatchedSlotCall::Prefill(_) => panic!("unexpected prefill rows"),
+            BatchedSlotCall::Step(slots, _, pos) => match (slots, pos) {
+                ([0, 1], [50, 60]) => Ok(vec![11, 21]),
+                ([0, 1], [51, 61]) => {
+                    let mut rx = departing_rx.take().unwrap();
+                    assert_eq!(rx.try_recv(), Ok(10));
+                    assert_eq!(rx.try_recv(), Ok(11));
+                    drop(rx);
+                    q.lock().unwrap().push_back(replacement.take().unwrap());
+                    Ok(vec![12, 22])
+                }
+                ([1], [62]) => Ok(vec![23]),
+                _ => panic!("unexpected decode slots {slots:?} at {pos:?}"),
+            },
+            _ => Ok(vec![]),
+        });
+        for token in [20, 21, 22, 23] {
+            assert_eq!(peer_rx.try_recv(), Ok(token));
+        }
+        assert_eq!(peer_rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(peer_error.lock().unwrap().is_none());
+        assert_eq!(replacement_rx.try_recv(), Ok(30));
+        assert_eq!(replacement_rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(q.lock().unwrap().is_empty());
     }
 
     #[test]

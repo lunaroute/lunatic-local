@@ -3,11 +3,7 @@
 
 use anyhow::Result;
 use cuda::params::TtsOpArgs;
-use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
-
-fn has_cuda_gpu() -> bool {
-    Device::count().ok().filter(|&n| n > 0).is_some()
-}
+use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream, has_cuda_gpu};
 
 fn bf16_bits(x: f32) -> u16 {
     half::bf16::from_f32(x).to_bits()

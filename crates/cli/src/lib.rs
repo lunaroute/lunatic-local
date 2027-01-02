@@ -20,20 +20,7 @@ pub mod catalog;
 pub mod glimmer_bench_cuda;
 pub mod probe;
 
-/// File `serve --kv-snapshot` uses for `model_id` under `dir` (the proxy's `kv_cache_dir`, or
-/// `LUNATIC_KV_SNAPSHOT_DIR`): IDs may contain `/` and `:`, which file names cannot.
-pub fn kv_snapshot_file(dir: &std::path::Path, model_id: &str) -> std::path::PathBuf {
-    let safe: String = model_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-        .collect();
-    dir.join(format!("{safe}.kv"))
-}
-
-/// `serve` treats these `--kv-snapshot` values as disabled instead of a path.
-pub fn kv_snapshot_disabled(value: &str) -> bool {
-    matches!(value.trim(), "0" | "off" | "false" | "none")
-}
+pub use model::{KV_SNAPSHOT_ENV, kv_snapshot_disabled, kv_snapshot_file};
 
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))

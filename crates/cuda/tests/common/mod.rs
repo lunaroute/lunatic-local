@@ -77,58 +77,11 @@ pub fn finite_quant_blocks(c: Canonical, n_blocks: usize, seed: u64) -> Vec<u8> 
 // ---- Synthetic Qwen4 GGUF builder (shared with the `qwen4_slots_parity` tests) ----
 use anyhow::Result;
 use std::path::Path;
-pub fn put_u32(v: &mut Vec<u8>, x: u32) {
-    v.extend_from_slice(&x.to_le_bytes());
-}
-pub fn put_u64(v: &mut Vec<u8>, x: u64) {
-    v.extend_from_slice(&x.to_le_bytes());
-}
-pub fn put_str(v: &mut Vec<u8>, s: &str) {
-    put_u64(v, s.len() as u64);
-    v.extend_from_slice(s.as_bytes());
-}
-pub fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
-    put_str(v, k);
-    put_u32(v, 8);
-    put_str(v, val);
-}
-pub fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
-    put_str(v, k);
-    put_u32(v, 4);
-    put_u32(v, val);
-}
-pub fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
-    put_str(v, k);
-    put_u32(v, 6);
-    v.extend_from_slice(&val.to_le_bytes());
-}
-pub fn put_kv_bool_arr(v: &mut Vec<u8>, k: &str, vals: &[bool]) {
-    put_str(v, k);
-    put_u32(v, 9);
-    put_u32(v, 7);
-    put_u64(v, vals.len() as u64);
-    for &b in vals {
-        v.push(u8::from(b));
-    }
-}
-pub fn put_kv_u32_arr(v: &mut Vec<u8>, k: &str, vals: &[u32]) {
-    put_str(v, k);
-    put_u32(v, 9);
-    put_u32(v, 4);
-    put_u64(v, vals.len() as u64);
-    for &x in vals {
-        put_u32(v, x);
-    }
-}
-pub fn put_kv_u64_arr(v: &mut Vec<u8>, k: &str, vals: &[u64]) {
-    put_str(v, k);
-    put_u32(v, 9);
-    put_u32(v, 10);
-    put_u64(v, vals.len() as u64);
-    for &x in vals {
-        put_u64(v, x);
-    }
-}
+pub use gguf::test_writer::{
+    put_kv_bool_arr, put_kv_f32, put_kv_str, put_kv_u32, put_kv_u32_arr, put_kv_u64_arr,
+    write_gguf, TensorDef,
+};
+use gguf::test_writer::put_kv_bool;
 
 pub fn gen_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -157,45 +110,6 @@ pub fn pack_q8_0(vals: &[f32]) -> Vec<u8> {
         }
     }
     out
-}
-
-pub struct TensorDef {
-    pub name: String,
-    pub dims: Vec<u64>,
-    pub ty: u32, // 0 = F32, 8 = Q8_0
-    pub bytes: Vec<u8>,
-}
-
-pub fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
-    let mut hdr = Vec::new();
-    hdr.extend_from_slice(b"GGUF");
-    put_u32(&mut hdr, 3);
-    put_u64(&mut hdr, tensors.len() as u64);
-    put_u64(&mut hdr, n_kv);
-    hdr.extend_from_slice(kvs);
-
-    let mut cur_off = 0u64;
-    for t in tensors {
-        put_str(&mut hdr, &t.name);
-        put_u32(&mut hdr, t.dims.len() as u32);
-        for &d in &t.dims {
-            put_u64(&mut hdr, d);
-        }
-        put_u32(&mut hdr, t.ty);
-        put_u64(&mut hdr, cur_off);
-        cur_off = (cur_off + t.bytes.len() as u64).next_multiple_of(32);
-    }
-    let data_start = hdr.len().next_multiple_of(32);
-    hdr.resize(data_start, 0);
-
-    let mut file_bytes = hdr;
-    for t in tensors {
-        file_bytes.extend_from_slice(&t.bytes);
-        let pad = file_bytes.len().next_multiple_of(32) - file_bytes.len();
-        file_bytes.resize(file_bytes.len() + pad, 0);
-    }
-    std::fs::write(path, file_bytes)?;
-    Ok(())
 }
 
 /// Build a faithful miniature `qwen4exp` model:
@@ -463,12 +377,6 @@ fn f32_bytes(n: usize, seed: u64, base: f32, amp: f32) -> Vec<u8> {
 
 // ---- Synthetic DFlash-2 selector drafter (shared by the Glimmer and Qwen4 tree tests) ----
 
-fn put_kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
-    put_str(out, k);
-    out.extend_from_slice(&7u32.to_le_bytes());
-    out.push(u8::from(v));
-}
-
 fn bf16_bytes(n: usize, seed: u64, amp: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * 2);
     let mut s = seed ^ 0x517C_C1B7_2722_0A95;
@@ -607,39 +515,10 @@ pub fn write_toy_dflash2_selector(
         push_q(&mut tensors, &format!("{p}.ffn_down"), n_ff, n_embd, canon, fsc, sl + 16);
     }
 
-    let mut offs = Vec::with_capacity(tensors.len());
-    let mut off = 0u64;
-    for (_, _, _, data) in &tensors {
-        offs.push(off);
-        off = (off + data.len() as u64).div_ceil(ALIGN) * ALIGN;
-    }
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"GGUF");
-    buf.extend_from_slice(&3u32.to_le_bytes());
-    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&n_kv_entries.to_le_bytes());
-    buf.extend_from_slice(&kv);
-    for ((name, dims, ty, _), o) in tensors.iter().zip(&offs) {
-        put_str(&mut buf, name);
-        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
-        for d in dims {
-            buf.extend_from_slice(&d.to_le_bytes());
-        }
-        buf.extend_from_slice(&ty.to_le_bytes());
-        buf.extend_from_slice(&o.to_le_bytes());
-    }
-    while buf.len() as u64 % ALIGN != 0 {
-        buf.push(0);
-    }
-    let data_start = buf.len() as u64;
-    for ((_, _, _, data), o) in tensors.iter().zip(&offs) {
-        while buf.len() as u64 - data_start < *o {
-            buf.push(0);
-        }
-        buf.extend_from_slice(data);
-    }
-    std::fs::write(path, buf)?;
+    let tensors: Vec<_> = tensors
+        .into_iter()
+        .map(|(name, dims, ty, bytes)| TensorDef { name, dims, ty, bytes })
+        .collect();
+    write_gguf(path, &kv, n_kv_entries, &tensors)?;
     Ok(())
 }
-

@@ -45,7 +45,10 @@ fn ref_probs(r: &RefDir, n: usize) -> Vec<[f32; 8]> {
 }
 
 fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
-    let require = matches!(std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref(), Some("1" | "true" | "TRUE"));
+    if !cuda::runtime::has_cuda_gpu() {
+        return None;
+    }
+    let require = cuda::runtime::require_gpu_requested();
     let explicit = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse::<usize>().ok());
     let dev = if let Some(ord) = explicit {
         Device::get(ord).ok()
@@ -57,7 +60,7 @@ fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
     };
     let Some(dev) = dev else {
         if require {
-            panic!("LUNATIC_REQUIRE_GPU=1 but no supported CUDA GPU (sm_86/sm_120/sm_121) found");
+            panic!("CUDA required but no supported CUDA GPU (sm_86/sm_120/sm_121) found");
         }
         eprintln!("skip: no supported CUDA GPU (sm_86/sm_120/sm_121)");
         return None;
@@ -69,7 +72,7 @@ fn maybe_gpu() -> Option<(Device, Context, Stream, Kernels)> {
         Ok(k) => k,
         Err(e) => {
             if require {
-                panic!("LUNATIC_REQUIRE_GPU=1 but Kernels::load_auto failed: {e}");
+                panic!("CUDA required but Kernels::load_auto failed: {e}");
             }
             eprintln!("skip: {e}");
             return None;

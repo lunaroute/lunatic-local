@@ -3225,10 +3225,8 @@ impl Qwen35Gpu {
             i_mtp_argmax,
             history_cache,
             active_bank: None,
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), q35_kv_snapshot_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, q35_kv_snapshot_ident(&g.path))),
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
             emb_bytes,
@@ -4613,67 +4611,60 @@ impl Qwen35Gpu {
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        let mut w = Vec::with_capacity(64);
+        let (_, size) = crate::write_file_atomic_streaming(&path, |out| {
+            let mut w = Vec::with_capacity(64);
 
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        for v in [cap_rows, bank_len as u64, mtp_kv_len as u64, bank.last_used_tick] {
-            q35_put_u64(&mut w, v);
-        }
-        out.write_all(&w)?;
-        out.write_all(bytemuck::cast_slice(&bank.tokens))?;
-
-        let kv_src = bank.kv_bank.as_ref().unwrap();
-        for l in 0..self.total_kv_layers {
-            let rows = if l < n_attn { bank_len } else { mtp_kv_len };
-            let bytes = rows as u64 * self.kv_row_bytes as u64;
-            let src_off = l as u64 * cap_rows * self.kv_row_bytes as u64;
-            q35_snapshot_read_out(
-                gpu,
-                &stage,
-                &mut buf,
-                &[Item::Copy(kv_src, src_off, &stage, 0, bytes)],
-                bytes,
-                &mut out,
-            )?;
-        }
-
-        w.clear();
-        q35_put_u64(&mut w, anchor_idxs.len() as u64);
-        out.write_all(&w)?;
-        for &ai in &anchor_idxs {
-            let a = &bank.anchors[ai];
-            w.clear();
-            for v in [a.len as u64, a.has_mtp_h as u64, a.has_h_end as u64, a.last_used_tick] {
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            for v in [cap_rows, bank_len as u64, mtp_kv_len as u64, bank.last_used_tick] {
                 q35_put_u64(&mut w, v);
             }
             out.write_all(&w)?;
-            let mut items = Vec::with_capacity(4);
-            let mut off = 0u64;
-            items.push(Item::Copy(&a.gdn_state, 0, &stage, off, self.gdn_state_bytes as u64));
-            off += self.gdn_state_bytes as u64;
-            items.push(Item::Copy(&a.gdn_conv, 0, &stage, off, self.gdn_conv_bytes as u64));
-            off += self.gdn_conv_bytes as u64;
-            if a.has_mtp_h {
-                items.push(Item::Copy(&a.mtp_h, 0, &stage, off, e_bytes));
-                off += e_bytes;
-            }
-            if a.has_h_end {
-                items.push(Item::Copy(&a.h_end, 0, &stage, off, 2 * e_bytes));
-                off += 2 * e_bytes;
-            }
-            q35_snapshot_read_out(gpu, &stage, &mut buf, &items, off, &mut out)?;
-        }
+            out.write_all(bytemuck::cast_slice(&bank.tokens))?;
 
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            let kv_src = bank.kv_bank.as_ref().unwrap();
+            for l in 0..self.total_kv_layers {
+                let rows = if l < n_attn { bank_len } else { mtp_kv_len };
+                let bytes = rows as u64 * self.kv_row_bytes as u64;
+                let src_off = l as u64 * cap_rows * self.kv_row_bytes as u64;
+                q35_snapshot_read_out(
+                    gpu,
+                    &stage,
+                    &mut buf,
+                    &[Item::Copy(kv_src, src_off, &stage, 0, bytes)],
+                    bytes,
+                    out,
+                )?;
+            }
+
+            w.clear();
+            q35_put_u64(&mut w, anchor_idxs.len() as u64);
+            out.write_all(&w)?;
+            for &ai in &anchor_idxs {
+                let a = &bank.anchors[ai];
+                w.clear();
+                for v in [a.len as u64, a.has_mtp_h as u64, a.has_h_end as u64, a.last_used_tick] {
+                    q35_put_u64(&mut w, v);
+                }
+                out.write_all(&w)?;
+                let mut items = Vec::with_capacity(4);
+                let mut off = 0u64;
+                items.push(Item::Copy(&a.gdn_state, 0, &stage, off, self.gdn_state_bytes as u64));
+                off += self.gdn_state_bytes as u64;
+                items.push(Item::Copy(&a.gdn_conv, 0, &stage, off, self.gdn_conv_bytes as u64));
+                off += self.gdn_conv_bytes as u64;
+                if a.has_mtp_h {
+                    items.push(Item::Copy(&a.mtp_h, 0, &stage, off, e_bytes));
+                    off += e_bytes;
+                }
+                if a.has_h_end {
+                    items.push(Item::Copy(&a.h_end, 0, &stage, off, 2 * e_bytes));
+                    off += 2 * e_bytes;
+                }
+                q35_snapshot_read_out(gpu, &stage, &mut buf, &items, off, out)?;
+            }
+
+            Ok(())
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -4713,63 +4704,56 @@ impl Qwen35Gpu {
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        let mut w = Vec::with_capacity(32);
+        let (total_toks, size) = crate::write_file_atomic_streaming(&path, |out| {
+            let mut w = Vec::with_capacity(32);
 
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        q35_put_u64(&mut w, populated.len() as u64);
-        out.write_all(&w)?;
-
-        let mut total_toks = 0usize;
-        for &s in &populated {
-            let snap = &self.slot_prefix_snaps[s];
-            let len = snap.tokens.len();
-            total_toks += len;
-            w.clear();
-            q35_put_u64(&mut w, s as u64);
-            q35_put_u64(&mut w, len as u64);
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            q35_put_u64(&mut w, populated.len() as u64);
             out.write_all(&w)?;
-            out.write_all(bytemuck::cast_slice(&snap.tokens))?;
-            q35_snapshot_read_out(
-                gpu,
-                &stage,
-                &mut buf,
-                &[
-                    Item::Copy(&self.keep[snap.i_gdn_state], 0, &stage, 0, self.gdn_state_bytes as u64),
-                    Item::Copy(
-                        &self.keep[snap.i_gdn_conv],
-                        0,
-                        &stage,
-                        self.gdn_state_bytes as u64,
-                        self.gdn_conv_bytes as u64,
-                    ),
-                ],
-                rec_bytes,
-                &mut out,
-            )?;
-            let reg_base = (s + 1) as u64 * kv_reg;
-            let bytes = len as u64 * self.kv_row_bytes as u64;
-            for l in 0..n_attn as u64 {
+
+            let mut total_toks = 0usize;
+            for &s in &populated {
+                let snap = &self.slot_prefix_snaps[s];
+                let len = snap.tokens.len();
+                total_toks += len;
+                w.clear();
+                q35_put_u64(&mut w, s as u64);
+                q35_put_u64(&mut w, len as u64);
+                out.write_all(&w)?;
+                out.write_all(bytemuck::cast_slice(&snap.tokens))?;
                 q35_snapshot_read_out(
                     gpu,
                     &stage,
                     &mut buf,
-                    &[Item::Copy(&self.keep[self.i_kv_cache], reg_base + l * layer_bytes, &stage, 0, bytes)],
-                    bytes,
-                    &mut out,
+                    &[
+                        Item::Copy(&self.keep[snap.i_gdn_state], 0, &stage, 0, self.gdn_state_bytes as u64),
+                        Item::Copy(
+                            &self.keep[snap.i_gdn_conv],
+                            0,
+                            &stage,
+                            self.gdn_state_bytes as u64,
+                            self.gdn_conv_bytes as u64,
+                        ),
+                    ],
+                    rec_bytes,
+                    out,
                 )?;
+                let reg_base = (s + 1) as u64 * kv_reg;
+                let bytes = len as u64 * self.kv_row_bytes as u64;
+                for l in 0..n_attn as u64 {
+                    q35_snapshot_read_out(
+                        gpu,
+                        &stage,
+                        &mut buf,
+                        &[Item::Copy(&self.keep[self.i_kv_cache], reg_base + l * layer_bytes, &stage, 0, bytes)],
+                        bytes,
+                        out,
+                    )?;
+                }
             }
-        }
 
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            Ok(total_toks)
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);

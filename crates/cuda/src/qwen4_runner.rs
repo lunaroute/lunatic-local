@@ -1687,13 +1687,12 @@ impl Qwen4Cuda {
             w.usize(state.len());
             w.bytes(self.read_device(&stage, state.ptr(), state.len())?);
         }
-        let bytes = w.finish();
-        kv_snapshot::write_atomic(&path, &bytes)?;
+        let bytes = w.write_to(&path)?;
         let (b_len, e_len) = (self.prefix.keys.boundary.len(), self.prefix.keys.end.len());
         eprintln!(
             "Qwen4(HF): saved kv snapshot {} ({len} tokens; checkpoints boundary@{b_len} end@{e_len}; {:.1} MiB) in {:.1} ms",
             path.display(),
-            bytes.len() as f64 / (1u64 << 20) as f64,
+            bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(true)

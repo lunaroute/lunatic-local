@@ -912,45 +912,9 @@ impl PplxDeciderCpu {
 // Metal/Vulkan and CUDA parity tests.
 // --------------------------------------------------------------------------------------------
 
-fn put_u32(v: &mut Vec<u8>, x: u32) {
-    v.extend_from_slice(&x.to_le_bytes());
-}
-fn put_u64(v: &mut Vec<u8>, x: u64) {
-    v.extend_from_slice(&x.to_le_bytes());
-}
-fn put_str(v: &mut Vec<u8>, s: &str) {
-    put_u64(v, s.len() as u64);
-    v.extend_from_slice(s.as_bytes());
-}
-pub fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
-    put_str(v, k);
-    put_u32(v, 8);
-    put_str(v, val);
-}
-pub fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
-    put_str(v, k);
-    put_u32(v, 4);
-    put_u32(v, val);
-}
-pub fn put_kv_f32(v: &mut Vec<u8>, k: &str, val: f32) {
-    put_str(v, k);
-    put_u32(v, 6);
-    v.extend_from_slice(&val.to_le_bytes());
-}
-pub fn put_kv_bool(v: &mut Vec<u8>, k: &str, val: bool) {
-    put_str(v, k);
-    put_u32(v, 7);
-    v.push(u8::from(val));
-}
-pub fn put_kv_i32_arr(v: &mut Vec<u8>, k: &str, vals: &[i32]) {
-    put_str(v, k);
-    put_u32(v, 9); // GGUF_TYPE_ARRAY
-    put_u32(v, 5); // GGUF_TYPE_INT32
-    put_u64(v, vals.len() as u64);
-    for &x in vals {
-        v.extend_from_slice(&x.to_le_bytes());
-    }
-}
+pub use gguf::test_writer::{
+    put_kv_bool, put_kv_f32, put_kv_i32_arr, put_kv_str, put_kv_u32, TensorDef,
+};
 
 pub fn ggml_type_id(c: Canonical) -> u32 {
     let want = c.ggml();
@@ -1013,44 +977,8 @@ pub fn gen_f32_vec(n: usize, seed: u64, base: f32, amp: f32) -> Vec<f32> {
         .collect()
 }
 
-pub struct TensorDef {
-    pub name: String,
-    pub dims: Vec<u64>,
-    pub ty: u32,
-    pub bytes: Vec<u8>,
-}
-
 pub fn write_gguf(path: &Path, kvs: &[u8], n_kv: u64, tensors: &[TensorDef]) -> Result<()> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"GGUF");
-    put_u32(&mut buf, 3);
-    put_u64(&mut buf, tensors.len() as u64);
-    put_u64(&mut buf, n_kv);
-    buf.extend_from_slice(kvs);
-
-    let mut off = 0u64;
-    for t in tensors {
-        put_str(&mut buf, &t.name);
-        put_u32(&mut buf, t.dims.len() as u32);
-        for &d in &t.dims {
-            put_u64(&mut buf, d);
-        }
-        put_u32(&mut buf, t.ty);
-        put_u64(&mut buf, off);
-        let aligned = (t.bytes.len() as u64).next_multiple_of(32);
-        off += aligned;
-    }
-    while buf.len() % 32 != 0 {
-        buf.push(0);
-    }
-    for t in tensors {
-        buf.extend_from_slice(&t.bytes);
-        while buf.len() % 32 != 0 {
-            buf.push(0);
-        }
-    }
-    std::fs::write(path, buf)?;
-    Ok(())
+    Ok(gguf::test_writer::write_gguf(path, kvs, n_kv, tensors)?)
 }
 
 /// Build a tiny 4-layer `pplx-decider-v4` GGUF (3 GDN layers + 1 noncausal full-attention layer)

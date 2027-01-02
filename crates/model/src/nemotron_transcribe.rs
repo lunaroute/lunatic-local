@@ -294,12 +294,12 @@ pub fn resolve_nemotron35_transcribe_paths(path: &Path) -> Result<Option<(PathBu
         if path.extension().and_then(|e| e.to_str()) != Some("gguf") {
             return Ok(None);
         }
-        let g = Gguf::open(path)?;
-        let arch = g.meta.get_str("general.architecture").unwrap_or("");
+        let (meta, _, _) = Gguf::open_header_only(path)?;
+        let arch = meta.get_str("general.architecture").unwrap_or("");
         if arch != "nemotron_h_moe" && arch != "nemotron_h" {
             return Ok(None);
         }
-        let Some(enc_name) = g.meta.get_str("nemo_speech.speech_model") else {
+        let Some(enc_name) = meta.get_str("nemo_speech.speech_model") else {
             return Ok(None);
         };
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -317,10 +317,10 @@ pub fn resolve_nemotron35_transcribe_paths(path: &Path) -> Result<Option<(PathBu
             if p.extension().and_then(|e| e.to_str()) != Some("gguf") {
                 continue;
             }
-            let Ok(g) = Gguf::open(&p) else { continue };
-            match g.meta.get_str("general.architecture").unwrap_or("") {
+            let Ok((meta, _, _)) = Gguf::open_header_only(&p) else { continue };
+            match meta.get_str("general.architecture").unwrap_or("") {
                 "pee" => enc_path = Some(p),
-                "nemotron_h_moe" | "nemotron_h" if g.meta.get_str("nemo_speech.speech_model").is_some() => {
+                "nemotron_h_moe" | "nemotron_h" if meta.get_str("nemo_speech.speech_model").is_some() => {
                     llm_cands.push(p);
                 }
                 _ => {}

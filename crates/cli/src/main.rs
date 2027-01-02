@@ -1347,21 +1347,26 @@ fn main() -> Result<()> {
             let served_model_name = flag_str("--served-model-name")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            // `--kv-snapshot <file>` (or `off`), else `LUNATIC_KV_SNAPSHOT_DIR/<model id>.kv`
-            // (proxy children inherit the env var).
+            // An explicit flag wins, then any inherited LUNATIC_KV_SNAPSHOT value (including `""`
+            // and disable sentinels), then the model-specific path under LUNATIC_KV_SNAPSHOT_DIR.
+            let snapshot_env = lunatic_local::KV_SNAPSHOT_ENV;
             if let Some(p) = flag_str("--kv-snapshot") {
+                let value = if lunatic_local::kv_snapshot_disabled(&p) { "" } else { &p };
                 // FIXME: Audit that the environment access only happens in single-threaded code.
-                unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", if lunatic_local::kv_snapshot_disabled(&p) { "" } else { &p }) };
-            } else if std::env::var("LUNATIC_KV_SNAPSHOT").map_or(true, |v| v.is_empty()) {
-                let derived = std::env::var("LUNATIC_KV_SNAPSHOT_DIR").ok().filter(|d| !d.trim().is_empty()).map(|d| {
-                    let name = served_model_name.clone().unwrap_or_else(|| {
-                        model_path.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned())
+                unsafe { std::env::set_var(snapshot_env, value) };
+            } else if std::env::var_os(snapshot_env).is_none() {
+                let derived = std::env::var("LUNATIC_KV_SNAPSHOT_DIR")
+                    .ok()
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| {
+                        let name = served_model_name.clone().unwrap_or_else(|| {
+                            model_path.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned())
+                        });
+                        lunatic_local::kv_snapshot_file(Path::new(&d), &name)
                     });
-                    lunatic_local::kv_snapshot_file(Path::new(&d), &name).to_string_lossy().into_owned()
-                });
                 if let Some(p) = derived {
                     // FIXME: Audit that the environment access only happens in single-threaded code.
-                    unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", p) };
+                    unsafe { std::env::set_var(snapshot_env, p) };
                 }
             }
             let diarizer_dir = flag_str("--diarizer");

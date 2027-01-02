@@ -223,8 +223,18 @@ fn build_synthetic_hf_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "vulkan")]
+#[path = "common/vk_gpu.rs"]
+mod vk_gpu;
+
 fn has_hardware_gpu() -> bool {
-    vk::Gpu::new().ok().is_some_and(|g| g.subgroup.2 >= 32)
+    let require_gpu = matches!(std::env::var("LUNATIC_REQUIRE_GPU").as_deref(), Ok("1" | "true" | "TRUE"));
+    let Some(g) = vk_gpu::try_vk_gpu() else {
+        return false;
+    };
+    let ok = g.subgroup.2 >= 32;
+    assert!(!require_gpu || ok, "LUNATIC_REQUIRE_GPU=1 but Vulkan/Metal subgroup size < 32");
+    ok
 }
 
 #[test]
@@ -278,7 +288,7 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
         &metrics.answers,
         metrics.input_tokens,
         0,
-    );
+    ).unwrap();
     let p_noul = resp["answers"]["urgent"]["noul"].as_f64().unwrap();
     assert!((0.0..=1.0).contains(&p_noul));
     assert!(resp["answers"]["team"]["choice"].is_string());
@@ -332,8 +342,8 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
     let m0 = batch_outs[0].as_ref().expect("batch[0] ok");
     let solo0 = serve::decisions::evaluate_decisions(&shared, &batch_parsed[0].input, &batch_parsed[0].questions, true)
         .map_err(|e| anyhow::anyhow!("solo0: {:?}", e.body))?;
-    let r_b0 = serve::decisions::format_systemone_response(&m0.model_name, &batch_parsed[0].questions, &m0.answers, m0.input_tokens, 0);
-    let r_s0 = serve::decisions::format_systemone_response(&solo0.model_name, &batch_parsed[0].questions, &solo0.answers, solo0.input_tokens, 0);
+    let r_b0 = serve::decisions::format_systemone_response(&m0.model_name, &batch_parsed[0].questions, &m0.answers, m0.input_tokens, 0).unwrap();
+    let r_s0 = serve::decisions::format_systemone_response(&solo0.model_name, &batch_parsed[0].questions, &solo0.answers, solo0.input_tokens, 0).unwrap();
     let p_b0 = r_b0["answers"]["urgent"]["noul"].as_f64().unwrap();
     let p_s0 = r_s0["answers"]["urgent"]["noul"].as_f64().unwrap();
     assert!((p_b0 - p_s0).abs() < 1e-4, "batched vs solo drifted: {p_b0} vs {p_s0}");
@@ -454,7 +464,7 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("parse_mix: {:?}", e.body))?;
     let mix_m = serve::decisions::evaluate_decisions(&shared2, &parsed_mix.input, &parsed_mix.questions, true)
         .map_err(|e| anyhow::anyhow!("eval_mix: {:?}", e.body))?;
-    let mix_resp = serve::decisions::format_systemone_response(&mix_m.model_name, &parsed_mix.questions, &mix_m.answers, mix_m.input_tokens, 0);
+    let mix_resp = serve::decisions::format_systemone_response(&mix_m.model_name, &parsed_mix.questions, &mix_m.answers, mix_m.input_tokens, 0).unwrap();
     // Decision noul must stay exact (LoRA disabled for noul!)
     let solo_noul_body = serde_json::to_vec(&json!({
         "state": state_txt,
@@ -462,7 +472,7 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
     }))?;
     let parsed_solo = serve::decisions::parse_systemone_request("application/json", false, &solo_noul_body).unwrap();
     let solo_m = serve::decisions::evaluate_decisions(&shared2, &parsed_solo.input, &parsed_solo.questions, true).unwrap();
-    let solo_resp = serve::decisions::format_systemone_response(&solo_m.model_name, &parsed_solo.questions, &solo_m.answers, solo_m.input_tokens, 0);
+    let solo_resp = serve::decisions::format_systemone_response(&solo_m.model_name, &parsed_solo.questions, &solo_m.answers, solo_m.input_tokens, 0).unwrap();
     assert_eq!(mix_resp["answers"]["urgent"]["noul"], solo_resp["answers"]["urgent"]["noul"]);
 
     // Verify Locate spans have exact char slices into state_txt
@@ -515,7 +525,7 @@ fn pplx_decider_serve_hf_dir_and_systemone_decisions_endpoints() -> Result<()> {
     let m4_split = serve::decisions::evaluate_decisions(&shared_tight, &p4.input, &p4.questions, true)
         .map_err(|e| anyhow::anyhow!("m4_split: {:?}", e.body))?;
     assert!(m4_split.input_tokens > m4_full.input_tokens, "expected recursive split to run >1 group");
-    let r4_split = serve::decisions::format_systemone_response(&m4_split.model_name, &p4.questions, &m4_split.answers, m4_split.input_tokens, 0);
+    let r4_split = serve::decisions::format_systemone_response(&m4_split.model_name, &p4.questions, &m4_split.answers, m4_split.input_tokens, 0).unwrap();
     for k in ["q1", "q2", "q3", "q4"] {
         assert_eq!(r4_split["answers"][k]["type"], "locate");
         let sps = r4_split["answers"][k]["spans"].as_array().expect("spans");
@@ -643,7 +653,7 @@ fn nemotron_decision_hf_dir_serve_systemone_and_decisions() -> Result<()> {
     let p_s1 = serve::decisions::parse_systemone_request("application/json", false, &s1_body).unwrap();
     let m_s1 = serve::decisions::evaluate_decisions(&shared, &p_s1.input, &p_s1.questions, true)
         .map_err(|e| anyhow::anyhow!("s1: {:?}", e.body))?;
-    let r_s1 = serve::decisions::format_systemone_response(&m_s1.model_name, &p_s1.questions, &m_s1.answers, m_s1.input_tokens, 0);
+    let r_s1 = serve::decisions::format_systemone_response(&m_s1.model_name, &p_s1.questions, &m_s1.answers, m_s1.input_tokens, 0).unwrap();
     let p_dup = r_s1["answers"]["is_dup"]["noul"].as_f64().unwrap();
     assert!((0.0..=1.0).contains(&p_dup));
     assert!(r_s1["answers"]["team"]["choice"].is_string());

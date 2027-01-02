@@ -1072,13 +1072,35 @@ fn render_systemone_state(state: &Value, images: &mut Vec<ImageAsset>) -> Result
     }
 }
 
+/// Whether a decision-engine error is the client-correctable workspace fit refusal (HTTP 400). Only the
+/// Vulkan/Metal decision engine raises it, so builds without that backend have nothing to match.
+fn is_workspace_fit_error(e: &anyhow::Error) -> bool {
+    #[cfg(feature = "vulkan")]
+    {
+        e.downcast_ref::<model::nemotron_decision_gpu::WorkspaceFitError>().is_some()
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 pub fn format_systemone_response(
     model_name: &str,
     questions: &[DecisionQuestion],
     answers: &[DecisionAnswer],
     input_tokens: usize,
     output_tokens: usize,
-) -> Value {
+) -> Result<Value, DecisionErr> {
+    // An evaluator that returns fewer (or more) answers than questions is an internal defect: refuse it
+    // rather than silently dropping questions in the `zip` below.
+    if questions.len() != answers.len() {
+        return Err(DecisionErr::systemone_bad(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("expected {} decision answers, got {}", questions.len(), answers.len()),
+        ));
+    }
     let mut ans_map = Map::new();
     for (q, a) in questions.iter().zip(answers.iter()) {
         let qname = q.id.clone().unwrap_or_default();
@@ -1088,6 +1110,16 @@ pub fn format_systemone_response(
                 "noul": round6(*prob_true),
             }),
             (QuestionKind::Choice { options, .. }, DecisionAnswer::Choice { winner_idx, confidence, probs }) => {
+                if options.len() != probs.len() || *winner_idx >= options.len() {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "choice answer mismatch for question {qname}: {} options, {} probs, winner_idx {winner_idx}",
+                            options.len(),
+                            probs.len()
+                        ),
+                    ));
+                }
                 let mut pmap = Map::new();
                 for (o, &p) in options.iter().zip(probs.iter()) {
                     pmap.insert(o.key.clone(), json!(round6(p)));
@@ -1100,6 +1132,16 @@ pub fn format_systemone_response(
                 })
             }
             (QuestionKind::Score { levels, .. }, DecisionAnswer::Score { expected, confidence, probs }) => {
+                if levels.len() != probs.len() {
+                    return Err(DecisionErr::systemone_bad(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "score answer mismatch for question {qname}: {} levels, {} probs",
+                            levels.len(),
+                            probs.len()
+                        ),
+                    ));
+                }
                 let mut legend = Map::new();
                 let mut pmap = Map::new();
                 for (i, (l, &p)) in levels.iter().zip(probs.iter()).enumerate() {
@@ -1149,14 +1191,14 @@ pub fn format_systemone_response(
         };
         ans_map.insert(qname, val);
     }
-    json!({
+    Ok(json!({
         "model": model_name,
         "answers": ans_map,
         "usage": {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         }
-    })
+    }))
 }
 
 // ---- Prompt builder & single-pass calibrated logit evaluator ----
@@ -2603,13 +2645,7 @@ pub fn evaluate_decisions(
             let (all_logits, n_toks, temp_choice, temp_score, temp_noul) = eng
                 .eval_nemotron_decision_batch(&state_ids, &suffix_refs)
                 .map_err(|e| {
-                    #[cfg(feature = "vulkan")]
-                    let workspace_fit_error = e
-                        .downcast_ref::<model::nemotron_decision_gpu::WorkspaceFitError>()
-                        .is_some();
-                    #[cfg(not(feature = "vulkan"))]
-                    let workspace_fit_error = false;
-                    let status = if workspace_fit_error {
+                    let status = if is_workspace_fit_error(&e) {
                         StatusCode::BAD_REQUEST
                     } else {
                         StatusCode::INTERNAL_SERVER_ERROR
@@ -2948,6 +2984,15 @@ pub fn evaluate_decisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn systemone_response_rejects_mismatched_answer_count() {
+        let questions = [mk_choice("city", &["Porto", "Lima"])];
+        let err = format_systemone_response("test", &questions, &[], 0, 0).unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.body["detail"], "expected 1 decision answers, got 0");
+        assert!(err.body.get("answers").is_none());
+    }
 
     fn mk_choice(id: &str, keys: &[&str]) -> DecisionQuestion {
         DecisionQuestion {

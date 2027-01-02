@@ -66,7 +66,10 @@ fn inkling2_config_sharding_halves_heads_and_inter_while_preserving_gqa3_and_mtp
 
 #[test]
 fn tp1_and_tp4_inkling_match_logits_and_greedy_tokens() -> Result<()> {
-    if !has_cuda_gpu() || Device::count()? < 4 {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) < 4 {
         eprintln!("skipping TP=4 Inkling GPU run: needs 4 CUDA GPUs");
         return Ok(());
     }
@@ -125,7 +128,10 @@ fn tp1_and_tp4_inkling_match_logits_and_greedy_tokens() -> Result<()> {
 
 #[test]
 fn tp1_and_tp4_inkling_uneven_inter_split_parity() -> Result<()> {
-    if !has_cuda_gpu() || Device::count()? < 4 {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    if Device::count().unwrap_or(0) < 4 {
         eprintln!("skipping TP=4 Inkling uneven-inter GPU run: needs 4 CUDA GPUs");
         return Ok(());
     }
@@ -511,7 +517,7 @@ fn inkling_cluster_rdma_tp2_matches_tp1_hf_mtp_sampled_and_mm() -> Result<()> {
 
 #[test]
 fn tp2_inkling_eval_logits_batch_segmented_invariants() -> Result<()> {
-    if !matches!(Device::count(), Ok(n) if n > 0) {
+    if !cuda::runtime::has_cuda_gpu() {
         return Ok(());
     }
     let dir = tempfile::tempdir()?;

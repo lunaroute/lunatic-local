@@ -592,10 +592,8 @@ impl Qwen35MetalEngine {
             live_tokens: Vec::new(),
             live_logits: None,
             live_prompt: None,
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), q35m_kv_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, q35m_kv_ident(&g.path))),
             prompt_hints: prefix_cache::PromptHints::default(),
             last_prefix_report: prefix_cache::PrefixReport::default(),
             governor: SpecGovernor::new(),
@@ -675,24 +673,19 @@ impl Qwen35MetalEngine {
             let layer_bytes = (len * row_b) as u64;
             let stage = gpu.alloc_readback(layer_bytes.max(16))?;
             let mut buf = vec![0u8; stage.size as usize];
-            let tmp = path.with_extension("tmp");
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-            out.write_all(&self.kv_snapshot_header(ident))?;
-            out.write_all(&(len as u64).to_le_bytes())?;
-            out.write_all(bytemuck::cast_slice(&src_tokens[..len]))?;
-            for &(ik, iv) in &self.dec.kv_idx {
-                for idx in [ik, iv] {
-                    gpu.run_items(&[Item::Copy(&self.dec.keep[idx], 0, &stage, 0, layer_bytes)], 1)?;
-                    gpu.read_buf_at(&stage, 0, &mut buf[..layer_bytes as usize])?;
-                    out.write_all(&buf[..layer_bytes as usize])?;
+            let (_, written) = crate::write_file_atomic_streaming(&path, |out| {
+                out.write_all(&self.kv_snapshot_header(ident))?;
+                out.write_all(&(len as u64).to_le_bytes())?;
+                out.write_all(bytemuck::cast_slice(&src_tokens[..len]))?;
+                for &(ik, iv) in &self.dec.kv_idx {
+                    for idx in [ik, iv] {
+                        gpu.run_items(&[Item::Copy(&self.dec.keep[idx], 0, &stage, 0, layer_bytes)], 1)?;
+                        gpu.read_buf_at(&stage, 0, &mut buf[..layer_bytes as usize])?;
+                        out.write_all(&buf[..layer_bytes as usize])?;
+                    }
                 }
-            }
-            out.flush()?;
-            let written = out.into_inner()?.metadata().map(|m| m.len()).unwrap_or(0);
-            std::fs::rename(&tmp, &path)?;
+                Ok(())
+            })?;
             eprintln!(
                 "Qwen35Metal(Hy-MT3): wrote kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
                 path.display(),
@@ -759,37 +752,32 @@ impl Qwen35MetalEngine {
         let stage = gpu.alloc_readback(stage_b)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        out.write_all(&(len as u64).to_le_bytes())?;
-        out.write_all(&(picked.len() as u64).to_le_bytes())?;
-        out.write_all(bytemuck::cast_slice(&bank.tokens[..len]))?;
-        let mut copies = Vec::with_capacity(bank.kv_pages.len());
-        for plane in layout.planes() {
-            let bytes = len * plane.row_bytes;
-            bank.kv_copies(plane, 0..len, &stage, false, &mut copies);
-            gpu.run_items(&copies, 1)?;
-            copies.clear();
-            gpu.read_buf_at(&stage, 0, &mut buf[..bytes])?;
-            out.write_all(&buf[..bytes])?;
-        }
-        for &ai in &picked {
-            let a = &bank.anchors[ai];
-            out.write_all(&(a.len as u64).to_le_bytes())?;
-            gpu.run_items(&[Item::Copy(&a.ssm, 0, &stage, 0, ssm_b as u64)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..ssm_b])?;
-            out.write_all(&buf[..ssm_b])?;
-            gpu.run_items(&[Item::Copy(&a.conv, 0, &stage, 0, conv_b as u64)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..conv_b])?;
-            out.write_all(&buf[..conv_b])?;
-        }
-        out.flush()?;
-        let written = out.into_inner()?.metadata().map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+        let (_, written) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            out.write_all(&(len as u64).to_le_bytes())?;
+            out.write_all(&(picked.len() as u64).to_le_bytes())?;
+            out.write_all(bytemuck::cast_slice(&bank.tokens[..len]))?;
+            let mut copies = Vec::with_capacity(bank.kv_pages.len());
+            for plane in layout.planes() {
+                let bytes = len * plane.row_bytes;
+                bank.kv_copies(plane, 0..len, &stage, false, &mut copies);
+                gpu.run_items(&copies, 1)?;
+                copies.clear();
+                gpu.read_buf_at(&stage, 0, &mut buf[..bytes])?;
+                out.write_all(&buf[..bytes])?;
+            }
+            for &ai in &picked {
+                let a = &bank.anchors[ai];
+                out.write_all(&(a.len as u64).to_le_bytes())?;
+                gpu.run_items(&[Item::Copy(&a.ssm, 0, &stage, 0, ssm_b as u64)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..ssm_b])?;
+                out.write_all(&buf[..ssm_b])?;
+                gpu.run_items(&[Item::Copy(&a.conv, 0, &stage, 0, conv_b as u64)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..conv_b])?;
+                out.write_all(&buf[..conv_b])?;
+            }
+            Ok(())
+        })?;
         eprintln!(
             "Qwen35Metal: wrote kv snapshot {} ({len} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
             path.display(),

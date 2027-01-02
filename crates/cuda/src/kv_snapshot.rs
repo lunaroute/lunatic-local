@@ -3,7 +3,10 @@
 //! to read and write the file. See `docs/superpowers/specs/2026-12-27-cuda-kv-snapshot-design.md`.
 
 use anyhow::{Context, Result, bail, ensure};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+pub use prefix_cache::kv_snapshot_disabled as disabled;
 
 /// Anchors saved per snapshot (one per kind, newest first), matching the Metal/Vulkan file.
 pub const MAX_ANCHORS: usize = 3;
@@ -11,7 +14,6 @@ pub const MAX_ANCHORS: usize = 3;
 const MAGIC: u32 = 0x3152_4B43; // "QKC1"
 const VERSION: u32 = 1;
 pub const HEADER_BYTES: usize = 64;
-const ENV: &str = "LUNATIC_KV_SNAPSHOT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -118,38 +120,11 @@ impl Header {
 }
 
 /// `(model file-name hash, size, mtime secs)`: rejects a snapshot written for a different model file.
-pub fn ident(model_path: &Path) -> [u64; 3] {
-    let md = std::fs::metadata(model_path).ok();
-    let name = model_path
-        .file_name()
-        .map_or(&b""[..], |n| n.as_encoded_bytes());
-    let mtime = md
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    [
-        prefix_cache::fnv1a64(name),
-        md.as_ref().map_or(0, |m| m.len()),
-        mtime,
-    ]
-}
-
-/// `--kv-snapshot <path>` as the CLI leaves it in the environment; empty and the disable sentinels mean off.
-pub fn disabled(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "off" | "false" | "none" | "0"
-    )
-}
+pub use prefix_cache::kv_snapshot_ident as ident;
 
 /// The configured snapshot path for `model_path`, or `None` when disabled.
 pub fn env_path(model_path: &Path) -> Option<(PathBuf, [u64; 3])> {
-    let raw = std::env::var(ENV).ok()?;
-    if disabled(&raw) {
-        return None;
-    }
-    Some((PathBuf::from(raw.trim()), ident(model_path)))
+    prefix_cache::kv_snapshot_env_path().map(|path| (path, ident(model_path)))
 }
 
 /// Bounds-checked cursor over the body (after the header).
@@ -257,17 +232,28 @@ impl Writer {
         out.extend_from_slice(&self.body);
         out
     }
+
+    /// Stream header and body straight into the atomic snapshot file without a second full-file copy.
+    pub fn write_to(self, path: &Path) -> Result<u64> {
+        let header = self.header.encode();
+        let (_, written) = model::write_file_atomic_streaming(path, |out| {
+            out.write_all(&header)?;
+            out.write_all(&self.body)?;
+            Ok(())
+        })
+        .with_context(|| format!("publish {}", path.display()))?;
+        Ok(written)
+    }
 }
 
-/// Write `path.tmp` in full, then rename it onto `path` so a crash never leaves a half file in place.
+/// Publish the complete snapshot atomically.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} onto {}", tmp.display(), path.display()))
+    model::write_file_atomic_streaming(path, |out| {
+        out.write_all(bytes)?;
+        Ok(())
+    })
+    .with_context(|| format!("publish {}", path.display()))?;
+    Ok(())
 }
 
 /// Read a snapshot for `expect`; `Ok(None)` when no file exists (an ordinary cold start).

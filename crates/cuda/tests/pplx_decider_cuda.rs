@@ -10,7 +10,7 @@
 use anyhow::Result;
 use cuda::params::AsrOpArgs;
 use cuda::pplx_decider::FA_SMEM;
-use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream, init};
+use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream, has_cuda_gpu};
 use gguf::Gguf;
 use half::f16;
 use model::pplx_decider::{
@@ -18,13 +18,9 @@ use model::pplx_decider::{
     read_pplx_readout_weights_f32,
 };
 
-fn has_gpu() -> bool {
-    init().is_ok() && Device::count().unwrap_or(0) > 0
-}
-
 #[test]
 fn pplx_decider_cuda_matches_cpu_separate_and_isolated() -> Result<()> {
-    if !has_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -168,7 +164,7 @@ fn pplx_decider_cuda_matches_cpu_separate_and_isolated() -> Result<()> {
 
 #[test]
 fn pplx_seg_fa_d256_matches_naive_cpu() -> Result<()> {
-    if !has_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -317,7 +313,7 @@ fn pplx_seg_fa_d256_matches_naive_cpu() -> Result<()> {
 
 #[test]
 fn pplx_decider_cuda_all_attention_and_all_gdn_match_cpu() -> Result<()> {
-    if !has_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -379,7 +375,7 @@ fn dequant_2d_f32(g: &Gguf, name: &str) -> Vec<f32> {
 /// Layer-0 GDN chain stage by stage: CUDA taps vs a direct F32 port of the oracle's GDN math.
 #[test]
 fn pplx_decider_cuda_gdn_layer0_stages_match_cpu() -> Result<()> {
-    if !has_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -642,7 +638,7 @@ fn gdn_stage_check(isolated: bool) -> Result<()> {
 /// `qsc_quant_x_mxfp8_sm120` bit-for-bit.
 #[test]
 fn pplx_q4_1_imma32_and_fused_mxfp8_match_reference() -> Result<()> {
-    if !has_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping GPU test: no CUDA device");
         return Ok(());
     }
@@ -846,13 +842,10 @@ fn pplx_q4_1_imma32_and_fused_mxfp8_match_reference() -> Result<()> {
 fn pplx_ampere_w8a8_and_bf16_kernels_match_reference_and_are_bit_invariant() -> Result<()> {
     use cuda::params::{AsrOpArgs, QscSplitKReduceArgs};
     use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
-    let dev = match Device::get(0) {
-        Ok(d) => d,
-        Err(_) => {
-            eprintln!("skipping pplx_ampere_w8a8_and_bf16_kernels_match_reference_and_are_bit_invariant: no CUDA GPU");
-            return Ok(());
-        }
-    };
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
     let sm = Sm::from_cc(dev.compute_capability()?);
     if !sm.has_imma_s8() {
         eprintln!("skipping Ampere decision kernel test on {}", sm.arch_name());

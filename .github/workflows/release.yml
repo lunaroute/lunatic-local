@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag for dry-run packaging (e.g. v0.4.2)"
+        description: "Optional version tag override for dry-run packaging (defaults to cargo pkgid)"
         required: false
-        default: "v0.4.2"
+        default: ""
 
 permissions:
   contents: read
@@ -31,7 +31,6 @@ jobs:
       image: nvidia/cuda:13.1.2-devel-ubuntu22.04
     env:
       CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: "0"
       CUDA_ARCHS: sm_120a,sm_86
       TARGET_TRIPLE: x86_64-unknown-linux-gnu
       SHADERC_DEB_URL: https://packages.lunarg.com/vulkan/1.4.313/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
@@ -64,9 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace unit & ELF kernel verification tests
-        run: |
-          cargo test --workspace --locked --features vulkan,cuda
-          rm -rf target/debug
+        run: cargo test --release --workspace --locked --features vulkan,cuda
 
       - name: Build unified release binaries (Vulkan + CUDA sm_120a + sm_86)
         run: cargo build --release --locked --features vulkan,cuda --bin lunatic-local --bin perf_inkling
@@ -78,8 +75,11 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            release_tag="${INPUT_TAG}"
           else
-            release_tag="${INPUT_TAG:-v0.4.2}"
+            pkg_ver="$(cargo pkgid -p lunatic-local | sed -E 's/.*[@#]([0-9]+\.[0-9]+\.[0-9]+.*)$/\1/')"
+            release_tag="v${pkg_ver}"
           fi
           CHECK_GLIBC_MAX=2.35 bash scripts/package-linux-release.sh "${release_tag}" "${TARGET_TRIPLE}"
 
@@ -98,7 +98,6 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: "0"
       MACOSX_DEPLOYMENT_TARGET: "15.0"
       TARGET_TRIPLE: aarch64-apple-darwin
     steps:
@@ -139,9 +138,7 @@ jobs:
           shared-key: macos-arm64-metal4
 
       - name: Run workspace unit, NEON & Metal shader verification tests
-        run: |
-          cargo test --workspace --locked --features metal
-          rm -rf target/debug
+        run: cargo test --release --workspace --locked --features metal
 
       - name: Build release binaries (Native Metal 4, fat-LTO)
         run: cargo build --release --locked --features metal --bin lunatic-local --bin perf_graph --bin perf_inkling --bin perf_tts
@@ -153,8 +150,11 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            release_tag="${INPUT_TAG}"
           else
-            release_tag="${INPUT_TAG:-v0.4.2}"
+            pkg_ver="$(cargo pkgid -p lunatic-local | sed -E 's/.*[@#]([0-9]+\.[0-9]+\.[0-9]+.*)$/\1/')"
+            release_tag="v${pkg_ver}"
           fi
           CHECK_MACOS_MIN=15.0 bash scripts/package-macos-release.sh "${release_tag}" "${TARGET_TRIPLE}"
 

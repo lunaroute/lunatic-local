@@ -1,6 +1,17 @@
 //! ggml tensor types as they appear on disk: id, block shape, and byte size.
 //! Layout/decoding lives in the `quant` crate; this is only what the file format needs.
 
+use anyhow::{anyhow, Result};
+
+pub(crate) fn element_count(dims: &[u64]) -> Result<u64> {
+    if dims.contains(&0) {
+        return Ok(0);
+    }
+    dims.iter()
+        .try_fold(1u64, |count, &dim| count.checked_mul(dim))
+        .ok_or_else(|| anyhow!("GGUF tensor element count overflows"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GgufType {
     F32, F16,
@@ -49,8 +60,14 @@ impl GgufType {
     }
 
     pub fn nbytes(self, dims: &[u64]) -> u64 {
-        let elems: u64 = dims.iter().product();
-        elems.div_ceil(self.block_elems()) * self.block_bytes()
+        self.nbytes_checked(dims).unwrap_or(u64::MAX)
+    }
+
+    pub fn nbytes_checked(&self, dims: &[u64]) -> Result<u64> {
+        element_count(dims)?
+            .div_ceil(self.block_elems())
+            .checked_mul(self.block_bytes())
+            .ok_or_else(|| anyhow!("GGUF tensor byte size overflows"))
     }
 
     pub fn name(self) -> &'static str {

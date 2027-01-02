@@ -6,14 +6,31 @@ mod common;
 
 use anyhow::Result;
 use cuda::qwen4::{PleModePref, Qwen4Cuda};
-use cuda::runtime::{init, Device};
+use cuda::runtime::{has_cuda_gpu, Device};
 use common::build_toy_qwen4;
 
-fn have_gpu() -> bool {
-    if init().is_err() {
-        return false;
-    }
-    Device::count().map(|c| c > 0).unwrap_or(false)
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "logit row lengths differ");
+    assert!(a.iter().chain(b).all(|x| x.is_finite()), "non-finite logits");
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+#[should_panic(expected = "non-finite logits")]
+fn max_abs_diff_rejects_one_nan() {
+    max_abs_diff(&[0.0, f32::NAN], &[0.0, 0.0]);
+}
+
+#[test]
+#[should_panic(expected = "non-finite logits")]
+fn max_abs_diff_rejects_an_all_nan_row() {
+    max_abs_diff(&[f32::NAN; 4], &[f32::NAN; 4]);
+}
+
+#[test]
+#[should_panic(expected = "logit row lengths differ")]
+fn max_abs_diff_rejects_unequal_rows() {
+    max_abs_diff(&[0.0, 1.0], &[0.0]);
 }
 
 fn prompt(n: usize, seed: u32) -> Vec<u32> {
@@ -27,7 +44,7 @@ fn open(g: &gguf::Gguf, sc: &sidecar::Sidecar, ple: &std::path::Path, ctx: usize
 
 #[test]
 fn prefill_slot_matches_single_slot_prefill() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -58,7 +75,7 @@ fn prefill_slot_matches_single_slot_prefill() -> Result<()> {
 
 #[test]
 fn reset_seq_slot_leaves_other_slots_untouched() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -96,8 +113,10 @@ fn reset_seq_slot_leaves_other_slots_untouched() -> Result<()> {
     let lg = batch.read_rows_logits(3)?;
     assert_eq!((got[0], got[2]), (want[0], want[2]), "slots 0 and 2 decode identically after resetting slot 1");
     for (bi, ri) in [(0usize, 0usize), (2, 2)] {
-        let dmax = lg[bi].iter().zip(&want_lg[ri]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-        assert_eq!(dmax, 0.0, "row {bi}: slot {ri} logits bit-identical to the uninterrupted run");
+        let (a, b) = (&lg[bi], &want_lg[ri]);
+        max_abs_diff(a, b);
+        assert!(a.iter().map(|x| x.to_bits()).eq(b.iter().map(|x| x.to_bits())),
+            "row {bi}: slot {ri} logits differ from the uninterrupted run");
     }
     Ok(())
 }
@@ -122,7 +141,7 @@ fn single_step(single: &mut Qwen4Cuda, tok: u32, pos: usize) -> anyhow::Result<(
 
 #[test]
 fn batched_b3_step_matches_three_single_slot_steps() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -149,7 +168,7 @@ fn batched_b3_step_matches_three_single_slot_steps() -> Result<()> {
         let lg = batch.read_rows_logits(3)?;
         for bi in 0..3 {
             let (wt, wm, wl) = { let (t, l) = oracles[bi].0.step_logits(toks[bi], poss[bi])?; (t, margin(&l), l) };
-            let d = lg[bi].iter().zip(&wl).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let d = max_abs_diff(&lg[bi], &wl);
             assert!(d < 1e-2, "step {step} row {bi}: max |logit diff| {d}");
             if got[bi] != wt {
                 assert!(wm < 1e-2, "step {step} row {bi}: batched {} != single {} (margin {wm})", got[bi], wt);
@@ -167,7 +186,7 @@ fn batched_b3_step_matches_three_single_slot_steps() -> Result<()> {
 
 #[test]
 fn batched_mixed_dense_sparse_positions_match_single_slot() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -207,7 +226,7 @@ fn batched_mixed_dense_sparse_positions_match_single_slot() -> Result<()> {
 
 #[test]
 fn step_batched_slots_position_at_ctx_cap_errs() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -224,7 +243,9 @@ fn step_batched_slots_position_at_ctx_cap_errs() -> Result<()> {
     let err = batch.step_batched_slots(&[0, 1], &[3, 4], &[1024, 3], &[None, None]).unwrap_err().to_string();
     assert!(err.contains("ctx"), "{err}");
     let after = batch.read_rows_logits(1)?[0].clone();
-    assert_eq!(before, after, "a rejected step must not launch anything");
+    max_abs_diff(&before, &after);
+    assert!(before.iter().map(|x| x.to_bits()).eq(after.iter().map(|x| x.to_bits())),
+        "a rejected step must not launch anything");
     Ok(())
 }
 
@@ -234,9 +255,25 @@ fn cfg(temp: f32) -> cuda::runner::CudaSampleCfg {
     presence_penalty: 0.0, }
 }
 
+fn check_sampled_or_greedy(bi: usize, got: u32, sample_want: Option<u32>, greedy_want: u32, greedy_margin: f32) {
+    if let Some(want) = sample_want {
+        // Seeded sampling must match the host seeded sampler on the batched logits verbatim,
+        // with zero margin excuse (the serial greedy top-two margin never excuses a sample mismatch).
+        assert_eq!(got, want, "row {bi}: seeded sample mismatch");
+    } else if got != greedy_want {
+        assert!(greedy_margin < 1e-2, "row {bi}: batched {got} != single {greedy_want} (margin {greedy_margin})");
+    }
+}
+
+#[test]
+#[should_panic(expected = "seeded sample mismatch")]
+fn sampled_row_mismatch_fails_even_with_tiny_greedy_margin() {
+    check_sampled_or_greedy(1, 42, Some(7), 42, 0.0001);
+}
+
 #[test]
 fn batched_mixed_greedy_sampled_rows_match_single_slot() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -263,16 +300,17 @@ fn batched_mixed_greedy_sampled_rows_match_single_slot() -> Result<()> {
         for bi in 0..3 {
             let (wt, wm, wl) = { let (t, l) = oracles[bi].0.step_logits(toks[bi], poss[bi])?; (t, margin(&l), l) };
             // Batched logits use the `M = B` head projection; they match single-slot logits closely ...
-            let d = lg[bi].iter().zip(&wl).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let d = max_abs_diff(&lg[bi], &wl);
             assert!(d < 1e-2, "row {bi}: max |logit diff| {d}");
-            // ... and the sampled row is the per-row seeded sampler applied to those logits (greedy rows: argmax).
-            let want = match samples[bi] {
-                None => wt,
-                Some((c, seed)) => oracles[bi].0.sample_rows_f32_doc_hidden(&lg[bi], &c, seed)?,
+            // Logit parity against the single-slot oracle `wl` is enforced above (`max_abs_diff < 1e-2`).
+            // Because `M = B` vs `M = 1` head projections differ by up to `1e-2`, the sampled row check
+            // verifies the GPU per-row seeded sampler reproduces the host seeded sampler on `lg[bi]`
+            // verbatim — with no serial greedy-margin excuse. Greedy rows compare against `wt`.
+            let sample_want = match samples[bi] {
+                Some((c, seed)) => Some(oracles[bi].0.sample_rows_f32_doc_hidden(&lg[bi], &c, seed)?),
+                None => None,
             };
-            if got[bi] != want {
-                assert!(wm < 1e-2, "row {bi}: batched {} != single {} (margin {wm})", got[bi], want);
-            }
+            check_sampled_or_greedy(bi, got[bi], sample_want, wt, wm);
         }
         toks = got;
         for p in poss.iter_mut() {
@@ -284,7 +322,7 @@ fn batched_mixed_greedy_sampled_rows_match_single_slot() -> Result<()> {
 
 #[test]
 fn batched_head_slabs_b17_greedy() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -309,7 +347,7 @@ fn batched_head_slabs_b17_greedy() -> Result<()> {
 
 #[test]
 fn sampled_prefill_slot_matches_single_slot_sampled_prefill() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -321,13 +359,11 @@ fn sampled_prefill_slot_matches_single_slot_sampled_prefill() -> Result<()> {
     let sc = sidecar::Sidecar::open(&sc_path)?;
     let a = prompt(24, 1);
     let mut single = open(&g, &sc, &shard2, 1024, 1)?;
-    let greedy_first = single.prefill(&a, false)?;
-    let (_, wl) = single.step_logits(0, 0).map(|(t, l)| (t, l)).unwrap_or((0, Vec::new()));
-    let _ = (greedy_first, wl);
+    let want = single.prefill_sampled(&a, &cfg(0.6), 11)?;
     let mut batch = open(&g, &sc, &shard2, 1024, 2)?;
     let got = batch.prefill_slot_sampled(0, &a, &cfg(0.6), 11)?;
-    let greedy = batch.prefill_slot(1, &a)?;
-    let _ = greedy;
+    assert_eq!(got, want, "sampled slot prefill must match single-slot sampled prefill");
+    batch.prefill_slot(1, &a)?;
     // Seeded sampling is reproducible: the same seed into the reset slot gives the same token.
     batch.reset_seq_slot(1)?;
     let again = batch.prefill_slot_sampled(1, &a, &cfg(0.6), 11)?;
@@ -337,7 +373,7 @@ fn sampled_prefill_slot_matches_single_slot_sampled_prefill() -> Result<()> {
 
 #[test]
 fn qwen4_tp1_engine_exposes_slots() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -370,7 +406,15 @@ fn qwen4_tp1_engine_exposes_slots() -> Result<()> {
 
 #[test]
 fn qwen4_tp2_batched_slots_parity() -> Result<()> {
-    if !have_gpu() || cuda::runtime::Device::count().unwrap_or(0) < 2 {
+    // If `has_cuda_gpu()` returns false, respect LUNATIC_FORCE_NO_GPU / LUNATIC_REQUIRE_GPU=1 first.
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let count = cuda::runtime::Device::count().unwrap_or(0);
+    if count < 2 {
+        if cuda::runtime::require_gpu_requested() {
+            panic!("qwen4 TP=2 slots test requires at least 2 CUDA GPUs, found {count}");
+        }
         eprintln!("skipping qwen4 TP=2 slots test: fewer than 2 CUDA GPUs");
         return Ok(());
     }
@@ -427,7 +471,7 @@ fn qwen4_tp2_batched_slots_parity() -> Result<()> {
 
 #[test]
 fn batched_step_allows_rows_above_the_chunk() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -452,7 +496,7 @@ fn batched_step_allows_rows_above_the_chunk() -> Result<()> {
 
 #[test]
 fn batched_prefix_snapshot_reuses_prompt_and_matches_cold_prefill() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -493,7 +537,7 @@ fn batched_prefix_snapshot_reuses_prompt_and_matches_cold_prefill() -> Result<()
         let pos = turn2.len() + i;
         let got = batch.step_batched_slots(&[0, 1], &[wt, ct], &[pos, pos], &[None, None])?;
         let lg = batch.read_rows_logits(2)?;
-        let dmax = lg[0].iter().zip(&lg[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let dmax = max_abs_diff(&lg[0], &lg[1]);
         assert!(dmax < 1e-2, "step {i}: warm vs cold max |logit diff| {dmax}");
         assert_eq!(got[0], got[1], "step {i}: warm vs cold decode token mismatch");
         wt = got[0];
@@ -504,7 +548,7 @@ fn batched_prefix_snapshot_reuses_prompt_and_matches_cold_prefill() -> Result<()
 
 #[test]
 fn batched_slot_hint_picks_longest_free_matching_slot_and_engine_forwards() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -542,7 +586,7 @@ fn batched_slot_hint_picks_longest_free_matching_slot_and_engine_forwards() -> R
 
 #[test]
 fn batched_prefix_snapshot_respects_disable_env_and_clears_on_miss() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -553,6 +597,7 @@ fn batched_prefix_snapshot_respects_disable_env_and_clears_on_miss() -> Result<(
     sidecar::build(&g, &sc_path, 4096)?;
     let sc = sidecar::Sidecar::open(&sc_path)?;
 
+    // The hardware lane runs with --test-threads=1 because these tests change the process environment.
     let saved = std::env::var_os("LUNATIC_NO_BATCH_PREFIX");
     unsafe { std::env::set_var("LUNATIC_NO_BATCH_PREFIX", "1") };
     let batch_off = open(&g, &sc, &shard2, 1024, 2);
@@ -584,7 +629,7 @@ fn batched_prefix_snapshot_respects_disable_env_and_clears_on_miss() -> Result<(
 
 #[test]
 fn batched_cuda_graphs_match_ungraphed_across_buckets_dense_sparse_and_sampled() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -600,6 +645,7 @@ fn batched_cuda_graphs_match_ungraphed_across_buckets_dense_sparse_and_sampled()
     let prompts = [prompt(14, 1), prompt(22, 5), prompt(19, 9)];
     let cfg = cuda::CudaSampleCfg { temp: 0.7, top_k: 32, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
 
+    // The hardware lane runs with --test-threads=1 because this toggles a process-wide variable.
     let run_seq = |no_graph: bool| -> Result<Vec<Vec<u32>>> {
         let saved = std::env::var_os("QWEN4_NO_GRAPH");
         if no_graph {
@@ -662,7 +708,7 @@ fn batched_cuda_graphs_match_ungraphed_across_buckets_dense_sparse_and_sampled()
 
 #[test]
 fn prefill_ragged_slots_deduplicates_identical_prompts_greedy_and_sampled() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4 slots test: no CUDA GPU");
         return Ok(());
     }
@@ -725,7 +771,7 @@ fn prefill_ragged_slots_deduplicates_identical_prompts_greedy_and_sampled() -> R
 
 #[test]
 fn qwen4_eval_logits_batch_parity() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4_eval_logits_batch_parity: no CUDA GPU");
         return Ok(());
     }
@@ -765,35 +811,38 @@ fn qwen4_eval_logits_batch_parity() -> Result<()> {
     assert_eq!(cached_warm, suffixes.len() * prefix.len());
 
     let mut max_seq_diff = 0.0f32;
-    let mut max_rev_diff = 0.0f32;
     let mut min_cos = 1.0f64;
+    assert_eq!(bat_fwd.len(), suffixes.len());
+    assert_eq!(bat_rev.len(), suffixes.len());
     for (i, (ref_l, fwd_l)) in seq_ref.iter().zip(&bat_fwd).enumerate() {
         let rev_l = &bat_rev[suffixes.len() - 1 - i];
-        let d_seq = ref_l.iter().zip(fwd_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let d_rev = fwd_l.iter().zip(rev_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_seq = max_abs_diff(ref_l, fwd_l);
+        assert_eq!(fwd_l.len(), rev_l.len(), "segment {i}: reversed row length");
+        assert!(fwd_l.iter().map(|x| x.to_bits()).eq(rev_l.iter().map(|x| x.to_bits())),
+            "segment {i}: reversed logits differ");
         let dot: f64 = ref_l.iter().zip(fwd_l).map(|(&a, &b)| a as f64 * b as f64).sum();
         let na = ref_l.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
         let nb = fwd_l.iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
-        min_cos = min_cos.min(dot / (na * nb));
+        let cos = dot / (na * nb);
+        assert!(cos.is_finite(), "segment {i}: non-finite cosine similarity");
+        min_cos = min_cos.min(cos);
         max_seq_diff = max_seq_diff.max(d_seq);
-        max_rev_diff = max_rev_diff.max(d_rev);
         let a_ref = ref_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         let a_fwd = fwd_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         assert_eq!(a_ref, a_fwd, "seg {i} argmax mismatch ({a_ref} vs {a_fwd})");
     }
     eprintln!(
-        "Qwen4Cuda eval_logits_batch (toy GDN+QSA+PLE+MoE): min_cos={min_cos:.6}, max_seq_diff={max_seq_diff:.6}, order_rev_diff={max_rev_diff:.6}"
+        "Qwen4Cuda eval_logits_batch (toy GDN+QSA+PLE+MoE): min_cos={min_cos:.6}, max_seq_diff={max_seq_diff:.6}"
     );
     assert!(min_cos > 0.998, "min_cos={min_cos:.6}");
     assert!(max_seq_diff < 5e-2, "max_seq_diff={max_seq_diff:.6}");
-    assert_eq!(max_rev_diff, 0.0, "order_rev_diff={max_rev_diff:.6}");
 
     // 3. Edge cases & post-batch prefix immutability
     assert!(eng.eval_logits_batch(&prefix, &[])?.0.is_empty());
     assert!(eng.eval_logits_batch(&prefix, &[&[][..]]).is_err());
     assert!(eng.eval_logits_batch(&prefix, &[&vec![1u32; 300][..]]).is_err());
     let (q1, _) = eng.eval_logits_batch(&prefix, &[&s0[..]])?;
-    let d_q1 = q1[0].iter().zip(&seq_ref[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d_q1 = max_abs_diff(&q1[0], &seq_ref[0]);
     assert!(d_q1 < 5e-2, "Q=1 mismatch: {d_q1}");
     let (ep, _) = eng.eval_logits_batch(&[], &[&s0[..], &s1[..]])?;
     assert_eq!(ep.len(), 2);
@@ -804,7 +853,7 @@ fn qwen4_eval_logits_batch_parity() -> Result<()> {
     let mut full0 = prefix.clone();
     full0.extend_from_slice(&s0);
     let (after_l, _after_hit) = eng.eval_local_logits(&full0)?;
-    let d_after = after_l.iter().zip(&seq_ref[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d_after = max_abs_diff(&after_l, &seq_ref[0]);
     assert!(d_after < 5e-2, "post-batch eval_local_logits diff={d_after:.6}");
 
     // Sparse-QSA fallback (`pos0 >= dense_qsa_lim`) must seamlessly produce exact sequential results
@@ -816,7 +865,7 @@ fn qwen4_eval_logits_batch_parity() -> Result<()> {
 
 #[test]
 fn qwen4_cuda_presence_penalty_matches_step_oracle() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         eprintln!("skipping qwen4_cuda_presence_penalty_matches_step_oracle: no CUDA GPU");
         return Ok(());
     }
@@ -872,7 +921,7 @@ fn qwen4_cuda_presence_penalty_matches_step_oracle() -> Result<()> {
 #[test]
 #[ignore = "requires QWEN4_TEST_GGUF (e.g. models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)"]
 fn qwen4_eval_logits_batch_real_bench() -> Result<()> {
-    if !have_gpu() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let path = std::path::PathBuf::from(
@@ -932,28 +981,32 @@ fn qwen4_eval_logits_batch_real_bench() -> Result<()> {
     let (bat_rev, _) = eng.eval_logits_batch(&prefix, &rev_suffixes)?;
 
     let mut max_seq = 0.0f32;
-    let mut max_rev = 0.0f32;
     let mut min_cos = 1.0f64;
     let mut arg_ok = 0usize;
+    assert_eq!(bat_fwd.len(), suffixes.len());
+    assert_eq!(bat_rev.len(), suffixes.len());
     for i in 0..suffixes.len() {
-        let d_s = seq_ref[i].iter().zip(&bat_fwd[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let d_r = bat_fwd[i].iter().zip(&bat_rev[suffixes.len() - 1 - i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_s = max_abs_diff(&seq_ref[i], &bat_fwd[i]);
+        let (fwd_l, rev_l) = (&bat_fwd[i], &bat_rev[suffixes.len() - 1 - i]);
+        assert_eq!(fwd_l.len(), rev_l.len(), "segment {i}: reversed row length");
+        assert!(fwd_l.iter().map(|x| x.to_bits()).eq(rev_l.iter().map(|x| x.to_bits())),
+            "segment {i}: reversed logits differ");
         let dot: f64 = seq_ref[i].iter().zip(&bat_fwd[i]).map(|(&a, &b)| a as f64 * b as f64).sum();
         let na = seq_ref[i].iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
         let nb = bat_fwd[i].iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
-        min_cos = min_cos.min(dot / (na * nb));
+        let cos = dot / (na * nb);
+        assert!(cos.is_finite(), "segment {i}: non-finite cosine similarity");
+        min_cos = min_cos.min(cos);
         max_seq = max_seq.max(d_s);
-        max_rev = max_rev.max(d_r);
         let a1 = seq_ref[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         let a2 = bat_fwd[i].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         if a1 == a2 { arg_ok += 1; }
     }
     eprintln!(
-        "REAL Qwen4-35B-A3B UD-IQ4_XS TP=1 (P=512, Q=8x32): seq={seq_ms:.2} ms, bat={bat_ms:.2} ms, speedup={:.2}x, cached={cached}, argmax={arg_ok}/{}, min_cos={min_cos:.6}, max_seq_diff={max_seq:.6}, order_rev_diff={max_rev:.6}",
+        "REAL Qwen4-35B-A3B UD-IQ4_XS TP=1 (P=512, Q=8x32): seq={seq_ms:.2} ms, bat={bat_ms:.2} ms, speedup={:.2}x, cached={cached}, argmax={arg_ok}/{}, min_cos={min_cos:.6}, max_seq_diff={max_seq:.6}",
         seq_ms / bat_ms,
         suffixes.len()
     );
-    assert_eq!(max_rev, 0.0, "order invariance broken: {max_rev}");
     assert!(min_cos > 0.99, "min_cos={min_cos:.6}");
     assert!(arg_ok >= suffixes.len() - 1, "argmax parity broken: {arg_ok}/{}", suffixes.len());
     Ok(())

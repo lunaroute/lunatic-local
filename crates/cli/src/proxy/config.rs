@@ -395,7 +395,9 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
                 "--slots" => slots_val = Some(value.clone()),
                 _ => {}
             }
-            if PATH_FLAGS.contains(&flag.as_str()) && !(flag == "--moe-profile" && moe_profile_disabled(value)) {
+            let skip_resolve = (flag == "--moe-profile" && moe_profile_disabled(value))
+                || (flag == "--kv-snapshot" && crate::kv_snapshot_disabled(value));
+            if PATH_FLAGS.contains(&flag.as_str()) && !skip_resolve {
                 args[i + 1] = base.join(&*value).to_string_lossy().into_owned();
             }
             i += 2;
@@ -627,7 +629,7 @@ mod tests {
         assert_eq!(demo.models["qwen4"].args, ["--no-draft"]);
         let kv_dir = Path::new(BASE).join("kv-cache");
         assert_eq!(demo.kv_cache_dir, Some(kv_dir.clone()));
-        assert_eq!(demo.models["qwen4"].kv_snapshot, Some(kv_dir.join("qwen4.kv")));
+        assert_eq!(demo.models["qwen4"].kv_snapshot, Some(crate::kv_snapshot_file(&kv_dir, "qwen4")));
         assert_eq!(demo.models["flint"].kv_snapshot, None);
         assert!(demo.groups["audio"].eager);
         assert!(!demo.groups["coding"].eager);
@@ -1353,6 +1355,19 @@ mod tests {
                 err.contains(expect),
                 "{name}: expected {expect:?} in error {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn kv_snapshot_disable_sentinel_is_not_joined_to_base() {
+        for sentinel in ["off", "OFF", "0", "false", "none"] {
+            let yaml = doc(
+                "",
+                &format!("  a: {{path: a.gguf, args: [\"--kv-snapshot\", \"{sentinel}\"]}}\n"),
+                OK_GROUPS,
+            );
+            let cfg = Config::parse(&yaml, Path::new(BASE)).unwrap();
+            assert_eq!(cfg.models["a"].args, ["--kv-snapshot", sentinel]);
         }
     }
 }

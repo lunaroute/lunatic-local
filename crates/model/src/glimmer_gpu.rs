@@ -1063,10 +1063,8 @@ const PF_MAX_SEGS: usize = 256;
             hist: Vec::new(),
             df_prefix_len: 0,
             last_report: prefix_cache::PrefixReport::default(),
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), gl_kv_snapshot_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, gl_kv_snapshot_ident(&g.path))),
         })
     }
 
@@ -1125,45 +1123,38 @@ const PF_MAX_SEGS: usize = 256;
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(&self.kv_snapshot_header(ident, df2_snap_bytes))?;
-        let mut hdr = Vec::with_capacity(32);
-        let df_len_saved = if has_df2_kv { self.df_prefix_len as u64 } else { 0 };
-        for v in [len as u64, swa_rows, df_len_saved, has_df2_kv as u64] {
-            hdr.extend_from_slice(&v.to_le_bytes());
-        }
-        out.write_all(&hdr)?;
-        out.write_all(bytemuck::cast_slice(&self.hist[..len]))?;
+        let (_, size) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident, df2_snap_bytes))?;
+            let mut hdr = Vec::with_capacity(32);
+            let df_len_saved = if has_df2_kv { self.df_prefix_len as u64 } else { 0 };
+            for v in [len as u64, swa_rows, df_len_saved, has_df2_kv as u64] {
+                hdr.extend_from_slice(&v.to_le_bytes());
+            }
+            out.write_all(&hdr)?;
+            out.write_all(bytemuck::cast_slice(&self.hist[..len]))?;
 
-        let swa_stride = self.swa_ring_len as u64 * row_bytes;
-        for l in 0..n_swa {
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_swa], l * swa_stride, &stage, 0, swa_layer_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..swa_layer_bytes as usize])?;
-            out.write_all(&buf[..swa_layer_bytes as usize])?;
-        }
-        let glob_stride = self.ctx as u64 * row_bytes;
-        for l in 0..n_glob {
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_glob], l * glob_stride, &stage, 0, glob_layer_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..glob_layer_bytes as usize])?;
-            out.write_all(&buf[..glob_layer_bytes as usize])?;
-        }
-        if has_df2_kv {
-            let df = df2.unwrap();
-            let mut items = Vec::with_capacity(df.cfg.n_layer * 2);
-            df.append_save_kv_items(&stage, &mut items);
-            gpu.run_items(&items, 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..df2_snap_bytes as usize])?;
-            out.write_all(&buf[..df2_snap_bytes as usize])?;
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+            let swa_stride = self.swa_ring_len as u64 * row_bytes;
+            for l in 0..n_swa {
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_swa], l * swa_stride, &stage, 0, swa_layer_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..swa_layer_bytes as usize])?;
+                out.write_all(&buf[..swa_layer_bytes as usize])?;
+            }
+            let glob_stride = self.ctx as u64 * row_bytes;
+            for l in 0..n_glob {
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_glob], l * glob_stride, &stage, 0, glob_layer_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..glob_layer_bytes as usize])?;
+                out.write_all(&buf[..glob_layer_bytes as usize])?;
+            }
+            if has_df2_kv {
+                let df = df2.unwrap();
+                let mut items = Vec::with_capacity(df.cfg.n_layer * 2);
+                df.append_save_kv_items(&stage, &mut items);
+                gpu.run_items(&items, 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..df2_snap_bytes as usize])?;
+                out.write_all(&buf[..df2_snap_bytes as usize])?;
+            }
+            Ok(())
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);

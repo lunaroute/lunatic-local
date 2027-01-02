@@ -12,7 +12,7 @@
 use anyhow::Result;
 use cuda::dory2::Dory2Cuda;
 use cuda::runner::CudaSampleCfg;
-use cuda::runtime::{init, Device};
+use cuda::runtime::{Device};
 use gguf::Gguf;
 use model::dory2::{
     write_toy_dory2_gguf, write_toy_dory2_hf_dir, write_toy_dory2_oracle_gguf, Dory2Config, Dory2Cpu,
@@ -66,18 +66,14 @@ const STEP_REL: f32 = 2e-2;
 const EXACT_TOL: f32 = 1e-6;
 
 fn test_device_ord() -> Option<usize> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    if let Err(e) = init() {
-        if req {
-            panic!("CUDA required: {e}");
-        }
+    if !cuda::runtime::has_cuda_gpu() {
         return None;
     }
+    let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     match Device::get(ord) {
         Ok(_) => Some(ord),
         Err(e) => {
-            if req {
+            if cuda::runtime::require_gpu_requested() {
                 panic!("CUDA device required: {e}");
             }
             None

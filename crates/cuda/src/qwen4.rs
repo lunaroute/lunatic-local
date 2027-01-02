@@ -6443,14 +6443,13 @@ impl Qwen4Cuda {
             self.kv_snapshot_write_anchor(&stage, &mut w, si, a.has_aux)?;
             eprintln!("Qwen4: kv snapshot anchor {:?} @{} tokens", a.kind, a.tokens.len());
         }
-        let bytes = w.finish();
-        kv_snapshot::write_atomic(&path, &bytes)?;
+        let bytes = w.write_to(&path)?;
         eprintln!(
             "Qwen4: saved kv snapshot {} ({} tokens, {} anchors, {:.1} MiB) in {:.1} ms",
             path.display(),
             len,
             anchors.len(),
-            bytes.len() as f64 / (1u64 << 20) as f64,
+            bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(true)

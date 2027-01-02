@@ -2506,10 +2506,8 @@ impl NemotronHGpu {
             mtp_kv_prefill,
             last_mtp_accepted: 0,
             last_mtp_drafted: 0,
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), nh_kv_snapshot_ident(&trunk_g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, nh_kv_snapshot_ident(&trunk_g.path))),
         };
         // A first prefill or step can read recycled Mamba banks before any prefix lookup.
         rt.reset_state(gpu)?;
@@ -2584,59 +2582,52 @@ impl NemotronHGpu {
         let stage = gpu.alloc_readback(stage_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        for v in [kv_len as u64, hist_len as u64, mtp_len as u64] {
-            out.write_all(&v.to_le_bytes())?;
-        }
-        out.write_all(bytemuck::cast_slice(&self.gpu_kv_tokens[..kv_len]))?;
-        out.write_all(bytemuck::cast_slice(&self.tok_hist[..hist_len]))?;
+        let (_, size) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            for v in [kv_len as u64, hist_len as u64, mtp_len as u64] {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            out.write_all(bytemuck::cast_slice(&self.gpu_kv_tokens[..kv_len]))?;
+            out.write_all(bytemuck::cast_slice(&self.tok_hist[..hist_len]))?;
 
-        if has_mamba {
-            let s_conv = self.cur_bank as u64 * conv_bytes;
-            let s_ssm = self.cur_bank as u64 * ssm_bytes;
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_conv_state], s_conv, &stage, 0, conv_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..conv_bytes as usize])?;
-            out.write_all(&buf[..conv_bytes as usize])?;
+            if has_mamba {
+                let s_conv = self.cur_bank as u64 * conv_bytes;
+                let s_ssm = self.cur_bank as u64 * ssm_bytes;
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_conv_state], s_conv, &stage, 0, conv_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..conv_bytes as usize])?;
+                out.write_all(&buf[..conv_bytes as usize])?;
 
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_ssm_state], s_ssm, &stage, 0, ssm_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..ssm_bytes as usize])?;
-            out.write_all(&buf[..ssm_bytes as usize])?;
-        }
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_ssm_state], s_ssm, &stage, 0, ssm_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..ssm_bytes as usize])?;
+                out.write_all(&buf[..ssm_bytes as usize])?;
+            }
 
-        for l in 0..n_attn {
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_cache], l * kv_stride, &stage, 0, kv_layer_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_bytes as usize])?;
-            out.write_all(&buf[..kv_layer_bytes as usize])?;
-        }
-        if self.has_mtp && mtp_len > 0 {
-            gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_cache], n_attn * kv_stride, &stage, 0, mtp_layer_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..mtp_layer_bytes as usize])?;
-            out.write_all(&buf[..mtp_layer_bytes as usize])?;
-        }
+            for l in 0..n_attn {
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_cache], l * kv_stride, &stage, 0, kv_layer_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..kv_layer_bytes as usize])?;
+                out.write_all(&buf[..kv_layer_bytes as usize])?;
+            }
+            if self.has_mtp && mtp_len > 0 {
+                gpu.run_items(&[Item::Copy(&self.keep[self.i_kv_cache], n_attn * kv_stride, &stage, 0, mtp_layer_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..mtp_layer_bytes as usize])?;
+                out.write_all(&buf[..mtp_layer_bytes as usize])?;
+            }
 
-        out.write_all(&(populated_slots.len() as u64).to_le_bytes())?;
-        for &si in &populated_slots {
-            let ps = &self.prefix_slots[si];
-            out.write_all(&(ps.tokens.len() as u64).to_le_bytes())?;
-            out.write_all(bytemuck::cast_slice(&ps.tokens))?;
-            gpu.run_items(&[Item::Copy(&self.keep[ps.i_conv_copy], 0, &stage, 0, conv_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..conv_bytes as usize])?;
-            out.write_all(&buf[..conv_bytes as usize])?;
+            out.write_all(&(populated_slots.len() as u64).to_le_bytes())?;
+            for &si in &populated_slots {
+                let ps = &self.prefix_slots[si];
+                out.write_all(&(ps.tokens.len() as u64).to_le_bytes())?;
+                out.write_all(bytemuck::cast_slice(&ps.tokens))?;
+                gpu.run_items(&[Item::Copy(&self.keep[ps.i_conv_copy], 0, &stage, 0, conv_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..conv_bytes as usize])?;
+                out.write_all(&buf[..conv_bytes as usize])?;
 
-            gpu.run_items(&[Item::Copy(&self.keep[ps.i_ssm_copy], 0, &stage, 0, ssm_bytes)], 1)?;
-            gpu.read_buf_at(&stage, 0, &mut buf[..ssm_bytes as usize])?;
-            out.write_all(&buf[..ssm_bytes as usize])?;
-        }
-        out.flush()?;
-        drop(out);
-        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)?;
+                gpu.run_items(&[Item::Copy(&self.keep[ps.i_ssm_copy], 0, &stage, 0, ssm_bytes)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..ssm_bytes as usize])?;
+                out.write_all(&buf[..ssm_bytes as usize])?;
+            }
+            Ok(())
+        })?;
         drop(stage);
         drop(buf);
         gpu.allocated.fetch_sub(stage_bytes, std::sync::atomic::Ordering::Relaxed);

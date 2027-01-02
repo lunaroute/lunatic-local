@@ -3075,10 +3075,8 @@ impl Glimmer {
             bank_cache: GlimmerHistoryCache::new(0),
             active_bank: None,
             slot_banks: [None; batch::MAX_METAL_SLOTS],
-            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| (PathBuf::from(s), gl_metal_kv_ident(&g.path))),
+            kv_snapshot: prefix_cache::kv_snapshot_env_path()
+                .map(|p| (p, gl_metal_kv_ident(&g.path))),
             governor: SpecGovernor::new(),
             verify_budget: crate::qwen4_spec::VerifyBudget::new(),
             lookup_acceptance: crate::qwen4_spec::LookupAcceptance::new(),
@@ -3155,37 +3153,30 @@ impl Glimmer {
         let stage = gpu.alloc_readback(max_bytes)?;
         let mut buf = vec![0u8; stage.size as usize];
 
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(&self.kv_snapshot_header(ident))?;
-        out.write_all(&(len as u64).to_le_bytes())?;
-        out.write_all(&(self.oldest as u64).to_le_bytes())?;
-        out.write_all(bytemuck::cast_slice(&self.history[..len]))?;
+        let (_, written) = crate::write_file_atomic_streaming(&path, |out| {
+            out.write_all(&self.kv_snapshot_header(ident))?;
+            out.write_all(&(len as u64).to_le_bytes())?;
+            out.write_all(&(self.oldest as u64).to_le_bytes())?;
+            out.write_all(bytemuck::cast_slice(&self.history[..len]))?;
 
-        for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
-            let n = self.kv_slice_rows(len, is_local, false) * row_b;
-            if n > 0 {
-                gpu.run_items(&[Item::Copy(&self.buffers[buf_idx], 0, &stage, 0, n as u64)], 1)?;
-                gpu.read_buf_at(&stage, 0, &mut buf[..n])?;
-                out.write_all(&buf[..n])?;
+            for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
+                let n = self.kv_slice_rows(len, is_local, false) * row_b;
+                if n > 0 {
+                    gpu.run_items(&[Item::Copy(&self.buffers[buf_idx], 0, &stage, 0, n as u64)], 1)?;
+                    gpu.read_buf_at(&stage, 0, &mut buf[..n])?;
+                    out.write_all(&buf[..n])?;
+                }
             }
-        }
-        for &(buf_idx, row_b) in draft_specs {
-            let n = self.kv_slice_rows(len, true, true) * row_b;
-            if n > 0 {
-                gpu.run_items(&[Item::Copy(&self.buffers[buf_idx], 0, &stage, 0, n as u64)], 1)?;
-                gpu.read_buf_at(&stage, 0, &mut buf[..n])?;
-                out.write_all(&buf[..n])?;
+            for &(buf_idx, row_b) in draft_specs {
+                let n = self.kv_slice_rows(len, true, true) * row_b;
+                if n > 0 {
+                    gpu.run_items(&[Item::Copy(&self.buffers[buf_idx], 0, &stage, 0, n as u64)], 1)?;
+                    gpu.read_buf_at(&stage, 0, &mut buf[..n])?;
+                    out.write_all(&buf[..n])?;
+                }
             }
-        }
-        out.flush()?;
-        let written = out.into_inner()?.metadata().map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+            Ok(())
+        })?;
         eprintln!(
             "Glimmer: wrote kv snapshot {} ({len} tokens, draft={}, {:.1} MiB) in {:.1} ms",
             path.display(),

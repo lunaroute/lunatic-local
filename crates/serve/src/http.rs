@@ -6056,13 +6056,16 @@ async fn decisions_systemone(
                 let mut payloads = Vec::with_capacity(outs.0.len());
                 for (parsed, r) in outs.0.into_iter().zip(outs.1.into_iter()) {
                     match r {
-                        Ok(m) => payloads.push(format_systemone_response(
+                        Ok(m) => match format_systemone_response(
                             &m.model_name,
                             &parsed.questions,
                             &m.answers,
                             m.input_tokens,
                             0,
-                        )),
+                        ) {
+                            Ok(v) => payloads.push(v),
+                            Err(e) => return Ok(decision_err_resp(e)),
+                        },
                         Err(e) => return Ok(decision_err_resp(e)),
                     }
                 }
@@ -6095,13 +6098,16 @@ async fn decisions_systemone(
     let total_ms = t_req.elapsed().as_secs_f64() * 1e3;
     match res {
         Ok((questions, m)) => {
-            let payload = format_systemone_response(
+            let payload = match format_systemone_response(
                 &m.model_name,
                 &questions,
                 &m.answers,
                 m.input_tokens,
                 0,
-            );
+            ) {
+                Ok(v) => v,
+                Err(e) => return Ok(decision_err_resp(e)),
+            };
             Ok(Response::builder()
                 .header("content-type", "application/json")
                 .header("x-typesafe-request-id", format!("req_{}", rand_id()))
@@ -6122,6 +6128,58 @@ async fn decisions_systemone(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sse_channel_backpressure_and_body_drop() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, mut response) = sse_channel(cancel.clone());
+        for i in 0..128 {
+            sender.tx.try_send(format!("data: {i}\n\n")).unwrap();
+        }
+        assert!(matches!(
+            sender.tx.try_send("data: 128\n\n".into()),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "data: 0\n\n");
+        sender.tx.try_send("data: 128\n\n".into()).unwrap();
+        assert!(!cancel.load(Ordering::Acquire));
+        drop(response);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(sender.tx.is_closed());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, mut response) = sse_channel(cancel.clone());
+        sender.tx.try_send("data: done\n\n".into()).unwrap();
+        drop(sender);
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "data: done\n\n");
+        assert!(response.body_mut().frame().await.is_none());
+        drop(response);
+        assert!(!cancel.load(Ordering::Acquire));
+    }
+
+    /// An evaluator that returns the wrong number of answers must reach the client as HTTP 500 with no
+    /// `answers`, not as a 200 that silently drops questions.
+    #[tokio::test]
+    async fn systemone_answer_count_mismatch_is_http_500() {
+        let body = serde_json::json!({
+            "state": {"message": "Charged twice!"},
+            "questions": {
+                "billing": {"type": "noul", "instructions": "Is this billing?"},
+                "urgent": {"type": "noul", "instructions": "Is this urgent?"}
+            }
+        });
+        let parsed = parse_systemone_request("application/json", false, body.to_string().as_bytes()).unwrap();
+        let answers = [crate::decisions::DecisionAnswer::Boolean { prob_true: 0.9 }];
+        let err = format_systemone_response("toy", &parsed.questions, &answers, 0, 0).unwrap_err();
+        let resp = decision_err_resp(err);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["detail"], "expected 2 decision answers, got 1");
+        assert!(v.get("answers").is_none());
+    }
 
     /// Real byte-level tokenizer with the Qwen3.5 special set, built via `from_hf_dir`.
     pub(crate) fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {

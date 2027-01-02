@@ -4,7 +4,7 @@
 #![cfg(feature = "cuda")]
 
 use anyhow::Result;
-use cuda::runtime::{init, Device};
+use cuda::runtime::{Device};
 use half::{bf16, f16};
 use quant::Canonical;
 use std::path::Path;
@@ -381,19 +381,14 @@ fn cpu_oracle(g: &gguf::Gguf, prompt: &[u32], tied: bool) -> Result<Vec<f32>> {
 }
 
 fn test_device_ord() -> Option<usize> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    if let Err(e) = init() {
-        if req { panic!("CUDA required: {e}"); }
+    if !cuda::runtime::has_cuda_gpu() {
         return None;
     }
+    let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     match Device::get(ord) {
-        Ok(d) => {
-            let _ = d;
-            Some(ord)
-        }
+        Ok(_) => Some(ord),
         Err(e) => {
-            if req { panic!("CUDA device required: {e}"); }
+            if cuda::runtime::require_gpu_requested() { panic!("CUDA device required: {e}"); }
             None
         }
     }

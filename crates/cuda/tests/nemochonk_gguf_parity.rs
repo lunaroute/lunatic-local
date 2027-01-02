@@ -9,21 +9,8 @@ use anyhow::Result;
 use cuda::nemochonk_config::{
     cpu_nemochonk_gguf_forward_logits, write_toy_nemochonk_gguf, write_toy_nemochonk_gguf_tp,
 };
-use cuda::runtime::{init, Device};
+use cuda::runtime::{has_cuda_gpu, Device};
 use cuda::{CudaOpts, NemoChonkCuda, NemoChonkEngine, NemoTpShard};
-
-fn gpu_available() -> bool {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    match init().and_then(|_| Device::get(0)) {
-        Ok(_) => true,
-        Err(e) => {
-            if req {
-                panic!("CUDA GPU required: {e}");
-            }
-            false
-        }
-    }
-}
 
 fn build_toy(tmp: &tempfile::TempDir) -> Result<(std::path::PathBuf, gguf::Gguf)> {
     let path = tmp.path().join("toy-nemochonk.gguf");
@@ -55,7 +42,7 @@ fn rel_max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn nemochonk_gguf_cuda_eval_logits_and_prefix_cache_match_cpu() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
@@ -104,7 +91,7 @@ fn nemochonk_gguf_cuda_eval_logits_and_prefix_cache_match_cpu() -> Result<()> {
 
 #[test]
 fn nemochonk_gguf_cuda_greedy_decode_matches_cpu() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
@@ -142,7 +129,7 @@ fn nemochonk_gguf_cuda_greedy_decode_matches_cpu() -> Result<()> {
 
 #[test]
 fn nemochonk_gguf_cuda_tp2_matches_tp1() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     // `write_toy_nemochonk_gguf_tp` uses 512-wide dense FFN / expert hidden so the `TP=2` column
@@ -194,7 +181,7 @@ fn nemochonk_gguf_tp2_shard_validates() -> Result<()> {
 /// pack); mixed-format stacks stay `QscMulti`. Both must produce identical rows.
 #[test]
 fn nemochonk_gguf_homogeneous_stacked_merge_matches_parts() -> Result<()> {
-    if !gpu_available() {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     use cuda::qsc_cuda::QscLinear;

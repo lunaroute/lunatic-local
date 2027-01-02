@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use cuda::qwen4::PleModePref;
-use cuda::runtime::{init, Device};
+use cuda::runtime::{has_cuda_gpu, Device};
 use cuda::CudaEngine;
 use half::f16;
 use std::path::Path;
@@ -15,20 +15,10 @@ use common::{build_toy_qwen4, build_toy_qwen4_parameterized};
 
 #[test]
 fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req {
-            panic!("CUDA required: {e}");
-        }
+    if !has_cuda_gpu() {
         return Ok(());
     }
-    let count = Device::count().unwrap_or(0);
-    if count == 0 {
-        if req {
-            panic!("CUDA device required");
-        }
-        return Ok(());
-    }
+    let count = Device::count()?;
 
     let tmp = tempfile::tempdir()?;
     let (shard1, shard2) = build_toy_qwen4(tmp.path())?;
@@ -194,20 +184,10 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
 
 #[test]
 fn tp1_and_tp4_qwen4_vramsharded_mtp_prefix_cache_and_sampling_match() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req {
-            panic!("CUDA required: {e}");
-        }
+    if !has_cuda_gpu() {
         return Ok(());
     }
-    let count = Device::count().unwrap_or(0);
-    if count == 0 {
-        if req {
-            panic!("CUDA device required");
-        }
-        return Ok(());
-    }
+    let count = Device::count()?;
 
     let tmp = tempfile::tempdir()?;
     let (shard1, shard2) = build_toy_qwen4_parameterized(tmp.path(), true)?;
@@ -369,7 +349,7 @@ fn auto_vram_ple_tp1_policy_fits_48gib_and_protects_24gib_and_512k() {
 
 #[test]
 fn tp2_qwen4_host_kv_bank_pinned_base_and_mode_decoupling_bit_exact() -> Result<()> {
-    if init().is_err() || Device::count().unwrap_or(0) == 0 {
+    if !has_cuda_gpu() {
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;
@@ -514,13 +494,7 @@ fn tp2_qwen4_host_kv_bank_pinned_base_and_mode_decoupling_bit_exact() -> Result<
 /// the sparse attention regime (`pos > top_blk * 4`).
 #[test]
 fn qwen4_dflash_m8_preserves_idx_raw_across_sparse_boundary() -> Result<()> {
-    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
-    if let Err(e) = init() {
-        if req { panic!("CUDA required: {e}"); }
-        return Ok(());
-    }
-    if Device::count().unwrap_or(0) == 0 {
-        if req { panic!("CUDA device required"); }
+    if !has_cuda_gpu() {
         return Ok(());
     }
 
@@ -618,6 +592,9 @@ fn qwen4_dflash_m8_preserves_idx_raw_across_sparse_boundary() -> Result<()> {
 
 #[test]
 fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
+    if !cuda::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
     if Device::count().unwrap_or(0) < 2 {
         return Ok(());
     }
@@ -773,10 +750,10 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
 
 #[test]
 fn tp2_qwen4_eval_logits_batch_segmented_invariants() -> Result<()> {
-    let n_dev = match cuda::runtime::Device::count() {
-        Ok(n) if n > 0 => n,
-        _ => return Ok(()),
-    };
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let n_dev = Device::count().unwrap_or(0);
     let dir = tempfile::tempdir()?;
     let (shard1, shard2) = common::build_toy_qwen4(dir.path())?;
     let g = gguf::Gguf::open(&shard1)?;

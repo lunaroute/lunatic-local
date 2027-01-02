@@ -25,6 +25,7 @@ jobs:
     outputs:
       linux: ${{ steps.filter.outputs.linux }}
       macos: ${{ steps.filter.outputs.macos }}
+      python: ${{ steps.filter.outputs.python }}
     steps:
       - name: Checkout PR merge commit
         if: github.event_name == 'pull_request'
@@ -41,6 +42,7 @@ jobs:
             echo "Non-PR event (${GITHUB_EVENT_NAME}): running full matrix."
             echo "linux=true" >> "${GITHUB_OUTPUT}"
             echo "macos=true" >> "${GITHUB_OUTPUT}"
+            echo "python=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
@@ -48,6 +50,7 @@ jobs:
             echo "Base parent unavailable: defaulting to full matrix."
             echo "linux=true" >> "${GITHUB_OUTPUT}"
             echo "macos=true" >> "${GITHUB_OUTPUT}"
+            echo "python=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
@@ -57,8 +60,16 @@ jobs:
 
           run_linux=false
           run_macos=false
+          run_python=false
           for f in "${files[@]}"; do
+            # `case` patterns are not pathname globs: `*` also matches `/`, so these cover nested files.
             case "$f" in
+              scripts/*|.github/workflows/ci.yml) run_python=true ;;
+            esac
+            case "$f" in
+              scripts/check-cubin-limits.py)
+                run_linux=true
+                ;;
               *.md|docs/*|recipes/*|tools/*|scripts/*.py|.gitignore)
                 ;;
               crates/cuda/cu/*|crates/cuda/src/*|crates/cuda/tests/*|crates/cuda/build.rs|scripts/package-linux-release.sh)
@@ -74,9 +85,58 @@ jobs:
             esac
           done
 
-          echo "Resolved matrix: linux=${run_linux} macos=${run_macos}"
+          echo "Resolved matrix: linux=${run_linux} macos=${run_macos} python=${run_python}"
           echo "linux=${run_linux}" >> "${GITHUB_OUTPUT}"
           echo "macos=${run_macos}" >> "${GITHUB_OUTPUT}"
+          echo "python=${run_python}" >> "${GITHUB_OUTPUT}"
+
+  python-harness:
+    name: Benchmark harness tests (Python, no GPU)
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The benchmark scripts are stdlib-only; their tests use fake servers and never load a model.
+      - name: Run scripts/test_*.py
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  host-only:
+    name: Host-only tests (no GPU backend features)
+    needs: changes
+    if: needs.changes.outputs.linux == 'true' || needs.changes.outputs.macos == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: host-only
+
+      # Pure host logic (parsers, caches, scheduling policy, HTTP formatting, sampling) must build and pass
+      # with no Metal, Vulkan or CUDA backend, so a bookkeeping regression fails here without a GPU.
+      - name: Test host crates without GPU backends
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features \
+            -p gguf -p quant -p tokenizer -p prefix-cache -p moe-cache -p cancel -p sidecar -p cuda -p serve
+          cargo test --locked --no-default-features -p model --lib
 
   linux-x86_64:
     name: Build & Test (Linux x86_64 — Vulkan + CUDA sm_120a + sm_86 + sm_121a)
@@ -104,7 +164,7 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends ca-certificates curl git binutils pkg-config >/dev/null
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git binutils pkg-config python3 >/dev/null
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           curl -fsSL "${SHADERC_DEB_URL}" -o /tmp/shaderc.deb
           echo "${SHADERC_DEB_SHA256}  /tmp/shaderc.deb" | sha256sum -c -
@@ -136,11 +196,15 @@ jobs:
           cache_dir="${GITHUB_WORKSPACE}/.cubin-cache"
           mkdir -p "${cache_dir}"
           echo "LUNATIC_CUBIN_CACHE_DIR=${cache_dir}" >> "${GITHUB_ENV}"
+          echo "LUNATIC_CUBIN_MANIFEST=${GITHUB_WORKSPACE}/target/cubin-manifest.tsv" >> "${GITHUB_ENV}"
           touch /tmp/cubin-start-marker
           sleep 1
 
-      - name: Check non-CUDA cuda-crate stub
-        run: cargo check --release --locked -p cuda --no-default-features
+      - name: Check non-CUDA cuda-crate stub & cuobjdump availability
+        run: |
+          set -euo pipefail
+          /usr/local/cuda/bin/cuobjdump --version
+          cargo check --release --locked -p cuda --no-default-features
 
       - name: Run workspace unit & ELF kernel verification tests
         run: cargo test --release --workspace --locked --features vulkan,cuda
@@ -150,6 +214,11 @@ jobs:
           set -euo pipefail
           cargo check --release --locked --features vulkan,cuda --bins
           cargo build --release --locked --features vulkan,cuda --bin lunatic-local --bin perf_inkling
+
+      - name: Gate CUBIN_TABLES cubin resource usage (cuobjdump)
+        run: |
+          set -euo pipefail
+          python3 scripts/check-cubin-limits.py --manifest "${LUNATIC_CUBIN_MANIFEST}"
 
       - name: Prune unused cubin cache entries
         run: |
@@ -220,8 +289,11 @@ jobs:
         run: |
           set -euo pipefail
           if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-            echo "::notice::MetalToolchain offline compiler not installed on runner; skipping offline MSL 4.0 NAX check"
-            exit 0
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "::error::MetalToolchain offline compiler not installed on runner; offline MSL 4.0 NAX check cannot run" >&2
+            exit 1
           fi
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
