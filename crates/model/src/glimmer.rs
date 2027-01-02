@@ -262,7 +262,10 @@ mod batch;
 mod dflash;
 mod q4ku;
 use batch::BatchAttnKind;
-pub use batch::{GlimmerPrefillSlot, GlimmerPrefillWaveResult};
+pub use batch::{
+    choose_batch_ctx_for_budget, parse_slot_ctx_override, GlimmerPrefillSlot,
+    GlimmerPrefillWaveResult,
+};
 use dflash::{Draft, DraftTree, TreeConfig, VerifyMode, MAX_TREE_NODES};
 const MSL: &str = concat!(
     include_str!("glimmer.metal"),
@@ -2150,7 +2153,7 @@ impl Glimmer {
             } else {
                 ctx + (slots as u32 - 1) * batch_ctx
             };
-            let cache = p.alloc(alloc_rows * cache_words)?; // FP16 or Q8_0 K+V
+            let cache = p.alloc_bytes(u64::from(alloc_rows) * u64::from(cache_words) * 4)?; // FP16 or Q8_0 K+V
             target_kv_specs.push((cache, local, (cache_words * 4) as usize));
             let params = [heads, kv, ring, win, eps.to_bits(), theta.to_bits(), 0, 0];
             if all_trunk_q4ku {

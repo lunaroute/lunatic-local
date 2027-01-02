@@ -266,6 +266,8 @@ KEY `serve` OPTIONS:
                                   greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
                                   on Metal Qwen4, retains N prompt history banks + branch/turn anchors (and on Apple M5+,
                                   2 to 4 also decode that many Qwen4 text requests together)
+  --slot-ctx <TOKENS>             Per-extra-slot context cap override for Muse Glimmer Metal `--slots 2..=4`
+                                  (env LUNATIC_GLIMMER_SLOT_CTX; default: auto-sized up to `--ctx` from Metal working set)
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
                                   or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
@@ -418,6 +420,8 @@ OPTIONS:
                                   greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
                                   on Metal Qwen4, retains N prompt history banks + branch/turn anchors (and on Apple M5+,
                                   2 to 4 also decode that many Qwen4 text requests together)
+  --slot-ctx <TOKENS>             Per-extra-slot context cap override for Muse Glimmer Metal `--slots 2..=4`
+                                  (env LUNATIC_GLIMMER_SLOT_CTX; default: auto-sized up to `--ctx` from Metal working set)
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --default-temperature <T>       Temperature when a request omits `temperature` (default `1.0`, as in
                                   the OpenAI / Anthropic APIs); `0` keeps greedy decoding

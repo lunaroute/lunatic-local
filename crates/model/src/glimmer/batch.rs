@@ -47,14 +47,38 @@ pub(super) enum BatchAttnKind {
     Prefill,
 }
 
+/// Parse an optional `--slot-ctx` / `LUNATIC_GLIMMER_SLOT_CTX` override string.
+/// Empty/unset returns `Ok(None)`; invalid or zero values return an explicit error.
+pub fn parse_slot_ctx_override(raw: Option<&str>) -> Result<Option<u32>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: u32 = trimmed.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid Muse Glimmer Metal --slot-ctx / LUNATIC_GLIMMER_SLOT_CTX value '{trimmed}' (expected positive integer)"
+        )
+    })?;
+    ensure!(
+        parsed > 0,
+        "Muse Glimmer Metal --slot-ctx / LUNATIC_GLIMMER_SLOT_CTX must be > 0 (got 0)"
+    );
+    Ok(Some(parsed))
+}
+
 /// Pure budget-based sizing for extra-slot Global KV capacity (`batch_ctx`) for slots `1..slots`
 /// while slot `0` retains full `ctx`.
 ///
-/// Reserves explicit headroom for `bank_cache` (Global + SWA + `prompt_anchor` rings) before
-/// lifting the ceiling from 64K (`65_536`) up to 128K (`131_072`) for Q8 KV. FP16 KV and tighter
-/// working-set budgets gracefully stay `<= 64K`.
+/// When `slot_ctx_override` is `None`, reserves explicit headroom for `bank_cache` (Global + SWA +
+/// `prompt_anchor` rings) and scales automatically up to `ctx` as the Metal working set allows.
+/// When `slot_ctx_override` is `Some(req)`, clamps to `ctx`, aligns down to a multiple of 32 (for
+/// paged NAX KV when `>= 32`), and validates that extra-slot Global KV fits inside the available
+/// Metal working set (allowing the caller to trade `bank_cache` headroom for deeper batched slots).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn choose_batch_ctx_for_budget(
+pub fn choose_batch_ctx_for_budget(
     budget: u64,
     model_bytes: u64,
     ctx: u32,
@@ -64,7 +88,14 @@ pub(super) fn choose_batch_ctx_for_budget(
     paged: bool,
     q4ku: bool,
     slots: usize,
+    slot_ctx_override: Option<u32>,
 ) -> Result<u32> {
+    if let Some(req) = slot_ctx_override {
+        ensure!(
+            req > 0,
+            "Muse Glimmer Metal --slot-ctx / LUNATIC_GLIMMER_SLOT_CTX must be > 0 (got 0)"
+        );
+    }
     if slots <= 1 {
         return Ok(ctx);
     }
@@ -89,6 +120,25 @@ pub(super) fn choose_batch_ctx_for_budget(
     let avail = budget.saturating_sub(fixed + margin);
     let per_extra_tok = (slots as u64 - 1) * 13u64 * row_b;
 
+    if let Some(req) = slot_ctx_override {
+        let clamped = req.min(ctx);
+        let aligned = if clamped < 32 { clamped } else { (clamped / 32) * 32 };
+        let need_extra = u64::from(aligned) * per_extra_tok;
+        let max_afford = (avail / per_extra_tok.max(1)).min(u64::from(ctx));
+        let max_afford_aligned = if max_afford < 32 {
+            max_afford
+        } else {
+            (max_afford / 32) * 32
+        };
+        ensure!(
+            need_extra <= avail,
+            "Metal Glimmer multi-slot --slot-ctx {aligned} (--slots {slots}) exceeds Metal working set (needs {:.2} GiB for extra-slot global KV, avail {:.2} GiB after weights + slot 0 ctx={ctx} + SWA rings; max ~{max_afford_aligned})",
+            need_extra as f64 / (1u64 << 30) as f64,
+            avail as f64 / (1u64 << 30) as f64,
+        );
+        return Ok(aligned);
+    }
+
     // Reserve explicit headroom for `bank_cache` (`max_banks = 6` on >=24 GiB heaps, `4` otherwise):
     // tip SWA + `prompt_anchor` SWA (when `ctx > swa_ring`) + Global KV per bank.
     let reserve_banks: u64 = if budget >= (24u64 << 30) { 6 } else { 4 };
@@ -97,7 +147,6 @@ pub(super) fn choose_batch_ctx_for_budget(
         39u64 * swa_ring * row_b + if draft_bytes > 0 { 5u64 * swa_ring * 1024 * 4 } else { 0 };
     let bank_swa_fixed = reserve_banks * swa_copies_per_bank * bank_swa_per_copy;
     let bank_glob_per_tok = reserve_banks * 13u64 * row_b;
-    let max_cap: u64 = if kv_q8 { 131_072 } else { 65_536 };
 
     let min_fit = u64::from(ctx.min(256));
     let bank_swa_reserve = bank_swa_fixed.min(avail / 2);
@@ -111,7 +160,7 @@ pub(super) fn choose_batch_ctx_for_budget(
         // starve `bank_cache` when available memory drops.
         (avail / per_extra_tok.max(1)).min(min_fit)
     };
-    let fit = fit_raw.min(u64::from(ctx)).min(max_cap) as u32;
+    let fit = fit_raw.min(u64::from(ctx)) as u32;
     let aligned = if ctx < 256 { fit } else { (fit / 256) * 256 };
     ensure!(
         aligned >= ctx.min(256),
@@ -122,8 +171,8 @@ pub(super) fn choose_batch_ctx_for_budget(
 }
 
 /// Choose per-extra-slot Global KV capacity (`batch_ctx`) for slots `1..slots` while slot `0`
-/// retains full `ctx`. Reserves `bank_cache` headroom and lifts ceiling to 128K (Q8 KV) when
-/// Metal working set allows.
+/// retains full `ctx`. Reserves `bank_cache` headroom and scales up to `ctx` as the Metal working
+/// set allows, or applies an explicit `--slot-ctx` / `LUNATIC_GLIMMER_SLOT_CTX` override.
 pub(super) fn choose_batch_ctx(
     g: &gguf::Gguf,
     gpu: &Gpu,
@@ -134,14 +183,23 @@ pub(super) fn choose_batch_ctx(
     q4ku: bool,
     slots: usize,
 ) -> Result<u32> {
+    let env_raw = std::env::var("LUNATIC_GLIMMER_SLOT_CTX").ok();
+    let slot_ctx_override = parse_slot_ctx_override(env_raw.as_deref())?;
     if slots <= 1 {
+        if let Some(req) = slot_ctx_override {
+            if req != ctx {
+                eprintln!(
+                    "warning: Muse Glimmer Metal --slot-ctx {req} ignored with --slots 1 (slot 0 uses --ctx {ctx})"
+                );
+            }
+        }
         return Ok(ctx);
     }
     let swa_ring_u32 = ctx.min(WINDOW + chunk);
     let paged = (!kv_q8 || super::attn_nax::attn_nax_enabled(gpu))
         && ctx.is_multiple_of(32)
         && swa_ring_u32.is_multiple_of(32);
-    choose_batch_ctx_for_budget(
+    let chosen = choose_batch_ctx_for_budget(
         gpu.device_local_heap_bytes(),
         g.primary_mapping().0.len() as u64,
         ctx,
@@ -151,7 +209,16 @@ pub(super) fn choose_batch_ctx(
         paged,
         q4ku,
         slots,
-    )
+        slot_ctx_override,
+    )?;
+    if let Some(req) = slot_ctx_override {
+        if chosen != req {
+            eprintln!(
+                "warning: Muse Glimmer Metal adjusted --slot-ctx {req} to {chosen} (ctx={ctx}, slots={slots})"
+            );
+        }
+    }
+    Ok(chosen)
 }
 
 /// Incremental prefill state for one Metal Glimmer multi-slot sequence.

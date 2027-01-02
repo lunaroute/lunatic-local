@@ -94,7 +94,47 @@ pub fn info(g: &gguf::Gguf, ctx: u64, slots: u64, draft: Option<&std::path::Path
     let weights = g.path.metadata()?.len() as f64 / 1_073_741_824.0 / f64::from(tp);
     let fp16_kv = if metal && slots > 1 {
         let swa_ring = ctx.min(2048 + 1024) as f64;
-        let extra_ctx = ctx.min(65_536) as f64;
+        let env_raw = std::env::var("LUNATIC_GLIMMER_SLOT_CTX").ok();
+        let override_ctx = match env_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                let parsed: u32 = s.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid Muse Glimmer Metal --slot-ctx / LUNATIC_GLIMMER_SLOT_CTX value '{s}' (expected positive integer)"
+                    )
+                })?;
+                ensure!(
+                    parsed > 0,
+                    "Muse Glimmer Metal --slot-ctx / LUNATIC_GLIMMER_SLOT_CTX must be > 0 (got 0)"
+                );
+                Some(parsed)
+            }
+            None => None,
+        };
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        let extra_ctx = {
+            let draft_bytes = draft
+                .and_then(|p| p.metadata().ok().map(|m| m.len() + (136 << 20)))
+                .unwrap_or(0);
+            let model_bytes = g.path.metadata()?.len();
+            let budget_bytes = (budget * 1_073_741_824.0) as u64;
+            let swa_ring_u32 = (ctx as u32).min(2048 + 1024);
+            let paged = (ctx as u32).is_multiple_of(32) && swa_ring_u32.is_multiple_of(32);
+            model::glimmer::choose_batch_ctx_for_budget(
+                budget_bytes,
+                model_bytes,
+                ctx as u32,
+                1024,
+                draft_bytes,
+                force_q8,
+                paged,
+                false,
+                slots as usize,
+                override_ctx,
+            )
+            .unwrap_or_else(|_| override_ctx.map_or(ctx as u32, |r| r.min(ctx as u32))) as f64
+        };
+        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+        let extra_ctx = override_ctx.map_or(ctx, |r| u64::from(r).min(ctx)) as f64;
         let swa = 39.0 * swa_ring * (slots as f64) * 1024.0;
         let glob = 13.0 * (ctx as f64 + extra_ctx * (slots - 1) as f64) * 1024.0;
         (swa + glob) / 1_073_741_824.0

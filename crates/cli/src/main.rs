@@ -375,6 +375,17 @@ fn main() -> Result<()> {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
     }
+    if args.iter().any(|a| a == "--slot-ctx") {
+        let raw = flag_str("--slot-ctx")
+            .filter(|v| !v.starts_with('-'))
+            .context("--slot-ctx requires a positive integer value")?;
+        let val: u32 = raw
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --slot-ctx value '{raw}' (expected positive integer)"))?;
+        anyhow::ensure!(val > 0, "--slot-ctx must be > 0 (got 0)");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_SLOT_CTX", val.to_string()) };
+    }
     if let Some(ple) = flag_str("--ple") {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_PLE_PATH", ple) };

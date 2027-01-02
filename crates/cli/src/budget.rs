@@ -653,7 +653,11 @@ pub fn report_gguf_tp_backend_with_family(
             let swa_ring_m = (ctx.min(cfg.n_swa + 1024)) as f64;
             let metal_bph = if force_q8 { q8 } else { fp16 };
             let all_swa = cfg.n_swa_layers() as f64 * swa_ring_m * 2.0 * local_nkv * metal_bph * slots as f64;
-            let extra_ctx = (ctx.min(65_536)) as f64;
+            let extra_ctx = std::env::var("LUNATIC_GLIMMER_SLOT_CTX")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .map_or(ctx, |v| ctx.min(v)) as f64;
             let all_glob = cfg.n_global_layers() as f64
                 * (ctx as f64 + extra_ctx * (slots - 1) as f64)
                 * 2.0

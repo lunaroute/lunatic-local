@@ -3830,7 +3830,9 @@ impl Engine {
                             if draft_path.is_none()
                                 && eff_draft.is_some()
                                 && !err.to_string().contains("multi-slot")
-                                && !err.to_string().contains("--chunk") =>
+                                && !err.to_string().contains("--chunk")
+                                && !err.to_string().contains("--slot-ctx")
+                                && !err.to_string().contains("LUNATIC_GLIMMER_SLOT_CTX") =>
                         {
                             eprintln!(
                                 "lunatic-local: skipping auto-discovered Glimmer DFlash-2 {}: {err:#}",

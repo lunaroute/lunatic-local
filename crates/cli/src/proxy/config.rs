@@ -14,6 +14,7 @@ const DEFAULT_WAIT_TIMEOUT_S: u64 = 300;
 /// `serve` options that take one following value.
 const VALUE_FLAGS: &[&str] = &[
     "--slots",
+    "--slot-ctx",
     "--draft",
     "--n-draft",
     "--spec-margin",
@@ -393,6 +394,12 @@ pub fn normalize_args(args: &mut [String], base: &Path) -> Result<()> {
                 "--tp" => tp_val = Some(value.clone()),
                 "--pp" => pp_val = Some(value.clone()),
                 "--slots" => slots_val = Some(value.clone()),
+                "--slot-ctx" => {
+                    let n: u32 = value.parse().map_err(|_| {
+                        anyhow!("args: '--slot-ctx' requires a positive integer (got '{value}')")
+                    })?;
+                    ensure!(n > 0, "args: '--slot-ctx' must be > 0 (got 0)");
+                }
                 _ => {}
             }
             if PATH_FLAGS.contains(&flag.as_str()) && !(flag == "--moe-profile" && moe_profile_disabled(value)) {
@@ -1345,6 +1352,33 @@ mod tests {
             ("peer bad port", r#"["--peer", "192.168.100.11:abc"]"#, "--peer"),
         ];
         for (name, args, expect) in bad_cases {
+            let yaml = doc("", &format!("  a: {{path: a.gguf, args: {args}}}\n"), OK_GROUPS);
+            let err = Config::parse(&yaml, Path::new(BASE))
+                .map_err(|e| e.to_string())
+                .expect_err(name);
+            assert!(
+                err.contains(expect),
+                "{name}: expected {expect:?} in error {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_config_validates_slot_ctx_flag() {
+        let yaml = doc(
+            "",
+            "  a: {path: a.gguf, args: [\"--slots\", \"4\", \"--kv-q8\", \"--slot-ctx\", \"262144\"]}\n",
+            OK_GROUPS,
+        );
+        let cfg = Config::parse(&yaml, Path::new(BASE)).expect("--slot-ctx 262144 should parse");
+        assert!(cfg.models["a"].args.windows(2).any(|w| w == ["--slot-ctx", "262144"]));
+
+        for (name, args, expect) in [
+            ("slot-ctx zero", r#"["--slot-ctx", "0"]"#, "--slot-ctx"),
+            ("slot-ctx non-numeric", r#"["--slot-ctx", "abc"]"#, "--slot-ctx"),
+            ("slot-ctx missing value", r#"["--slot-ctx"]"#, "requires a value"),
+            ("slot-ctx duplicate", r#"["--slot-ctx", "65536", "--slot-ctx", "131072"]"#, "duplicate"),
+        ] {
             let yaml = doc("", &format!("  a: {{path: a.gguf, args: {args}}}\n"), OK_GROUPS);
             let err = Config::parse(&yaml, Path::new(BASE))
                 .map_err(|e| e.to_string())

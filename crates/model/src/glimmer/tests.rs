@@ -6702,13 +6702,14 @@ fn toy_glimmer_multislot(path: &std::path::Path) -> Result<()> {
 }
 
 #[test]
-fn choose_batch_ctx_reserves_bank_headroom_and_scales_to_128k() -> Result<()> {
+fn choose_batch_ctx_reserves_bank_headroom_and_scales_uncapped() -> Result<()> {
     let model_bytes = 15_500u64 << 20;
     let draft_bytes = 1_000u64 << 20;
     let ctx = 262_144u32;
     let chunk = 1024u32;
 
-    // 48 GiB M5 Pro (~36 GiB Metal working set) with --kv-q8 --slots 4 reaches 128K (131,072).
+    // 48 GiB M5 Pro (~36 GiB Metal working set) with --kv-q8 --slots 4 scales past 128K
+    // (~250K) without an arbitrary 128K ceiling while still reserving 6-bank headroom.
     let ctx_48g_q8 = batch::choose_batch_ctx_for_budget(
         36u64 << 30,
         model_bytes,
@@ -6719,8 +6720,28 @@ fn choose_batch_ctx_reserves_bank_headroom_and_scales_to_128k() -> Result<()> {
         true,
         true,
         4,
+        None,
     )?;
-    assert_eq!(ctx_48g_q8, 131_072, "48 GiB --kv-q8 --slots 4 should lift batch_ctx to 128K");
+    assert!(
+        ctx_48g_q8 > 131_072 && ctx_48g_q8 <= ctx,
+        "48 GiB --kv-q8 --slots 4 should scale above 128K up to ctx, got {ctx_48g_q8}"
+    );
+    assert!(ctx_48g_q8.is_multiple_of(256));
+
+    // 48 GiB M5 Pro with --kv-q8 --slots 2 reaches full ctx (262,144).
+    let ctx_48g_q8_s2 = batch::choose_batch_ctx_for_budget(
+        36u64 << 30,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        2,
+        None,
+    )?;
+    assert_eq!(ctx_48g_q8_s2, ctx, "48 GiB --kv-q8 --slots 2 should reach full ctx");
 
     // Tighter budget (32 GiB Mac, ~24 GiB working set) with --kv-q8 --slots 4 must reserve
     // bank_cache headroom and stay well below 64K (without bank reservation it would hit 64K+).
@@ -6734,14 +6755,16 @@ fn choose_batch_ctx_reserves_bank_headroom_and_scales_to_128k() -> Result<()> {
         true,
         true,
         4,
+        None,
     )?;
     assert!(
-        ctx_32g_q8 <= 65_536 && ctx_32g_q8 < 65_536,
+        ctx_32g_q8 < 65_536,
         "tighter 24 GiB working set must reserve bank_cache headroom and stay < 64K, got {ctx_32g_q8}"
     );
     assert!(ctx_32g_q8.is_multiple_of(256));
 
-    // FP16 KV stays <= 64K even on 48 GiB --slots 4 to avoid residency pressure.
+    // FP16 KV also scales naturally past 64K (~104K) on 48 GiB --slots 4 instead of an
+    // arbitrary 64K cap, while still staying strictly below Q8 KV for the same budget.
     let ctx_48g_f16 = batch::choose_batch_ctx_for_budget(
         36u64 << 30,
         model_bytes,
@@ -6752,11 +6775,28 @@ fn choose_batch_ctx_reserves_bank_headroom_and_scales_to_128k() -> Result<()> {
         true,
         true,
         4,
+        None,
     )?;
     assert!(
-        ctx_48g_f16 <= 65_536,
-        "FP16 KV must stay <= 64K, got {ctx_48g_f16}"
+        ctx_48g_f16 > 65_536 && ctx_48g_f16 < ctx_48g_q8,
+        "48 GiB FP16 KV --slots 4 should scale above 64K while remaining below Q8 KV, got {ctx_48g_f16}"
     );
+    assert!(ctx_48g_f16.is_multiple_of(256));
+
+    // Large working set (128 GiB Mac, ~96 GiB Metal working set) scales all the way to 1M ctx.
+    let ctx_128g_1m = batch::choose_batch_ctx_for_budget(
+        96u64 << 30,
+        model_bytes,
+        1_048_576,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+        None,
+    )?;
+    assert_eq!(ctx_128g_1m, 1_048_576, "96 GiB working set --kv-q8 --slots 4 should reach 1M ctx");
 
     // Single slot always keeps full ctx.
     let ctx_c1 = batch::choose_batch_ctx_for_budget(
@@ -6769,6 +6809,7 @@ fn choose_batch_ctx_reserves_bank_headroom_and_scales_to_128k() -> Result<()> {
         true,
         true,
         1,
+        None,
     )?;
     assert_eq!(ctx_c1, ctx);
 
@@ -6784,6 +6825,128 @@ fn choose_batch_ctx_reserves_bank_headroom_and_scales_to_128k() -> Result<()> {
             true,
             true,
             4,
+            None,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn choose_batch_ctx_slot_ctx_override_and_validation() -> Result<()> {
+    // Parser validation.
+    assert_eq!(batch::parse_slot_ctx_override(None)?, None);
+    assert_eq!(batch::parse_slot_ctx_override(Some(""))?, None);
+    assert_eq!(batch::parse_slot_ctx_override(Some("   "))?, None);
+    assert_eq!(batch::parse_slot_ctx_override(Some("262144"))?, Some(262_144));
+    for bad in ["0", "-1", "abc", "128k"] {
+        let err = batch::parse_slot_ctx_override(Some(bad)).unwrap_err().to_string();
+        assert!(
+            err.contains("--slot-ctx") && err.contains("LUNATIC_GLIMMER_SLOT_CTX"),
+            "bad value {bad:?} should mention flag and env var, got: {err}"
+        );
+    }
+
+    let model_bytes = 15_500u64 << 20;
+    let draft_bytes = 1_000u64 << 20;
+    let ctx = 262_144u32;
+    let chunk = 1024u32;
+
+    // Explicit --slot-ctx 262144 on 48 GiB M5 Pro --kv-q8 --slots 4 succeeds (trades 6-full-bank
+    // reserve for full 256K across all 4 slots while leaving >10 GiB inside working set).
+    let full = batch::choose_batch_ctx_for_budget(
+        36u64 << 30,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+        Some(262_144),
+    )?;
+    assert_eq!(full, 262_144);
+
+    // Explicit smaller override lowers batch_ctx cleanly.
+    let small = batch::choose_batch_ctx_for_budget(
+        36u64 << 30,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+        Some(65_536),
+    )?;
+    assert_eq!(small, 65_536);
+
+    // Override larger than ctx clamps to ctx.
+    let clamped = batch::choose_batch_ctx_for_budget(
+        36u64 << 30,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+        Some(524_288),
+    )?;
+    assert_eq!(clamped, ctx);
+
+    // Non-multiple-of-32 override aligns down to 32 to preserve paged NAX KV.
+    let aligned32 = batch::choose_batch_ctx_for_budget(
+        36u64 << 30,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+        Some(100_001),
+    )?;
+    assert_eq!(aligned32, 100_000);
+    assert!(aligned32.is_multiple_of(32));
+
+    // Explicit override exceeding Metal working set fails fast with multi-slot + --slot-ctx context.
+    let over = batch::choose_batch_ctx_for_budget(
+        22u64 << 30,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+        Some(262_144),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        over.contains("multi-slot") && over.contains("--slot-ctx"),
+        "over-budget error should identify multi-slot and --slot-ctx, got: {over}"
+    );
+
+    // Zero override always errors, even with slots == 1.
+    assert!(
+        batch::choose_batch_ctx_for_budget(
+            36u64 << 30,
+            model_bytes,
+            ctx,
+            chunk,
+            draft_bytes,
+            true,
+            true,
+            true,
+            1,
+            Some(0),
         )
         .is_err()
     );
@@ -7347,6 +7510,7 @@ fn review_probe_choose_batch_ctx_monotonic_on_tight_budget() -> Result<()> {
         true,
         true,
         4,
+        None,
     )?;
     let ctx_smaller = batch::choose_batch_ctx_for_budget(
         21_800u64 << 20,
@@ -7358,6 +7522,7 @@ fn review_probe_choose_batch_ctx_monotonic_on_tight_budget() -> Result<()> {
         true,
         true,
         4,
+        None,
     )?;
     assert!(
         ctx_smaller <= ctx_larger,
