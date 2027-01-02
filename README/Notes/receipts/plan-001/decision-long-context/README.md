@@ -131,3 +131,13 @@ Same base (`3f517fa3`, NAX branch, `LUNATIC_DEC_ATTN=1`, `DEC_QS=1`, Q=1, 32,768
 - Not ablated: the residual. Stock (median 57.1 s) minus QK (≈13.4 s), PV (≈7 s) and barriers (≈2 s) and the dense projections (≈19 s, from the roofline) leaves roughly 13 s, about 23% of the request. It is the Q-staging, score write-out, reductions and output path of the NAX kernel. That residue was never isolated by a timing-only ablation, so it is the one unclosed number. Closing it needs another ablation arm (score write-out + reductions removed); the plan lane decides whether to spend that run.
 
 Verdict on the gate (≥25% share and ≥1.5× headroom): no ablated bucket passes. QK is the nearest at 24.0%. The attention kernel is not the next target unless the residual ablation produces a bucket that passes.
+
+### 64K accelerator-attention gate (plan-lane #1551, M5 Ultra, 2027-01-02)
+
+One bounded run on the frozen 27-question set at 64K, stock vs `LUNATIC_DEC_ATTN=1`. The cap stays 32,768 and PR 476 is unchanged until this clears zero flips; any flip closes the lift.
+
+**Trap (cost one launch):** the gate needs a binary whose `ATTENTION_LONG_CONTEXT_MAX_TOKENS` is raised. With the stock cap, `max_keys <= 32,768` is false at 64K (the longest key span is ~65.6K), so the `LUNATIC_DEC_ATTN=1` arm silently runs the tile path and the gate is vacuous. The first launch used the stock-cap binary (`tmp/lunatic-local.main3f51`, 3f517fa3) and was killed after stock case 004 (858.7 s). The relaunched gate uses a scratch binary (`tmp/lunatic-local.cap131k`) built from 3f517fa3 with the const at 131,072 (one-line change, worktree reverted clean after the build). Provenance verified by byte diff against `main3f51`: 84 bytes differ in five clusters (2409..2424 Mach-O `LC_UUID`; 12144217..12144219 and 12144357..12144362, the inlined const at its two use sites; 25012081..25012112 and 25106929..25106960, ad-hoc code-signature regions); no other bytes differ, so the stock arm is behaviorally identical.
+
+Sanity check at 40,960 tokens (same binary, frozen case 0): stock 179.02 s vs attn=1 90.59 s (1.98x), identical picks (is_duplicate=True, owner=billing, urgency=1).
+
+Frozen set `tmp/one/decision_gate_set.json` (sha256 7531bf93362a6817c01eaeae1e5a6e18ba1354a71e106cac2a34a5017a3c8b06), length 65,536 (server ctx 67,584), Q=1, default layout. Result: `decision_gate_result_cap131k_64k.json` (in flight at the time of writing; the receipt lands with the gate).
