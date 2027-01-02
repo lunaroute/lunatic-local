@@ -800,15 +800,13 @@ impl GpuPrefill {
                         },
                     );
                     let nax_env = std::env::var("LUNATIC_ATTN_NAX").ok();
-                    // Quality and timing were measured on Qwen3.5-0.8B and 4B / M5 Ultra.
-                    // Keep the no-env default on those shapes; other head_dim=256
-                    // Qwen3.5 shapes use the same kernel but need their own rows.
-                    let nax_shape = (cfg.n_embd == 1024
+                    // Quality and timing were measured on Qwen3.5-0.8B / M5 Ultra.
+                    // The 4B shape is opt-in only: upstream decode changes make
+                    // its free-running token stream differ from stock on the
+                    // frozen 32K gate (teacher-forced tokens still match).
+                    let nax_shape = cfg.n_embd == 1024
                         && cfg.head_count == 8
-                        && cfg.head_count_kv == 2)
-                        || (cfg.n_embd == 2560
-                            && cfg.head_count == 16
-                            && cfg.head_count_kv == 4);
+                        && cfg.head_count_kv == 2;
                     let nax_capable = cfg!(target_os = "macos") && gpu.apple_family() >= 10;
                     let nax_default = nax_shape
                         && nax_capable
