@@ -90,8 +90,8 @@ pub struct GpuDecode {
 /// Reserved op class IDs for non-elementwise dispatches in `step_table` / `debug_skip_ops`,
 /// kept disjoint from `kernels::elementwise::*` op IDs.
 /// Positions whose K and V the fused decode attention (256-wide heads) loads per lane ahead
-/// of the online-softmax updates, on Metal. On Apple M4 it defaults to the measured 4-row
-/// stage when `LUNATIC_ATTN_STAGE` is unset; `=0` keeps the plain loop, `=4` or `=8`
+/// of the online-softmax updates, on Metal. On Apple M2 and Apple M4 it defaults to the measured
+/// 4-row stage when `LUNATIC_ATTN_STAGE` is unset; `=0` keeps the plain loop, `=4` or `=8`
 /// overrides the stage, and any malformed or other value keeps the plain loop too.
 fn attend_stage(gpu: &Gpu) -> u32 {
     let requested = std::env::var("LUNATIC_ATTN_STAGE").ok();
@@ -102,7 +102,8 @@ fn attend_stage_for(device_name: &str, requested: Option<&str>) -> u32 {
     if requested.is_some() {
         return stage_from_text(requested);
     }
-    if cfg!(target_os = "macos") && device_name.starts_with("Apple M4") { 4 } else { 0 }
+    let measured = device_name.starts_with("Apple M2") || device_name.starts_with("Apple M4");
+    if cfg!(target_os = "macos") && measured { 4 } else { 0 }
 }
 
 /// The variable's text: a measured batch size, or anything else for the plain loop.
@@ -3677,17 +3678,22 @@ mod op_class_tests {
     }
 
     #[test]
-    fn m4_defaults_to_stage4_while_explicit_values_win() {
-        assert_eq!(super::attend_stage_for("Apple M4 Max", None), if cfg!(target_os = "macos") { 4 } else { 0 });
-        assert_eq!(super::attend_stage_for("Apple M4", None), if cfg!(target_os = "macos") { 4 } else { 0 });
-        assert_eq!(super::attend_stage_for("Apple M2 Ultra", None), 0);
+    fn m2_and_m4_default_to_stage4_while_explicit_values_win() {
+        let mac = if cfg!(target_os = "macos") { 4 } else { 0 };
+        assert_eq!(super::attend_stage_for("Apple M4 Max", None), mac);
+        assert_eq!(super::attend_stage_for("Apple M4", None), mac);
+        // Apple M2: the M2 Air (10-core GPU) and M2 Ultra rows, plain against the 4-row stage in one process.
+        assert_eq!(super::attend_stage_for("Apple M2", None), mac);
+        assert_eq!(super::attend_stage_for("Apple M2 Ultra", None), mac);
         assert_eq!(super::attend_stage_for("Apple M5 Ultra", None), 0);
+        assert_eq!(super::attend_stage_for("Apple M1", None), 0);
         assert_eq!(super::attend_stage_for("Apple M4 Max", Some("0")), 0);
         assert_eq!(super::attend_stage_for("Apple M4 Max", Some("oops")), 0);
         assert_eq!(super::attend_stage_for("Apple M4 Max", Some("")), 0);
         assert_eq!(super::attend_stage_for("Apple M4 Max", Some("-4")), 0);
         assert_eq!(super::attend_stage_for("Apple M4 Max", Some("16")), 0);
         assert_eq!(super::attend_stage_for("Apple M4 Max", Some("4")), 4);
+        assert_eq!(super::attend_stage_for("Apple M2", Some("0")), 0);
         assert_eq!(super::attend_stage_for("Apple M2 Ultra", Some("4")), 4);
         assert_eq!(super::attend_stage_for("Apple M2 Ultra", Some("8")), 8);
     }
