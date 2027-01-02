@@ -34,11 +34,15 @@ fn run_cuda(
     long_test: usize,
     do_parity: bool,
     do_sampled: bool,
+    sample_top_k: usize,
     coding: bool,
     ppl_file: Option<String>,
     max_ppl_toks: usize,
     dflash_path: Option<&Path>,
 ) -> Result<()> {
+    if do_sampled {
+        println!("[sample-config] temperature=0.6 top_k={sample_top_k} top_p=0.95 seed=7632647173703958409");
+    }
     let t0 = Instant::now();
     let g = gguf::Gguf::open(model_path)?;
     let sc_path = model_path.with_extension("qsc");
@@ -348,7 +352,7 @@ fn run_cuda(
                 }
             }
             if do_sampled {
-                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: sample_top_k, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
                 let sarg = Some((&scfg, 7_632_647_173_703_958_409u64));
                 if do_parity {
                     let s_ids = tok.encode("The capital of France is")?;
@@ -433,7 +437,7 @@ fn run_cuda(
             );
             report_tokens("mtp", &out_mtp);
             if do_sampled {
-                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+                let scfg = cuda::CudaSampleCfg { temp: 0.6, top_k: sample_top_k, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
                 let sarg = Some((&scfg, 7_632_647_173_703_958_409u64));
                 eng.reset()?;
                 let tp = Instant::now();
@@ -693,6 +697,7 @@ fn main() -> Result<()> {
                 long_test,
                 do_parity,
                 do_sampled,
+                flag_str("--sample-top-k").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(20),
                 has("--coding"),
                 ppl_file,
                 max_ppl,

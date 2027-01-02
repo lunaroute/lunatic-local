@@ -35,6 +35,11 @@ its bad-request mapping for workspace fit errors.
 
 ## Reproduce a bounded sweep
 
+These historical measurements predate the later sampled-top-k and eight-row HC
+fusion changes. To reproduce their DFlash timings on a newer build, add
+`"LUNATIC_Q4_FUSED_AR_HC8":"0"` to **every** candidate below. The greedy sweep
+does not use the sampled-top-k path. Leave it unset to compare current defaults.
+
 ```bash
 CUDA_SM=sm_86 cargo build --release --locked --no-default-features --features cuda --bin perf_qwen4
 printf '%s\n' '{"baseline": {}, "no_l2_prefetch": {"LUNATIC_L2_PREFETCH": "0"}}' > /tmp/qwen4-candidates.json

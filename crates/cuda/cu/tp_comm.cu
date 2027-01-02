@@ -525,10 +525,13 @@ LF_DEV uint8_t tp2_quant_e4m3_b32(float v, uint16_t& sc_u16, float& d) {
     return lf_e4m3_from_f32(v * inv);
 }
 
-// Fused single-CTA (`grid = [1, 1, 1], block = [hidden / 4, 1, 1]`) TP=2 BF16 AllReduce + 4-Stream
+// Fused TP=2 BF16 AllReduce + 4-Stream HC (`block = [hidden / 4, 1, 1]`).
+// Legacy rows 1..4: grid=[1,1,1], serial rows. Rows 5..8: grid=[rows,1,1],
+// one consumer CTA per row; CTA 0 publishes the full payload. The host bounds the grid
+// by SM count and disables PDL overlap; all CTAs must be able to make forward progress.
 // Hyper-Connection Combine (`res_hc += bf16(local + peer) * inject_w`) + optional Next-Layer 4-Stream
 // RMSNorm + `Q8_1_16` quant (`norm_w != nullptr`).
-// Eliminates 80 post-AllReduce kernel launches + `d_attn_out`/`d_moe_bf16_part` global round-trips per token!
+// Eliminates post-AllReduce launches and intermediate BF16 output round-trips.
 // Pointer mapping on `Tp2AllReduceArgs`:
 //   `local_in`    = `const bf16_t* [rows, hidden]`
 //   `residual_in` = `const float*  [rows, 4]` (`inject_w`)
@@ -544,7 +547,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void tp2_ar_hc_combine_norm_q8_
 
     int n4 = a.hidden >> 2;
     int total = a.rows * a.hidden;
-    if (total <= 0 || (a.hidden & 127) != 0 || a.hidden > 4096 || (int)blockDim.x != n4) {
+    bool row_parallel = gridDim.x > 1;
+    if (total <= 0 || (a.hidden & 127) != 0 || a.hidden > 4096 || (int)blockDim.x != n4
+        || (row_parallel && (a.rows < 5 || a.rows > 8 || (int)gridDim.x != a.rows))) {
         lf_pdl_launch();
         return;
     }
@@ -566,15 +571,26 @@ extern "C" __global__ __launch_bounds__(1024, 1) void tp2_ar_hc_combine_norm_q8_
     int n_u4 = total >> 3;
     const uint4* src_u4 = (const uint4*)a.local_in;
     uint4* rem_u4 = (uint4*)rem_buf;
-    for (int i = tid; i < n_u4; i += n4) {
-        tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
+    // One producer CTA pushes the complete small payload; the other CTAs only
+    // consume rows. This preserves the existing single-CTA fast-release ordering
+    // and avoids thousands of system fences and a cross-CTA producer barrier.
+    if (!row_parallel || blockIdx.x == 0) {
+        for (int i = tid; i < n_u4; i += n4) {
+            tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
+        }
+        __syncthreads();
+        if (tid == 0) tp2_release_desc(rem_flag, seq, 0u, 0u, (uint32_t)total * 2u);
     }
-
-    __syncthreads();
+    // Only CTA 0 polls across PCIe. GPU release/acquire fans out both readiness and
+    // UINT64_MAX abort to sibling CTAs. No HC output is touched before this barrier.
     if (tid == 0) {
-        tp2_release_desc(rem_flag, seq, 0u, 0u, (uint32_t)total * 2u);
         uint64_t f;
-        while ((f = tp2_ld_acquire_sys_u64(loc_flag)) < seq) {}
+        if (!row_parallel || blockIdx.x == 0) {
+            while ((f = tp2_ld_acquire_sys_u64(loc_flag)) < seq) {}
+            if (row_parallel) tp2_st_release_gpu_u64(&a.state->cta_done_seq[slot], f);
+        } else {
+            while ((f = tp2_ld_acquire_gpu_u64(&a.state->cta_done_seq[slot])) < seq) {}
+        }
         s_aborted = (f == UINT64_MAX) ? 1u : 0u;
     }
     __syncthreads();
@@ -589,7 +605,12 @@ extern "C" __global__ __launch_bounds__(1024, 1) void tp2_ar_hc_combine_norm_q8_
     float4* out_f32_4 = (float4*)a.norm_out;
     uint32_t* out_q8_4 = (uint32_t*)a.q8_out;
 
-    for (int r = 0; r < a.rows; ++r) {
+    // Identical per-row lane assignment, BF16 sum rounding, FMA/reduction tree and
+    // Q8 packing to the serial path. Only row ownership changes; shared reductions
+    // are CTA-local. Stream completion protects ring reuse, as in the unfused transport.
+    int row_begin = row_parallel ? (int)blockIdx.x : 0;
+    int row_end = row_parallel ? row_begin + 1 : a.rows;
+    for (int r = row_begin; r < row_end; ++r) {
         uint2 lv2 = __ldg(((const uint2*)a.local_in) + (int64_t)r * n4 + tid);
         uint2 pv2 = tp2_ld_cv_u2(((const uint2*)loc_buf) + (int64_t)r * n4 + tid);
         float s0, s1, s2, s3;
@@ -663,7 +684,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void tp2_ar_hc_combine_norm_q8_
                     }
                 }
             }
-            if (r + 1 < a.rows) __syncthreads();
+            if (r + 1 < row_end) __syncthreads();
         }
     }
     lf_pdl_launch();

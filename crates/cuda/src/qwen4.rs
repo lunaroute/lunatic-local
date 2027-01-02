@@ -13010,7 +13010,7 @@ impl Qwen4Cuda {
         }
         let use_df_head = m > self.ext_m.max(4) || (m > 1 && self.batch_m <= 1);
         let lv = self.weights.local_vocab;
-        // Ampere/Ada otherwise download every vocabulary logit on each sampled TP
+        // sm_86 otherwise downloads every vocabulary logit on each sampled TP
         // verification round. Keep other architectures unchanged until measured.
         let compact = self.sm == Sm::Sm86 && crate::runner::env_default_on("LUNATIC_Q4_TP_SAMPLE_TOP64")
             && lv > 128 && lv <= 262144;
@@ -13033,13 +13033,21 @@ impl Qwen4Cuda {
                 } else { 64 },
                 ..Default::default()
             };
+            // Small k and tiny shards favor repeated maxima. Use warp queues
+            // for the measured Ampere vocabulary regime; 0 disables, 1 forces.
+            let warp = match std::env::var("LUNATIC_Q4_TP_SAMPLE_WARP").as_deref() {
+                Ok("1") => true,
+                Ok(_) => false,
+                Err(_) => args.a4 >= 20 && lv >= 65536,
+            };
+            let kernel = if warp { "tp_vocab_top64_warp" } else { "tp_vocab_top64" };
             unsafe {
-                self.kernels.launch("tp_vocab_top64", &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream), &mut args)?;
+                self.kernels.launch(kernel, &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream), &mut args)?;
                 args.b0 = partial.ptr();
                 args.b1 = output.ptr();
                 args.a0 = 4096;
                 args.a3 = 1;
-                self.kernels.launch("tp_vocab_top64", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut args)?;
+                self.kernels.launch(kernel, &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut args)?;
             }
         }
         self.stream.synchronize()?;

@@ -622,7 +622,7 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
         return Ok(());
     }
     // This TP suite runs with --test-threads=1. Restore caller flags even on panic.
-    let flags = ["LUNATIC_Q4_TP_SAMPLE_TOP64", "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K"];
+    let flags = ["LUNATIC_Q4_TP_SAMPLE_TOP64", "LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K", "LUNATIC_Q4_TP_SAMPLE_WARP"];
     struct RestoreFlags(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for RestoreFlags {
         fn drop(&mut self) {
@@ -728,7 +728,8 @@ fn tp2_qwen4_sampled_dflash_reproducible_and_early_stop() -> Result<()> {
             follow.extend_from_slice(&[17, 23, 31]);
             let (reference_follow, _) = eng.chat_stream(&follow, 32, Some((&cfg, 4243)), &mut |_| true)?;
             for key in flags { unsafe { std::env::set_var(key, "1"); } }
-            for _ in 0..2 {
+            for mode in ["0", "1", "1"] {
+                unsafe { std::env::set_var("LUNATIC_Q4_TP_SAMPLE_WARP", mode); }
                 eng.reset()?;
                 let (optimized, stats) = eng.chat_stream(&prompt, 96, Some((&cfg, 4242)), &mut |_| true)?;
                 assert_eq!(optimized, reference, "TP={tp} compact sampler differs after reset or wrap");

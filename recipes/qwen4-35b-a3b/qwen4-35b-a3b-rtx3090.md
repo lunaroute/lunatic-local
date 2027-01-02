@@ -186,7 +186,7 @@ The [coding/agentic follow-up](qwen4-35b-a3b-rtx3090-agentic.md) retains exact G
 top-64 compaction for local TP sampled DFlash: **13–17% faster** on TP=2 coding
 completions and **11–12% faster decode** across cached 9.6K–14K-token agent turns
 (**8.6% higher end-to-end throughput**), with unchanged outputs and cache counts.
-Enabled by default for the GGUF engine on Ampere/Ada; set
+Enabled by default for the GGUF engine on `sm_86`; set
 `LUNATIC_Q4_TP_SAMPLE_TOP64=0` for the former full-logits transfer path. TP=4 has
 synthetic parity coverage; TP=1, greedy/MTP, and HF defaults are unchanged.
 
@@ -195,3 +195,11 @@ The [requested-k refinement](qwen4-35b-a3b-rtx3090-adaptive-topk.md) adds anothe
 cached agent loop, with identical outputs/cache counts. It selects only the host
 sampler's effective k (20 in these runs), instead of always selecting 64.
 `LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K=0` restores fixed-64 selection.
+
+The [warp-selector and eight-row fusion follow-up](qwen4-35b-a3b-rtx3090-warp-fusion.md)
+adds **2.4–2.6%** sampled decode at k=20, **3.0–3.1%** at k=40, and **~2%** greedy
+DFlash throughput on TP=2, again with identical outputs. It keeps the same sampler,
+weights and BF16 communication. Defaults are limited to the measured `sm_86`
+geometry; `LUNATIC_Q4_TP_SAMPLE_WARP=0` and `LUNATIC_Q4_FUSED_AR_HC8=0` independently
+restore the preceding paths. Plain M=1, prefill, TP=1 and native MTP defaults stay
+unchanged.

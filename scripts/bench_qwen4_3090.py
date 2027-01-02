@@ -39,11 +39,19 @@ def parse_log(text):
         r"\[tokens (\w+)\] count=(\d+) fnv1a64=([0-9a-f]+)", text
     )}
     fixture = re.search(r"\[plain\] 24-tok parity vs llama.cpp: (\d+)/24", text)
+    sample = re.search(r"\[sample-config\].*?top_k=(\d+)", text)
     return {"metrics": metrics, "tokens": tokens,
+            "sample_top_k": int(sample[1]) if sample else None,
             "fixture_match": int(fixture[1]) if fixture else None}
 
 
-def validate_result(row, gen, pp, draft, n_draft, coding=False, sampled=False):
+def validate_result(row, gen, pp, draft, n_draft, coding=False, sampled=False, sample_top_k=20):
+    if sampled:
+        reported = row.get("sample_top_k")
+        # Older perf binaries support the historical fixed k=20 only. Never
+        # silently label an ignored new command-line option as a k=40 result.
+        if reported != sample_top_k and not (reported is None and sample_top_k == 20):
+            raise ValueError("sampled top-k mismatch or missing report; rebuild perf_qwen4")
     expected = {"plain"}
     if draft:
         names = ("code_async", "code_patch", "tool_json") if coding else ("math", "python", "json")
@@ -109,6 +117,7 @@ def main():
     p.add_argument("--draft", type=Path)
     p.add_argument("--coding", action="store_true", help="LRU, asyncio, patch and tool-JSON workloads")
     p.add_argument("--sampled", action="store_true", help="Also run seeded T=0.6 DFlash workloads")
+    p.add_argument("--sample-top-k", type=int, default=20, help="Sampled top-k (0 uses the historical cap of 64)")
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--warmup-process", action="store_true",
                    help="Run and discard one baseline process before each TP/candidate block")
@@ -127,6 +136,8 @@ def main():
         p.error("TP values must be distinct")
     if a.sampled and not a.draft:
         p.error("--sampled requires --draft")
+    if not 0 <= a.sample_top_k <= 0xffffffff:
+        p.error("--sample-top-k must be in 0..=4294967295")
     if a.pp < 0 or a.ctx <= max(a.pp, a.gen + 256) or a.chunk <= 0 or a.n_draft < 0:
         p.error("invalid workload sizes; ctx must exceed pp and gen + 256")
     if a.repeats < 1 or a.gen < 2 or a.timeout <= 0:
@@ -168,7 +179,7 @@ def main():
                 if a.coding:
                     cmd.append("--coding")
                 if a.sampled:
-                    cmd.append("--sampled")
+                    cmd += ["--sampled", "--sample-top-k", str(a.sample_top_k)]
                 env = os.environ | candidates[name]
                 prefix = f"tp{tp}-{name}-{repeat}" + ("-warmup" if warmup else "")
                 print(f"RUN {prefix}", flush=True)
@@ -182,7 +193,7 @@ def main():
                     proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,
                                           timeout=a.timeout, check=True)
                 row = parse_log((a.out / f"{prefix}.log").read_text())
-                validate_result(row, a.gen, a.pp, draft, a.n_draft, a.coding, a.sampled)
+                validate_result(row, a.gen, a.pp, draft, a.n_draft, a.coding, a.sampled, a.sample_top_k)
                 if warmup:
                     print(f"WARMUP {prefix} discarded", flush=True)
                     continue

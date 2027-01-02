@@ -852,9 +852,13 @@ impl TpRankEndpoints {
         unsafe { kernels.launch(kname, &LaunchConfig::new([ctas, 1, 1], [tpb, 1, 1], stream), &mut a) }
     }
 
-    /// Fused single-CTA (`m <= 4, hc == 4, (hidden & 127) == 0 && hidden <= 4096`) BF16 AllReduce +
-    /// 4-stream Hyper-Connection combine (`res_hc += bf16_sum * inject_w`) + optional next-layer
-    /// 4-stream RMSNorm + `Q8_1_16` quant (`norm_w != 0`).
+    /// Fused BF16 AllReduce + 4-stream HC combine + optional RMSNorm/Q8 (`hc == 4`,
+    /// `hidden % 128 == 0`, `hidden <= 4096`). `LUNATIC_FUSED_AR_HC=1` keeps the existing
+    /// single-CTA path for rows 1..=4. Rows 5..=8 default to row-parallel consumers on
+    /// sm_86 with hidden=2048 and HostMappedPush. `LUNATIC_Q4_FUSED_AR_HC8=0` disables this, `=1` forces other
+    /// supported shapes. Set flags identically on both ranks before graph capture.
+    /// The grid must fit on the device (at least one SM per CTA); a single producer CTA
+    /// publishes the complete small payload. No PDL overlap or changed arithmetic.
     /// Returns `Ok(true)` if launched, `Ok(false)` when caller should run unfused AllReduce + HC combine/norm.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_allreduce_hc_combine_norm_q8(
@@ -875,17 +879,29 @@ impl TpRankEndpoints {
         hc: usize,
         eps: f32,
     ) -> Result<bool> {
-        let total = rows * hidden;
-        if self.n_ranks != 2
-            || rows == 0
-            || rows > 4
+        let row_parallel = (5..=8).contains(&rows)
+            && match std::env::var("LUNATIC_Q4_FUSED_AR_HC8").as_deref() {
+                Ok("1") => true,
+                Ok(_) => false,
+                Err(_) => kernels.sm == crate::runtime::Sm::Sm86 && hidden == 2048
+                    && self.mode == TpTransportMode::HostMappedPush,
+            };
+        let enabled = if row_parallel {
+            kernels.sm_count as usize >= rows
+        } else {
+            (1..=4).contains(&rows)
+                && std::env::var("LUNATIC_FUSED_AR_HC").ok().as_deref() == Some("1")
+        };
+        let Some(total) = rows.checked_mul(hidden) else { return Ok(false) };
+        if !enabled
+            || self.n_ranks != 2
             || hc != 4
             || hidden == 0
             || (hidden & 127) != 0
             || hidden > 4096
+            || (row_parallel && norm_w != 0 && hidden > 2560)
             || out_bf16 != 0
             || total > self.slot_stride_elems
-            || std::env::var("LUNATIC_FUSED_AR_HC").ok().as_deref() != Some("1")
         {
             return Ok(false);
         }
@@ -910,7 +926,8 @@ impl TpRankEndpoints {
             eps,
         };
         let tpb = (hidden / 4) as u32;
-        let cfg = crate::qsc_cuda::pdl_cfg([1, 1, 1], [tpb, 1, 1], stream, true);
+        let ctas = if row_parallel { rows as u32 } else { 1 };
+        let cfg = crate::qsc_cuda::pdl_cfg([ctas, 1, 1], [tpb, 1, 1], stream, !row_parallel);
         unsafe {
             kernels.launch("tp2_ar_hc_combine_norm_q8_v4", &cfg, &mut a)?;
         }

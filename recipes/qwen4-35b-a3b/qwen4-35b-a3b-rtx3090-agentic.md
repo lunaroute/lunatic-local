@@ -139,7 +139,7 @@ CUDA_SM=sm_86 LUNATIC_REQUIRE_GPU=1 cargo test --release --locked \
 Candidate JSON for reproducing the fixed-64 measurements:
 
 ```json
-{"baseline":{"LUNATIC_Q4_TP_SAMPLE_TOP64":"0","LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0"},"fixed_64":{"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0"}}
+{"baseline":{"LUNATIC_Q4_TP_SAMPLE_TOP64":"0","LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0","LUNATIC_Q4_TP_SAMPLE_WARP":"0","LUNATIC_Q4_FUSED_AR_HC8":"0"},"fixed_64":{"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0","LUNATIC_Q4_TP_SAMPLE_WARP":"0","LUNATIC_Q4_FUSED_AR_HC8":"0"}}
 ```
 
 ```bash
@@ -158,6 +158,7 @@ From the repository root, set `MODEL`, `DRAFT`, `SETTING` and `OUT`, then run:
 ```bash
 mkdir -p "$OUT"
 LUNATIC_Q4_TP_SAMPLE_TOP64="$SETTING" LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K=0 \
+LUNATIC_Q4_TP_SAMPLE_WARP=0 LUNATIC_Q4_FUSED_AR_HC8=0 \
   target/release/lunatic-local serve "$MODEL" \
   --draft "$DRAFT" --tp 2 --devices 3,4 --ctx 32768 --chunk 2048 --slots 1 \
   --no-mmproj --host 127.0.0.1 --port 18389 >"$OUT/server.log" 2>&1 &

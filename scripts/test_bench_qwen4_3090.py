@@ -64,9 +64,16 @@ class SweepTests(unittest.TestCase):
         validate_result(row, 512, 0, True, 2, coding=True, sampled=True)
         self.assertEqual(row["metrics"]["df2_code_async"], 300)
         self.assertEqual(row["metrics"]["sample_df2_code_async"], 280)
+        with self.assertRaisesRegex(ValueError, "top-k mismatch"):
+            validate_result(row, 512, 0, True, 2, coding=True, sampled=True, sample_top_k=40)
+        row = parse_log("[sample-config] temperature=0.6 top_k=40 top_p=0.95\n" + text)
+        self.assertEqual(row["sample_top_k"], 40)
+        validate_result(row, 512, 0, True, 2, coding=True, sampled=True, sample_top_k=40)
+        with self.assertRaisesRegex(ValueError, "top-k mismatch"):
+            validate_result(row, 512, 0, True, 2, coding=True, sampled=True)
         del row["tokens"]["sample_df2_tool_json"]
         with self.assertRaises(ValueError):
-            validate_result(row, 512, 0, True, 2, coding=True, sampled=True)
+            validate_result(row, 512, 0, True, 2, coding=True, sampled=True, sample_top_k=40)
 
     def test_missing_fingerprints_never_pass(self):
         rows = [{"tp": 1, "candidate": "baseline", **parse_log("")}]

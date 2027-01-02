@@ -74,12 +74,14 @@ incremental; fixed-length coding output is not a code-quality evaluation.
 Use the prior recipe's commands with these candidates:
 
 ```json
-{"baseline":{"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0"},"default":{}}
+{"baseline":{"LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K":"0","LUNATIC_Q4_TP_SAMPLE_WARP":"0","LUNATIC_Q4_FUSED_AR_HC8":"0"},"adaptive":{"LUNATIC_Q4_TP_SAMPLE_WARP":"0","LUNATIC_Q4_FUSED_AR_HC8":"0"}}
 ```
 
 For HTTP, keep `LUNATIC_Q4_TP_SAMPLE_TOP64=1` throughout and vary
-`LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K=0,1,1,0`. Everything else, including the exact
-warmup request, is the same as the preceding recipe.
+`LUNATIC_Q4_TP_SAMPLE_ADAPTIVE_K=0,1,1,0`. Keep
+`LUNATIC_Q4_TP_SAMPLE_WARP=0 LUNATIC_Q4_FUSED_AR_HC8=0` in both arms to exclude
+later optimizations. Everything else, including the exact warmup request, is
+the same as the preceding recipe.
 
 [Machine-readable results](qwen4-35b-a3b-rtx3090-adaptive-topk.json) preserve ten
 timed coding processes, five discarded warmup counts, four HTTP runs, binary
