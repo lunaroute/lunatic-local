@@ -795,6 +795,27 @@ pub fn pipe_id_misc_m_tab_r(
     out: &Buf,
     tab: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m_tab_r_blocks(gpu, fmt, m, rows_per_sg, 0, codes, params, q8, sa, ids_or_dedup, r_weight, out, tab)
+}
+
+/// Like [`pipe_id_misc_m_tab_r`], with `fixed_blocks` fixing the block count at compile time
+/// (Metal `SPEC_2`) so IQ/grid generic pipelines allocate SLM for the actual K only.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_r_blocks(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    rows_per_sg: u32,
+    fixed_blocks: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
     let mut spec = vec![(0, fmt), (1, m)];
     if cfg!(target_os = "macos") {
         let spec4 = match rows_per_sg {
@@ -805,6 +826,9 @@ pub fn pipe_id_misc_m_tab_r(
         };
         if spec4 != 0 {
             spec.push((4, spec4));
+        }
+        if fixed_blocks != 0 {
+            spec.push((2, fixed_blocks));
         }
     }
     gpu.new_pipe(
@@ -871,9 +895,39 @@ pub fn pipe_id_misc_m_tab_strided(
     out: &Buf,
     tab: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m_tab_strided_blocks(
+        gpu, fmt, m, two_rows, 0, exp_c_bytes, exp_p_bytes, pinned_params,
+        codes, params, q8, sa, ids_or_dedup, r_weight, out, tab,
+    )
+}
+
+/// Like [`pipe_id_misc_m_tab_strided`], with `fixed_blocks` fixing the block count at compile time
+/// (Metal `SPEC_2`) so IQ/grid generic pipelines allocate SLM for the actual K only.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_strided_blocks(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    two_rows: bool,
+    fixed_blocks: u32,
+    exp_c_bytes: u32,
+    exp_p_bytes: u32,
+    pinned_params: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
     let mut spec = vec![(0, fmt), (1, m)];
     if cfg!(target_os = "macos") && two_rows {
         spec.push((4, 1));
+    }
+    if cfg!(target_os = "macos") && fixed_blocks != 0 {
+        spec.push((2, fixed_blocks));
     }
     if exp_c_bytes != 0 {
         spec.push((5, exp_c_bytes));
