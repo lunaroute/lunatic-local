@@ -1,0 +1,1 @@
+{"is_duplicate": {"noul": 0.998121, "type": "noul"}, "owner": {"choice": "billing", "confidence": 0.98963, "probabilities": {"billing": 0.999103, "sales": 0.000897}, "type": "choice"}, "urgency": {"confidence": 0.213597, "legend": {"0": "Low", "1": "Medium", "2": "High"}, "probabilities": {"0": 0.632986, "1": 0.275061, "2": 0.091953}, "score": 0.458968, "type": "score"}}

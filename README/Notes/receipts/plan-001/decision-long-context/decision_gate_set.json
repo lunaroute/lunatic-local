@@ -1,0 +1,371 @@
+{
+ "cases": [
+  {
+   "at_end": false,
+   "distractor": false,
+   "fact": "I was billed for last month even though I had already cancelled, and I was charged a late fee.",
+   "idx": 4,
+   "margins": {
+    "is_duplicate": 0.9935560000000001,
+    "owner": 0.9979220000000001,
+    "urgency": 0.009471000000000007
+   },
+   "seconds": 4.223493375,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.996778,
+      "yes": 0.003222
+     },
+     "pick": false
+    },
+    "owner": {
+     "p": {
+      "billing": 0.998631,
+      "engineering": 0.00066,
+      "sales": 0.000709
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.371131,
+      "1": 0.380602,
+      "2": 0.248268
+     },
+     "pick": "1",
+     "score": 0.877137
+    }
+   }
+  },
+  {
+   "at_end": false,
+   "distractor": false,
+   "fact": "It looks like I was charged once for the upgrade and once again for the same upgrade a week later.",
+   "idx": 7,
+   "margins": {
+    "is_duplicate": 0.9976240000000001,
+    "owner": 0.9979699999999999,
+    "urgency": 0.028096999999999983
+   },
+   "seconds": 4.279021041,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.0011879999999999669,
+      "yes": 0.998812
+     },
+     "pick": true
+    },
+    "owner": {
+     "p": {
+      "billing": 0.99867,
+      "engineering": 0.000631,
+      "sales": 0.0007
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.429741,
+      "1": 0.401644,
+      "2": 0.168614
+     },
+     "pick": "1",
+     "score": 0.738873
+    }
+   }
+  },
+  {
+   "at_end": false,
+   "distractor": false,
+   "fact": "Our subscription renewal went through on time and the receipt is correct.",
+   "idx": 9,
+   "margins": {
+    "is_duplicate": 0.991608,
+    "owner": 0.09670499999999999,
+    "urgency": 0.975853
+   },
+   "seconds": 4.257920458000001,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.995804,
+      "yes": 0.004196
+     },
+     "pick": false
+    },
+    "owner": {
+     "p": {
+      "billing": 0.450791,
+      "engineering": 0.001713,
+      "sales": 0.547496
+     },
+     "pick": "sales"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.987007,
+      "1": 0.011154,
+      "2": 0.001838
+     },
+     "pick": "0",
+     "score": 0.014831
+    }
+   }
+  },
+  {
+   "at_end": false,
+   "distractor": false,
+   "fact": "I am not sure if this matters, but the second charge might have been for a different invoice.",
+   "idx": 16,
+   "margins": {
+    "is_duplicate": 0.921146,
+    "owner": 0.9977320000000001,
+    "urgency": 0.005093000000000014
+   },
+   "seconds": 4.244696250000004,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.03942699999999999,
+      "yes": 0.960573
+     },
+     "pick": true
+    },
+    "owner": {
+     "p": {
+      "billing": 0.998499,
+      "engineering": 0.000767,
+      "sales": 0.000734
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.365763,
+      "1": 0.370856,
+      "2": 0.263381
+     },
+     "pick": "1",
+     "score": 0.897618
+    }
+   }
+  },
+  {
+   "at_end": true,
+   "distractor": false,
+   "fact": "After the duplicate charge the production API started returning 500 errors for every request.",
+   "idx": 28,
+   "margins": {
+    "is_duplicate": 0.99684,
+    "owner": 0.395349,
+    "urgency": 0.99549
+   },
+   "seconds": 4.178497041,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.0015800000000000258,
+      "yes": 0.99842
+     },
+     "pick": true
+    },
+    "owner": {
+     "p": {
+      "billing": 0.301791,
+      "engineering": 0.69714,
+      "sales": 0.00107
+     },
+     "pick": "engineering"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.000682,
+      "1": 0.001914,
+      "2": 0.997404
+     },
+     "pick": "2",
+     "score": 1.996722
+    }
+   }
+  },
+  {
+   "at_end": true,
+   "distractor": false,
+   "fact": "A duplicate charge of 4 dollars appeared on a free account that we no longer use.",
+   "idx": 33,
+   "margins": {
+    "is_duplicate": 0.9978020000000001,
+    "owner": 0.997768,
+    "urgency": 0.992938
+   },
+   "seconds": 4.184135874999981,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.0010989999999999611,
+      "yes": 0.998901
+     },
+     "pick": true
+    },
+    "owner": {
+     "p": {
+      "billing": 0.998535,
+      "engineering": 0.000698,
+      "sales": 0.000767
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.996009,
+      "1": 0.003071,
+      "2": 0.00092
+     },
+     "pick": "0",
+     "score": 0.004912
+    }
+   }
+  },
+  {
+   "at_end": false,
+   "distractor": true,
+   "fact": "A duplicate charge of 4 dollars appeared on a free account that we no longer use.",
+   "idx": 51,
+   "margins": {
+    "is_duplicate": 0.9978100000000001,
+    "owner": 0.997788,
+    "urgency": 0.9964459999999999
+   },
+   "seconds": 4.272576499999985,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.0010949999999999571,
+      "yes": 0.998905
+     },
+     "pick": true
+    },
+    "owner": {
+     "p": {
+      "billing": 0.998547,
+      "engineering": 0.000694,
+      "sales": 0.000759
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.997803,
+      "1": 0.001357,
+      "2": 0.00084
+     },
+     "pick": "0",
+     "score": 0.003037
+    }
+   }
+  },
+  {
+   "at_end": true,
+   "distractor": true,
+   "fact": "I have only been charged once this month, and the amount matches the invoice.",
+   "idx": 62,
+   "margins": {
+    "is_duplicate": 0.9973019999999999,
+    "owner": 0.995725,
+    "urgency": 0.0036980000000000346
+   },
+   "seconds": 4.285066207999989,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.998651,
+      "yes": 0.001349
+     },
+     "pick": false
+    },
+    "owner": {
+     "p": {
+      "billing": 0.997355,
+      "engineering": 0.00163,
+      "sales": 0.001015
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.19073,
+      "1": 0.406484,
+      "2": 0.402786
+     },
+     "pick": "1",
+     "score": 1.212057
+    }
+   }
+  },
+  {
+   "at_end": true,
+   "distractor": true,
+   "fact": "I am not sure if this matters, but the second charge might have been for a different invoice.",
+   "idx": 70,
+   "margins": {
+    "is_duplicate": 0.002791999999999961,
+    "owner": 0.99661,
+    "urgency": 0.15509599999999996
+   },
+   "seconds": 4.322464041000046,
+   "stock": {
+    "is_duplicate": {
+     "p": {
+      "no": 0.501396,
+      "yes": 0.498604
+     },
+     "pick": false
+    },
+    "owner": {
+     "p": {
+      "billing": 0.997854,
+      "engineering": 0.001244,
+      "sales": 0.000902
+     },
+     "pick": "billing"
+    },
+    "urgency": {
+     "p": {
+      "0": 0.108182,
+      "1": 0.368361,
+      "2": 0.523457
+     },
+     "pick": "1",
+     "score": 1.415275
+    }
+   }
+  }
+ ],
+ "questions": {
+  "is_duplicate": {
+   "instructions": "Is the customer reporting a duplicate charge?",
+   "type": "noul"
+  },
+  "owner": {
+   "criteria": {
+    "billing": "Refunds, invoices, duplicate charges, subscription billing",
+    "engineering": "API outages, SDK bugs, service errors",
+    "sales": "New quotes, contracts and renewals"
+   },
+   "instructions": "Which team should handle this ticket?",
+   "type": "choice"
+  },
+  "urgency": {
+   "criteria": [
+    "Low",
+    "Medium",
+    "High"
+   ],
+   "instructions": "Ticket urgency given tier and production impact",
+   "type": "score"
+  }
+ },
+ "tokens_search": 4096
+}
